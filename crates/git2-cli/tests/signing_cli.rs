@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -378,5 +379,78 @@ fn cli_unsigned_commit_and_tag_still_work_without_git_on_path() {
         &[("PATH", "")],
     );
     success(&annotated, "offline annotated tag");
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn cli_commit_sign_and_run_hooks_together_signs_the_rewritten_message() {
+    let help = git2(Path::new("."), &["commit", "--help"]);
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for flag in [
+        "-S",
+        "--gpg-sign",
+        "--no-gpg-sign",
+        "--run-hooks",
+        "--no-verify",
+        "--amend",
+        "--no-edit",
+        "-m",
+    ] {
+        assert!(
+            help_text.contains(flag),
+            "missing {flag} in help: {help_text}"
+        );
+    }
+
+    let dir = init_repo();
+    let keys = tempfile::tempdir().unwrap();
+    let (key, allowed) = generate_ssh_key(keys.path());
+    configure_ssh(dir.path(), &key, &allowed);
+    fs::write(dir.path().join("file.txt"), b"one\n").unwrap();
+    success(&git2(dir.path(), &["add", "--all"]), "stage");
+
+    let hooks = dir.path().join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("commit-msg");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nprintf 'signed by cli hook\\n' > \"$1\"\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let committed = git2(
+        dir.path(),
+        &["commit", "-S", "--run-hooks", "-m", "original subject"],
+    );
+    success(&committed, "commit -S --run-hooks");
+    let message = String::from_utf8(git(dir.path(), &["log", "-1", "--format=%B"]).stdout).unwrap();
+    assert!(message.contains("signed by cli hook"), "{message}");
+    assert!(
+        git_maybe(dir.path(), &["verify-commit", "HEAD"], &[])
+            .status
+            .success()
+    );
+
+    // The same flags also work with --amend/--no-edit, and --no-verify wins over --run-hooks.
+    fs::write(dir.path().join("file.txt"), b"two\n").unwrap();
+    success(&git2(dir.path(), &["add", "--all"]), "stage two");
+    let amended = git2(
+        dir.path(),
+        &[
+            "commit",
+            "--amend",
+            "--no-edit",
+            "--gpg-sign",
+            "--run-hooks",
+            "--no-verify",
+        ],
+    );
+    success(&amended, "amend with all flags");
+    assert!(
+        git_maybe(dir.path(), &["verify-commit", "HEAD"], &[])
+            .status
+            .success()
+    );
     git(dir.path(), &["fsck", "--full", "--strict"]);
 }

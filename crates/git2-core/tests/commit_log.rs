@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use git2_core::commit;
+use git2_core::commit::CommitOptions;
 use git2_core::log::{self, LogOptions, MAX_LOG_COUNT};
 use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::stage;
@@ -350,12 +351,17 @@ fn io_failure_mid_commit_rolls_back_cleanly() {
     fs::write(dir.path().join("a.txt"), b"v2\n").unwrap();
     stage::apply(&repo, dir.path(), true, &[]).unwrap();
 
-    let err = commit::apply_with_hook(&repo, "interrupted", |fp| match fp {
-        Failpoint::BeforeAction(1) => Err(git2_core::Error::Io(std::io::Error::other(
-            "injected io failure",
-        ))),
-        _ => Ok(()),
-    })
+    let err = commit::apply_with_options_with_hook(
+        &repo,
+        "interrupted",
+        CommitOptions::default(),
+        |fp| match fp {
+            Failpoint::BeforeAction(1) => Err(git2_core::Error::Io(std::io::Error::other(
+                "injected io failure",
+            ))),
+            _ => Ok(()),
+        },
+    )
     .unwrap_err();
     assert!(err.to_string().contains("injected io failure"));
 

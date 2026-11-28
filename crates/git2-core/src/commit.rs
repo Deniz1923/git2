@@ -1,16 +1,13 @@
 //! Native `git2 commit -m <message>` built on the durable pending journal.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 use std::time::SystemTime;
 
 use bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::{Flags, Mode};
 
+use crate::hooks::{self, HookOptions};
 use crate::object::{Commit, GitOid, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use crate::paths::{CheckedRoot, checked_split};
 use crate::recovery::{ContentId, RecoveryStore, View, check_view_size};
@@ -23,13 +20,6 @@ use crate::store::{BoundedReader, ObjectStore};
 use crate::transaction::{self, Action, Failpoint, MutationPlan, escape_path_bytes};
 use crate::{Error, Result};
 
-const COMMIT_HOOKS: [&str; 4] = [
-    "pre-commit",
-    "prepare-commit-msg",
-    "commit-msg",
-    "post-commit",
-];
-
 /// Summary returned after a durable `git2 commit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitOutcome {
@@ -37,53 +27,86 @@ pub struct CommitOutcome {
     pub commit_oid: GitOid,
     pub tree_oid: GitOid,
     pub after_view: ContentId,
+    /// Warnings from post-success hooks that failed without aborting the commit.
+    pub warnings: Vec<String>,
+}
+
+/// Combined signing and hook inputs for a commit or amend operation.
+///
+/// [`CommitOptions::default`] follows the repository's signing configuration and leaves client
+/// hooks off. [`CommitOptions::for_repo`] additionally honors a `git2.runHooks = true` setting.
+#[derive(Debug, Clone, Copy)]
+pub struct CommitOptions<'a> {
+    /// Signing override (`-S[<key>]` / `--no-gpg-sign`), or follow configuration.
+    pub sign: SignRequest<'a>,
+    /// Client hook opt-in policy.
+    pub hooks: HookOptions,
+}
+
+impl Default for CommitOptions<'_> {
+    fn default() -> Self {
+        Self {
+            sign: SignRequest::Configured,
+            hooks: HookOptions::default(),
+        }
+    }
+}
+
+impl CommitOptions<'_> {
+    /// Resolve the default options, honoring `git2.runHooks` from repository configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository configuration cannot be read.
+    pub fn for_repo(repo: &LocalRepository) -> Result<Self> {
+        Ok(Self {
+            sign: SignRequest::Configured,
+            hooks: HookOptions::resolve(repo, false, false)?,
+        })
+    }
 }
 
 /// Record a new commit from the current staged index on `HEAD` or the current branch.
 ///
+/// Signing follows repository configuration and client hooks stay refused unless the repository
+/// opts in with `git2.runHooks = true`; use [`apply_with_options`] to override either policy.
+///
 /// # Errors
 ///
 /// Returns an error if the repository is not adopted, has a pending transaction, has a blank
-/// commit message, has no staged changes relative to `HEAD`, activates commit hooks, lacks Git
-/// author/committer identity, has unsupported staged index entries (such as intent-to-add), has
-/// a conflicting foreign lock, has a failing signer, or fails durable execution.
+/// commit message, has no staged changes relative to `HEAD`, activates an unopted-in commit hook,
+/// lacks Git author/committer identity, has unsupported staged index entries (such as
+/// intent-to-add), has a conflicting foreign lock, has a failing signer, or fails durable
+/// execution.
 pub fn apply(repo: &LocalRepository, message: &str) -> Result<CommitOutcome> {
-    apply_with_sign(repo, message, SignRequest::Configured)
+    apply_with_options(repo, message, CommitOptions::for_repo(repo)?)
 }
 
-/// Record a new commit, applying an explicit signing override (`-S` / `--no-gpg-sign`).
+/// Record a new commit with explicit signing and hook policies.
+///
+/// Client hooks run before the commit is built and the signature covers the final, hook-edited
+/// message. Signing happens before any object, ref, index, or journal write.
 ///
 /// # Errors
 ///
-/// Returns the same errors as [`apply`], plus a clean refusal if signing is requested but the
-/// configured signer program cannot produce a signature. Signing happens before any object,
-/// ref, index, or journal write.
-pub fn apply_with_sign(
+/// Returns the same precondition, hook, identity, signing, and durability errors as [`apply`].
+pub fn apply_with_options(
     repo: &LocalRepository,
     message: &str,
-    sign: SignRequest<'_>,
+    options: CommitOptions<'_>,
 ) -> Result<CommitOutcome> {
-    apply_with_sign_and_hook(repo, message, sign, |_| Ok(()))
-}
-
-#[doc(hidden)]
-pub fn apply_with_hook(
-    repo: &LocalRepository,
-    message: &str,
-    hook: impl FnMut(Failpoint) -> Result<()>,
-) -> Result<CommitOutcome> {
-    apply_with_sign_and_hook(repo, message, SignRequest::Configured, hook)
+    apply_with_options_with_hook(repo, message, options, |_| Ok(()))
 }
 
 #[doc(hidden)]
 #[allow(clippy::too_many_lines)]
-pub fn apply_with_sign_and_hook(
+pub fn apply_with_options_with_hook(
     repo: &LocalRepository,
     message: &str,
-    sign: SignRequest<'_>,
+    options: CommitOptions<'_>,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<CommitOutcome> {
-    let normalized_message = normalize_message(message)?;
+    let mut normalized_message = normalize_message(message)?;
 
     let store = RecoveryStore::open(repo.git_dir())?;
     let lock = store.try_lock()?;
@@ -93,7 +116,7 @@ pub fn apply_with_sign_and_hook(
         ));
     }
 
-    check_commit_config_and_hooks(repo)?;
+    check_commit_config_and_hooks(repo, options.hooks)?;
     let now = gix::date::Time::now_local_or_utc();
     let author = resolve_signature(
         repo,
@@ -113,6 +136,16 @@ pub fn apply_with_sign_and_hook(
     )?;
 
     repo.import_external_changes_locked(&store, &lock)?;
+    if let Some(hook_message) = hooks::run_commit_hooks(
+        repo,
+        &store,
+        &lock,
+        normalized_message.as_slice(),
+        options.hooks,
+    )? {
+        normalized_message = hook_message;
+    }
+
     let expected_head = store.head()?;
     let policy = store.policy()?;
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
@@ -138,7 +171,7 @@ pub fn apply_with_sign_and_hook(
     // The signature covers the unsigned commit bytes and is added as a `gpgsig` header after
     // the committer (and after any other headers, such as `encoding`), exactly like Git.
     let unsigned = commit.serialize();
-    let choice = signing::resolve_commit_signing(repo, sign);
+    let choice = signing::resolve_commit_signing(repo, options.sign);
     if choice != signing::SigningChoice::Unsigned {
         let signature = signing::sign_payload(repo, &unsigned, &choice, &committer, "commit")?;
         commit
@@ -179,11 +212,20 @@ pub fn apply_with_sign_and_hook(
         actions,
     };
     let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
+    drop(lock);
+    let warnings = if options.hooks.enabled() {
+        hooks::run_post_hook(repo, "post-commit", &[], true)?
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(CommitOutcome {
         operation_id,
         commit_oid,
         tree_oid: root_tree_oid,
         after_view: target_view_id,
+        warnings,
     })
 }
 
@@ -247,12 +289,31 @@ pub(crate) fn normalize_message(message: &str) -> Result<BString> {
             "aborting commit due to empty commit message".to_owned(),
         ));
     }
-    let mut out = Vec::with_capacity(message.len() + 1);
-    out.extend_from_slice(message.as_bytes());
-    if !message.ends_with('\n') {
+    Ok(finish_message(message.as_bytes()))
+}
+
+/// Normalize raw message bytes read back from `.git/COMMIT_EDITMSG`.
+pub(crate) fn normalize_message_bytes(bytes: &[u8]) -> Result<BString> {
+    if bytes.contains(&0) {
+        return Err(Error::UnsupportedRepository(
+            "commit message cannot contain NUL bytes".to_owned(),
+        ));
+    }
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(Error::UnsupportedRepository(
+            "aborting commit due to empty commit message".to_owned(),
+        ));
+    }
+    Ok(finish_message(bytes))
+}
+
+fn finish_message(bytes: &[u8]) -> BString {
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    out.extend_from_slice(bytes);
+    if !bytes.ends_with(b"\n") {
         out.push(b'\n');
     }
-    Ok(BString::from(out))
+    BString::from(out)
 }
 
 pub(crate) fn check_commit_encoding(config: &gix::config::Snapshot<'_>) -> Result<()> {
@@ -268,59 +329,13 @@ pub(crate) fn check_commit_encoding(config: &gix::config::Snapshot<'_>) -> Resul
     Ok(())
 }
 
-pub(crate) fn check_commit_config_and_hooks(repo: &LocalRepository) -> Result<()> {
+pub(crate) fn check_commit_config_and_hooks(
+    repo: &LocalRepository,
+    options: HookOptions,
+) -> Result<()> {
     let config = repo.inner.config_snapshot();
     check_commit_encoding(&config)?;
-
-    let hooks_dir = resolve_hooks_dir(repo, &config)?;
-    let Some(hooks_dir) = hooks_dir else {
-        return Ok(());
-    };
-    for hook in COMMIT_HOOKS {
-        let path = hooks_dir.join(hook);
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-            Ok(_) => {}
-        }
-        match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && (meta.permissions().mode() & 0o111) == 0 => {}
-            Ok(_) => {
-                return Err(Error::UnsupportedRepository(format!(
-                    "active Git hook `{hook}` at {} is not supported",
-                    path.display()
-                )));
-            }
-            Err(error) => {
-                return Err(Error::UnsupportedRepository(format!(
-                    "Git hook `{hook}` at {} blocks commit ({error})",
-                    path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn resolve_hooks_dir(
-    repo: &LocalRepository,
-    config: &gix::config::Snapshot<'_>,
-) -> Result<Option<PathBuf>> {
-    if let Some(raw) = config.string("core.hooksPath")
-        && raw.is_empty()
-    {
-        return Ok(None);
-    }
-    if let Some(configured) = config.trusted_path("core.hooksPath") {
-        let path = configured.map_err(|error| Error::Gix(error.to_string()))?;
-        let resolved = if path.is_absolute() {
-            path.into_owned()
-        } else {
-            repo.workdir().join(path.as_ref())
-        };
-        return Ok(Some(resolved));
-    }
-    Ok(Some(repo.git_dir().join("hooks")))
+    hooks::ensure_commit_hooks_permitted(repo, options)
 }
 
 pub(crate) fn resolve_signature(

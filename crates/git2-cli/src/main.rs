@@ -15,7 +15,16 @@ use git2_core::branch::{self, BranchOutcome};
 #[cfg(unix)]
 use git2_core::clean::{self, CleanOptions};
 #[cfg(unix)]
-use git2_core::commit::{self, CommitOutcome};
+use git2_core::commit::{self, CommitOptions, CommitOutcome};
+#[cfg(unix)]
+use git2_core::hooks::HookOptions;
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct HookCliFlags {
+    run_hooks: bool,
+    no_verify: bool,
+}
 #[cfg(unix)]
 use git2_core::log::{self, DEFAULT_LOG_COUNT, LogOptions};
 #[cfg(unix)]
@@ -177,6 +186,7 @@ enum Command {
 
     /// Record staged changes as a new commit, or amend the current commit.
     #[cfg(unix)]
+    #[allow(clippy::struct_excessive_bools)]
     Commit {
         /// Replace the current commit instead of creating a new one.
         #[arg(long)]
@@ -206,6 +216,14 @@ enum Command {
         /// Do not sign, overriding `commit.gpgSign`.
         #[arg(long = "no-gpg-sign", conflicts_with = "gpg_sign")]
         no_gpg_sign: bool,
+
+        /// Run opt-in client hooks (also enabled by `git2.runHooks = true`).
+        #[arg(long)]
+        run_hooks: bool,
+
+        /// Skip all commit hooks without needing an opt-in (like git commit --no-verify).
+        #[arg(long)]
+        no_verify: bool,
     },
 
     /// Show bounded first-parent commit history reachable from HEAD.
@@ -456,6 +474,10 @@ struct RestoreArgs {
 #[cfg(unix)]
 #[derive(Args)]
 struct SwitchArgs {
+    /// Run opt-in client hooks such as `post-checkout` (also enabled by `git2.runHooks = true`).
+    #[arg(long)]
+    run_hooks: bool,
+
     /// Create a new branch at `<start-point>` (or `HEAD`) and switch to it.
     #[arg(short = 'c', long, value_name = "NEW_BRANCH", conflicts_with_all = ["force_create", "detach"])]
     create: Option<String>,
@@ -672,12 +694,18 @@ fn main() -> anyhow::Result<()> {
             no_edit,
             gpg_sign,
             no_gpg_sign,
+            run_hooks,
+            no_verify,
         } => run_commit(
             amend,
             message.as_deref(),
             no_edit,
             gpg_sign.as_ref(),
             no_gpg_sign,
+            HookCliFlags {
+                run_hooks,
+                no_verify,
+            },
         ),
         #[cfg(unix)]
         Command::Log { max_count } => run_log(max_count),
@@ -963,34 +991,45 @@ fn run_commit(
     no_edit: bool,
     gpg_sign: Option<&Option<String>>,
     no_gpg_sign: bool,
+    flags: HookCliFlags,
 ) -> anyhow::Result<()> {
     ensure_no_pending()?;
-    let sign = commit_sign_request(gpg_sign, no_gpg_sign);
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let options = CommitOptions {
+        sign: commit_sign_request(gpg_sign, no_gpg_sign),
+        hooks: HookOptions::resolve(&repository, flags.run_hooks, flags.no_verify)
+            .context("could not resolve hook policy")?,
+    };
     if amend {
         let selection = match (message, no_edit) {
             (Some(message), false) => AmendMessage::Message(message),
             (None, true) => AmendMessage::NoEdit,
             _ => bail!("--amend requires exactly one of -m <message> or --no-edit"),
         };
-        let outcome = run_commit_amend_apply(&repository, selection, sign)
+        let outcome = run_commit_amend_apply(&repository, selection, options)
             .context("could not amend commit")?;
         println!(
             "amended {} (tree {}) at view {} as operation {}",
             outcome.commit_oid, outcome.tree_oid, outcome.after_view, outcome.operation_id
         );
+        for warning in &outcome.warnings {
+            eprintln!("{warning}");
+        }
     } else {
         if no_edit {
             bail!("--no-edit requires --amend");
         }
         let message = message.ok_or_else(|| anyhow::anyhow!("commit requires -m <message>"))?;
         let outcome =
-            run_commit_apply(&repository, message, sign).context("could not create commit")?;
+            run_commit_apply(&repository, message, options).context("could not create commit")?;
         println!(
             "committed {} (tree {}) at view {} as operation {}",
             outcome.commit_oid, outcome.tree_oid, outcome.after_view, outcome.operation_id
         );
+        for warning in &outcome.warnings {
+            eprintln!("{warning}");
+        }
     }
     Ok(())
 }
@@ -1169,7 +1208,12 @@ fn run_switch(args: SwitchArgs) -> anyhow::Result<()> {
 
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    let outcome = run_switch_apply(&repository, &target).context("could not switch")?;
+    let options = HookOptions::resolve(&repository, args.run_hooks, false)
+        .context("could not resolve hook policy")?;
+    let outcome = run_switch_apply(&repository, &target, options).context("could not switch")?;
+    for warning in &outcome.warnings {
+        eprintln!("{warning}");
+    }
     let short_oid = &outcome.target_commit.to_hex()[..7];
     if !outcome.changed {
         if let Some(branch) = &outcome.branch {
@@ -1320,16 +1364,18 @@ fn run_branch_rename(
 fn run_switch_apply(
     repository: &LocalRepository,
     target: &SwitchTarget,
+    options: HookOptions,
 ) -> git2_core::Result<SwitchOutcome> {
-    switch::apply_with_hook(repository, target, test_failpoint_hook())
+    switch::apply_with_options_with_hook(repository, target, options, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_switch_apply(
     repository: &LocalRepository,
     target: &SwitchTarget,
+    options: HookOptions,
 ) -> git2_core::Result<SwitchOutcome> {
-    switch::apply(repository, target)
+    switch::apply_with_options(repository, target, options)
 }
 
 #[cfg(all(unix, debug_assertions))]
@@ -1431,36 +1477,36 @@ fn run_clean_apply(
 fn run_commit_apply(
     repository: &LocalRepository,
     message: &str,
-    sign: SignRequest<'_>,
+    options: CommitOptions<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    commit::apply_with_sign_and_hook(repository, message, sign, test_failpoint_hook())
+    commit::apply_with_options_with_hook(repository, message, options, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_commit_apply(
     repository: &LocalRepository,
     message: &str,
-    sign: SignRequest<'_>,
+    options: CommitOptions<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    commit::apply_with_sign(repository, message, sign)
+    commit::apply_with_options(repository, message, options)
 }
 
 #[cfg(all(unix, debug_assertions))]
 fn run_commit_amend_apply(
     repository: &LocalRepository,
     message: AmendMessage<'_>,
-    sign: SignRequest<'_>,
+    options: CommitOptions<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    amend::apply_with_sign_and_hook(repository, message, sign, test_failpoint_hook())
+    amend::apply_with_options_with_hook(repository, message, options, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_commit_amend_apply(
     repository: &LocalRepository,
     message: AmendMessage<'_>,
-    sign: SignRequest<'_>,
+    options: CommitOptions<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    amend::apply_with_sign(repository, message, sign)
+    amend::apply_with_options(repository, message, options)
 }
 
 #[cfg(all(unix, debug_assertions))]

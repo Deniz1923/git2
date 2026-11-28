@@ -8,6 +8,8 @@ use std::process::{Command, Output};
 use git2_core::Error;
 use git2_core::amend::{self, AmendMessage};
 use git2_core::commit;
+use git2_core::commit::CommitOptions;
+use git2_core::hooks::HookOptions;
 use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::signing::SignRequest;
 use git2_core::stage;
@@ -151,6 +153,13 @@ fn configure_ssh_signing(dir: &Path, key: &str, allowed: &str) {
     git(dir, &["config", "gpg.format", "ssh"]);
     git(dir, &["config", "user.signingKey", key]);
     git(dir, &["config", "gpg.ssh.allowedSignersFile", allowed]);
+}
+
+fn signed_options(sign: SignRequest<'_>) -> CommitOptions<'_> {
+    CommitOptions {
+        sign,
+        hooks: HookOptions::default(),
+    }
 }
 
 fn base_commit(dir: &Path) {
@@ -321,10 +330,10 @@ fn amend_replaces_or_drops_the_existing_signature() {
     fs::write(dir.path().join("base.txt"), b"amended\n").unwrap();
     stage_all(dir.path());
 
-    let unsigned = amend::apply_with_sign(
+    let unsigned = amend::apply_with_options(
         &repo(dir.path()),
         AmendMessage::Message("drop signature"),
-        SignRequest::NoSign,
+        signed_options(SignRequest::NoSign),
     )
     .unwrap();
     let bytes = commit_bytes(dir.path(), "HEAD");
@@ -337,10 +346,10 @@ fn amend_replaces_or_drops_the_existing_signature() {
     assert_ne!(unsigned.commit_oid.to_hex(), signed_oid);
 
     git(dir.path(), &["update-ref", "refs/heads/main", &signed_oid]);
-    let resigned = amend::apply_with_sign(
+    let resigned = amend::apply_with_options(
         &repo(dir.path()),
         AmendMessage::Message("replace signature"),
-        SignRequest::Sign(None),
+        signed_options(SignRequest::Sign(None)),
     )
     .unwrap();
     let bytes = commit_bytes(dir.path(), "HEAD");
@@ -498,10 +507,10 @@ fn signed_commit_failpoints_recover_rollback_and_undo_round_trip() {
         git(dir.path(), &["config", "commit.gpgSign", "true"]);
         let before = rev_parse(dir.path(), "HEAD");
 
-        let error = commit::apply_with_sign_and_hook(
+        let error = commit::apply_with_options_with_hook(
             &repo(dir.path()),
             "interrupted signed commit",
-            SignRequest::Configured,
+            signed_options(SignRequest::Configured),
             |fp| {
                 if fp == failpoint {
                     Err(Error::Io(std::io::Error::other("injected signing failure")))
@@ -683,4 +692,57 @@ fn openpgp_signs_with_agent_when_available() {
         .args(["--kill", "gpg-agent"])
         .env("GNUPGHOME", &gnupg)
         .output();
+}
+
+#[test]
+fn signed_commit_uses_hook_rewritten_message() {
+    let dir = init_repo();
+    let keys = tempfile::tempdir().unwrap();
+    let (key, allowed) = generate_ssh_key(keys.path());
+    configure_ssh_signing(dir.path(), &key, &allowed);
+    base_commit(dir.path());
+
+    fs::write(dir.path().join("base.txt"), b"changed\n").unwrap();
+    stage_all(dir.path());
+    let hooks = dir.path().join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("commit-msg");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nprintf 'signed rewritten subject\\n\\nbody line\\n' > \"$1\"\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let outcome = commit::apply_with_options(
+        &repo(dir.path()),
+        "original subject",
+        CommitOptions {
+            sign: SignRequest::Sign(None),
+            hooks: HookOptions {
+                run_hooks: true,
+                no_verify: false,
+            },
+        },
+    )
+    .unwrap();
+
+    let bytes = commit_bytes(dir.path(), "HEAD");
+    let separator = bytes
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .expect("commit has a message separator");
+    assert_eq!(
+        &bytes[separator + 2..],
+        b"signed rewritten subject\n\nbody line\n"
+    );
+    assert!(bytes.windows(6).any(|window| window == b"gpgsig"));
+    let verified = git_maybe(dir.path(), &["verify-commit", "HEAD"], &[]);
+    assert!(
+        verified.status.success(),
+        "verify-commit failed: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert_eq!(outcome.commit_oid.to_hex(), rev_parse(dir.path(), "HEAD"));
+    git(dir.path(), &["fsck", "--full", "--strict"]);
 }

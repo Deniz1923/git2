@@ -9,8 +9,10 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use git2_core::Error;
-use git2_core::amend::{AmendMessage, apply, apply_with_hook, apply_with_sign};
+use git2_core::amend::{AmendMessage, apply, apply_with_options, apply_with_options_with_hook};
 use git2_core::commit;
+use git2_core::commit::CommitOptions;
+use git2_core::hooks::HookOptions;
 use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::signing::SignRequest;
 use git2_core::stage;
@@ -86,6 +88,13 @@ fn init_repo() -> tempfile::TempDir {
 
 fn repo(dir: &Path) -> LocalRepository {
     LocalRepository::discover(dir).unwrap()
+}
+
+fn options(sign: SignRequest<'_>) -> CommitOptions<'_> {
+    CommitOptions {
+        sign,
+        hooks: HookOptions::default(),
+    }
 }
 
 fn stage_all(dir: &Path) {
@@ -237,9 +246,10 @@ fn amend_message_and_staged_changes_match_git_on_branch_and_detached_head() {
         stage_all(oracle_dir.path());
         stage_all(subject_dir.path());
 
-        let outcome = apply_with_hook(
+        let outcome = apply_with_options_with_hook(
             &repo(subject_dir.path()),
             AmendMessage::Message("amended\nsecond line"),
+            CommitOptions::default(),
             |_| Ok(()),
         )
         .unwrap();
@@ -480,10 +490,10 @@ fn amend_refuses_unborn_signed_empty_ita_config_and_locks_before_mutation() {
     );
     let signed_oid = write_raw_commit(dir.path(), &signed);
     git(dir.path(), &["update-ref", "refs/heads/main", &signed_oid]);
-    let amended = apply_with_sign(
+    let amended = apply_with_options(
         &repo(dir.path()),
         AmendMessage::Message("resign"),
-        SignRequest::NoSign,
+        options(SignRequest::NoSign),
     )
     .unwrap();
     assert!(
@@ -645,13 +655,18 @@ fn amend_failpoints_recover_and_rollback_cleanly() {
         stage_all(dir.path());
         let before = rev_parse(dir.path(), "HEAD");
 
-        let error = apply_with_hook(&repo(dir.path()), AmendMessage::Message("crash"), |fp| {
-            if fp == failpoint {
-                Err(Error::Io(std::io::Error::other("injected amend failure")))
-            } else {
-                Ok(())
-            }
-        })
+        let error = apply_with_options_with_hook(
+            &repo(dir.path()),
+            AmendMessage::Message("crash"),
+            CommitOptions::default(),
+            |fp| {
+                if fp == failpoint {
+                    Err(Error::Io(std::io::Error::other("injected amend failure")))
+                } else {
+                    Ok(())
+                }
+            },
+        )
         .unwrap_err();
         assert!(
             error.to_string().contains("injected amend failure"),

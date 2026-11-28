@@ -14,6 +14,8 @@ pub mod clean;
 #[cfg(unix)]
 pub mod commit;
 #[cfg(unix)]
+pub mod hooks;
+#[cfg(unix)]
 pub mod log;
 #[cfg(unix)]
 pub mod network;
@@ -55,6 +57,9 @@ pub mod tag;
 pub mod transaction;
 #[cfg(unix)]
 pub mod undo;
+
+#[cfg(unix)]
+pub use commit::CommitOptions;
 
 /// Errors returned by the local repository core.
 #[derive(Debug, thiserror::Error)]

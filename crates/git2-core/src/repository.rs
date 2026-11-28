@@ -303,6 +303,46 @@ impl LocalRepository {
         })
     }
 
+    /// Append an immutable operation for the current live view without requiring a change.
+    ///
+    /// Hook execution uses this to create a durable `git2:pre-hook` / `git2:hooks` snapshot even
+    /// when the hook did not touch the repository, so hook mutations always have a nearby
+    /// recovery point.
+    pub(crate) fn record_operation_for_current_view_locked(
+        &self,
+        store: &RecoveryStore,
+        _lock: &RecoveryLock,
+        kind: OperationKind,
+    ) -> Result<ExternalImport> {
+        if store.has_pending()? {
+            return Err(Error::UnsupportedRepository(
+                "a pending transaction exists; recover it before recording new history".to_owned(),
+            ));
+        }
+        let parent = store.head()?;
+        let before = store.current_view()?;
+        let before_view = store.read_view(before)?;
+        let known = known_cas_for_view(&before_view);
+        let draft = self.capture_draft(store.policy()?)?;
+        let persisted = self.persist_draft(store, draft, &known)?;
+        let operation = Operation {
+            parent: Some(parent),
+            before,
+            after: persisted.view_id,
+            kind,
+            timestamp_seconds: current_timestamp_seconds(),
+        };
+        let operation_id = store.put_operation(&operation)?;
+        store.set_head(operation_id)?;
+        Ok(ExternalImport {
+            changed: persisted.view_id != before,
+            operation_id,
+            view_id: persisted.view_id,
+            file_count: persisted.file_count,
+            content_bytes: persisted.content_bytes,
+        })
+    }
+
     pub(crate) fn capture_and_persist_view_with_known(
         &self,
         store: &RecoveryStore,
