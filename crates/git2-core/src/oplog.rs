@@ -183,11 +183,12 @@ pub fn kind_label(kind: &OperationKind) -> String {
 /// # Errors
 ///
 /// Returns an error if the recovery `HEAD`, an operation record, or a referenced
-/// before/after view is missing or corrupt.
+/// before/after view is missing or corrupt. The walk uses the horizon-aware
+/// [`RecoveryStore::chain`], so a collected parent is never followed and never
+/// reported as corruption.
 pub fn read(store: &RecoveryStore, options: &OplogOptions) -> Result<Vec<OplogEntry>> {
     let mut entries = Vec::new();
-    let mut cursor = Some(store.head()?);
-    while let Some(id) = cursor {
+    for id in store.chain()? {
         if options
             .max_count
             .is_some_and(|limit| entries.len() >= limit)
@@ -195,7 +196,6 @@ pub fn read(store: &RecoveryStore, options: &OplogOptions) -> Result<Vec<OplogEn
             break;
         }
         let operation = store.read_operation(id)?;
-        cursor = operation.parent;
         if options
             .since
             .is_some_and(|since| operation.timestamp_seconds < since)
