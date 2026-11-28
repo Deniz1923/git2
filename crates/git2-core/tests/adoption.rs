@@ -379,8 +379,8 @@ fn captures_leaf_symlink_target_without_dereference() {
 }
 
 #[test]
-fn refuses_separate_git_metadata() {
-    // A separate Git directory keeps repository metadata outside the worktree's own `.git`.
+fn supports_separate_git_metadata() {
+    // A `gitdir:` file pointing at an external Git directory is a supported worktree layout.
     let parent = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let separate = parent.path().join("separate");
@@ -396,12 +396,23 @@ fn refuses_separate_git_metadata() {
     );
     std::fs::write(separate.join("file.txt"), b"separate\n").unwrap();
     git(&separate, &["add", "file.txt"]);
-    assert_refused_before_sidecar("separate git dir", &separate, storage.path());
+
+    let repository = LocalRepository::discover(&separate).unwrap();
+    assert_eq!(repository.git_dir(), storage.path());
+    assert_eq!(repository.common_dir(), storage.path());
+    let adoption = repository.adopt(AdoptOptions::default()).unwrap();
+    assert_eq!(adoption.file_count, 1);
+    assert!(storage.path().join("git2").exists());
+    let view = RecoveryStore::open(repository.git_dir())
+        .unwrap()
+        .read_view(adoption.view_id)
+        .unwrap();
+    assert_eq!(view.head, b"ref: refs/heads/master\n");
 }
 
 #[test]
-fn refuses_linked_worktrees() {
-    // A linked worktree is refused from both the linked checkout and its parent checkout.
+fn supports_linked_worktrees() {
+    // Both the linked checkout and its parent can be adopted, each with its own sidecar.
     let main = repository();
     std::fs::write(main.path().join("file.txt"), b"tracked\n").unwrap();
     git(main.path(), &["add", "file.txt"]);
@@ -419,15 +430,35 @@ fn refuses_linked_worktrees() {
             linked.to_str().unwrap(),
         ],
     );
-    assert_refused_before_sidecar(
-        "linked worktree",
-        &linked,
-        &main.path().join(".git").join("worktrees").join("linked"),
+
+    let linked_git = main.path().join(".git").join("worktrees").join("linked");
+    let linked_repo = LocalRepository::discover(&linked).unwrap();
+    assert_eq!(linked_repo.git_dir(), linked_git.as_path());
+    assert_eq!(linked_repo.common_dir(), main.path().join(".git").as_path());
+    let linked_adopt = linked_repo.adopt(AdoptOptions::default()).unwrap();
+    assert!(linked_git.join("git2").exists());
+    assert!(!main.path().join(".git").join("git2").exists());
+
+    let main_repo = LocalRepository::discover(main.path()).unwrap();
+    let main_adopt = main_repo.adopt(AdoptOptions::default()).unwrap();
+    assert!(main.path().join(".git").join("git2").exists());
+    assert_ne!(linked_adopt.view_id, main_adopt.view_id);
+
+    // The linked worktree's HEAD and per-worktree refs are captured under its own git dir.
+    let view = RecoveryStore::open(&linked_git)
+        .unwrap()
+        .read_view(linked_adopt.view_id)
+        .unwrap();
+    assert_eq!(view.head, b"ref: refs/heads/linked-branch\n");
+    assert!(
+        view.refs
+            .iter()
+            .any(|(name, _)| name.as_slice() == b"refs/heads/linked-branch")
     );
-    assert_refused_before_sidecar(
-        "parent of linked worktree",
-        main.path(),
-        &main.path().join(".git"),
+    assert!(
+        view.refs
+            .iter()
+            .any(|(name, _)| name.as_slice() == b"refs/heads/master")
     );
 }
 

@@ -1,9 +1,9 @@
 //! Repository validation and first-time recovery adoption.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
@@ -44,10 +44,107 @@ pub struct ExternalImport {
     pub content_bytes: u64,
 }
 
+/// The two Git directories a worktree needs: its own (`$GIT_DIR`) and the shared common dir.
+///
+/// For an ordinary repository both are the same `.git` directory. For a linked worktree the git
+/// dir is `.git/worktrees/<id>` and the common dir is the main repository's `.git`; for a
+/// `--separate-git-dir` repository both point at the external Git directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitLayout {
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+}
+
+impl GitLayout {
+    pub(crate) fn new(git_dir: PathBuf, common_dir: PathBuf) -> Self {
+        Self {
+            git_dir,
+            common_dir,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_linked(&self) -> bool {
+        self.git_dir != self.common_dir
+    }
+
+    #[must_use]
+    pub(crate) fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
+    #[must_use]
+    pub(crate) fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+
+    /// Open a checked root that routes shared Git paths to the common directory.
+    pub(crate) fn meta_root(&self) -> Result<CheckedRoot> {
+        CheckedRoot::open_metadata(&self.git_dir, &self.common_dir)
+    }
+
+    /// Recover the layout of a worktree from its `.git` directory or `gitdir:` file.
+    ///
+    /// Returns `Ok(None)` when `workdir` has no `.git` entry. This deliberately avoids full
+    /// repository discovery so it still works when an interrupted mutation left the index or
+    /// worktree incomplete.
+    pub(crate) fn discover_from_workdir(workdir: &Path) -> Result<Option<Self>> {
+        let dot_git = workdir.join(".git");
+        let git_dir = match fs::symlink_metadata(&dot_git) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::UnsupportedRepository(
+                    "a symlinked `.git` entry is not supported".to_owned(),
+                ));
+            }
+            Ok(metadata) if metadata.file_type().is_dir() => dot_git.clone(),
+            Ok(metadata) if metadata.file_type().is_file() => gitdir_from_file(&dot_git, workdir)?,
+            _ => return Ok(None),
+        };
+        let git_dir = fs::canonicalize(&git_dir).map_err(|_| {
+            Error::UnsupportedRepository("Git directory cannot be resolved".to_owned())
+        })?;
+        let common_dir = common_dir_from_git_dir(&git_dir)?;
+        Ok(Some(Self::new(git_dir, common_dir)))
+    }
+}
+
+/// Resolve `$GIT_COMMON_DIR` from a per-worktree git directory.
+///
+/// A linked worktree stores a `commondir` file containing a path (usually `..`) relative to its
+/// own git directory; an ordinary repository has no such file and uses its git dir as the common
+/// dir.
+pub(crate) fn common_dir_from_git_dir(git_dir: &Path) -> Result<PathBuf> {
+    let marker = git_dir.join("commondir");
+    let bytes = match fs::read(&marker) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(git_dir.to_path_buf());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let value = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let value = value.strip_suffix(b"\r").unwrap_or(value);
+    if value.is_empty() || value.contains(&0) {
+        return Err(Error::UnsupportedRepository(
+            "invalid `commondir` file in Git directory".to_owned(),
+        ));
+    }
+    let relative = PathBuf::from(OsStr::from_bytes(value));
+    let resolved = if relative.is_absolute() {
+        relative
+    } else {
+        git_dir.join(relative)
+    };
+    fs::canonicalize(&resolved).map_err(|_| {
+        Error::UnsupportedRepository("common Git directory cannot be resolved".to_owned())
+    })
+}
+
 /// A validated local Git repository.
 pub struct LocalRepository {
     pub(crate) inner: gix::Repository,
     git_dir: PathBuf,
+    common_dir: PathBuf,
     workdir: PathBuf,
 }
 
@@ -73,32 +170,43 @@ impl LocalRepository {
             Error::UnsupportedRepository("bare repositories are not supported".to_owned())
         })?;
         let workdir = workdir.to_path_buf();
-        if inner.common_dir() != inner.git_dir() {
+
+        // Both a real `.git/` directory and a `gitdir: <path>` file are supported. The file
+        // form covers linked worktrees and `git init --separate-git-dir`. In either case the
+        // resolved directory must be the one gix discovered for this worktree.
+        let dot_git = workdir.join(".git");
+        let git_meta = match fs::symlink_metadata(&dot_git) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(Error::UnsupportedRepository(
+                    "a symlinked `.git` entry is not supported".to_owned(),
+                ));
+            }
+            Ok(metadata) if metadata.file_type().is_dir() => dot_git.clone(),
+            Ok(metadata) if metadata.file_type().is_file() => gitdir_from_file(&dot_git, &workdir)?,
+            _ => {
+                return Err(Error::UnsupportedRepository(
+                    "Git metadata must be a `.git` directory or a `gitdir:` file".to_owned(),
+                ));
+            }
+        };
+        let canonical = |path: &Path| {
+            fs::canonicalize(path).map_err(|_| {
+                Error::UnsupportedRepository(format!(
+                    "Git metadata directory {} cannot be resolved",
+                    path.display()
+                ))
+            })
+        };
+        let git_dir = canonical(inner.git_dir())?;
+        let common_dir = canonical(inner.common_dir())?;
+        if canonical(&git_meta)? != git_dir {
             return Err(Error::UnsupportedRepository(
-                "linked worktrees are not supported".to_owned(),
-            ));
-        }
-        let workdir_git_meta = fs::symlink_metadata(workdir.join(".git")).map_err(|_| {
-            Error::UnsupportedRepository(
-                "Git metadata must live in the worktree's own `.git` directory".to_owned(),
-            )
-        })?;
-        let actual_git_meta = fs::symlink_metadata(inner.git_dir()).map_err(|_| {
-            Error::UnsupportedRepository(
-                "Git metadata must live in the worktree's own `.git` directory".to_owned(),
-            )
-        })?;
-        if !workdir_git_meta.file_type().is_dir()
-            || !actual_git_meta.file_type().is_dir()
-            || (workdir_git_meta.dev(), workdir_git_meta.ino())
-                != (actual_git_meta.dev(), actual_git_meta.ino())
-        {
-            return Err(Error::UnsupportedRepository(
-                "Git metadata must live in the worktree's own `.git` directory".to_owned(),
+                "the worktree's `.git` entry does not point at its Git directory".to_owned(),
             ));
         }
 
-        let git_dir = inner.git_dir().to_path_buf();
+        // In-progress state is per worktree; shared repository-format state lives below the
+        // common directory.
         for state in [
             "BISECT_LOG",
             "CHERRY_PICK_HEAD",
@@ -114,17 +222,12 @@ impl LocalRepository {
                 )));
             }
         }
-        if git_dir.join("worktrees").exists() {
-            return Err(Error::UnsupportedRepository(
-                "repositories with linked worktrees are not supported".to_owned(),
-            ));
-        }
-        if git_dir.join("reftable").exists() {
+        if common_dir.join("reftable").exists() {
             return Err(Error::UnsupportedRepository(
                 "only file-backed references are supported".to_owned(),
             ));
         }
-        if git_dir
+        if common_dir
             .join("objects")
             .join("info")
             .join("alternates")
@@ -134,7 +237,7 @@ impl LocalRepository {
                 "alternate object databases are not supported".to_owned(),
             ));
         }
-        if git_dir.join("shallow").exists() {
+        if common_dir.join("shallow").exists() {
             return Err(Error::UnsupportedRepository(
                 "shallow clones are not supported".to_owned(),
             ));
@@ -145,7 +248,7 @@ impl LocalRepository {
                 "sparse indexes and sparse checkouts are not supported".to_owned(),
             ));
         }
-        if has_promisor_pack(&git_dir)?
+        if has_promisor_pack(&common_dir)?
             || has_promisor_remote(&config, &inner)
             || config.string("extensions.partialClone").is_some()
         {
@@ -154,7 +257,8 @@ impl LocalRepository {
             ));
         }
 
-        let metadata = CheckedRoot::open(&git_dir)?;
+        let layout = GitLayout::new(git_dir.clone(), common_dir.clone());
+        let metadata = layout.meta_root()?;
         if let Some(index_bytes) = read_metadata(&metadata, b"index", MAX_CAS_BYTES)? {
             let index = decode_index(&index_bytes)?;
             validate_index(&index)?;
@@ -163,6 +267,7 @@ impl LocalRepository {
         Ok(Self {
             inner,
             git_dir,
+            common_dir,
             workdir,
         })
     }
@@ -177,6 +282,70 @@ impl LocalRepository {
     #[must_use]
     pub fn workdir(&self) -> &Path {
         &self.workdir
+    }
+
+    /// Return the shared Git common directory (`$GIT_COMMON_DIR`).
+    #[must_use]
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+
+    /// Return this repository's directory layout.
+    #[must_use]
+    pub(crate) fn layout(&self) -> GitLayout {
+        GitLayout::new(self.git_dir.clone(), self.common_dir.clone())
+    }
+
+    /// Open a checked Git-metadata root that resolves shared paths in the common directory.
+    pub(crate) fn meta_root(&self) -> Result<CheckedRoot> {
+        self.layout().meta_root()
+    }
+
+    /// Return true when `full_ref` is checked out as `HEAD` in another worktree of this repo.
+    ///
+    /// Git refuses to move or delete a branch that is checked out elsewhere. Both the main
+    /// worktree's `HEAD` (stored in the common dir) and every registered linked worktree's
+    /// `HEAD` are considered; this worktree's own `HEAD` is deliberately excluded.
+    pub(crate) fn branch_checked_out_elsewhere(&self, full_ref: &[u8]) -> Result<bool> {
+        if !full_ref.starts_with(b"refs/heads/") {
+            return Ok(false);
+        }
+        for head in self.other_worktree_heads()? {
+            if head.as_slice() == full_ref {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Collect the symbolic `HEAD` targets of every worktree except this one.
+    fn other_worktree_heads(&self) -> Result<Vec<BString>> {
+        let mut heads = Vec::new();
+        let common = CheckedRoot::open(&self.common_dir)?;
+        if self.layout().is_linked()
+            && let Some(raw) = read_metadata(&common, b"HEAD", MAX_FIELD_BYTES)?
+            && let Some(target) = crate::refs::direct_head_symref(&raw)
+        {
+            heads.push(target);
+        }
+        let worktrees = common.list_dir_entries(b"worktrees")?;
+        for (name, kind) in worktrees {
+            if kind != PathEntryKind::Directory {
+                continue;
+            }
+            let mut path = self.common_dir.join("worktrees");
+            path.push(OsStr::from_bytes(name.as_slice()));
+            if fs::canonicalize(&path).ok().as_deref() == Some(self.git_dir.as_path()) {
+                continue;
+            }
+            let root = CheckedRoot::open(&path)?;
+            if let Some(raw) = read_metadata(&root, b"HEAD", MAX_FIELD_BYTES)?
+                && let Some(target) = crate::refs::direct_head_symref(&raw)
+            {
+                heads.push(target);
+            }
+        }
+        Ok(heads)
     }
 
     /// Capture the repository's complete supported local state and establish its recovery store.
@@ -461,15 +630,15 @@ impl LocalRepository {
     ) -> Result<ViewDraft> {
         for attempt in 0..consistency::CAPTURE_RETRIES {
             if check_locks {
-                consistency::ensure_no_foreign_locks(&self.git_dir)?;
+                self.ensure_no_foreign_locks()?;
             }
-            let before = consistency::MetadataFingerprint::capture(&self.git_dir)?;
+            let before = self.metadata_fingerprint()?;
             match self.capture_draft_once(options, sink) {
                 Ok(draft) => {
                     if check_locks {
-                        consistency::ensure_no_foreign_locks(&self.git_dir)?;
+                        self.ensure_no_foreign_locks()?;
                     }
-                    let after = consistency::MetadataFingerprint::capture(&self.git_dir)?;
+                    let after = self.metadata_fingerprint()?;
                     let files_stable = consistency::fingerprints_match(
                         &self.workdir,
                         &draft.entry_fingerprints,
@@ -494,15 +663,43 @@ impl LocalRepository {
         Err(consistency::retry_error())
     }
 
+    /// Linked worktrees keep shared refs in the common dir, so both directories are checked.
+    fn ensure_no_foreign_locks(&self) -> Result<()> {
+        consistency::ensure_no_foreign_locks(&self.git_dir)?;
+        if self.common_dir() != self.git_dir {
+            consistency::ensure_no_foreign_locks(self.common_dir())?;
+        }
+        Ok(())
+    }
+
+    fn metadata_fingerprint(
+        &self,
+    ) -> Result<(
+        consistency::MetadataFingerprint,
+        Option<consistency::MetadataFingerprint>,
+    )> {
+        let common = if self.common_dir() == self.git_dir {
+            None
+        } else {
+            Some(consistency::MetadataFingerprint::capture(
+                self.common_dir(),
+            )?)
+        };
+        Ok((
+            consistency::MetadataFingerprint::capture(&self.git_dir)?,
+            common,
+        ))
+    }
+
     fn capture_draft_once(
         &self,
         options: AdoptOptions,
         sink: CaptureSink<'_>,
     ) -> Result<ViewDraft> {
-        let metadata = CheckedRoot::open(&self.git_dir)?;
+        let metadata = self.meta_root()?;
         let head = read_metadata(&metadata, b"HEAD", MAX_FIELD_BYTES)?
             .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
-        let refs = capture_refs(&self.git_dir, &metadata)?;
+        let refs = capture_refs(&self.layout())?;
         let index_bytes = read_metadata(&metadata, b"index", MAX_CAS_BYTES)?;
         let index = index_bytes.as_deref().map(decode_index).transpose()?;
         // Validate the same semantics that discovery checked, so the raw bytes about to
@@ -937,64 +1134,96 @@ fn read_metadata(root: &CheckedRoot, path: &[u8], limit: usize) -> Result<Option
     Ok(Some(entry.bytes))
 }
 
-fn capture_refs(git_dir: &Path, root: &CheckedRoot) -> Result<Vec<(BString, BString)>> {
-    let mut refs = Vec::new();
-    let refs_root = git_dir.join("refs");
-    match fs::symlink_metadata(&refs_root) {
-        Ok(metadata) if metadata.is_dir() => {
-            capture_ref_directory(git_dir, &refs_root, root, &mut refs)?;
-        }
-        Ok(_) => {
-            return Err(Error::UnsupportedRepository(
-                "Git metadata refs must be a real directory".to_owned(),
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+fn capture_refs(layout: &GitLayout) -> Result<Vec<(BString, BString)>> {
+    // Shared refs live below the common dir; per-worktree refs live below the worktree git dir.
+    // Both sets use the same view names (`refs/...`), exactly as Git's prefix rule expects.
+    let common = CheckedRoot::open(layout.common_dir())?;
+    let mut collected: BTreeMap<BString, BString> = BTreeMap::new();
+    capture_ref_directory(&common, b"refs", false, &mut collected)?;
+    if layout.is_linked() {
+        let worktree = CheckedRoot::open(layout.git_dir())?;
+        capture_ref_directory(&worktree, b"refs", true, &mut collected)?;
     }
-    if let Some(packed) = read_metadata(root, b"packed-refs", MAX_FIELD_BYTES)? {
-        refs.push((
+    if let Some(packed) = common.read_file_raw(b"packed-refs", MAX_FIELD_BYTES as u64)? {
+        collected.insert(
             BString::from(b"packed-refs".to_vec()),
             BString::from(packed),
-        ));
+        );
     }
-    refs.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(refs)
+    Ok(collected.into_iter().collect())
 }
 
 fn capture_ref_directory(
-    git_dir: &Path,
-    directory: &Path,
     root: &CheckedRoot,
-    output: &mut Vec<(BString, BString)>,
+    directory: &[u8],
+    per_worktree_only: bool,
+    output: &mut BTreeMap<BString, BString>,
 ) -> Result<()> {
-    let mut pending = vec![directory.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let path = entry.path();
-            if entry.file_type()?.is_dir() {
-                pending.push(path);
+    let mut pending = vec![BString::from(directory)];
+    while let Some(dir) = pending.pop() {
+        for (name, kind) in root.list_dir_entries(dir.as_slice())? {
+            let mut relative = dir.clone();
+            relative.push(b'/');
+            relative.extend_from_slice(name.as_slice());
+            if kind == PathEntryKind::Directory {
+                pending.push(relative);
                 continue;
             }
-            if path.extension().is_some_and(|value| value == "lock") {
+            if name.ends_with(b".lock") {
                 continue;
             }
-            let relative = path
-                .strip_prefix(git_dir)
-                .map_err(|_| Error::CorruptRecovery("reference escaped Git directory".to_owned()))?
-                .as_os_str()
-                .as_bytes();
-            let value = read_metadata(root, relative, MAX_FIELD_BYTES)?.ok_or_else(|| {
-                Error::UnsupportedRepository(format!(
-                    "Git ref {:?} disappeared during capture",
-                    BString::from(relative)
-                ))
-            })?;
-            output.push((BString::from(relative), BString::from(value)));
+            if per_worktree_only
+                && !(relative.starts_with(b"refs/worktree/")
+                    || relative.starts_with(b"refs/bisect/")
+                    || relative.starts_with(b"refs/rewritten/"))
+            {
+                continue;
+            }
+            let value = root
+                .read_file_raw(relative.as_slice(), MAX_FIELD_BYTES as u64)?
+                .ok_or_else(|| {
+                    Error::UnsupportedRepository(format!(
+                        "Git ref {relative:?} disappeared during capture"
+                    ))
+                })?;
+            output.insert(relative, BString::from(value));
         }
     }
     Ok(())
+}
+
+fn gitdir_from_file(path: &Path, workdir: &Path) -> Result<PathBuf> {
+    let bytes = fs::read(path)?;
+    let rest = bytes.strip_prefix(b"gitdir: ").ok_or_else(|| {
+        Error::UnsupportedRepository(format!("unsupported `.git` file at {}", path.display()))
+    })?;
+    let value = rest.strip_suffix(b"\n").unwrap_or(rest);
+    let value = value.strip_suffix(b"\r").unwrap_or(value);
+    if value.is_empty() || value.contains(&0) {
+        return Err(Error::UnsupportedRepository(format!(
+            "invalid `gitdir:` path in {}",
+            path.display()
+        )));
+    }
+    let relative = PathBuf::from(OsStr::from_bytes(value));
+    let resolved = if relative.is_absolute() {
+        relative
+    } else {
+        workdir.join(relative)
+    };
+    let canonical = fs::canonicalize(&resolved).map_err(|_| {
+        Error::UnsupportedRepository(format!(
+            "`gitdir:` path in {} cannot be resolved",
+            path.display()
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(Error::UnsupportedRepository(format!(
+            "`gitdir:` path in {} is not a directory",
+            path.display()
+        )));
+    }
+    Ok(canonical)
 }
 
 /// Decode the raw index once, with its checksum verified and allocations bounded.

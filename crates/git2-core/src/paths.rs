@@ -117,9 +117,35 @@ pub(crate) enum EntryCapture {
     Regular(RegularStamp),
 }
 
-/// An open, checked worktree root.
+/// An open, checked worktree or Git-metadata root.
+///
+/// A plain root (opened with [`Self::open`]) resolves every path below itself. A metadata root
+/// (opened with the crate-private `open_metadata`) additionally knows the repository's common Git
+/// directory and routes paths that Git stores there (shared refs, `packed-refs`, and their
+/// reflogs) to a second held-open descriptor. Paths Git keeps per worktree (`HEAD`, `index`,
+/// `refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`, in-progress state, and their reflogs)
+/// continue to resolve below the primary directory. For an ordinary repository the common and
+/// per-worktree directories are the same and no second descriptor is opened.
 pub struct CheckedRoot {
     fd: OwnedFd,
+    common: Option<OwnedFd>,
+    metadata_routing: bool,
+}
+
+/// Return true when Git stores `path` in the common directory rather than the per-worktree git
+/// directory. Refs outside Git's three per-worktree prefixes, their reflogs, and `packed-refs`
+/// are shared; everything else defaults to the per-worktree git directory.
+pub(crate) fn metadata_is_shared(path: &[u8]) -> bool {
+    if path == b"packed-refs" || path == b"packed-refs.lock" {
+        return true;
+    }
+    let logical = path.strip_prefix(b"logs/").unwrap_or(path);
+    if logical.starts_with(b"refs/") {
+        return !(logical.starts_with(b"refs/worktree/")
+            || logical.starts_with(b"refs/bisect/")
+            || logical.starts_with(b"refs/rewritten/"));
+    }
+    false
 }
 
 /// Flags for opening a directory that is only used as a traversal anchor.
@@ -153,7 +179,42 @@ impl CheckedRoot {
     /// Returns an error if `root` cannot be opened as a directory.
     pub fn open(root: &Path) -> Result<Self> {
         let fd = open(root, directory_flags(true), Mode::empty()).map_err(io::Error::from)?;
-        Ok(Self { fd })
+        Ok(Self {
+            fd,
+            common: None,
+            metadata_routing: false,
+        })
+    }
+
+    /// Open a Git-metadata root that routes shared paths to `common_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either directory cannot be opened.
+    pub(crate) fn open_metadata(git_dir: &Path, common_dir: &Path) -> Result<Self> {
+        let fd = open(git_dir, directory_flags(true), Mode::empty()).map_err(io::Error::from)?;
+        let common = if git_dir == common_dir {
+            None
+        } else {
+            Some(open(common_dir, directory_flags(true), Mode::empty()).map_err(io::Error::from)?)
+        };
+        Ok(Self {
+            fd,
+            common,
+            metadata_routing: true,
+        })
+    }
+
+    /// Select the descriptor a metadata path resolves below.
+    fn fd_for(&self, path: &[u8]) -> BorrowedFd<'_> {
+        if self.metadata_routing
+            && metadata_is_shared(path)
+            && let Some(common) = &self.common
+        {
+            return common.as_fd();
+        }
+        let root: BorrowedFd<'_> = self.fd.as_fd();
+        root
     }
 
     /// Read one worktree-relative byte path relative to the root.
@@ -170,7 +231,7 @@ impl CheckedRoot {
     /// return `Ok(None)` so they can be distinguished from access errors.
     pub fn read_entry(&self, path: &[u8], limit: u64) -> Result<Option<CapturedEntry>> {
         let (parents, leaf) = checked_split(path)?;
-        let entry = read_at(self.fd.as_fd(), path, &parents, leaf, limit)?;
+        let entry = read_at(self.fd_for(path), path, &parents, leaf, limit)?;
         let Some(entry) = entry else {
             return Ok(None);
         };
@@ -191,7 +252,7 @@ impl CheckedRoot {
     /// reading so a file that changes mid-capture is refused.
     pub(crate) fn classify_entry(&self, path: &[u8], limit: u64) -> Result<Option<EntryCapture>> {
         let (parents, leaf) = checked_split(path)?;
-        let Some(parent) = traverse_parents_ro(self.fd.as_fd(), path, &parents, false)? else {
+        let Some(parent) = traverse_parents_ro(self.fd_for(path), path, &parents, false)? else {
             return Ok(None);
         };
         let name = OsStr::from_bytes(leaf);
@@ -336,7 +397,7 @@ impl CheckedRoot {
     /// Reopen a regular file and verify it still matches its capture stamp.
     fn open_stamped(&self, path: &[u8], stamp: &RegularStamp, limit: u64) -> Result<File> {
         let (parents, leaf) = checked_split(path)?;
-        let Some(parent) = traverse_parents_ro(self.fd.as_fd(), path, &parents, false)? else {
+        let Some(parent) = traverse_parents_ro(self.fd_for(path), path, &parents, false)? else {
             return Err(changed_error(path));
         };
         let file = match openat(
@@ -434,7 +495,7 @@ impl CheckedRoot {
     /// Inspect `path` without following a final symlink or any symlinked parent.
     pub(crate) fn entry_kind(&self, path: &[u8]) -> Result<Option<PathEntryKind>> {
         let (parents, leaf) = checked_split(path)?;
-        let Some(parent) = traverse_parents_ro(self.fd.as_fd(), path, &parents, false)? else {
+        let Some(parent) = traverse_parents_ro(self.fd_for(path), path, &parents, false)? else {
             return Ok(None);
         };
         let stat = match statat(
@@ -452,7 +513,7 @@ impl CheckedRoot {
     /// Inspect `(st_dev, st_ino)` for `path` without following symlinks, refusing non-regular files.
     pub(crate) fn stat_regular_dev_ino(&self, path: &[u8]) -> Result<Option<(u64, u64)>> {
         let (parents, leaf) = checked_split(path)?;
-        let Some(parent) = traverse_parents_ro(self.fd.as_fd(), path, &parents, false)? else {
+        let Some(parent) = traverse_parents_ro(self.fd_for(path), path, &parents, false)? else {
             return Ok(None);
         };
         let stat = match statat(
@@ -480,7 +541,7 @@ impl CheckedRoot {
         create_missing: bool,
     ) -> Result<(OwnedFd, Vec<u8>)> {
         let (parents, leaf) = checked_split(path)?;
-        let parent = traverse_parents_rw(self.fd.as_fd(), path, &parents, create_missing)?
+        let parent = traverse_parents_rw(self.fd_for(path), path, &parents, create_missing)?
             .ok_or_else(|| {
                 Error::Io(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -495,7 +556,7 @@ impl CheckedRoot {
         let (parents, leaf) = checked_split(path)?;
         let mut components = parents;
         components.push(leaf);
-        let mut current = open_dot_rw(self.fd.as_fd())?;
+        let mut current = open_dot_rw(self.fd_for(path))?;
         for component in components {
             current = open_or_create_dir(current.as_fd(), path, component, true)?
                 .expect("create_missing=true either succeeds or returns Err");
@@ -506,7 +567,7 @@ impl CheckedRoot {
     /// Remove an empty directory at `path` if it exists; absent paths succeed idempotently.
     pub(crate) fn remove_empty_dir(&self, path: &[u8]) -> Result<()> {
         let (parents, leaf) = checked_split(path)?;
-        let Some(parent) = traverse_parents_rw(self.fd.as_fd(), path, &parents, false)? else {
+        let Some(parent) = traverse_parents_rw(self.fd_for(path), path, &parents, false)? else {
             return Ok(());
         };
         let leaf_os = OsStr::from_bytes(leaf);
@@ -603,7 +664,7 @@ impl CheckedRoot {
     /// Remove a regular file or symlink at `path`; absent paths succeed idempotently.
     pub(crate) fn remove_entry(&self, path: &[u8]) -> Result<()> {
         let (parents, leaf) = checked_split(path)?;
-        let Some(parent) = traverse_parents_rw(self.fd.as_fd(), path, &parents, false)? else {
+        let Some(parent) = traverse_parents_rw(self.fd_for(path), path, &parents, false)? else {
             return Ok(());
         };
         let leaf_os = OsStr::from_bytes(leaf);
@@ -633,7 +694,7 @@ impl CheckedRoot {
             return Err(unsafe_path_error(temp_name.as_bytes()));
         }
         let (parents, _) = checked_split(path)?;
-        let Some(parent) = traverse_parents_rw(self.fd.as_fd(), path, &parents, false)? else {
+        let Some(parent) = traverse_parents_rw(self.fd_for(path), path, &parents, false)? else {
             return Ok(());
         };
         match unlinkat(parent.as_fd(), OsStr::new(temp_name), AtFlags::empty()) {
@@ -649,10 +710,11 @@ impl CheckedRoot {
     /// List direct children of directory `path` (or the root when `path` is empty) without following symlinks.
     pub(crate) fn list_dir_entries(&self, path: &[u8]) -> Result<Vec<(BString, PathEntryKind)>> {
         let dir_fd = if path.is_empty() || path == b"." {
-            open_dot_rw(self.fd.as_fd())?
+            open_dot_rw(self.fd_for(path))?
         } else {
             let (parents, leaf) = checked_split(path)?;
-            let Some(parent) = traverse_parents_rw(self.fd.as_fd(), path, &parents, false)? else {
+            let Some(parent) = traverse_parents_rw(self.fd_for(path), path, &parents, false)?
+            else {
                 return Ok(Vec::new());
             };
             let Some(dir_fd) = open_or_create_dir(parent.as_fd(), path, leaf, false)? else {

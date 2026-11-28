@@ -29,7 +29,8 @@ use crate::recovery::{
     take_exact, write_bytes, write_count,
 };
 use crate::repository::{
-    LocalRepository, current_timestamp_seconds, decode_index, known_cas_for_view, validate_index,
+    GitLayout, LocalRepository, current_timestamp_seconds, decode_index, known_cas_for_view,
+    validate_index,
 };
 use crate::retention::MAX_OBJECT_BYTES;
 use crate::store::{BoundedReader, ObjectStore};
@@ -47,35 +48,32 @@ const OID_LEN: usize = 20;
 #[derive(Debug, Clone)]
 pub struct RecoveryRepository {
     git_dir: PathBuf,
+    common_dir: PathBuf,
     workdir: PathBuf,
     store: RecoveryStore,
 }
 
 impl RecoveryRepository {
-    /// Open an adopted repository by walking upward from `path` to its real `.git` directory.
+    /// Open an adopted repository by walking upward from `path` to its worktree metadata.
     ///
     /// Unlike [`LocalRepository::discover`], this succeeds even if an interrupted mutation left
-    /// the index or working tree incomplete.
+    /// the index or working tree incomplete. Both a `.git` directory and a `gitdir:` file (linked
+    /// worktrees and `--separate-git-dir`) are supported; the recovery sidecar is per worktree.
     ///
     /// # Errors
     ///
-    /// Returns an error if no real `.git` directory is found or the private recovery store is
+    /// Returns an error if no supported Git metadata is found or the private recovery store is
     /// absent, unsafe, legacy, or corrupt.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let start = fs::canonicalize(path.as_ref())?;
         for candidate_workdir in start.ancestors() {
-            let candidate_git = candidate_workdir.join(".git");
-            let Ok(metadata) = fs::symlink_metadata(&candidate_git) else {
+            let Some(layout) = GitLayout::discover_from_workdir(candidate_workdir)? else {
                 continue;
             };
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(Error::UnsupportedRepository(
-                    "Git metadata must live in the worktree's own `.git` directory".to_owned(),
-                ));
-            }
-            let store = RecoveryStore::open(&candidate_git)?;
+            let store = RecoveryStore::open(layout.git_dir())?;
             return Ok(Self {
-                git_dir: candidate_git,
+                git_dir: layout.git_dir().to_path_buf(),
+                common_dir: layout.common_dir().to_path_buf(),
                 workdir: candidate_workdir.to_path_buf(),
                 store,
             });
@@ -85,10 +83,27 @@ impl RecoveryRepository {
         ))
     }
 
-    /// Return the `.git` metadata directory.
+    /// Return this worktree's Git directory (`$GIT_DIR`).
     #[must_use]
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
+    }
+
+    /// Return the shared Git common directory (`$GIT_COMMON_DIR`).
+    #[must_use]
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+
+    /// Return this worktree's directory layout.
+    #[must_use]
+    pub(crate) fn layout(&self) -> GitLayout {
+        GitLayout::new(self.git_dir.clone(), self.common_dir.clone())
+    }
+
+    /// Open a checked Git-metadata root that resolves shared paths in the common directory.
+    pub(crate) fn meta_root(&self) -> Result<CheckedRoot> {
+        self.layout().meta_root()
     }
 
     /// Return the working-tree root directory.
@@ -1516,6 +1531,7 @@ pub(crate) fn run_locked_with_hook(
     let mut known_cas = known_cas_for_view(&before_view);
     known_cas.extend(known_cas_for_view(&target_view));
     validate_plan_inputs(store, &plan.actions)?;
+    ensure_no_other_worktree_branch(repo, &plan.actions)?;
     let plan_bytes = encode_plan(&plan.actions)?;
     let plan_id = ContentId::for_bytes(&plan_bytes);
 
@@ -1583,7 +1599,7 @@ pub(crate) fn run_locked_with_hook(
         return Err(consistency::retry_error());
     }
 
-    let mut context = TxContext::new(repo.git_dir(), repo.workdir(), store, policy, tx_id)?;
+    let mut context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, tx_id)?;
     apply_actions(&mut context, &mut record, &plan.actions, &mut hook)?;
 
     record.phase = PendingPhase::Finalizing;
@@ -1639,7 +1655,7 @@ pub fn recover_with_hook(
 
     let (mut record, actions) = load_verified_pending(store)?;
     let policy = store.policy()?;
-    let mut context = TxContext::new(repo.git_dir(), repo.workdir(), store, policy, record.tx_id)?;
+    let mut context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, record.tx_id)?;
     let expected_op_id = record.operation_id()?;
     let current_head = store.head()?;
 
@@ -1727,7 +1743,7 @@ pub fn rollback(repo: &RecoveryRepository) -> Result<RecoveryOutcome> {
 
     let (record, actions) = load_verified_pending(store)?;
     let policy = store.policy()?;
-    let context = TxContext::new(repo.git_dir(), repo.workdir(), store, policy, record.tx_id)?;
+    let context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, record.tx_id)?;
     let expected_op_id = record.operation_id()?;
     let current_head = store.head()?;
     if current_head == expected_op_id {
@@ -1782,7 +1798,7 @@ pub fn rollback(repo: &RecoveryRepository) -> Result<RecoveryOutcome> {
 }
 
 struct TxContext<'a> {
-    git_dir: &'a Path,
+    git_dir: PathBuf,
     store: &'a RecoveryStore,
     policy: CapturePolicy,
     tx_id: ContentId,
@@ -1794,18 +1810,18 @@ struct TxContext<'a> {
 
 impl<'a> TxContext<'a> {
     fn new(
-        git_dir: &'a Path,
+        layout: &GitLayout,
         workdir: &Path,
         store: &'a RecoveryStore,
         policy: CapturePolicy,
         tx_id: ContentId,
     ) -> Result<Self> {
         Ok(Self {
-            git_dir,
+            git_dir: layout.git_dir().to_path_buf(),
             store,
             policy,
             tx_id,
-            git_meta: CheckedRoot::open(git_dir)?,
+            git_meta: layout.meta_root()?,
             worktree: CheckedRoot::open(workdir)?,
             objects: None,
             reader: None,
@@ -1814,7 +1830,7 @@ impl<'a> TxContext<'a> {
 
     fn object_store_and_reader(&mut self) -> Result<(&ObjectStore, &mut BoundedReader)> {
         if self.objects.is_none() {
-            let objects = ObjectStore::open(self.git_dir)?;
+            let objects = ObjectStore::open(&self.git_dir)?;
             let reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
             self.objects = Some(objects);
             self.reader = Some(reader);
@@ -1845,6 +1861,47 @@ fn publish_external_if_needed(
     let ext_id = store.put_operation(&ext)?;
     store.set_head(ext_id)?;
     Ok(ext_id)
+}
+
+/// Refuse to move or delete a branch that `HEAD` holds in another worktree of this repository.
+pub(crate) fn ensure_no_other_worktree_branch(
+    repo: &LocalRepository,
+    actions: &[Action],
+) -> Result<()> {
+    let mut targets: Vec<&BString> = Vec::new();
+    for action in actions {
+        match action {
+            Action::WriteRef { name, .. } | Action::RemoveRef { name, .. } => {
+                if name.starts_with(b"refs/heads/") {
+                    targets.push(name);
+                }
+            }
+            Action::WriteHead { target, .. } => {
+                let trimmed = crate::reset::trim_newline(target.as_slice());
+                if let Some(branch) = trimmed.strip_prefix(b"ref: ")
+                    && branch.starts_with(b"refs/heads/")
+                {
+                    targets.push(target);
+                }
+            }
+            _ => {}
+        }
+    }
+    for target in targets {
+        // WriteHead targets are `ref: refs/heads/...` rather than a bare ref name.
+        let name = target
+            .as_slice()
+            .strip_prefix(b"ref: ")
+            .unwrap_or(target.as_slice());
+        let name = crate::reset::trim_newline(name);
+        if repo.branch_checked_out_elsewhere(name)? {
+            return Err(Error::UnsupportedRepository(format!(
+                "branch {} is checked out in another worktree",
+                escape_path_bytes(name)
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_plan_inputs(store: &RecoveryStore, actions: &[Action]) -> Result<()> {
@@ -2706,9 +2763,9 @@ fn rollback_delegated(
     let before_view = store.read_view(record.before_view)?;
     crate::restore::verify_target_view(store, &before_view, policy)?;
 
-    let git_meta = CheckedRoot::open(repo.git_dir())?;
-    ensure_no_git_lock_files(&git_meta, b"")?;
+    ensure_no_git_lock_files(&repo.layout())?;
 
+    let git_meta = repo.meta_root()?;
     clean_git_in_progress_state(&git_meta)?;
     restore_invalid_index_if_needed(&git_meta, store, &before_view, record.tx_id)?;
 
@@ -2720,9 +2777,9 @@ fn rollback_delegated(
         BString::from("recover --rollback"),
         None,
     )?;
-    crate::restore::ensure_no_foreign_locks(repo.git_dir(), &plan.actions)?;
+    crate::restore::ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
 
-    let mut context = TxContext::new(repo.git_dir(), repo.workdir(), store, policy, record.tx_id)?;
+    let mut context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, record.tx_id)?;
     for (idx, action) in plan.actions.iter().enumerate() {
         match metadata_spec(store, action)? {
             Some(spec) => rollback_locked_metadata(&context, idx, &spec)?,
@@ -2744,7 +2801,23 @@ fn rollback_delegated(
     })
 }
 
-fn ensure_no_git_lock_files(git_meta: &CheckedRoot, prefix: &[u8]) -> Result<()> {
+fn ensure_no_git_lock_files(layout: &GitLayout) -> Result<()> {
+    let checks: [&[u8]; 3] = [b"index.lock", b"HEAD.lock", b"packed-refs.lock"];
+    let git_meta = layout.meta_root()?;
+    for name in checks {
+        if git_meta.entry_kind(name)?.is_some() {
+            return Err(foreign_lock_error(name));
+        }
+    }
+    ensure_no_git_lock_files_in(&git_meta, b"refs")?;
+    if layout.is_linked() {
+        let common = CheckedRoot::open(layout.common_dir())?;
+        ensure_no_git_lock_files_in(&common, b"refs")?;
+    }
+    Ok(())
+}
+
+fn ensure_no_git_lock_files_in(git_meta: &CheckedRoot, prefix: &[u8]) -> Result<()> {
     let checks: [&[u8]; 3] = [b"index.lock", b"HEAD.lock", b"packed-refs.lock"];
     if prefix.is_empty() {
         for name in checks {
@@ -2752,14 +2825,14 @@ fn ensure_no_git_lock_files(git_meta: &CheckedRoot, prefix: &[u8]) -> Result<()>
                 return Err(foreign_lock_error(name));
             }
         }
-        return ensure_no_git_lock_files(git_meta, b"refs");
+        return ensure_no_git_lock_files_in(git_meta, b"refs");
     }
     for (name, kind) in git_meta.list_dir_entries(prefix)? {
         let mut child = prefix.to_vec();
         child.push(b'/');
         child.extend_from_slice(name.as_slice());
         if kind == PathEntryKind::Directory {
-            ensure_no_git_lock_files(git_meta, &child)?;
+            ensure_no_git_lock_files_in(git_meta, &child)?;
         } else if name.ends_with(b".lock") {
             return Err(foreign_lock_error(&child));
         }

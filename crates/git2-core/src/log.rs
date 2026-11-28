@@ -99,7 +99,7 @@ pub fn walk(repo: &LocalRepository, options: LogOptions) -> Result<Vec<LogEntry>
             options.max_count
         )));
     }
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let mut current = resolve_head_commit(&meta)?;
     if options.max_count == 0 {
         return Ok(Vec::new());

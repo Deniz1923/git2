@@ -7,7 +7,6 @@
 
 use bstr::BString;
 
-use crate::paths::CheckedRoot;
 use crate::recovery::{ContentId, MAX_CAS_BYTES, OperationKind, RecoveryStore, View};
 use crate::repository::LocalRepository;
 use crate::restore;
@@ -40,8 +39,9 @@ pub fn plan(repo: &LocalRepository) -> Result<MutationPlan> {
     }
     let policy = store.policy()?;
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
-    let live_index_bytes =
-        CheckedRoot::open(repo.git_dir())?.read_file_raw(b"index", MAX_CAS_BYTES as u64)?;
+    let live_index_bytes = repo
+        .meta_root()?
+        .read_file_raw(b"index", MAX_CAS_BYTES as u64)?;
     let (cursor, target_view) = resolve_redo_target(
         &store,
         live_view_id,
@@ -84,8 +84,9 @@ pub fn apply_with_hook(
     repo.import_external_changes()?;
     let policy = store.policy()?;
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
-    let live_index_bytes =
-        CheckedRoot::open(repo.git_dir())?.read_file_raw(b"index", MAX_CAS_BYTES as u64)?;
+    let live_index_bytes = repo
+        .meta_root()?
+        .read_file_raw(b"index", MAX_CAS_BYTES as u64)?;
     let (cursor, restored_view) = resolve_redo_target(
         &store,
         live_view_id,

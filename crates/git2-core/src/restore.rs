@@ -55,7 +55,9 @@ pub(crate) fn plan_with_command_and_reflog(
             "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
         ));
     }
-    plan_with_store(repo, &store, target, command, reflog_message)
+    let plan = plan_with_store(repo, &store, target, command, reflog_message)?;
+    crate::transaction::ensure_no_other_worktree_branch(repo, &plan.actions)?;
+    Ok(plan)
 }
 
 pub(crate) fn plan_with_store(
@@ -209,12 +211,11 @@ pub(crate) fn apply_with_command_and_reflog(
 ) -> Result<ContentId> {
     repo.import_external_changes()?;
     let mutation_plan = plan_with_command_and_reflog(repo, target, command, reflog_message)?;
-    ensure_no_foreign_locks(repo.git_dir(), &mutation_plan.actions)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &mutation_plan.actions)?;
     transaction::run_with_hook(repo, &mutation_plan, hook)
 }
 
-pub(crate) fn ensure_no_foreign_locks(git_dir: &Path, actions: &[Action]) -> Result<()> {
-    let git_meta = CheckedRoot::open(git_dir)?;
+pub(crate) fn ensure_no_foreign_locks(git_meta: &CheckedRoot, actions: &[Action]) -> Result<()> {
     for action in actions {
         let lock_path: Option<BString> = match action {
             Action::WriteIndex { .. } | Action::RemoveIndex { .. } => {

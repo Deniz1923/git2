@@ -6,7 +6,6 @@ use bstr::BString;
 
 use crate::commit;
 use crate::object::{GitOid, ObjectKind, RawObject, Tag};
-use crate::paths::CheckedRoot;
 use crate::recovery::{ContentId, RecoveryStore};
 use crate::reflog;
 use crate::refs;
@@ -41,7 +40,7 @@ pub struct TagOutcome {
 ///
 /// Returns an error if tag refs or `packed-refs` cannot be read or decoded.
 pub fn list(repo: &LocalRepository) -> Result<Vec<TagEntry>> {
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let map = refs::read_refs_with_prefix(&meta, b"refs/tags/")?;
     Ok(map
         .into_iter()
@@ -97,7 +96,7 @@ pub fn create_lightweight_with_hook(
     refs::check_ref_df_conflict(&existing_names, full_ref.as_slice(), None)?;
 
     let rev = target.unwrap_or("HEAD");
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let target_oid = refs::resolve_revision_oid(&meta, &mut reader, rev, false)?;
@@ -123,7 +122,7 @@ pub fn create_lightweight_with_hook(
         expected_before: None,
         target: oid_line,
     });
-    ensure_no_foreign_locks(repo.git_dir(), &actions)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
 
     let known_cas = known_cas_for_view(&live_view);
     let target_view_id = commit::persist_commit_view(
@@ -252,7 +251,7 @@ pub fn create_annotated_with_sign_and_hook(
     refs::check_ref_df_conflict(&existing_names, full_ref.as_slice(), None)?;
 
     let rev = target.unwrap_or("HEAD");
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let target_oid = refs::resolve_revision_oid(&meta, &mut reader, rev, false)?;
@@ -302,7 +301,7 @@ pub fn create_annotated_with_sign_and_hook(
         expected_before: None,
         target: oid_line,
     });
-    ensure_no_foreign_locks(repo.git_dir(), &actions)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
 
     let target_view_id = commit::persist_commit_view(
         &store,
@@ -386,7 +385,7 @@ pub fn delete_with_hook(
     if let Some(log_action) = reflog::remove_action_for_ref(repo, full_ref.as_slice())? {
         actions.insert(0, log_action);
     }
-    ensure_no_foreign_locks(repo.git_dir(), &actions)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
 
     let objects = ObjectStore::open(repo.git_dir())?;
     let known_cas = known_cas_for_view(&live_view);

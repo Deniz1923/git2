@@ -133,7 +133,7 @@ pub fn apply_with_hook(
     let new_index_id = ContentId::for_bytes(&new_index_bytes);
 
     let actions = build_stage_actions(live_view.index, new_index_id, &new_blobs);
-    ensure_no_foreign_locks(repo.git_dir(), &actions)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
 
     let after_view = if actions.is_empty() {
         live_view_id

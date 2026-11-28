@@ -154,7 +154,7 @@ pub fn apply_with_options_with_hook(
 
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let parent = resolve_parent_commit(&meta, &mut reader, live_view.head.as_slice())?;
 
     let mut generated = build_trees_from_index(live_index.as_ref())?;
@@ -209,7 +209,7 @@ pub fn apply_with_options_with_hook(
         &committer,
     )?);
     actions.extend(head_plan.actions);
-    ensure_no_foreign_locks(repo.git_dir(), &actions)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
 
     let target_view_id = persist_commit_view(
         &store,

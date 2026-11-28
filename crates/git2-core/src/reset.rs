@@ -80,7 +80,7 @@ pub(crate) fn resolve_commit_with_reader(
     reader: &mut BoundedReader,
     rev: &str,
 ) -> Result<GitOid> {
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     crate::refs::resolve_revision_oid(&meta, reader, rev, true)
 }
 
@@ -154,7 +154,7 @@ pub fn apply_with_hook(
     )?);
     actions.extend(head_plan.actions);
 
-    ensure_no_foreign_locks(repo.git_dir(), &actions)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
 
     let known_cas = known_cas_for_view(&live_view);
     let target_view_id = persist_target_view(
@@ -455,7 +455,7 @@ fn prepare_mixed_files(
 ) -> Result<(Vec<FileRecord>, Vec<Vec<u8>>)> {
     let worktree = CheckedRoot::open(repo.workdir())?;
     let target_profile = IgnoreProfile::for_live(
-        repo.git_dir(),
+        repo.common_dir(),
         repo.workdir(),
         &worktree,
         excludes_file,
@@ -518,7 +518,7 @@ fn prepare_hard_reset(
 
     let worktree = CheckedRoot::open(repo.workdir())?;
     let current_profile = IgnoreProfile::for_live(
-        repo.git_dir(),
+        repo.common_dir(),
         repo.workdir(),
         &worktree,
         excludes_file.clone(),
@@ -545,7 +545,7 @@ fn prepare_hard_reset(
     }
 
     let target_profile = IgnoreProfile::from_gitignore_blobs(
-        repo.git_dir(),
+        repo.common_dir(),
         repo.workdir(),
         excludes_file,
         case,

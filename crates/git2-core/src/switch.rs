@@ -146,7 +146,7 @@ pub fn apply_with_options_with_hook(
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
 
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let old_commit =
@@ -283,7 +283,7 @@ fn build_switch_plan(
                 target: resolved.new_head.clone(),
             });
         }
-        ensure_no_foreign_locks(repo.git_dir(), &actions)?;
+        ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
         let view_id = commit::persist_commit_view(
             store,
             objects,
@@ -318,7 +318,7 @@ fn build_switch_plan(
             target: resolved.new_head.clone(),
         });
     }
-    ensure_no_foreign_locks(repo.git_dir(), &actions)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
     let view_id = persist_target_view(
         store,
         objects,
@@ -598,7 +598,7 @@ fn prepare_two_tree_checkout(
         Case::Sensitive
     };
     let current_profile = IgnoreProfile::for_live(
-        repo.git_dir(),
+        repo.common_dir(),
         repo.workdir(),
         &worktree,
         excludes_file.clone(),
@@ -630,7 +630,7 @@ fn prepare_two_tree_checkout(
     }
 
     let target_profile = IgnoreProfile::from_gitignore_blobs(
-        repo.git_dir(),
+        repo.common_dir(),
         repo.workdir(),
         excludes_file,
         case,
