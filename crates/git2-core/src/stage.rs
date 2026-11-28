@@ -205,7 +205,11 @@ fn scan_stage_targets(
     )
 }
 
-fn resolve_literal_args(workdir: &Path, cwd: &Path, paths: &[OsString]) -> Result<Vec<BString>> {
+pub(crate) fn resolve_literal_args(
+    workdir: &Path,
+    cwd: &Path,
+    paths: &[OsString],
+) -> Result<Vec<BString>> {
     let canonical_root = workdir.canonicalize()?;
     let canonical_cwd = cwd.canonicalize()?;
     let cwd_rel = canonical_cwd.strip_prefix(&canonical_root).map_err(|_| {

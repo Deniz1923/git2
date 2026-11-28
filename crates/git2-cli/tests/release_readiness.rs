@@ -183,6 +183,7 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     assert_eq!(fs::read(dir.path().join("v1.txt")).unwrap(), b"v1 edited\n");
     assert_eq!(fs::read(dir.path().join("v2.txt")).unwrap(), b"v2 new\n");
 
+    verify_offline_clean(dir.path(), &no_path);
     verify_offline_branch_switch_tag(dir.path(), &no_path);
 
     let dry_restore = git2(
@@ -213,6 +214,38 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     );
 
     git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+// `clean` must also work with no installed git on PATH, in both preview and apply modes.
+fn verify_offline_clean(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    fs::write(repo_dir.join("offline-clean.txt"), b"offline clean\n").unwrap();
+    let clean_dry = git2(repo_dir, &["clean", "-n"], no_path);
+    assert!(
+        clean_dry.status.success(),
+        "clean -n: {}",
+        String::from_utf8_lossy(&clean_dry.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(clean_dry.stdout).unwrap(),
+        "Would remove offline-clean.txt\n"
+    );
+    assert!(repo_dir.join("offline-clean.txt").exists());
+    let clean = git2(repo_dir, &["clean", "-f"], no_path);
+    assert!(
+        clean.status.success(),
+        "clean -f: {}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(clean.stdout).unwrap(),
+        "Removing offline-clean.txt\n"
+    );
+    assert!(!repo_dir.join("offline-clean.txt").exists());
+    assert!(git2(repo_dir, &["undo"], no_path).status.success());
+    assert_eq!(
+        fs::read(repo_dir.join("offline-clean.txt")).unwrap(),
+        b"offline clean\n"
+    );
 }
 
 fn verify_offline_branch_switch_tag(repo_dir: &Path, no_path: &[(&str, &str)]) {

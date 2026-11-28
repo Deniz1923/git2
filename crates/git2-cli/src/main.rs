@@ -10,6 +10,8 @@ use clap::{Args, Parser, Subcommand};
 #[cfg(unix)]
 use git2_core::branch::{self, BranchOutcome};
 #[cfg(unix)]
+use git2_core::clean::{self, CleanOptions};
+#[cfg(unix)]
 use git2_core::commit::{self, CommitOutcome};
 #[cfg(unix)]
 use git2_core::log::{self, DEFAULT_LOG_COUNT, LogOptions};
@@ -76,6 +78,26 @@ enum Command {
         /// Stage all non-ignored and tracked changes, including deletions, across the repository.
         #[arg(short = 'A', long, conflicts_with = "paths")]
         all: bool,
+
+        /// Literal files or directories relative to the current directory (use `--` for leading `-`).
+        #[arg(value_name = "PATH")]
+        paths: Vec<OsString>,
+    },
+
+    /// Remove captured non-ignored untracked files (dry run unless `-f` is given).
+    #[cfg(unix)]
+    Clean {
+        /// Preview removals without touching the worktree (implied without `-f`).
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+
+        /// Actually remove the in-scope untracked entries.
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Include wholly-untracked directories recursively.
+        #[arg(short = 'd')]
+        dirs: bool,
 
         /// Literal files or directories relative to the current directory (use `--` for leading `-`).
         #[arg(value_name = "PATH")]
@@ -459,6 +481,13 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Add { all, paths } => run_add(all, &paths),
         #[cfg(unix)]
+        Command::Clean {
+            dry_run,
+            force,
+            dirs,
+            paths,
+        } => run_clean(dry_run, force, dirs, &paths),
+        #[cfg(unix)]
         Command::Commit { message } => run_commit(&message),
         #[cfg(unix)]
         Command::Log { max_count } => run_log(max_count),
@@ -648,6 +677,44 @@ fn run_add(all: bool, paths: &[OsString]) -> anyhow::Result<()> {
         "staged {} entries (removed {}) at view {} as operation {}",
         outcome.staged_count, outcome.removed_count, outcome.after_view, outcome.operation_id
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_clean(dry_run: bool, force: bool, dirs: bool, paths: &[OsString]) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let options = CleanOptions {
+        dry_run,
+        force,
+        dirs,
+        paths: paths.to_vec(),
+    };
+    let cwd_rel = clean::cwd_relative(&repository, &cwd)?;
+    if dry_run || !force {
+        let plan = clean::plan(&repository, &cwd, &options).context("could not plan clean")?;
+        let mut stdout = io::stdout().lock();
+        for entry in &plan.entries {
+            writeln!(
+                stdout,
+                "{}",
+                clean::format_clean_line("Would remove ", entry, cwd_rel.as_slice())
+            )?;
+        }
+        return Ok(());
+    }
+    let outcome =
+        run_clean_apply(&repository, &cwd, &options).context("could not clean untracked files")?;
+    let mut stdout = io::stdout().lock();
+    for entry in &outcome.entries {
+        writeln!(
+            stdout,
+            "{}",
+            clean::format_clean_line("Removing ", entry, cwd_rel.as_slice())
+        )?;
+    }
     Ok(())
 }
 
@@ -1031,6 +1098,24 @@ fn run_add_apply(
     paths: &[OsString],
 ) -> git2_core::Result<AddOutcome> {
     stage::apply(repository, cwd, all, paths)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_clean_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &CleanOptions,
+) -> git2_core::Result<git2_core::clean::CleanOutcome> {
+    clean::apply_with_hook(repository, cwd, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_clean_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &CleanOptions,
+) -> git2_core::Result<git2_core::clean::CleanOutcome> {
+    clean::apply(repository, cwd, options)
 }
 
 #[cfg(all(unix, debug_assertions))]
