@@ -18,6 +18,7 @@ use crate::repository::{LocalRepository, known_cas_for_view, validate_index};
 use crate::reset::{resolve_ref_chain, trim_newline};
 use crate::restore::{decode_view_index_readonly, ensure_no_foreign_locks};
 use crate::retention::{self, MAX_OBJECT_BYTES};
+use crate::signing::{self, SignRequest};
 use crate::store::{BoundedReader, ObjectStore};
 use crate::transaction::{self, Action, Failpoint, MutationPlan, escape_path_bytes};
 use crate::{Error, Result};
@@ -43,17 +44,43 @@ pub struct CommitOutcome {
 /// # Errors
 ///
 /// Returns an error if the repository is not adopted, has a pending transaction, has a blank
-/// commit message, has no staged changes relative to `HEAD`, activates commit hooks or signing,
-/// lacks Git author/committer identity, has unsupported staged index entries (such as
-/// intent-to-add), has a conflicting foreign lock, or fails durable execution.
+/// commit message, has no staged changes relative to `HEAD`, activates commit hooks, lacks Git
+/// author/committer identity, has unsupported staged index entries (such as intent-to-add), has
+/// a conflicting foreign lock, has a failing signer, or fails durable execution.
 pub fn apply(repo: &LocalRepository, message: &str) -> Result<CommitOutcome> {
-    apply_with_hook(repo, message, |_| Ok(()))
+    apply_with_sign(repo, message, SignRequest::Configured)
+}
+
+/// Record a new commit, applying an explicit signing override (`-S` / `--no-gpg-sign`).
+///
+/// # Errors
+///
+/// Returns the same errors as [`apply`], plus a clean refusal if signing is requested but the
+/// configured signer program cannot produce a signature. Signing happens before any object,
+/// ref, index, or journal write.
+pub fn apply_with_sign(
+    repo: &LocalRepository,
+    message: &str,
+    sign: SignRequest<'_>,
+) -> Result<CommitOutcome> {
+    apply_with_sign_and_hook(repo, message, sign, |_| Ok(()))
 }
 
 #[doc(hidden)]
 pub fn apply_with_hook(
     repo: &LocalRepository,
     message: &str,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<CommitOutcome> {
+    apply_with_sign_and_hook(repo, message, SignRequest::Configured, hook)
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_lines)]
+pub fn apply_with_sign_and_hook(
+    repo: &LocalRepository,
+    message: &str,
+    sign: SignRequest<'_>,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<CommitOutcome> {
     let normalized_message = normalize_message(message)?;
@@ -100,14 +127,24 @@ pub fn apply_with_hook(
     let root_tree_oid = generated.last().expect("root tree is always produced").0;
     ensure_commit_has_changes(parent, root_tree_oid, live_index.as_ref())?;
 
-    let commit = Commit {
+    let mut commit = Commit {
         tree: root_tree_oid,
         parents: parent.map(|(oid, _)| oid).into_iter().collect(),
         author,
-        committer,
+        committer: committer.clone(),
         extra_headers: Vec::new(),
         message: normalized_message,
     };
+    // The signature covers the unsigned commit bytes and is added as a `gpgsig` header after
+    // the committer (and after any other headers, such as `encoding`), exactly like Git.
+    let unsigned = commit.serialize();
+    let choice = signing::resolve_commit_signing(repo, sign);
+    if choice != signing::SigningChoice::Unsigned {
+        let signature = signing::sign_payload(repo, &unsigned, &choice, &committer, "commit")?;
+        commit
+            .extra_headers
+            .push((BString::from("gpgsig"), signature));
+    }
     let commit_raw = RawObject {
         kind: ObjectKind::Commit,
         data: commit.serialize(),
@@ -233,11 +270,6 @@ pub(crate) fn check_commit_encoding(config: &gix::config::Snapshot<'_>) -> Resul
 
 pub(crate) fn check_commit_config_and_hooks(repo: &LocalRepository) -> Result<()> {
     let config = repo.inner.config_snapshot();
-    if config.boolean("commit.gpgSign") == Some(true) {
-        return Err(Error::UnsupportedRepository(
-            "commit signing (`commit.gpgSign`) is not supported".to_owned(),
-        ));
-    }
     check_commit_encoding(&config)?;
 
     let hooks_dir = resolve_hooks_dir(repo, &config)?;

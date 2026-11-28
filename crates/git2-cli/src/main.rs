@@ -41,8 +41,9 @@ use git2_core::restore;
 #[cfg(unix)]
 use git2_core::restore_path::{self, PathRestoreOptions, PathRestoreOutcome};
 #[cfg(unix)]
-use git2_core::stage::{self, AddOutcome};
+use git2_core::signing::SignRequest;
 #[cfg(unix)]
+use git2_core::stage::{self, AddOutcome};
 use git2_core::status::StatusOptions;
 use git2_core::store::ObjectStore;
 #[cfg(unix)]
@@ -193,6 +194,18 @@ enum Command {
         /// Reuse the current commit's message without opening an editor (requires --amend).
         #[arg(long)]
         no_edit: bool,
+
+        /// Sign the commit with GPG or SSH, optionally using the given key ID.
+        ///
+        /// Three states matter: absent (follow config), present without a value (`-S`), and
+        /// present with a key (`-S<keyid>`).
+        #[allow(clippy::option_option)]
+        #[arg(short = 'S', long = "gpg-sign", value_name = "KEYID", num_args = 0..=1)]
+        gpg_sign: Option<Option<String>>,
+
+        /// Do not sign, overriding `commit.gpgSign`.
+        #[arg(long = "no-gpg-sign", conflicts_with = "gpg_sign")]
+        no_gpg_sign: bool,
     },
 
     /// Show bounded first-parent commit history reachable from HEAD.
@@ -462,14 +475,28 @@ struct SwitchArgs {
 
 #[cfg(unix)]
 #[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
 struct TagArgs {
     /// List tags.
     #[arg(short = 'l', long, conflicts_with_all = ["annotate", "message", "delete"])]
     list: bool,
 
-    /// Create an unsigned annotated tag object (requires `-m`).
+    /// Create an annotated tag object (requires `-m`).
     #[arg(short = 'a', long, conflicts_with = "delete")]
     annotate: bool,
+
+    /// Create a signed annotated tag (implies `-a`; requires `-m`).
+    #[arg(short = 's', long, conflicts_with_all = ["delete", "list"])]
+    sign: bool,
+
+    /// Sign an annotated tag with the given key (implies `-s`).
+    #[arg(
+        short = 'u',
+        long = "local-user",
+        value_name = "KEYID",
+        conflicts_with_all = ["delete", "list", "sign"]
+    )]
+    local_user: Option<String>,
 
     /// Tag message for an annotated tag.
     #[arg(
@@ -643,7 +670,15 @@ fn main() -> anyhow::Result<()> {
             amend,
             message,
             no_edit,
-        } => run_commit(amend, message.as_deref(), no_edit),
+            gpg_sign,
+            no_gpg_sign,
+        } => run_commit(
+            amend,
+            message.as_deref(),
+            no_edit,
+            gpg_sign.as_ref(),
+            no_gpg_sign,
+        ),
         #[cfg(unix)]
         Command::Log { max_count } => run_log(max_count),
         #[cfg(unix)]
@@ -922,8 +957,15 @@ fn run_clean(dry_run: bool, force: bool, dirs: bool, paths: &[OsString]) -> anyh
 }
 
 #[cfg(unix)]
-fn run_commit(amend: bool, message: Option<&str>, no_edit: bool) -> anyhow::Result<()> {
+fn run_commit(
+    amend: bool,
+    message: Option<&str>,
+    no_edit: bool,
+    gpg_sign: Option<&Option<String>>,
+    no_gpg_sign: bool,
+) -> anyhow::Result<()> {
     ensure_no_pending()?;
+    let sign = commit_sign_request(gpg_sign, no_gpg_sign);
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     if amend {
@@ -932,8 +974,8 @@ fn run_commit(amend: bool, message: Option<&str>, no_edit: bool) -> anyhow::Resu
             (None, true) => AmendMessage::NoEdit,
             _ => bail!("--amend requires exactly one of -m <message> or --no-edit"),
         };
-        let outcome =
-            run_commit_amend_apply(&repository, selection).context("could not amend commit")?;
+        let outcome = run_commit_amend_apply(&repository, selection, sign)
+            .context("could not amend commit")?;
         println!(
             "amended {} (tree {}) at view {} as operation {}",
             outcome.commit_oid, outcome.tree_oid, outcome.after_view, outcome.operation_id
@@ -943,13 +985,25 @@ fn run_commit(amend: bool, message: Option<&str>, no_edit: bool) -> anyhow::Resu
             bail!("--no-edit requires --amend");
         }
         let message = message.ok_or_else(|| anyhow::anyhow!("commit requires -m <message>"))?;
-        let outcome = run_commit_apply(&repository, message).context("could not create commit")?;
+        let outcome =
+            run_commit_apply(&repository, message, sign).context("could not create commit")?;
         println!(
             "committed {} (tree {}) at view {} as operation {}",
             outcome.commit_oid, outcome.tree_oid, outcome.after_view, outcome.operation_id
         );
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn commit_sign_request(gpg_sign: Option<&Option<String>>, no_gpg_sign: bool) -> SignRequest<'_> {
+    if no_gpg_sign {
+        SignRequest::NoSign
+    } else if let Some(key) = gpg_sign {
+        SignRequest::Sign(key.as_deref())
+    } else {
+        SignRequest::Configured
+    }
 }
 
 #[cfg(unix)]
@@ -1178,13 +1232,20 @@ fn run_tag(args: &TagArgs) -> anyhow::Result<()> {
     let (name, target) = match args.args.as_slice() {
         [name] => (name.as_str(), None),
         [name, target] => (name.as_str(), Some(target.as_str())),
-        _ => bail!("usage: git2 tag [-a -m <message>] <tag-name> [<commit>]"),
+        _ => bail!("usage: git2 tag [-a|-s|-u <keyid> -m <message>] <tag-name> [<commit>]"),
     };
-    if args.annotate || args.message.is_some() {
+    if args.annotate || args.message.is_some() || args.sign || args.local_user.is_some() {
         let Some(message) = args.message.as_deref() else {
             bail!("annotated tag requires `-m <message>`");
         };
-        let outcome = run_tag_create_annotated(&repository, name, message, target)
+        let sign = if let Some(key) = args.local_user.as_deref() {
+            SignRequest::Sign(Some(key))
+        } else if args.sign {
+            SignRequest::Sign(None)
+        } else {
+            SignRequest::Configured
+        };
+        let outcome = run_tag_create_annotated(&repository, name, message, target, sign)
             .context("could not create annotated tag")?;
         println!(
             "created annotated tag {name} ({}) at view {} as operation {}",
@@ -1295,8 +1356,16 @@ fn run_tag_create_annotated(
     name: &str,
     message: &str,
     target: Option<&str>,
+    sign: SignRequest<'_>,
 ) -> git2_core::Result<TagOutcome> {
-    tag::create_annotated_with_hook(repository, name, message, target, test_failpoint_hook())
+    tag::create_annotated_with_sign_and_hook(
+        repository,
+        name,
+        message,
+        target,
+        sign,
+        test_failpoint_hook(),
+    )
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
@@ -1305,8 +1374,9 @@ fn run_tag_create_annotated(
     name: &str,
     message: &str,
     target: Option<&str>,
+    sign: SignRequest<'_>,
 ) -> git2_core::Result<TagOutcome> {
-    tag::create_annotated(repository, name, message, target)
+    tag::create_annotated_with_sign(repository, name, message, target, sign)
 }
 
 #[cfg(all(unix, debug_assertions))]
@@ -1361,32 +1431,36 @@ fn run_clean_apply(
 fn run_commit_apply(
     repository: &LocalRepository,
     message: &str,
+    sign: SignRequest<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    commit::apply_with_hook(repository, message, test_failpoint_hook())
+    commit::apply_with_sign_and_hook(repository, message, sign, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_commit_apply(
     repository: &LocalRepository,
     message: &str,
+    sign: SignRequest<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    commit::apply(repository, message)
+    commit::apply_with_sign(repository, message, sign)
 }
 
 #[cfg(all(unix, debug_assertions))]
 fn run_commit_amend_apply(
     repository: &LocalRepository,
     message: AmendMessage<'_>,
+    sign: SignRequest<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    amend::apply_with_hook(repository, message, test_failpoint_hook())
+    amend::apply_with_sign_and_hook(repository, message, sign, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_commit_amend_apply(
     repository: &LocalRepository,
     message: AmendMessage<'_>,
+    sign: SignRequest<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    amend::apply(repository, message)
+    amend::apply_with_sign(repository, message, sign)
 }
 
 #[cfg(all(unix, debug_assertions))]

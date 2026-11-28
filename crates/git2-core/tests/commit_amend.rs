@@ -9,9 +9,10 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use git2_core::Error;
-use git2_core::amend::{AmendMessage, apply, apply_with_hook};
+use git2_core::amend::{AmendMessage, apply, apply_with_hook, apply_with_sign};
 use git2_core::commit;
 use git2_core::repository::{AdoptOptions, LocalRepository};
+use git2_core::signing::SignRequest;
 use git2_core::stage;
 use git2_core::transaction::{Failpoint, RecoveryOutcome, RecoveryRepository, recover, rollback};
 use git2_core::undo;
@@ -469,7 +470,7 @@ fn amend_refuses_unborn_signed_empty_ita_config_and_locks_before_mutation() {
         |dir: &Path| -> (String, Vec<u8>) { (rev_parse(dir, "HEAD"), index_entries(dir)) };
     let before = snapshot(dir.path());
 
-    // Signed commit header refused.
+    // Amending a signed commit without signing drops the stale `gpgsig` header (Git behavior).
     let tree = rev_parse(dir.path(), "HEAD^{tree}");
     let signed = crafted_commit(
         &tree,
@@ -479,8 +480,18 @@ fn amend_refuses_unborn_signed_empty_ita_config_and_locks_before_mutation() {
     );
     let signed_oid = write_raw_commit(dir.path(), &signed);
     git(dir.path(), &["update-ref", "refs/heads/main", &signed_oid]);
-    let error = apply(&repo(dir.path()), AmendMessage::Message("resign")).unwrap_err();
-    assert!(error.to_string().contains("signed"), "{error}");
+    let amended = apply_with_sign(
+        &repo(dir.path()),
+        AmendMessage::Message("resign"),
+        SignRequest::NoSign,
+    )
+    .unwrap();
+    assert!(
+        !commit_bytes(dir.path(), "HEAD")
+            .windows(6)
+            .any(|w| w == b"gpgsig")
+    );
+    assert_ne!(amended.commit_oid.to_hex(), signed_oid);
     git(
         dir.path(),
         &["update-ref", "refs/heads/main", &second.to_hex()],

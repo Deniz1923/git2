@@ -41,6 +41,8 @@ pub mod restore_path;
 #[cfg(unix)]
 pub mod retention;
 #[cfg(unix)]
+pub mod signing;
+#[cfg(unix)]
 pub mod stage;
 #[cfg(unix)]
 pub mod status;

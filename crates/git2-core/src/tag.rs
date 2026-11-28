@@ -13,6 +13,7 @@ use crate::repository::{LocalRepository, known_cas_for_view};
 use crate::reset::rebuild_refs;
 use crate::restore::{decode_view_index_readonly, ensure_no_foreign_locks, split_refs};
 use crate::retention::MAX_OBJECT_BYTES;
+use crate::signing::{self, SignRequest};
 use crate::store::ObjectStore;
 use crate::transaction::{self, Action, Failpoint, MutationPlan, escape_path_bytes};
 use crate::{Error, Result};
@@ -149,17 +150,34 @@ pub fn create_lightweight_with_hook(
 ///
 /// # Errors
 ///
-/// Returns an error if the repository is not adopted, has a pending transaction, signing config is
-/// active (`tag.gpgSign` or `tag.forceSignAnnotated`), the message is blank or contains NUL,
-/// identity is missing, `<name>` is invalid/already exists/conflicts, `target` cannot resolve, a
-/// foreign lock exists, or durable execution fails.
+/// Returns an error if the repository is not adopted, has a pending transaction, the message is
+/// blank or contains NUL, identity is missing, `<name>` is invalid/already exists/conflicts,
+/// `target` cannot resolve, a foreign lock exists, the signer fails, or durable execution fails.
+/// Signing follows `tag.gpgSign` / `tag.forceSignAnnotated` unless overridden.
 pub fn create_annotated(
     repo: &LocalRepository,
     name: &str,
     message: &str,
     target: Option<&str>,
 ) -> Result<TagOutcome> {
-    create_annotated_with_hook(repo, name, message, target, |_| Ok(()))
+    create_annotated_with_sign(repo, name, message, target, SignRequest::Configured)
+}
+
+/// Create an annotated tag with an explicit signing override (`-s` / `-u <keyid>`).
+///
+/// # Errors
+///
+/// Returns the same errors as [`create_annotated`], plus a clean refusal if signing is requested
+/// but the configured signer cannot produce a signature. Signing happens before any repository
+/// write.
+pub fn create_annotated_with_sign(
+    repo: &LocalRepository,
+    name: &str,
+    message: &str,
+    target: Option<&str>,
+    sign: SignRequest<'_>,
+) -> Result<TagOutcome> {
+    create_annotated_with_sign_and_hook(repo, name, message, target, sign, |_| Ok(()))
 }
 
 #[doc(hidden)]
@@ -168,6 +186,19 @@ pub fn create_annotated_with_hook(
     name: &str,
     message: &str,
     target: Option<&str>,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<TagOutcome> {
+    create_annotated_with_sign_and_hook(repo, name, message, target, SignRequest::Configured, hook)
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_lines)]
+pub fn create_annotated_with_sign_and_hook(
+    repo: &LocalRepository,
+    name: &str,
+    message: &str,
+    target: Option<&str>,
+    sign: SignRequest<'_>,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<TagOutcome> {
     let full_ref = refs::validate_short_ref_name("tag", name, "refs/tags/")?;
@@ -181,7 +212,7 @@ pub fn create_annotated_with_hook(
         ));
     }
 
-    check_annotated_tag_config(repo)?;
+    commit::check_commit_encoding(&repo.inner.config_snapshot())?;
     let now = gix::date::Time::now_local_or_utc();
     let tagger = commit::resolve_signature(
         repo,
@@ -214,14 +245,22 @@ pub fn create_annotated_with_hook(
     let target_oid = refs::resolve_revision_oid(&meta, &mut reader, rev, false)?;
     let target_obj = reader.read(target_oid)?;
 
-    let tag = Tag {
+    let mut tag = Tag {
         object: target_oid,
         object_kind: target_obj.kind,
         name: BString::from(name),
-        tagger: Some(tagger),
+        tagger: Some(tagger.clone()),
         extra_headers: Vec::new(),
         message: normalized_message,
     };
+    // Git signs the complete unsigned tag payload and appends the armor to the tag message.
+    let unsigned = tag.serialize();
+    let choice = signing::resolve_tag_signing(repo, sign);
+    if choice != signing::SigningChoice::Unsigned {
+        let signature = signing::sign_payload(repo, &unsigned, &choice, &tagger, "tag")?;
+        tag.message.extend_from_slice(signature.as_slice());
+        tag.message.push(b'\n');
+    }
     let tag_raw = RawObject {
         kind: ObjectKind::Tag,
         data: tag.serialize(),
@@ -273,18 +312,6 @@ pub fn create_annotated_with_hook(
         target_oid,
         tag_oid,
     })
-}
-
-fn check_annotated_tag_config(repo: &LocalRepository) -> Result<()> {
-    let config = repo.inner.config_snapshot();
-    if config.boolean("tag.gpgSign") == Some(true)
-        || config.boolean("tag.forceSignAnnotated") == Some(true)
-    {
-        return Err(Error::UnsupportedRepository(
-            "tag signing (`tag.gpgSign` / `tag.forceSignAnnotated`) is not supported".to_owned(),
-        ));
-    }
-    commit::check_commit_encoding(&config)
 }
 
 /// Delete tag `<name>` (whether loose or packed).

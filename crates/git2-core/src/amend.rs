@@ -18,6 +18,7 @@ use crate::repository::{LocalRepository, known_cas_for_view};
 use crate::reset::{plan_head_update, resolve_ref_chain, trim_newline};
 use crate::restore::{decode_view_index_readonly, ensure_no_foreign_locks};
 use crate::retention::MAX_OBJECT_BYTES;
+use crate::signing::{self, SignRequest, SigningChoice};
 use crate::store::{BoundedReader, ObjectStore};
 use crate::transaction::{self, Failpoint};
 use crate::{Error, Result};
@@ -35,18 +36,42 @@ pub enum AmendMessage<'a> {
 ///
 /// # Errors
 ///
-/// Returns an error if `HEAD` is unborn, the original commit is signed, the resulting tree
-/// would be empty relative to the first parent, the repository activates commit hooks or
-/// signing, identity is missing, staged entries are unsupported, a foreign lock exists, or
-/// durable execution fails.
+/// Returns an error if `HEAD` is unborn, the resulting tree would be empty relative to the
+/// first parent, the repository activates commit hooks, identity is missing, staged entries are
+/// unsupported, a foreign lock exists, the signer fails, or durable execution fails. An existing
+/// `gpgsig` header is dropped: a new one is added only when signing is requested.
 pub fn apply(repo: &LocalRepository, message: AmendMessage<'_>) -> Result<CommitOutcome> {
-    apply_with_hook(repo, message, |_| Ok(()))
+    apply_with_sign(repo, message, SignRequest::Configured)
+}
+
+/// Amend the current commit with an explicit signing override (`-S` / `--no-gpg-sign`).
+///
+/// # Errors
+///
+/// Returns the same errors as [`apply`], plus a clean refusal if signing is requested but the
+/// configured signer cannot produce a signature. Signing happens before any repository write.
+pub fn apply_with_sign(
+    repo: &LocalRepository,
+    message: AmendMessage<'_>,
+    sign: SignRequest<'_>,
+) -> Result<CommitOutcome> {
+    apply_with_sign_and_hook(repo, message, sign, |_| Ok(()))
 }
 
 #[doc(hidden)]
 pub fn apply_with_hook(
     repo: &LocalRepository,
     message: AmendMessage<'_>,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<CommitOutcome> {
+    apply_with_sign_and_hook(repo, message, SignRequest::Configured, hook)
+}
+
+#[doc(hidden)]
+pub fn apply_with_sign_and_hook(
+    repo: &LocalRepository,
+    message: AmendMessage<'_>,
+    sign: SignRequest<'_>,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<CommitOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?;
@@ -77,13 +102,16 @@ pub fn apply_with_hook(
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let meta = CheckedRoot::open(repo.git_dir())?;
+    let choice = signing::resolve_commit_signing(repo, sign);
     let amended = build_amended_commit(
+        repo,
         &meta,
         &mut reader,
         &live_view,
         live_index.as_ref(),
         &committer,
         message,
+        &choice,
     )?;
     let commit_oid = amended.commit_oid;
     let root_tree_oid = amended.tree_oid;
@@ -129,13 +157,16 @@ struct AmendedCommit {
     generated: Vec<(GitOid, RawObject)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_amended_commit(
+    repo: &LocalRepository,
     meta: &CheckedRoot,
     reader: &mut BoundedReader,
     live_view: &View,
     live_index: Option<&gix::index::State>,
     committer: &Signature,
     message: AmendMessage<'_>,
+    choice: &SigningChoice,
 ) -> Result<AmendedCommit> {
     let head_oid = resolve_head_commit(meta, live_view.head.as_slice())?;
     let head_object = reader.read(head_oid)?;
@@ -146,7 +177,6 @@ fn build_amended_commit(
         )));
     }
     let original = Commit::parse(&head_object.data)?;
-    ensure_unsigned(&original)?;
     let author_value = raw_author_value(&head_object.data)?;
 
     let baseline_tree = match original.parents.first() {
@@ -166,19 +196,34 @@ fn build_amended_commit(
     let root_tree_oid = generated.last().expect("root tree is always produced").0;
     ensure_amend_not_empty(baseline_tree, root_tree_oid)?;
 
-    let extra_headers: Vec<(BString, BString)> = match message {
-        AmendMessage::Message(_) => original
-            .extra_headers
-            .iter()
-            .filter(|(name, _)| !name.as_slice().eq_ignore_ascii_case(b"encoding"))
-            .cloned()
-            .collect(),
-        AmendMessage::NoEdit => original.extra_headers.clone(),
-    };
+    // An existing signature belongs to the old bytes and is never carried over. Git drops it
+    // when amending without signing, and replaces it when amending with `-S` / gpgSign.
+    let mut extra_headers: Vec<(BString, BString)> = original
+        .extra_headers
+        .iter()
+        .filter(|(name, _)| !is_signature_header(name.as_slice()))
+        .filter(|(name, _)| {
+            matches!(message, AmendMessage::NoEdit)
+                || !name.as_slice().eq_ignore_ascii_case(b"encoding")
+        })
+        .cloned()
+        .collect();
     let message_bytes = match message {
         AmendMessage::Message(text) => normalize_message(text)?,
         AmendMessage::NoEdit => original.message.clone(),
     };
+    let unsigned = serialize_amended_commit(
+        &original,
+        &author_value,
+        committer,
+        root_tree_oid,
+        &extra_headers,
+        &message_bytes,
+    );
+    if choice != &SigningChoice::Unsigned {
+        let signature = signing::sign_payload(repo, &unsigned, choice, committer, "commit")?;
+        extra_headers.push((BString::from("gpgsig"), signature));
+    }
     let commit_raw = RawObject {
         kind: ObjectKind::Commit,
         data: serialize_amended_commit(
@@ -209,16 +254,8 @@ fn resolve_head_commit(meta: &CheckedRoot, raw_head: &[u8]) -> Result<GitOid> {
     }
 }
 
-fn ensure_unsigned(commit: &Commit) -> Result<()> {
-    if commit.extra_headers.iter().any(|(name, _)| {
-        name.as_slice().eq_ignore_ascii_case(b"gpgsig")
-            || name.as_slice().eq_ignore_ascii_case(b"gpgsig-sha256")
-    }) {
-        return Err(Error::UnsupportedRepository(
-            "cannot amend a signed commit; re-signing is not supported".to_owned(),
-        ));
-    }
-    Ok(())
+fn is_signature_header(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"gpgsig") || name.eq_ignore_ascii_case(b"gpgsig-sha256")
 }
 
 fn ensure_amend_not_empty(baseline_tree: GitOid, tree: GitOid) -> Result<()> {
