@@ -1799,6 +1799,11 @@ fn verify_retained_object(store: &RecoveryStore, oid: GitOid, content: ContentId
 
 fn validate_ref_name(name: &[u8]) -> Result<()> {
     checked_split(name)?;
+    // The stash reflog is captured verbatim in views under this one reserved name and is
+    // written to `.git/logs/refs/stash` with the same staged-lock discipline as a ref.
+    if name == b"logs/refs/stash" {
+        return Ok(());
+    }
     if !name.starts_with(b"refs/") {
         return Err(Error::UnsupportedRepository(format!(
             "ref {:?} must start with refs/",

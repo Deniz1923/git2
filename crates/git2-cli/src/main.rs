@@ -61,6 +61,8 @@ use git2_core::show;
 use git2_core::signing::SignRequest;
 #[cfg(unix)]
 use git2_core::stage::{self, AddOutcome};
+#[cfg(unix)]
+use git2_core::stash::{self, StashOptions};
 use git2_core::status::StatusOptions;
 use git2_core::store::ObjectStore;
 #[cfg(unix)]
@@ -191,6 +193,10 @@ enum Command {
         #[arg(value_name = "PATH")]
         paths: Vec<OsString>,
     },
+
+    /// Stash local changes, or manage the stash list (`push`, `list`, `show`, `apply`, `pop`, `drop`).
+    #[cfg(unix)]
+    Stash(StashArgs),
 
     /// Record staged changes as a new commit, or amend the current commit.
     #[cfg(unix)]
@@ -442,6 +448,60 @@ enum Command {
 
     /// Inspect the object layer while the user-facing commands are built.
     Debug(DebugArgs),
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+struct StashArgs {
+    /// Include non-ignored untracked files in the stash (default push only).
+    #[arg(short = 'u', long = "include-untracked")]
+    include_untracked: bool,
+
+    /// Stash message, producing `On <branch>: <msg>` instead of `WIP on ...`.
+    #[arg(short = 'm', long = "message", value_name = "MESSAGE")]
+    message: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<StashCommand>,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum StashCommand {
+    /// Save local changes to a new stash entry (the default).
+    Push {
+        /// Include non-ignored untracked files.
+        #[arg(short = 'u', long = "include-untracked")]
+        include_untracked: bool,
+        /// Stash message.
+        #[arg(short = 'm', long = "message", value_name = "MESSAGE")]
+        message: Option<String>,
+    },
+    /// List stash entries, newest first.
+    List,
+    /// Show a stash's diffstat (default) or unified patch.
+    Show {
+        /// Print the patch instead of the diffstat.
+        #[arg(short = 'p')]
+        patch: bool,
+        /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
+        stash: Option<String>,
+    },
+    /// Apply a stash without dropping it.
+    Apply {
+        /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
+        stash: Option<String>,
+    },
+    /// Apply a stash and drop it in one journaled transaction.
+    Pop {
+        /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
+        stash: Option<String>,
+    },
+    /// Drop a stash entry from the stash list.
+    Drop {
+        /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
+        stash: Option<String>,
+    },
 }
 
 #[cfg(unix)]
@@ -805,6 +865,8 @@ fn main() -> anyhow::Result<()> {
             paths,
         } => run_clean(dry_run, force, dirs, &paths),
         #[cfg(unix)]
+        Command::Stash(args) => run_stash(args),
+        #[cfg(unix)]
         Command::Commit {
             amend,
             message,
@@ -1152,6 +1214,70 @@ fn run_clean(dry_run: bool, force: bool, dirs: bool, paths: &[OsString]) -> anyh
             "{}",
             clean::format_clean_line("Removing ", entry, cwd_rel.as_slice())
         )?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_stash(args: StashArgs) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    match args.command {
+        None | Some(StashCommand::Push { .. }) => {
+            let (include_untracked, message) = match &args.command {
+                Some(StashCommand::Push {
+                    include_untracked,
+                    message,
+                }) => (*include_untracked, message.clone()),
+                _ => (args.include_untracked, args.message.clone()),
+            };
+            let options = StashOptions {
+                include_untracked,
+                message,
+            };
+            let outcome = stash::push_with_hook(&repository, &options, test_failpoint_hook())
+                .context("could not stash local changes")?;
+            let Some(outcome) = outcome else {
+                println!("No local changes to save");
+                return Ok(());
+            };
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&outcome.message)?;
+            stdout.write_all(b"\n")?;
+        }
+        Some(StashCommand::List) => {
+            let entries = stash::list(&repository).context("could not list stash entries")?;
+            let mut stdout = io::stdout().lock();
+            for entry in entries {
+                stdout.write_all(format!("stash@{{{}}}: ", entry.position).as_bytes())?;
+                stdout.write_all(&entry.message)?;
+                stdout.write_all(b"\n")?;
+            }
+        }
+        Some(StashCommand::Show { patch, stash }) => {
+            let output = stash::show(&repository, stash.as_deref(), patch)
+                .context("could not show the stash")?;
+            io::stdout().lock().write_all(&output)?;
+        }
+        Some(StashCommand::Apply { stash }) => {
+            stash::apply_with_hook(&repository, stash.as_deref(), false, test_failpoint_hook())
+                .context("could not apply the stash")?;
+        }
+        Some(StashCommand::Pop { stash }) => {
+            let outcome =
+                stash::apply_with_hook(&repository, stash.as_deref(), true, test_failpoint_hook())
+                    .context("could not pop the stash")?;
+            io::stdout().lock().write_all(&outcome.message)?;
+            println!();
+        }
+        Some(StashCommand::Drop { stash }) => {
+            let outcome =
+                stash::drop_with_hook(&repository, stash.as_deref(), test_failpoint_hook())
+                    .context("could not drop the stash entry")?;
+            io::stdout().lock().write_all(&outcome.message)?;
+            println!();
+        }
     }
     Ok(())
 }

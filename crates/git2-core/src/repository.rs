@@ -824,6 +824,15 @@ fn capture_refs(git_dir: &Path, root: &CheckedRoot) -> Result<Vec<(BString, BStr
             BString::from(packed),
         ));
     }
+    // `git stash list` is the reflog, not the ref: dropping an entry changes only this file.
+    // Capture it verbatim as one extra ref record with a reserved non-`refs/` name.
+    if let Some(log) = read_metadata(root, b"logs/refs/stash", MAX_FIELD_BYTES)? {
+        crate::reflog::parse_stash_log(&log)?;
+        refs.push((
+            BString::from(b"logs/refs/stash".to_vec()),
+            BString::from(log),
+        ));
+    }
     refs.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(refs)
 }

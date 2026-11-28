@@ -169,8 +169,16 @@ pub(crate) fn roots(
     let mut packed = BTreeMap::new();
     let mut loose = BTreeMap::new();
     let mut has_packed_refs = false;
+    let mut has_stash_log = false;
     for (name, bytes) in refs {
-        if name.as_slice() == b"packed-refs" {
+        if name.as_slice() == b"logs/refs/stash" {
+            if std::mem::replace(&mut has_stash_log, true) {
+                return Err(metadata_error("duplicate stash reflog file"));
+            }
+            for entry in crate::reflog::parse_stash_log(bytes.as_slice())? {
+                roots.require(Root(entry.new, None))?;
+            }
+        } else if name.as_slice() == b"packed-refs" {
             if std::mem::replace(&mut has_packed_refs, true) {
                 return Err(metadata_error("duplicate packed-refs file"));
             }

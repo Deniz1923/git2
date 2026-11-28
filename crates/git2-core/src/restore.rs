@@ -764,7 +764,12 @@ fn append_metadata_actions(
             .then_with(|| Reverse(&left.0).cmp(&Reverse(&right.0)))
     });
     for (name, expected_before) in remove_refs {
+        // `logs/refs/stash` is captured verbatim in views and handled as a metadata file,
+        // never through the generic reflog append/remove path. The same applies to
+        // `refs/stash`: its log is restored byte-for-byte from the target view.
         if reflog_message.is_some()
+            && name.as_slice() != b"refs/stash"
+            && name.as_slice() != b"logs/refs/stash"
             && let Some(log_action) = crate::reflog::remove_action_for_ref(repo, name.as_slice())?
         {
             actions.push(log_action);
@@ -797,6 +802,14 @@ fn append_metadata_actions(
     let head_ref = crate::refs::view_head_target_ref(live_view)?;
     let mut head_log_appended = false;
     for (name, expected_before, target) in write_refs {
+        if name.as_slice() == b"refs/stash" || name.as_slice() == b"logs/refs/stash" {
+            actions.push(Action::WriteRef {
+                name,
+                expected_before,
+                target,
+            });
+            continue;
+        }
         if let (Some(message), Some(committer)) = (reflog_message, committer.as_ref()) {
             let old_oid = crate::refs::lookup_ref_in_view(live_view, name.as_slice())?
                 .resolved_oid

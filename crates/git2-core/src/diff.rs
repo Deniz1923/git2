@@ -167,12 +167,33 @@ fn unknown_argument(arg: &OsStr) -> Error {
 /// Returns an error if either tree or any referenced blob is missing or corrupt, or if a
 /// tree contains a submodule gitlink.
 pub fn diff_trees(repo: &LocalRepository, old_tree: GitOid, new_tree: GitOid) -> Result<Vec<u8>> {
+    diff_trees_rendered(repo, old_tree, new_tree, false)
+}
+
+/// Render the diff between two tree object IDs as a unified patch or a compact stat.
+///
+/// This is what `git2 stash show` uses for `stash^1..stash`.
+///
+/// # Errors
+///
+/// Returns an error if either tree or any referenced blob is missing or corrupt, or if a
+/// tree contains a submodule gitlink.
+pub fn diff_trees_rendered(
+    repo: &LocalRepository,
+    old_tree: GitOid,
+    new_tree: GitOid,
+    stat: bool,
+) -> Result<Vec<u8>> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let old = tree_entries(old_tree, &mut reader)?;
     let new = tree_entries(new_tree, &mut reader)?;
     let prepared = prepare_patches(&old, &new, &[])?;
-    Ok(render_unified(&prepared))
+    if stat {
+        Ok(render_stat(&prepared))
+    } else {
+        Ok(render_unified(&prepared))
+    }
 }
 
 /// Compute a diff and return its exact byte output.
