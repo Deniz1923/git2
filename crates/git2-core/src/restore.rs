@@ -230,8 +230,8 @@ pub(crate) fn verify_target_view(
                 escape_path_bytes(file.path.as_slice())
             )));
         }
-        let bytes = store.read_content_bounded(file.content, max_bytes)?;
-        if file.kind == FileKind::Symlink && bytes.len() > MAX_SYMLINK_TARGET_BYTES {
+        let length = store.verify_content_bounded(file.content, max_bytes)?;
+        if file.kind == FileKind::Symlink && length > MAX_SYMLINK_TARGET_BYTES as u64 {
             return Err(Error::UnsupportedRepository(format!(
                 "symlink {} in target view exceeds maximum target length",
                 escape_path_bytes(file.path.as_slice())

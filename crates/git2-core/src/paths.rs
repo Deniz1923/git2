@@ -13,6 +13,7 @@ use std::io::{self, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::time::SystemTime;
 
 use bstr::BString;
 use rustix::fs::{
@@ -20,8 +21,9 @@ use rustix::fs::{
     renameat, statat, symlinkat, unlinkat,
 };
 use rustix::io::{Errno, read};
+use sha2::{Digest as _, Sha256};
 
-use crate::recovery::FileKind;
+use crate::recovery::{ContentId, FileKind, RecoveryStore};
 use crate::{Error, Result};
 
 /// Read granularity for bounded regular-file capture.
@@ -47,6 +49,24 @@ pub struct CapturedEntry {
     pub kind: FileKind,
     /// Raw entry bytes: file content, or the target path for symlinks.
     pub bytes: Vec<u8>,
+}
+
+/// Metadata captured before a regular file is streamed, used to detect drift.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RegularStamp {
+    pub(crate) kind: FileKind,
+    pub(crate) size: u64,
+    dev: u64,
+    ino: u64,
+    modified: SystemTime,
+}
+
+/// The result of classifying an entry without reading regular-file content.
+pub(crate) enum EntryCapture {
+    /// A symlink and its raw target bytes.
+    Symlink(Vec<u8>),
+    /// A regular or executable file and its pre-read stamp.
+    Regular(RegularStamp),
 }
 
 /// An open, checked worktree root.
@@ -113,6 +133,221 @@ impl CheckedRoot {
             )));
         }
         Ok(Some(entry))
+    }
+
+    /// Classify `path` and capture regular-file metadata without reading its content.
+    ///
+    /// Regular files are only opened long enough to stamp their identity, size, and
+    /// modification time; the content itself is streamed later by [`Self::hash_regular`]
+    /// or [`Self::capture_regular_into_cas`], both of which verify the stamp again after
+    /// reading so a file that changes mid-capture is refused.
+    pub(crate) fn classify_entry(&self, path: &[u8], limit: u64) -> Result<Option<EntryCapture>> {
+        let (parents, leaf) = checked_split(path)?;
+        let Some(parent) = traverse_parents_ro(self.fd.as_fd(), path, &parents, false)? else {
+            return Ok(None);
+        };
+        let name = OsStr::from_bytes(leaf);
+        let stat = match statat(parent.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        let file_type = FileType::from_raw_mode(stat.st_mode);
+        if file_type.is_symlink() {
+            let target = readlinkat(parent.as_fd(), name, Vec::new()).map_err(io::Error::from)?;
+            if target.as_bytes().len() > MAX_SYMLINK_TARGET_BYTES {
+                return Err(Error::UnsupportedRepository(format!(
+                    "symlink {:?} has a target too long to capture",
+                    BString::from(path)
+                )));
+            }
+            return Ok(Some(EntryCapture::Symlink(target.into_bytes())));
+        }
+        if !file_type.is_file() {
+            return Err(Error::UnsupportedRepository(
+                "special files and directories cannot be captured as files".to_owned(),
+            ));
+        }
+        let file = match openat(
+            parent.as_fd(),
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => File::from(file),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        let descriptor_stat = fstat(file.as_fd()).map_err(io::Error::from)?;
+        if !FileType::from_raw_mode(descriptor_stat.st_mode).is_file() {
+            return Err(Error::UnsupportedRepository(
+                "special files and directories cannot be captured as files".to_owned(),
+            ));
+        }
+        let metadata = file.metadata()?;
+        let size = metadata.len();
+        if size > limit {
+            return Err(capture_size_error(path, size, limit));
+        }
+        Ok(Some(EntryCapture::Regular(RegularStamp {
+            kind: if descriptor_stat.st_mode & 0o111 == 0 {
+                FileKind::Regular
+            } else {
+                FileKind::Executable
+            },
+            size,
+            dev: descriptor_stat.st_dev,
+            ino: descriptor_stat.st_ino,
+            modified: metadata.modified()?,
+        })))
+    }
+
+    /// Stream-hash a regular entry previously classified in `stamp`.
+    pub(crate) fn hash_regular(
+        &self,
+        path: &[u8],
+        stamp: &RegularStamp,
+        limit: u64,
+    ) -> Result<ContentId> {
+        let file = self.open_stamped(path, stamp, limit)?;
+        let mut hasher = Sha256::new();
+        let mut chunk = [0_u8; READ_CHUNK_BYTES];
+        let mut read_bytes = 0_u64;
+        while read_bytes < stamp.size {
+            let want = usize::try_from((stamp.size - read_bytes).min(chunk.len() as u64))
+                .unwrap_or(chunk.len());
+            let read_now = read(file.as_fd(), &mut chunk[..want]).map_err(io::Error::from)?;
+            if read_now == 0 {
+                break;
+            }
+            hasher.update(&chunk[..read_now]);
+            read_bytes += read_now as u64;
+        }
+        check_unchanged(path, &file, stamp)?;
+        let digest = hasher.finalize();
+        let mut bytes = [0_u8; 32];
+        bytes.copy_from_slice(&digest);
+        Ok(ContentId::from_digest(bytes))
+    }
+
+    /// Stream a regular entry directly into the CAS, enforcing `limit` as it reads.
+    pub(crate) fn capture_regular_into_cas(
+        &self,
+        path: &[u8],
+        stamp: &RegularStamp,
+        limit: u64,
+        store: &RecoveryStore,
+    ) -> Result<ContentId> {
+        let file = self.open_stamped(path, stamp, limit)?;
+        let id =
+            store.put_content_from_reader(&file, usize::try_from(limit).unwrap_or(usize::MAX))?;
+        check_unchanged(path, &file, stamp)?;
+        Ok(id)
+    }
+
+    /// Hash one entry without retaining its content in memory.
+    pub(crate) fn hash_entry(
+        &self,
+        path: &[u8],
+        limit: u64,
+    ) -> Result<Option<(FileKind, ContentId)>> {
+        match self.classify_entry(path, limit)? {
+            None => Ok(None),
+            Some(EntryCapture::Symlink(target)) => {
+                Ok(Some((FileKind::Symlink, ContentId::for_bytes(&target))))
+            }
+            Some(EntryCapture::Regular(stamp)) => {
+                let id = self.hash_regular(path, &stamp, limit)?;
+                Ok(Some((stamp.kind, id)))
+            }
+        }
+    }
+
+    /// Reopen a regular file and verify it still matches its capture stamp.
+    fn open_stamped(&self, path: &[u8], stamp: &RegularStamp, limit: u64) -> Result<File> {
+        let (parents, leaf) = checked_split(path)?;
+        let Some(parent) = traverse_parents_ro(self.fd.as_fd(), path, &parents, false)? else {
+            return Err(changed_error(path));
+        };
+        let file = match openat(
+            parent.as_fd(),
+            OsStr::from_bytes(leaf),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => File::from(file),
+            Err(Errno::NOENT) => return Err(changed_error(path)),
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        let descriptor_stat = fstat(file.as_fd()).map_err(io::Error::from)?;
+        if !FileType::from_raw_mode(descriptor_stat.st_mode).is_file() {
+            return Err(changed_error(path));
+        }
+        if descriptor_stat.st_dev != stamp.dev || descriptor_stat.st_ino != stamp.ino {
+            return Err(changed_error(path));
+        }
+        let metadata = file.metadata()?;
+        if metadata.len() != stamp.size || metadata.modified()? != stamp.modified {
+            return Err(changed_error(path));
+        }
+        if metadata.len() > limit {
+            return Err(capture_size_error(path, metadata.len(), limit));
+        }
+        Ok(file)
+    }
+
+    /// Atomically write a regular or executable entry whose bytes are produced by `fill`.
+    ///
+    /// The staged temporary file is renamed into place only after `fill` succeeds and the
+    /// file is synced, so a failed producer never leaves a published worktree entry.
+    pub(crate) fn write_regular_with(
+        &self,
+        path: &[u8],
+        executable: bool,
+        temp_name: &str,
+        fill: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<()> {
+        if is_unsafe_component(temp_name.as_bytes()) || temp_name.contains('/') {
+            return Err(unsafe_path_error(temp_name.as_bytes()));
+        }
+        let (parent, leaf) = self.open_parent_dir(path, true)?;
+        let leaf_os = OsStr::from_bytes(&leaf);
+        if let Ok(stat) = statat(parent.as_fd(), leaf_os, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(stat.st_mode).is_dir()
+        {
+            return Err(Error::UnsupportedRepository(format!(
+                "cannot replace directory {:?} with a file",
+                BString::from(path)
+            )));
+        }
+        let temp_os = OsStr::new(temp_name);
+        let _ = unlinkat(parent.as_fd(), temp_os, AtFlags::empty());
+        let mut guard = TempEntryGuard {
+            parent: parent.as_fd(),
+            name: temp_os,
+            active: false,
+        };
+        let mode = if executable {
+            Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH
+        } else {
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH
+        };
+        let fd = openat(
+            parent.as_fd(),
+            temp_os,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        )
+        .map_err(io::Error::from)?;
+        guard.active = true;
+        let mut staged_file = File::from(fd);
+        fill(&mut staged_file)?;
+        staged_file.sync_all()?;
+        drop(staged_file);
+        renameat(parent.as_fd(), temp_os, parent.as_fd(), leaf_os).map_err(io::Error::from)?;
+        guard.active = false;
+        fsync(parent.as_fd()).map_err(io::Error::from)?;
+        Ok(())
     }
 
     /// Read a regular file entry (refusing symlinks and directories) relative to the root.
@@ -374,6 +609,36 @@ impl CheckedRoot {
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         Ok(entries)
     }
+}
+
+fn check_unchanged(path: &[u8], file: &File, stamp: &RegularStamp) -> Result<()> {
+    let descriptor_stat = fstat(file.as_fd()).map_err(io::Error::from)?;
+    let metadata = file.metadata()?;
+    if descriptor_stat.st_dev != stamp.dev
+        || descriptor_stat.st_ino != stamp.ino
+        || metadata.len() != stamp.size
+        || metadata.modified()? != stamp.modified
+    {
+        return Err(changed_error(path));
+    }
+    Ok(())
+}
+
+fn changed_error(path: &[u8]) -> Error {
+    Error::Io(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!(
+            "eligible file {:?} changed while being captured",
+            BString::from(path)
+        ),
+    ))
+}
+
+fn capture_size_error(path: &[u8], size: u64, limit: u64) -> Error {
+    Error::UnsupportedRepository(format!(
+        "eligible file {:?} is {size} bytes, over the {limit} byte safety limit",
+        BString::from(path)
+    ))
 }
 
 fn entry_kind_from_mode(st_mode: u32) -> PathEntryKind {
@@ -686,4 +951,44 @@ fn is_unsafe_component(component: &[u8]) -> bool {
 /// The refusal used for any path that is not a plain worktree-relative byte path.
 fn unsafe_path_error(path: &[u8]) -> Error {
     Error::UnsupportedRepository(format!("unsafe worktree path {:?}", BString::from(path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    #[test]
+    fn regular_file_stamp_refuses_content_changed_after_classify() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = CheckedRoot::open(dir.path()).unwrap();
+        let path = b"file.bin";
+        let initial = vec![b'a'; 4096];
+        std::fs::write(dir.path().join("file.bin"), &initial).unwrap();
+        let stamp = match root.classify_entry(path, 1024 * 1024).unwrap().unwrap() {
+            EntryCapture::Regular(stamp) => stamp,
+            EntryCapture::Symlink(_) => panic!("expected a regular file"),
+        };
+        assert_eq!(
+            root.hash_regular(path, &stamp, 1024 * 1024).unwrap(),
+            ContentId::for_bytes(&initial)
+        );
+
+        sleep(Duration::from_millis(10));
+        let changed = vec![b'b'; 4096];
+        std::fs::write(dir.path().join("file.bin"), &changed).unwrap();
+        assert!(
+            root.hash_regular(path, &stamp, 1024 * 1024).is_err(),
+            "a file changed after classification must be refused"
+        );
+    }
+
+    #[test]
+    fn classify_entry_enforces_the_capture_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = CheckedRoot::open(dir.path()).unwrap();
+        std::fs::write(dir.path().join("file.bin"), vec![b'x'; 4096]).unwrap();
+        assert!(root.classify_entry(b"file.bin", 1024).is_err());
+    }
 }

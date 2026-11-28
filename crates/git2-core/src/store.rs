@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
+use sha1::{Digest as _, Sha1};
 
 use crate::object::{GitOid, ObjectKind, RawObject, canonical_object_parts};
 use crate::{Error, Result};
@@ -194,6 +195,135 @@ impl ObjectStore {
             File::open(&objects_dir)?.sync_all()?;
         }
         Ok(id)
+    }
+
+    /// Write a loose object by streaming its canonical bytes from `reader`.
+    ///
+    /// The canonical bytes are compressed into a create-only temporary file while a
+    /// SHA-1 digest is computed incrementally. The object is published only after the
+    /// digest matches `expected`, so corrupt data never becomes a visible loose object.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the object already exists with different bytes, the stream
+    /// exceeds `limit`, cannot be read or compressed, or hashes to another identifier.
+    // Mirrors `write`'s durability checks while streaming; keeping them inline avoids
+    // duplicating the loose-object publication protocol in a second helper.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn write_canonical_from_reader<R: Read>(
+        &self,
+        expected: GitOid,
+        mut reader: R,
+        limit: usize,
+    ) -> Result<()> {
+        let target = self.loose_path(expected);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_file() => {
+                read_loose(&target, expected)?;
+                return Ok(());
+            }
+            Ok(_) => {
+                return Err(Error::CorruptObject(format!(
+                    "loose object {expected} is not a regular file"
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| Error::CorruptObject("loose object path has no parent".to_owned()))?;
+        let objects_dir = self.git_dir.join("objects");
+        match fs::symlink_metadata(&objects_dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(Error::UnsupportedRepository(
+                    "Git objects must live in a real objects directory".to_owned(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let parent_created = match fs::symlink_metadata(parent) {
+            Ok(meta) if meta.is_dir() => false,
+            Ok(_) => {
+                return Err(Error::CorruptObject(format!(
+                    "loose object directory {} is not a directory",
+                    parent.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(parent)?;
+                true
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!("tmp_obj_{}_{}", std::process::id(), counter));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let outcome = (|| -> Result<()> {
+            let mut hasher = Sha1::new();
+            {
+                let mut encoder = ZlibEncoder::new(&mut file, Compression::fast());
+                let mut chunk = vec![0_u8; 64 * 1024];
+                let mut total = 0_usize;
+                loop {
+                    let read = reader.read(&mut chunk)?;
+                    if read == 0 {
+                        break;
+                    }
+                    total = total.checked_add(read).ok_or_else(|| {
+                        Error::CorruptObject("streamed loose object is too large".to_owned())
+                    })?;
+                    if total > limit {
+                        return Err(Error::CorruptObject(format!(
+                            "streamed loose object exceeds the {limit} byte limit"
+                        )));
+                    }
+                    hasher.update(&chunk[..read]);
+                    encoder.write_all(&chunk[..read])?;
+                }
+                encoder.finish()?;
+            }
+            file.sync_all()?;
+            let digest = hasher.finalize();
+            let mut bytes = [0_u8; 20];
+            bytes.copy_from_slice(&digest);
+            if GitOid::from_bytes(bytes) != expected {
+                return Err(Error::CorruptObject(format!(
+                    "streamed loose object {expected} did not match its identifier"
+                )));
+            }
+            Ok(())
+        })();
+        drop(file);
+        if outcome.is_err() {
+            let _ = fs::remove_file(&temporary);
+            return outcome;
+        }
+        match fs::rename(&temporary, &target) {
+            Ok(()) => {}
+            Err(error) => {
+                let _ = fs::remove_file(&temporary);
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) && fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_file())
+                {
+                    read_loose(&target, expected)?;
+                } else {
+                    return Err(error.into());
+                }
+            }
+        }
+        File::open(parent)?.sync_all()?;
+        if parent_created {
+            File::open(&objects_dir)?.sync_all()?;
+        }
+        Ok(())
     }
 
     fn loose_path(&self, id: GitOid) -> PathBuf {

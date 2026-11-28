@@ -12,7 +12,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Write as _};
+use std::io::{self, Read, Take, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -50,6 +50,8 @@ pub(crate) const MAX_OPERATION_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_CAS_BYTES: usize = 1024 * 1024 * 1024;
 /// Framing overhead allowed on disk for zlib-compressed CAS records.
 const CAS_ZLIB_OVERHEAD: usize = 1024 * 1024;
+/// Chunk size used by the streaming CAS encoder and decoder.
+const CAS_STREAM_CHUNK: usize = 64 * 1024;
 /// Smallest possible encoded reference entry: two empty length prefixes.
 const REFERENCE_ENTRY_BYTES: usize = size_of::<u64>() * 2;
 /// Smallest possible encoded file entry: empty path, kind byte, digest.
@@ -104,6 +106,11 @@ impl ContentId {
 
     pub(crate) const fn as_bytes(&self) -> &[u8; DIGEST_LEN] {
         &self.0
+    }
+
+    /// Build an identifier from an already computed SHA-256 digest.
+    pub(crate) const fn from_digest(bytes: [u8; DIGEST_LEN]) -> Self {
+        Self(bytes)
     }
 }
 
@@ -908,6 +915,362 @@ impl RecoveryStore {
             parent.open_child(&hex[..2], true)
         }
     }
+
+    /// Stream bytes from `reader` into the content-addressed store.
+    ///
+    /// Bytes are hashed with SHA-256 and compressed with zlib while being written to a
+    /// create-only temporary file in the CAS directory. The record is published under the
+    /// computed identifier using the same no-replace discipline as [`Self::put_content`].
+    /// If the identifier already exists, the existing record is compared with the streamed
+    /// bytes by decompressing both incrementally, without loading either into memory.
+    ///
+    /// The `limit` caps uncompressed bytes during streaming: a source that grows past it is
+    /// refused and any temporary file is removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stream exceeds `limit`, the source cannot be read, the
+    /// compressed record cannot be written or synced, or an existing record differs.
+    pub fn put_content_from_reader<R: Read>(
+        &self,
+        mut reader: R,
+        limit: usize,
+    ) -> Result<ContentId> {
+        let limit = limit.min(MAX_CAS_BYTES);
+        let cas = self.directory.open_child("cas", true)?;
+        let mut temp = cas.create_temp()?;
+        let result = (|| -> Result<ContentId> {
+            let mut hasher = Sha256::new();
+            {
+                // Compression level affects only the encoding, not the RFC 1950 format
+                // or the content id; a fast level keeps large streaming captures cheap.
+                let mut encoder = ZlibEncoder::new(temp.file(), Compression::fast());
+                let mut chunk = vec![0_u8; CAS_STREAM_CHUNK];
+                let mut total = 0_usize;
+                loop {
+                    let read = reader.read(&mut chunk)?;
+                    if read == 0 {
+                        break;
+                    }
+                    total = total.checked_add(read).ok_or_else(|| {
+                        Error::UnsupportedRepository("streamed content is too large".to_owned())
+                    })?;
+                    if total > limit {
+                        return Err(Error::UnsupportedRepository(format!(
+                            "streamed content exceeds the {limit} byte limit"
+                        )));
+                    }
+                    hasher.update(&chunk[..read]);
+                    encoder.write_all(&chunk[..read])?;
+                }
+                encoder.finish()?;
+            }
+            temp.sync()?;
+            let digest = hasher.finalize();
+            let mut bytes = [0_u8; DIGEST_LEN];
+            bytes.copy_from_slice(&digest);
+            let id = ContentId(bytes);
+            let dir = self.fanout_directory("cas", id, true)?;
+            let name = record_name(id);
+            if dir.exists(&name)? {
+                verify_cas_equal(&dir, &name, &cas, temp.name(), limit, id)?;
+                return Ok(id);
+            }
+            if cas.link_temp_new(temp.name(), dir.as_fd(), &name)? {
+                dir.sync()?;
+            } else {
+                verify_cas_equal(&dir, &name, &cas, temp.name(), limit, id)?;
+            }
+            Ok(id)
+        })();
+        if result.is_err() {
+            let _ = temp.remove();
+        } else {
+            temp.remove()?;
+        }
+        result
+    }
+
+    /// Stream CAS content to `writer`, verifying bounds and the content identifier.
+    ///
+    /// Decompression is incremental and enforces the compressed-size bound, the
+    /// uncompressed `limit`, zlib stream end, absence of trailing bytes, Adler-32, and a
+    /// final SHA-256 check against `id`. The writer only receives bytes from a verified
+    /// record; when used with a staged worktree file, callers publish after this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the record is absent, unsafe, over a limit, truncated, has
+    /// trailing bytes, fails decompression, or does not match `id`.
+    pub fn read_content_to_writer<W: Write>(
+        &self,
+        id: ContentId,
+        writer: W,
+        limit: usize,
+    ) -> Result<u64> {
+        self.content_reader(id, limit)?.copy_to(writer)
+    }
+
+    /// Verify a CAS record by streaming it without retaining its bytes.
+    pub(crate) fn verify_content_bounded(&self, id: ContentId, limit: usize) -> Result<u64> {
+        self.content_reader(id, limit)?.copy_to(io::sink())
+    }
+
+    /// Open a bounded streaming reader over a CAS record.
+    pub(crate) fn content_reader(
+        &self,
+        id: ContentId,
+        limit: usize,
+    ) -> Result<CasReader<Take<File>>> {
+        let limit = limit.min(MAX_CAS_BYTES);
+        let dir = self.fanout_directory("cas", id, false)?;
+        let file = dir.open_regular_read(&record_name(id))?;
+        let compressed_len = file.metadata()?.len();
+        let compressed_limit = (limit as u64).saturating_add(CAS_ZLIB_OVERHEAD as u64);
+        if compressed_len > compressed_limit {
+            return Err(stream_record_too_large(id, compressed_limit));
+        }
+        Ok(CasReader::new(
+            file.take(compressed_len),
+            limit,
+            compressed_len,
+            id,
+        ))
+    }
+}
+
+/// An incremental zlib decoder for one CAS record.
+///
+/// The decoder verifies the compressed-size bound, uncompressed limit, stream end,
+/// trailing bytes, and the SHA-256 content id while handing decompressed chunks to a
+/// caller. It implements [`Read`] so it can be fed to streaming consumers such as Git
+/// loose-object rehydration.
+pub(crate) struct CasReader<R> {
+    source: R,
+    decoder: Decompress,
+    input: Vec<u8>,
+    in_pos: usize,
+    in_len: usize,
+    output: Vec<u8>,
+    out_pos: usize,
+    out_len: usize,
+    eof: bool,
+    ended: bool,
+    verified: bool,
+    limit: usize,
+    total_out: u64,
+    compressed_len: u64,
+    id: ContentId,
+    hasher: Option<Sha256>,
+}
+
+impl<R: Read> CasReader<R> {
+    fn new(source: R, limit: usize, compressed_len: u64, id: ContentId) -> Self {
+        Self {
+            source,
+            decoder: Decompress::new(true),
+            input: vec![0_u8; CAS_STREAM_CHUNK],
+            in_pos: 0,
+            in_len: 0,
+            output: vec![0_u8; CAS_STREAM_CHUNK],
+            out_pos: 0,
+            out_len: 0,
+            eof: false,
+            ended: false,
+            verified: false,
+            limit,
+            total_out: 0,
+            compressed_len,
+            id,
+            hasher: Some(Sha256::new()),
+        }
+    }
+
+    /// Produce the next decompressed chunk, returning `0` at a verified stream end.
+    fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.out_pos == self.out_len {
+            if self.ended {
+                return Ok(0);
+            }
+            loop {
+                if self.in_pos == self.in_len && !self.eof {
+                    self.in_len = self.source.read(&mut self.input)?;
+                    self.in_pos = 0;
+                    if self.in_len == 0 {
+                        self.eof = true;
+                    }
+                }
+                let before_in = self.decoder.total_in();
+                let before_out = self.decoder.total_out();
+                let status = self
+                    .decoder
+                    .decompress(
+                        &self.input[self.in_pos..self.in_len],
+                        &mut self.output,
+                        FlushDecompress::None,
+                    )
+                    .map_err(|error| {
+                        Error::CorruptRecovery(format!(
+                            "corrupt compressed CAS content {}: {error}",
+                            self.id
+                        ))
+                    })?;
+                let consumed =
+                    usize::try_from(self.decoder.total_in() - before_in).unwrap_or(usize::MAX);
+                let produced =
+                    usize::try_from(self.decoder.total_out() - before_out).unwrap_or(usize::MAX);
+                self.in_pos += consumed;
+                self.out_pos = 0;
+                self.out_len = produced;
+                self.total_out = self
+                    .total_out
+                    .checked_add(produced as u64)
+                    .ok_or_else(|| self.limit_error())?;
+                if self.total_out > self.limit as u64 {
+                    return Err(self.limit_error());
+                }
+                if produced > 0 {
+                    self.hasher
+                        .as_mut()
+                        .expect("hasher is taken only at stream end")
+                        .update(&self.output[..produced]);
+                }
+                match status {
+                    Status::StreamEnd => {
+                        if self.decoder.total_in() != self.compressed_len {
+                            return Err(Error::CorruptRecovery(format!(
+                                "compressed CAS content {} has trailing bytes",
+                                self.id
+                            )));
+                        }
+                        let digest = self
+                            .hasher
+                            .take()
+                            .expect("hasher is taken only once")
+                            .finalize();
+                        if digest.as_slice() != self.id.as_bytes() {
+                            return Err(Error::CorruptRecovery(format!(
+                                "recovery content {} has the wrong digest",
+                                self.id
+                            )));
+                        }
+                        self.verified = true;
+                        self.ended = true;
+                    }
+                    Status::Ok | Status::BufError => {
+                        if produced == 0 && consumed == 0 && self.eof {
+                            return Err(Error::CorruptRecovery(format!(
+                                "truncated compressed CAS content {}",
+                                self.id
+                            )));
+                        }
+                    }
+                }
+                if produced > 0 || self.ended {
+                    break;
+                }
+            }
+        }
+        let count = buf.len().min(self.out_len - self.out_pos);
+        buf[..count].copy_from_slice(&self.output[self.out_pos..self.out_pos + count]);
+        self.out_pos += count;
+        Ok(count)
+    }
+
+    fn limit_error(&self) -> Error {
+        Error::CorruptRecovery(format!(
+            "recovery content {} exceeds the {} byte limit",
+            self.id, self.limit
+        ))
+    }
+
+    /// Copy the verified, decompressed stream to `writer` and return its length.
+    fn copy_to<W: Write>(mut self, mut writer: W) -> Result<u64> {
+        let mut chunk = vec![0_u8; CAS_STREAM_CHUNK];
+        loop {
+            let read = self.read_chunk(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            writer.write_all(&chunk[..read])?;
+        }
+        if !self.verified {
+            return Err(Error::CorruptRecovery(format!(
+                "truncated compressed CAS content {}",
+                self.id
+            )));
+        }
+        Ok(self.total_out)
+    }
+}
+
+impl<R: Read> Read for CasReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_chunk(buf).map_err(|error| match error {
+            Error::Io(cause) => cause,
+            other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+        })
+    }
+}
+
+fn stream_record_too_large(id: ContentId, limit: u64) -> Error {
+    Error::CorruptRecovery(format!(
+        "recovery record {id} exceeds the {limit} byte limit"
+    ))
+}
+
+/// Compare two compressed CAS records by streaming their decompressed bytes in lockstep.
+fn verify_cas_equal(
+    existing: &Directory,
+    name: &str,
+    temp: &Directory,
+    temp_name: &str,
+    limit: usize,
+    id: ContentId,
+) -> Result<()> {
+    let existing_file = existing.open_regular_read(name)?;
+    let temp_file = temp.open_regular_read(temp_name)?;
+    let existing_len = existing_file.metadata()?.len();
+    let temp_len = temp_file.metadata()?.len();
+    let compressed_limit = (limit as u64).saturating_add(CAS_ZLIB_OVERHEAD as u64);
+    if existing_len > compressed_limit || temp_len > compressed_limit {
+        return Err(stream_record_too_large(id, compressed_limit));
+    }
+    let mut left = CasReader::new(existing_file.take(existing_len), limit, existing_len, id);
+    let mut right = CasReader::new(temp_file.take(temp_len), limit, temp_len, id);
+    let mut left_buf = vec![0_u8; CAS_STREAM_CHUNK];
+    let mut right_buf = vec![0_u8; CAS_STREAM_CHUNK];
+    loop {
+        // One decoder call can produce a different number of bytes for the same
+        // content depending on the compression level used on disk, so fill each
+        // comparison buffer to capacity before comparing fixed-size windows.
+        let left_read = fill_chunk(&mut left, &mut left_buf)?;
+        let right_read = fill_chunk(&mut right, &mut right_buf)?;
+        if left_read != right_read || left_buf[..left_read] != right_buf[..right_read] {
+            return Err(Error::CorruptRecovery(format!(
+                "immutable record {name} has unexpected content"
+            )));
+        }
+        if left_read == 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Fill `buf` from `reader` across as many decoder steps as needed, or until stream end.
+fn fill_chunk<R: Read>(reader: &mut CasReader<R>, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let read = reader.read_chunk(&mut buf[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    Ok(filled)
 }
 
 fn compress_cas(bytes: &[u8]) -> Result<Vec<u8>> {

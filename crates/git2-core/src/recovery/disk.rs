@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -151,6 +151,53 @@ impl Directory {
         Ok(())
     }
 
+    /// Return a borrowed descriptor for this directory.
+    pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+
+    /// Open a named immutable record for bounded streaming reads.
+    pub(crate) fn open_regular_read(&self, name: &str) -> Result<File> {
+        self.open_regular(name, OFlags::RDONLY, true)
+    }
+
+    /// Create a unique, create-only temporary file in this directory for streaming writes.
+    ///
+    /// The returned guard removes the temporary file on drop unless it is explicitly
+    /// published or removed.
+    pub(crate) fn create_temp(&self) -> Result<TempFile<'_>> {
+        loop {
+            let number = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = format!("tmp_git2_{}_{number}", std::process::id());
+            match self.create_file(&name, OFlags::WRONLY) {
+                Ok(file) => {
+                    return Ok(TempFile {
+                        dir: self,
+                        name,
+                        file: Some(file),
+                    });
+                }
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Publish a previously created temporary file into `target` under `name` without
+    /// replacing an existing entry. Returns `false` if another writer won the race.
+    pub(crate) fn link_temp_new(
+        &self,
+        temp_name: &str,
+        target: BorrowedFd<'_>,
+        name: &str,
+    ) -> Result<bool> {
+        match linkat(&*self.0, temp_name, target, name, AtFlags::empty()) {
+            Ok(()) => Ok(true),
+            Err(Errno::EXIST) => Ok(false),
+            Err(error) => Err(io::Error::from(error).into()),
+        }
+    }
+
     pub(super) fn publish_new(&self, name: &str, bytes: &[u8]) -> Result<bool> {
         if self.exists(name)? {
             return Ok(false);
@@ -243,6 +290,49 @@ impl Directory {
             )));
         }
         Ok(())
+    }
+}
+
+/// A create-only temporary file that is removed unless explicitly consumed.
+pub(crate) struct TempFile<'a> {
+    dir: &'a Directory,
+    name: String,
+    file: Option<File>,
+}
+
+impl TempFile<'_> {
+    /// Borrow the underlying file for incremental writes.
+    pub(crate) fn file(&mut self) -> &mut File {
+        self.file.as_mut().expect("temporary file is still open")
+    }
+
+    /// The temporary file's name inside its directory.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Flush all written bytes to stable storage before publication.
+    pub(crate) fn sync(&self) -> Result<()> {
+        self.file
+            .as_ref()
+            .expect("temporary file is still open")
+            .sync_all()?;
+        Ok(())
+    }
+
+    /// Remove the temporary file, leaving any published hard link intact.
+    pub(crate) fn remove(mut self) -> Result<()> {
+        io_result(unlinkat(&*self.dir.0, &self.name, AtFlags::empty()))?;
+        self.file.take();
+        Ok(())
+    }
+}
+
+impl Drop for TempFile<'_> {
+    fn drop(&mut self) {
+        if self.file.is_some() {
+            let _ = unlinkat(&*self.dir.0, &self.name, AtFlags::empty());
+        }
     }
 }
 
