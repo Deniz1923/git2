@@ -10,6 +10,8 @@ pub mod branch;
 #[cfg(unix)]
 pub mod commit;
 #[cfg(unix)]
+pub mod gc;
+#[cfg(unix)]
 pub mod log;
 #[cfg(unix)]
 pub mod network;

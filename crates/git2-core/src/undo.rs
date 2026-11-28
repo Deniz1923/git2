@@ -97,6 +97,7 @@ fn resolve_undo_target(
     live_view: &View,
     live_index_bytes: Option<&[u8]>,
 ) -> Result<ContentId> {
+    let horizon = store.horizon()?;
     let mut cursor = store.head()?;
     loop {
         let operation = store.read_operation(cursor)?;
@@ -119,6 +120,12 @@ fn resolve_undo_target(
                             cursor, operation.before
                         )));
                     };
+                    if horizon == Some(cursor) {
+                        return Err(Error::UnsupportedRepository(format!(
+                            "operation {cursor} is the retention horizon written by `git2 gc`; undo cannot cross removed history (use `git2 restore --view {}` instead)",
+                            operation.before
+                        )));
+                    }
                     cursor = parent;
                     continue;
                 }

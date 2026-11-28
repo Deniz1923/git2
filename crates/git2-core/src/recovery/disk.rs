@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, Stat, fstat, linkat, mkdirat, open, openat, renameat, statat,
-    unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, linkat, mkdirat, open, openat, renameat,
+    statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::process::geteuid;
@@ -41,7 +41,7 @@ impl Directory {
         ))?))))
     }
 
-    pub(super) fn open_child(&self, name: &str, strict: bool) -> Result<Self> {
+    pub(crate) fn open_child(&self, name: &str, strict: bool) -> Result<Self> {
         let fd = io_result(openat(&*self.0, name, DIR_FLAGS, Mode::empty()))?;
         let file = File::from(fd);
         check_permissions(&io_result(fstat(&file))?, strict, name)?;
@@ -69,6 +69,45 @@ impl Directory {
         match statat(&*self.0, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(_) => Ok(true),
             Err(Errno::NOENT) => Ok(false),
+            Err(error) => Err(io::Error::from(error).into()),
+        }
+    }
+
+    /// List this directory's entries in byte order without following symlinks.
+    pub(crate) fn entries(&self) -> Result<Vec<(String, FileType)>> {
+        let mut iterator = io_result(Dir::read_from(&*self.0))?;
+        let mut names = Vec::new();
+        while let Some(entry) = iterator.read() {
+            let entry = io_result(entry)?;
+            let name = entry.file_name().to_str().map_err(|_| {
+                Error::CorruptRecovery("a recovery entry name is not UTF-8".to_owned())
+            })?;
+            if name == "." || name == ".." {
+                continue;
+            }
+            names.push((name.to_owned(), entry.file_type()));
+        }
+        names.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(names)
+    }
+
+    /// Return the on-disk byte size of a regular entry.
+    pub(crate) fn file_size(&self, name: &str) -> Result<u64> {
+        let stat = io_result(statat(&*self.0, name, AtFlags::SYMLINK_NOFOLLOW))?;
+        check_regular(&stat, true, name)?;
+        u64::try_from(stat.st_size).map_err(|_| {
+            Error::CorruptRecovery(format!("recovery entry {name} has a negative size"))
+        })
+    }
+
+    /// Remove an empty child directory, tolerating a concurrent deletion.
+    pub(crate) fn remove_empty_child(&self, name: &str) -> Result<()> {
+        match unlinkat(&*self.0, name, AtFlags::REMOVEDIR) {
+            Ok(()) => {
+                self.0.sync_all()?;
+                Ok(())
+            }
+            Err(Errno::NOENT | Errno::NOTEMPTY) => Ok(()),
             Err(error) => Err(io::Error::from(error).into()),
         }
     }

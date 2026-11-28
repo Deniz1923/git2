@@ -35,6 +35,12 @@ const OPERATION_MAGIC: &[u8] = b"git2-operation\0\x01";
 const VIEW_MAGIC: &[u8] = b"git2-view\0\x02";
 /// The versioned capture-policy record header.
 const POLICY_MAGIC: &[u8] = b"git2-policy\0\x01";
+/// Optional additive pointer to the oldest operation retained by `git2 gc`.
+///
+/// Format 3 readers that do not know about this file keep working on stores
+/// where no collection has happened; horizon-aware readers stop their parent
+/// walk at the named operation instead of following a pruned parent.
+const HORIZON_RECORD: &str = "horizon";
 pub(crate) const DIGEST_LEN: usize = 32;
 const DIGEST_HEX_LEN: usize = DIGEST_LEN * 2;
 const OID_LEN: usize = 20;
@@ -884,6 +890,88 @@ impl RecoveryStore {
             .map(|operation| operation.after)
     }
 
+    /// Read the optional collection horizon, the oldest operation still retained.
+    ///
+    /// A store that has never been collected returns `None`. A malformed horizon
+    /// is treated as corruption rather than silently ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptRecovery`] if the record exists but is malformed,
+    /// or an I/O error if the store cannot be inspected.
+    pub fn horizon(&self) -> Result<Option<ContentId>> {
+        let bytes = match self.directory.read(HORIZON_RECORD, DIGEST_HEX_LEN + 1) {
+            Ok(bytes) => bytes,
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let hex = bytes
+            .strip_suffix(b"\n")
+            .ok_or_else(|| Error::CorruptRecovery("git2 horizon has no newline".to_owned()))?;
+        ContentId::from_hex(hex).map(Some)
+    }
+
+    /// Publish a collection horizon with the same durability as `HEAD`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the pointer cannot be written durably.
+    pub(crate) fn write_horizon(&self, id: ContentId) -> Result<()> {
+        let mut value = id.to_hex().into_bytes();
+        value.push(b'\n');
+        self.directory.write_pointer(HORIZON_RECORD, &value)
+    }
+
+    /// Walk from `HEAD` back to the root, stopping at the collection horizon.
+    ///
+    /// The result is ordered newest first. When a horizon exists the named
+    /// operation is included but its parent is never read, because a successful
+    /// collection may have pruned that parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `HEAD`, a kept operation, or the horizon is missing or corrupt.
+    pub fn chain(&self) -> Result<Vec<ContentId>> {
+        let horizon = self.horizon()?;
+        let mut chain = Vec::new();
+        let mut cursor = Some(self.head()?);
+        while let Some(id) = cursor {
+            let operation = self.read_operation(id)?;
+            chain.push(id);
+            if horizon == Some(id) {
+                break;
+            }
+            cursor = operation.parent;
+        }
+        Ok(chain)
+    }
+
+    /// Report whether the `pending` directory contains any entry at all.
+    ///
+    /// Garbage collection refuses debris as well as active transactions: an
+    /// interrupted writer may still need any record in that directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be inspected.
+    pub fn pending_is_empty(&self) -> Result<bool> {
+        Ok(self
+            .directory
+            .open_child("pending", true)?
+            .entries()?
+            .is_empty())
+    }
+
+    /// Open a top-level namespace directory for read-only scanning.
+    pub(crate) fn namespace_dir(&self, name: &str) -> Result<Directory> {
+        self.directory.open_child(name, true)
+    }
+
+    /// Return a handle to the store root for read-only scanning.
+    pub(crate) fn root_dir(&self) -> Directory {
+        self.directory.clone()
+    }
+
     /// Report whether an active or delegated pending transaction record exists.
     ///
     /// # Errors
@@ -1377,6 +1465,48 @@ mod tests {
                 .count(),
             6
         );
+    }
+
+    #[test]
+    fn horizon_stops_the_chain_before_a_pruned_parent() {
+        let git_dir = tempfile::tempdir().unwrap();
+        let store = RecoveryStore::initialize(git_dir.path(), CapturePolicy::default()).unwrap();
+        let view = store
+            .put_view(&sample_view(ContentId::for_bytes(b"content")))
+            .unwrap();
+        let root = store
+            .put_operation(&Operation {
+                parent: None,
+                before: view,
+                after: view,
+                kind: OperationKind::Adopt,
+                timestamp_seconds: 1,
+            })
+            .unwrap();
+        let child = store
+            .put_operation(&Operation {
+                parent: Some(root),
+                before: view,
+                after: view,
+                kind: OperationKind::Git2(BString::from(b"add".to_vec())),
+                timestamp_seconds: 2,
+            })
+            .unwrap();
+        store.set_head(child).unwrap();
+        assert_eq!(store.chain().unwrap(), vec![child, root]);
+        store.write_horizon(child).unwrap();
+        assert_eq!(store.horizon().unwrap(), Some(child));
+        assert_eq!(store.chain().unwrap(), vec![child]);
+        // Simulate a successful collection of the parent.
+        let hex = root.to_hex();
+        let parent_path = git_dir
+            .path()
+            .join("git2/operations")
+            .join(&hex[..2])
+            .join(&hex[2..]);
+        std::fs::remove_file(parent_path).unwrap();
+        assert_eq!(store.chain().unwrap(), vec![child]);
+        assert!(store.read_operation(root).is_err());
     }
 
     #[test]
