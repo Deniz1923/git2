@@ -8,6 +8,7 @@ use crate::commit;
 use crate::object::GitOid;
 use crate::paths::CheckedRoot;
 use crate::recovery::{ContentId, RecoveryStore, View};
+use crate::reflog;
 use crate::refs;
 use crate::repository::{LocalRepository, known_cas_for_view};
 use crate::reset::{rebuild_refs, trim_newline};
@@ -147,11 +148,35 @@ pub fn create_with_hook(
     loose.insert(full_ref.clone(), oid_line.clone());
     let new_refs = rebuild_refs(packed, loose);
 
-    let actions = vec![Action::WriteRef {
+    let start_label = match start_point {
+        Some(point) => BString::from(point.as_bytes()),
+        None => refs::view_head_target_ref(&live_view)?
+            .and_then(|head_ref| {
+                head_ref
+                    .as_slice()
+                    .strip_prefix(b"refs/heads/")
+                    .map(BString::from)
+            })
+            .unwrap_or_else(|| BString::from("HEAD")),
+    };
+    let mut reflog_message = BString::from(b"branch: Created from ".to_vec());
+    reflog_message.extend_from_slice(start_label.as_slice());
+
+    let mut actions = reflog::append_action_for_ref(
+        repo,
+        full_ref.as_slice(),
+        reflog::zero_oid(),
+        target_commit,
+        reflog_message.as_slice(),
+        &reflog::committer(repo)?,
+    )?
+    .into_iter()
+    .collect::<Vec<_>>();
+    actions.push(Action::WriteRef {
         name: full_ref,
         expected_before: None,
         target: oid_line,
-    }];
+    });
     ensure_no_foreign_locks(repo.git_dir(), &actions)?;
 
     let known_cas = known_cas_for_view(&live_view);
@@ -235,7 +260,7 @@ pub fn delete_with_hook(
     }
 
     let deleted = refs::plan_ref_deletion(&live_view, full_ref.as_slice())?;
-    let (new_refs, actions, branch_oid) = (deleted.refs, deleted.actions, deleted.resolved_oid);
+    let (new_refs, mut actions, branch_oid) = (deleted.refs, deleted.actions, deleted.resolved_oid);
     let objects = ObjectStore::open(repo.git_dir())?;
     if !force {
         let meta = CheckedRoot::open(repo.git_dir())?;
@@ -249,6 +274,9 @@ pub fn delete_with_hook(
         }
     }
 
+    if let Some(log_action) = reflog::remove_action_for_ref(repo, full_ref.as_slice())? {
+        actions.insert(0, log_action);
+    }
     ensure_no_foreign_locks(repo.git_dir(), &actions)?;
     let known_cas = known_cas_for_view(&live_view);
     let target_view_id = commit::persist_commit_view(
@@ -297,6 +325,7 @@ pub fn rename(
 }
 
 #[doc(hidden)]
+#[allow(clippy::too_many_lines)]
 pub fn rename_with_hook(
     repo: &LocalRepository,
     old_name: Option<&str>,
@@ -357,6 +386,13 @@ pub fn rename_with_hook(
     let oid_line = BString::from(format!("{old_oid}\n"));
     loose.insert(new_full.clone(), oid_line.clone());
     let final_refs = rebuild_refs(packed, loose);
+    actions.extend(reflog::rename_actions(
+        repo,
+        old_full.as_slice(),
+        new_full.as_slice(),
+        old_oid,
+        &reflog::committer(repo)?,
+    )?);
     actions.push(Action::WriteRef {
         name: new_full.clone(),
         expected_before: None,

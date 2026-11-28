@@ -44,13 +44,22 @@ pub fn plan(repo: &LocalRepository) -> Result<MutationPlan> {
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index_bytes =
         CheckedRoot::open(repo.git_dir())?.read_file_raw(b"index", MAX_CAS_BYTES as u64)?;
-    let target_view = resolve_undo_target(
+    let (cursor, target_view) = resolve_undo_target(
         &store,
         live_view_id,
         &live_view,
         live_index_bytes.as_deref(),
     )?;
-    restore::plan_with_command(repo, target_view, BString::from("undo"))
+    let message = format!(
+        "git2: undo {}",
+        &cursor.to_hex()[..crate::reflog::REFLOG_ID_HEX_LEN]
+    );
+    restore::plan_with_command_and_reflog(
+        repo,
+        target_view,
+        BString::from("undo"),
+        Some(message.as_bytes()),
+    )
 }
 
 /// Undo the latest eligible completed `git2` operation cleanly without failure injection.
@@ -79,14 +88,23 @@ pub fn apply_with_hook(
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index_bytes =
         CheckedRoot::open(repo.git_dir())?.read_file_raw(b"index", MAX_CAS_BYTES as u64)?;
-    let restored_view = resolve_undo_target(
+    let (cursor, restored_view) = resolve_undo_target(
         &store,
         live_view_id,
         &live_view,
         live_index_bytes.as_deref(),
     )?;
-    let operation_id =
-        restore::apply_with_command_and_hook(repo, restored_view, BString::from("undo"), hook)?;
+    let message = format!(
+        "git2: undo {}",
+        &cursor.to_hex()[..crate::reflog::REFLOG_ID_HEX_LEN]
+    );
+    let operation_id = restore::apply_with_command_and_reflog(
+        repo,
+        restored_view,
+        BString::from("undo"),
+        Some(message.as_bytes()),
+        hook,
+    )?;
     Ok(UndoOutcome {
         operation_id,
         restored_view,
@@ -98,10 +116,10 @@ fn resolve_undo_target(
     live_view_id: ContentId,
     live_view: &View,
     live_index_bytes: Option<&[u8]>,
-) -> Result<ContentId> {
-    let (_, operation) =
+) -> Result<(ContentId, ContentId)> {
+    let (cursor, operation) =
         select_eligible_operation(store, live_view_id, live_view, live_index_bytes)?;
-    Ok(operation.before)
+    Ok((cursor, operation.before))
 }
 
 /// Pick the operation an `undo`-family command acts on.

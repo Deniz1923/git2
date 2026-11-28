@@ -310,6 +310,7 @@ fn write_plan_fixture(file: &Path, plan: &MutationPlan) {
     fs::write(file, out).unwrap();
 }
 
+#[allow(clippy::too_many_lines)]
 fn serialize_action(action: &Action) -> String {
     match action {
         Action::RehydrateObject { oid, content } => {
@@ -387,6 +388,21 @@ fn serialize_action(action: &Action) -> String {
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), |b| hex_encode(b.as_ref()));
             format!("write-packed|{before}|{after}")
+        }
+        Action::AppendReflog {
+            path,
+            line,
+            move_from,
+        } => format!(
+            "append-reflog|{}|{}|{}",
+            hex_encode(path.as_ref()),
+            hex_encode(line.as_ref()),
+            move_from
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |from| hex_encode(from.as_ref()))
+        ),
+        Action::RemoveReflog { path } => {
+            format!("rm-reflog|{}", hex_encode(path.as_ref()))
         }
         Action::WriteHead {
             expected_before,

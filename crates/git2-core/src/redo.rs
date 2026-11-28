@@ -42,13 +42,22 @@ pub fn plan(repo: &LocalRepository) -> Result<MutationPlan> {
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index_bytes =
         CheckedRoot::open(repo.git_dir())?.read_file_raw(b"index", MAX_CAS_BYTES as u64)?;
-    let target_view = resolve_redo_target(
+    let (cursor, target_view) = resolve_redo_target(
         &store,
         live_view_id,
         &live_view,
         live_index_bytes.as_deref(),
     )?;
-    restore::plan_with_command(repo, target_view, BString::from("redo"))
+    let message = format!(
+        "git2: redo {}",
+        &cursor.to_hex()[..crate::reflog::REFLOG_ID_HEX_LEN]
+    );
+    restore::plan_with_command_and_reflog(
+        repo,
+        target_view,
+        BString::from("redo"),
+        Some(message.as_bytes()),
+    )
 }
 
 /// Redo the latest eligible `git2:undo` cleanly without failure injection.
@@ -77,14 +86,23 @@ pub fn apply_with_hook(
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index_bytes =
         CheckedRoot::open(repo.git_dir())?.read_file_raw(b"index", MAX_CAS_BYTES as u64)?;
-    let restored_view = resolve_redo_target(
+    let (cursor, restored_view) = resolve_redo_target(
         &store,
         live_view_id,
         &live_view,
         live_index_bytes.as_deref(),
     )?;
-    let operation_id =
-        restore::apply_with_command_and_hook(repo, restored_view, BString::from("redo"), hook)?;
+    let message = format!(
+        "git2: redo {}",
+        &cursor.to_hex()[..crate::reflog::REFLOG_ID_HEX_LEN]
+    );
+    let operation_id = restore::apply_with_command_and_reflog(
+        repo,
+        restored_view,
+        BString::from("redo"),
+        Some(message.as_bytes()),
+        hook,
+    )?;
     Ok(RedoOutcome {
         operation_id,
         restored_view,
@@ -96,12 +114,12 @@ fn resolve_redo_target(
     live_view_id: ContentId,
     live_view: &View,
     live_index_bytes: Option<&[u8]>,
-) -> Result<ContentId> {
+) -> Result<(ContentId, ContentId)> {
     let (cursor, operation) =
         undo::select_eligible_operation(store, live_view_id, live_view, live_index_bytes)
             .map_err(|error| Error::UnsupportedRepository(format!("nothing to redo: {error}")))?;
     if matches!(&operation.kind, OperationKind::Git2(command) if command.as_slice() == b"undo") {
-        return Ok(operation.before);
+        return Ok((cursor, operation.before));
     }
     Err(Error::UnsupportedRepository(format!(
         "nothing to redo: latest eligible operation {} is {}; redo requires a `git2:undo` at recovery HEAD",

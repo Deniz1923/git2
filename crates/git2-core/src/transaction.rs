@@ -154,6 +154,16 @@ pub enum Action {
         expected_before: BString,
         target: BString,
     },
+    /// Append an exact Git reflog line, optionally moving an existing log first.
+    AppendReflog {
+        path: BString,
+        line: BString,
+        move_from: Option<BString>,
+    },
+    /// Remove a deleted branch's reflog file (idempotent).
+    RemoveReflog {
+        path: BString,
+    },
 }
 
 /// Target scope of a single planned change.
@@ -284,7 +294,10 @@ impl MutationPlan {
                     kind: ChangeKind::Remove,
                     path: path.clone(),
                 }),
-                Action::EnsureDir { .. } | Action::RemoveEmptyDir { .. } => None,
+                Action::EnsureDir { .. }
+                | Action::RemoveEmptyDir { .. }
+                | Action::AppendReflog { .. }
+                | Action::RemoveReflog { .. } => None,
                 Action::WriteIndex {
                     expected_before, ..
                 } => Some(Change {
@@ -669,6 +682,7 @@ fn encode_plan(actions: &[Action]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_lines)]
 fn encoded_action_size(action: &Action) -> Result<usize> {
     let mut size = 1_usize;
     match action {
@@ -763,10 +777,29 @@ fn encoded_action_size(action: &Action) -> Result<usize> {
             size = add_sizes(size, checked_field(expected_before.len(), "expected HEAD")?)?;
             size = add_sizes(size, checked_field(target.len(), "target HEAD")?)?;
         }
+        Action::AppendReflog {
+            path,
+            line,
+            move_from,
+        } => {
+            size = add_sizes(size, size_of::<u64>() * 2)?;
+            size = add_sizes(size, checked_field(path.len(), "reflog path")?)?;
+            size = add_sizes(size, checked_field(line.len(), "reflog line")?)?;
+            size = add_sizes(size, 1)?;
+            if let Some(from) = move_from {
+                size = add_sizes(size, size_of::<u64>())?;
+                size = add_sizes(size, checked_field(from.len(), "reflog move source")?)?;
+            }
+        }
+        Action::RemoveReflog { path } => {
+            size = add_sizes(size, size_of::<u64>())?;
+            size = add_sizes(size, checked_field(path.len(), "reflog path")?)?;
+        }
     }
     Ok(size)
 }
 
+#[allow(clippy::too_many_lines)]
 fn encode_action(out: &mut Vec<u8>, action: &Action) {
     match action {
         Action::RehydrateObject { oid, content } => {
@@ -860,6 +893,20 @@ fn encode_action(out: &mut Vec<u8>, action: &Action) {
             out.push(11);
             write_bytes(out, expected_before.as_ref());
             write_bytes(out, target.as_ref());
+        }
+        Action::AppendReflog {
+            path,
+            line,
+            move_from,
+        } => {
+            out.push(12);
+            write_bytes(out, path.as_ref());
+            write_bytes(out, line.as_ref());
+            encode_opt_bytes(out, move_from.as_ref());
+        }
+        Action::RemoveReflog { path } => {
+            out.push(13);
+            write_bytes(out, path.as_ref());
         }
     }
 }
@@ -968,6 +1015,14 @@ fn decode_action(input: &mut &[u8]) -> Result<Action> {
         11 => Ok(Action::WriteHead {
             expected_before: read_bytes(input)?,
             target: read_bytes(input)?,
+        }),
+        12 => Ok(Action::AppendReflog {
+            path: read_bytes(input)?,
+            line: read_bytes(input)?,
+            move_from: decode_opt_bytes(input, "reflog move source")?,
+        }),
+        13 => Ok(Action::RemoveReflog {
+            path: read_bytes(input)?,
         }),
         code => Err(Error::CorruptRecovery(format!(
             "unknown transaction action code {code}"
@@ -1624,6 +1679,18 @@ fn validate_plan_inputs(
                 validate_ref_name(name.as_slice())?;
             }
             Action::WritePackedRefs { .. } | Action::WriteHead { .. } => {}
+            Action::AppendReflog {
+                path,
+                line,
+                move_from,
+            } => crate::reflog::validate_action(
+                path.as_slice(),
+                line.as_slice(),
+                move_from.as_ref().map(|from| from.as_slice()),
+            )?,
+            Action::RemoveReflog { path } => {
+                crate::reflog::validate_path(path.as_slice())?;
+            }
         }
     }
     Ok(())
@@ -2028,6 +2095,19 @@ fn apply_unlocked_action(ctx: &mut TxContext<'_>, idx: usize, action: &Action) -
             Some(PathEntryKind::Directory) => ctx.worktree.remove_empty_dir(path.as_slice()),
             Some(_) => Err(divergence_error(path.as_slice())),
         },
+        Action::AppendReflog {
+            path,
+            line,
+            move_from,
+        } => crate::reflog::apply_append(
+            &ctx.git_meta,
+            path.as_slice(),
+            line.as_slice(),
+            move_from.as_ref().map(|from| from.as_slice()),
+        ),
+        Action::RemoveReflog { path } => {
+            crate::reflog::apply_remove(&ctx.git_meta, path.as_slice())
+        }
         Action::WriteIndex { .. }
         | Action::RemoveIndex { .. }
         | Action::WriteRef { .. }
@@ -2039,7 +2119,11 @@ fn apply_unlocked_action(ctx: &mut TxContext<'_>, idx: usize, action: &Action) -
 
 fn rollback_action(ctx: &TxContext<'_>, idx: usize, action: &Action) -> Result<()> {
     match action {
-        Action::RehydrateObject { .. } => Ok(()),
+        // Rehydrated objects and appended reflogs are append-only history: rollback never
+        // rewinds them.
+        Action::RehydrateObject { .. }
+        | Action::AppendReflog { .. }
+        | Action::RemoveReflog { .. } => Ok(()),
         Action::WriteWorktreeEntry {
             path,
             expected_before,
@@ -2392,6 +2476,7 @@ fn rollback_delegated(
         store,
         record.before_view,
         BString::from("recover --rollback"),
+        None,
     )?;
     crate::restore::ensure_no_foreign_locks(repo.git_dir(), &plan.actions)?;
 
@@ -2523,6 +2608,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_plan_without_reflog_actions_still_decodes() {
+        let actions = vec![
+            Action::WriteRef {
+                name: BString::from(b"refs/heads/main".to_vec()),
+                expected_before: None,
+                target: BString::from(b"1111111111111111111111111111111111111111\n".to_vec()),
+            },
+            Action::WriteHead {
+                expected_before: BString::from(b"ref: refs/heads/main\n".to_vec()),
+                target: BString::from(b"ref: refs/heads/main\n".to_vec()),
+            },
+        ];
+        let encoded = encode_plan(&actions).unwrap();
+        assert_eq!(decode_plan(&encoded).unwrap(), actions);
+    }
+
+    #[test]
     fn pending_and_plan_records_round_trip_and_reject_corruption() {
         let actions = vec![
             Action::RehydrateObject {
@@ -2575,6 +2677,17 @@ mod tests {
             Action::WriteHead {
                 expected_before: BString::from(b"ref: refs/heads/main\n".to_vec()),
                 target: BString::from(b"ref: refs/heads/other\n".to_vec()),
+            },
+            Action::AppendReflog {
+                path: BString::from(b"logs/HEAD".to_vec()),
+                line: BString::from(
+                    b"0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 Test <t@e> 1 +0000\tcommit: hi\n"
+                        .to_vec(),
+                ),
+                move_from: Some(BString::from(b"logs/refs/heads/old".to_vec())),
+            },
+            Action::RemoveReflog {
+                path: BString::from(b"logs/refs/heads/gone".to_vec()),
             },
         ];
         let encoded_plan = encode_plan(&actions).unwrap();

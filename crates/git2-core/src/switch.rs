@@ -15,6 +15,7 @@ use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View,
 };
+use crate::reflog;
 use crate::refs;
 use crate::repository::{LocalRepository, known_cas_for_view};
 use crate::reset::{
@@ -79,6 +80,10 @@ struct TargetPlan {
     branch: Option<BString>,
     command: String,
     no_op: bool,
+    /// Label Git uses on the right-hand side of `checkout: moving from ... to ...`.
+    checkout_label: String,
+    /// `(full ref, message)` for a branch created or reset by `-c` / `-C`.
+    branch_log: Option<(BString, BString)>,
 }
 
 /// Switch branches or detach `HEAD`, preserving clean/non-conflicting local edits and refusing
@@ -166,6 +171,7 @@ pub fn apply_with_options_with_hook(
     let target_tree = read_commit_tree(&mut reader, resolved.target_commit)?;
     let known_cas = known_cas_for_view(&live_view);
 
+    let committer = reflog::committer(repo)?;
     let (actions, target_view_id) = build_switch_plan(
         repo,
         &store,
@@ -178,6 +184,7 @@ pub fn apply_with_options_with_hook(
         live_index.as_ref(),
         &resolved,
         policy,
+        &committer,
     )?;
 
     if actions.is_empty() && target_view_id == live_view_id {
@@ -259,12 +266,17 @@ fn build_switch_plan(
     live_index: Option<&gix::index::State>,
     resolved: &TargetPlan,
     policy: CapturePolicy,
+    committer: &crate::object::Signature,
 ) -> Result<(Vec<Action>, ContentId)> {
+    let (branch_log, head_log) = switch_reflog_actions(repo, live_view, resolved, committer)?;
+
     if source_tree == target_tree {
         let mut actions = Vec::new();
+        actions.extend(branch_log);
         if let Some(action) = &resolved.ref_action {
             actions.push(action.clone());
         }
+        actions.extend(head_log);
         if live_view.head != resolved.new_head {
             actions.push(Action::WriteHead {
                 expected_before: live_view.head.clone(),
@@ -295,9 +307,11 @@ fn build_switch_plan(
         policy,
     )?;
     let mut actions = prepared.actions;
+    actions.extend(branch_log);
     if let Some(action) = &resolved.ref_action {
         actions.push(action.clone());
     }
+    actions.extend(head_log);
     if live_view.head != resolved.new_head {
         actions.push(Action::WriteHead {
             expected_before: live_view.head.clone(),
@@ -318,6 +332,48 @@ fn build_switch_plan(
     Ok((actions, view_id))
 }
 
+fn switch_reflog_actions(
+    repo: &LocalRepository,
+    live_view: &View,
+    resolved: &TargetPlan,
+    committer: &crate::object::Signature,
+) -> Result<(Option<Action>, Option<Action>)> {
+    let old_oid = reflog::head_oid(live_view)?;
+    let from_label = refs::view_head_target_ref(live_view)?
+        .and_then(|target| {
+            target
+                .as_slice()
+                .strip_prefix(b"refs/heads/")
+                .map(BString::from)
+        })
+        .unwrap_or_else(|| BString::from(old_oid.to_hex()));
+    let mut message = BString::from(b"checkout: moving from ".to_vec());
+    message.extend_from_slice(from_label.as_slice());
+    message.extend_from_slice(b" to ");
+    message.extend_from_slice(resolved.checkout_label.as_bytes());
+    let head_log = reflog::append_action_for_ref(
+        repo,
+        b"HEAD",
+        old_oid,
+        resolved.target_commit,
+        message.as_slice(),
+        committer,
+    )?;
+    let branch_log = match &resolved.branch_log {
+        Some((full_ref, branch_message)) => reflog::append_action_for_ref(
+            repo,
+            full_ref.as_slice(),
+            reflog::zero_oid(),
+            resolved.target_commit,
+            branch_message.as_slice(),
+            committer,
+        )?,
+        None => None,
+    };
+    Ok((branch_log, head_log))
+}
+
+#[allow(clippy::too_many_lines)]
 fn resolve_switch_target(
     meta: &CheckedRoot,
     reader: &mut BoundedReader,
@@ -346,6 +402,8 @@ fn resolve_switch_target(
                 branch: Some(BString::from(name.as_str())),
                 command: format!("switch {name}"),
                 no_op,
+                checkout_label: name.clone(),
+                branch_log: None,
             })
         }
         SwitchTarget::Create {
@@ -371,6 +429,14 @@ fn resolve_switch_target(
             let target_commit = refs::resolve_revision_oid(meta, reader, rev, true)?;
             let oid_line = BString::from(format!("{target_commit}\n"));
             let new_head = BString::from(format!("ref: refs/heads/{name}\n"));
+
+            let mut branch_message = BString::from(if *force && lookup.resolved_oid.is_some() {
+                b"branch: Reset to ".to_vec()
+            } else {
+                b"branch: Created from ".to_vec()
+            });
+            branch_message.extend_from_slice(rev.as_bytes());
+            let branch_log = Some((full_ref.clone(), branch_message));
 
             let ref_action = if lookup.loose_bytes.as_ref() == Some(&oid_line)
                 && lookup.resolved_oid == Some(target_commit)
@@ -400,6 +466,8 @@ fn resolve_switch_target(
                 branch: Some(BString::from(name.as_str())),
                 command,
                 no_op,
+                checkout_label: name.clone(),
+                branch_log,
             })
         }
         SwitchTarget::Detach { commit } => {
@@ -420,6 +488,8 @@ fn resolve_switch_target(
                 branch: None,
                 command,
                 no_op,
+                checkout_label: rev.to_owned(),
+                branch_log: None,
             })
         }
     }

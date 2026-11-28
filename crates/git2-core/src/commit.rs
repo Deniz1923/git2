@@ -11,6 +11,7 @@ use crate::hooks::{self, HookOptions};
 use crate::object::{Commit, GitOid, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
 use crate::paths::{CheckedRoot, checked_split};
 use crate::recovery::{ContentId, RecoveryStore, View, check_view_size};
+use crate::reflog;
 use crate::repository::{LocalRepository, known_cas_for_view, validate_index};
 use crate::reset::{resolve_ref_chain, trim_newline};
 use crate::restore::{decode_view_index_readonly, ensure_no_foreign_locks};
@@ -166,7 +167,7 @@ pub fn apply_with_options_with_hook(
         author,
         committer: committer.clone(),
         extra_headers: Vec::new(),
-        message: normalized_message,
+        message: normalized_message.clone(),
     };
     // The signature covers the unsigned commit bytes and is added as a `gpgsig` header after
     // the committer (and after any other headers, such as `encoding`), exactly like Git.
@@ -189,6 +190,24 @@ pub fn apply_with_options_with_hook(
     let known_cas = known_cas_for_view(&live_view);
     let (pending_objects, mut actions) =
         persist_pending_objects(&store, &mut reader, &known_cas, generated)?;
+
+    let head_ref = crate::refs::view_head_target_ref(&live_view)?;
+    let old_oid = parent.map_or_else(reflog::zero_oid, |(oid, _)| oid);
+    let subject = reflog::subject(normalized_message.as_slice());
+    let mut reflog_message = BString::from(if parent.is_some() {
+        b"commit: ".to_vec()
+    } else {
+        b"commit (initial): ".to_vec()
+    });
+    reflog_message.extend_from_slice(subject.as_slice());
+    actions.extend(reflog::commit_actions(
+        repo,
+        head_ref.as_deref().map(Vec::as_slice),
+        old_oid,
+        commit_oid,
+        reflog_message.as_slice(),
+        &committer,
+    )?);
     actions.extend(head_plan.actions);
     ensure_no_foreign_locks(repo.git_dir(), &actions)?;
 

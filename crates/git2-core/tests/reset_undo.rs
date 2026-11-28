@@ -145,6 +145,24 @@ fn oplog_ops(store: &RecoveryStore) -> Vec<(ContentId, Operation)> {
     out
 }
 
+fn assert_appended_reflog_line(path: &Path, before: Option<&[u8]>, expected_tail: &str) {
+    let after = fs::read(path).unwrap();
+    let before = before.unwrap_or(&[]);
+    assert!(
+        after.starts_with(before),
+        "reflog was rewritten instead of appended: {}",
+        path.display()
+    );
+    let appended = &after[before.len()..];
+    assert!(
+        appended.ends_with(expected_tail.as_bytes())
+            && appended.split(|&byte| byte == b'\n').count() == 2
+            && appended.ends_with(b"\n"),
+        "expected one appended line ending with {expected_tail:?}, got {:?}",
+        String::from_utf8_lossy(appended)
+    );
+}
+
 fn dirty_staged_and_worktree(root: &Path) {
     fs::write(root.join("a.txt"), b"staged a\n").unwrap();
     git(root, &["add", "a.txt"]);
@@ -204,16 +222,22 @@ fn reset_soft_mixed_hard_match_git_on_supported_matrix() {
             !dir_git2.path().join(".git/ORIG_HEAD").exists(),
             "v0.1 reset must leave ORIG_HEAD unchanged"
         );
-        assert_eq!(
-            fs::read(dir_git2.path().join(".git/logs/HEAD")).ok(),
-            head_log_before,
-            "v0.1 reset must leave HEAD reflog unchanged"
+        // Native reset appends exactly one reflog line to both HEAD and the current branch,
+        // with Git's `reset: moving to <rev>` message (the identity/date are intentionally
+        // allowed to differ because each repo has its own committer context).
+        let expected_tail = format!("\treset: moving to {rev}\n");
+        assert_appended_reflog_line(
+            &dir_git2.path().join(".git/logs/HEAD"),
+            head_log_before.as_deref(),
+            &expected_tail,
         );
-        assert_eq!(
-            fs::read(dir_git2.path().join(".git/logs/refs/heads/main")).ok(),
-            branch_log_before,
-            "v0.1 reset must leave branch reflog unchanged"
+        assert_appended_reflog_line(
+            &dir_git2.path().join(".git/logs/refs/heads/main"),
+            branch_log_before.as_deref(),
+            &expected_tail,
         );
+        let git_head_log = fs::read(dir_git.path().join(".git/logs/HEAD")).unwrap();
+        assert!(git_head_log.ends_with(expected_tail.as_bytes()));
         git(dir_git2.path(), &["fsck", "--full"]);
     }
 

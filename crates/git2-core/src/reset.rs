@@ -13,6 +13,7 @@ use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View,
     check_view_size,
 };
+use crate::reflog;
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
 use crate::restore::{
     IgnoreProfile, MAX_SYMLINK_TARGET_BYTES, ancestor_dir_set, check_nested_git_dir,
@@ -139,6 +140,18 @@ pub fn apply_with_hook(
         policy,
     )?;
     let mut actions = prepared.worktree_and_index_actions;
+    let old_oid = reflog::head_oid(&live_view)?;
+    let head_ref = crate::refs::view_head_target_ref(&live_view)?;
+    let mut reflog_message = BString::from(b"reset: moving to ".to_vec());
+    reflog_message.extend_from_slice(rev.as_bytes());
+    actions.extend(reflog::reset_actions(
+        repo,
+        head_ref.as_deref().map(Vec::as_slice),
+        old_oid,
+        target_commit,
+        reflog_message.as_slice(),
+        &reflog::committer(repo)?,
+    )?);
     actions.extend(head_plan.actions);
 
     ensure_no_foreign_locks(repo.git_dir(), &actions)?;
