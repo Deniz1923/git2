@@ -15,6 +15,7 @@ pub mod clean;
 pub mod commit;
 #[cfg(unix)]
 pub mod diff;
+pub mod gc;
 #[cfg(unix)]
 pub mod hooks;
 #[cfg(unix)]

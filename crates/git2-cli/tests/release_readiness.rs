@@ -219,6 +219,8 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
         "no pending transaction"
     );
 
+    verify_offline_storage_and_gc(dir.path(), &no_path);
+
     git(dir.path(), &["fsck", "--full", "--strict"]);
 }
 
@@ -316,6 +318,33 @@ fn verify_offline_diff_show(repo_dir: &Path, no_path: &[(&str, &str)]) {
         String::from_utf8(show.stdout)
             .unwrap()
             .contains("offline commit")
+    );
+}
+
+fn verify_offline_storage_and_gc(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let storage = git2(repo_dir, &["storage", "--porcelain"], no_path);
+    assert!(
+        storage.status.success(),
+        "storage: {}",
+        String::from_utf8_lossy(&storage.stderr)
+    );
+    assert!(
+        String::from_utf8(storage.stdout)
+            .unwrap()
+            .contains("total_bytes ")
+    );
+
+    let gc_dry = git2(repo_dir, &["gc", "--dry-run", "--porcelain"], no_path);
+    assert!(
+        gc_dry.status.success(),
+        "gc --dry-run: {}",
+        String::from_utf8_lossy(&gc_dry.stderr)
+    );
+    let gc = git2(repo_dir, &["gc"], no_path);
+    assert!(
+        gc.status.success(),
+        "gc: {}",
+        String::from_utf8_lossy(&gc.stderr)
     );
 }
 

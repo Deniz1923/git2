@@ -28,6 +28,8 @@ struct HookCliFlags {
 #[cfg(unix)]
 use git2_core::diff::{self, DiffOptions};
 #[cfg(unix)]
+use git2_core::gc::{self, Options as GcOptions};
+#[cfg(unix)]
 use git2_core::log::{self, DEFAULT_LOG_COUNT, LogOptions};
 #[cfg(unix)]
 use git2_core::network::{
@@ -305,6 +307,34 @@ enum Command {
     /// Show the immutable local operation history, newest first.
     #[cfg(unix)]
     Oplog(OplogArgs),
+
+    /// Report the on-disk footprint of the private recovery sidecar.
+    #[cfg(unix)]
+    Storage {
+        /// Emit stable `key value` lines for scripts.
+        #[arg(long)]
+        porcelain: bool,
+    },
+
+    /// Remove unreachable recovery records, optionally past a retention horizon.
+    #[cfg(unix)]
+    Gc {
+        /// Preview removals without writing anything or taking the advisory lock.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Keep only the newest N operations (never drops the selected operation).
+        #[arg(long, group = "horizon", value_name = "N")]
+        keep_last: Option<usize>,
+
+        /// Keep operations newer than this many days (never drops the selected operation).
+        #[arg(long, group = "horizon", value_name = "DAYS")]
+        keep_days: Option<u64>,
+
+        /// Emit stable `key value` lines for scripts.
+        #[arg(long)]
+        porcelain: bool,
+    },
 
     /// Show changes between HEAD, the index, and the working tree.
     #[cfg(unix)]
@@ -765,6 +795,15 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Oplog(args) => run_oplog(&args),
         #[cfg(unix)]
+        Command::Storage { porcelain } => run_storage(porcelain),
+        #[cfg(unix)]
+        Command::Gc {
+            dry_run,
+            keep_last,
+            keep_days,
+            porcelain,
+        } => run_gc(dry_run, keep_last, keep_days, porcelain),
+        #[cfg(unix)]
         Command::Status { nul, find_renames } => run_status(nul, find_renames),
         #[cfg(unix)]
         Command::Diff {
@@ -775,6 +814,13 @@ fn main() -> anyhow::Result<()> {
         } => run_diff(staged, stat, &args, &paths),
         #[cfg(unix)]
         Command::Show { object } => run_show(object.as_deref()),
+        other => run_remote_and_native(other),
+    }
+}
+
+/// Dispatch the remote-protocol commands and the always-available debug command.
+fn run_remote_and_native(command: Command) -> anyhow::Result<()> {
+    match command {
         #[cfg(unix)]
         Command::Remote(args) => run_remote(args),
         #[cfg(unix)]
@@ -799,6 +845,7 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Push(args) => run_push(args),
         Command::Debug(args) => run_debug(args.command),
+        _ => unreachable!("main handles every other command"),
     }
 }
 
@@ -2020,6 +2067,174 @@ fn run_oplog(args: &OplogArgs) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn run_storage(porcelain: bool) -> anyhow::Result<()> {
+    let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
+    let store = recovery.store();
+    let report = gc::storage(store).context("could not inspect the recovery store")?;
+    if porcelain {
+        println!("cas_count {}", report.cas_count);
+        println!("cas_bytes {}", report.cas_bytes);
+        println!("views_count {}", report.views_count);
+        println!("views_bytes {}", report.views_bytes);
+        println!("operations_count {}", report.operations_count);
+        println!("operations_bytes {}", report.operations_bytes);
+        println!("retained_objects_count {}", report.retained_objects_count);
+        println!("retained_objects_bytes {}", report.retained_objects_bytes);
+        println!("pending_count {}", report.pending_count);
+        println!("pending_bytes {}", report.pending_bytes);
+        println!("top_count {}", report.top_count);
+        println!("top_bytes {}", report.top_bytes);
+        println!("total_count {}", report.total_count);
+        println!("total_bytes {}", report.total_bytes);
+        println!("reachable_bytes {}", report.reachable_bytes);
+        println!("unreachable_bytes {}", report.unreachable_bytes);
+    } else {
+        println!(
+            "cas: {} files, {} bytes",
+            report.cas_count, report.cas_bytes
+        );
+        println!(
+            "views: {} files, {} bytes",
+            report.views_count, report.views_bytes
+        );
+        println!(
+            "operations: {} files, {} bytes",
+            report.operations_count, report.operations_bytes
+        );
+        println!(
+            "retained objects: {} objects, {} bytes",
+            report.retained_objects_count, report.retained_objects_bytes
+        );
+        println!(
+            "pending: {} files, {} bytes",
+            report.pending_count, report.pending_bytes
+        );
+        println!(
+            "top-level: {} files, {} bytes",
+            report.top_count, report.top_bytes
+        );
+        println!(
+            "total: {} files, {} bytes",
+            report.total_count, report.total_bytes
+        );
+        println!("reachable: {} bytes", report.reachable_bytes);
+        println!("unreachable: {} bytes", report.unreachable_bytes);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_gc(
+    dry_run: bool,
+    keep_last: Option<usize>,
+    keep_days: Option<u64>,
+    porcelain: bool,
+) -> anyhow::Result<()> {
+    let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
+    let store = recovery.store();
+    let had_horizon = store
+        .horizon()
+        .context("could not read the collection horizon")?
+        .is_some();
+    let options = GcOptions {
+        keep_last,
+        keep_days,
+    };
+    let (before, deletions, horizon) = if dry_run {
+        let plan = gc::plan(store, options).context("garbage collection refused")?;
+        (plan.before, plan.deletions, plan.horizon)
+    } else {
+        let hook = gc_failpoint_hook();
+        let outcome = gc::apply_with_hook(store, options, hook)
+            .context("garbage collection refused or interrupted")?;
+        (outcome.before, outcome.deletions, outcome.horizon)
+    };
+    let operations = gc::count_namespace(&deletions, "operations");
+    let views = gc::count_namespace(&deletions, "views");
+    let content = gc::count_namespace(&deletions, "cas");
+    let bytes: u64 = deletions.iter().fold(0, |total, item| total + item.bytes);
+    let horizon_added = horizon.is_some() && !had_horizon;
+    let after_count = before
+        .total_count
+        .saturating_sub(u64::try_from(deletions.len())?)
+        .saturating_add(u64::from(horizon_added));
+    let after_bytes = before
+        .total_bytes
+        .saturating_sub(bytes)
+        .saturating_add(if horizon_added { 65 } else { 0 });
+    let horizon_text = horizon.map_or_else(|| "-".to_owned(), |id| id.to_string());
+    if porcelain {
+        println!("dry_run {dry_run}");
+        println!("operations_removed {operations}");
+        println!("views_removed {views}");
+        println!("cas_removed {content}");
+        println!("bytes_removed {bytes}");
+        println!("before_files {}", before.total_count);
+        println!("before_bytes {}", before.total_bytes);
+        println!("after_files {after_count}");
+        println!("after_bytes {after_bytes}");
+        println!("horizon {horizon_text}");
+    } else {
+        let verb = if dry_run {
+            "would be removed"
+        } else {
+            "removed"
+        };
+        println!(
+            "gc{}: {} operations, {} views, {} CAS payloads {} ({} bytes{})",
+            if dry_run { " dry-run" } else { "" },
+            operations,
+            views,
+            content,
+            verb,
+            bytes,
+            if dry_run { "" } else { " saved" }
+        );
+        println!(
+            "before: {} files, {} bytes",
+            before.total_count, before.total_bytes
+        );
+        println!("after: {after_count} files, {after_bytes} bytes");
+        println!("horizon: {horizon_text}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn gc_failpoint_hook() -> impl FnMut(gc::CollectionFailpoint) -> git2_core::Result<()> {
+    #[cfg(debug_assertions)]
+    {
+        let spec = std::env::var("GIT2_GC_FAILPOINT").ok();
+        move |point| {
+            let Some(raw) = spec.as_deref() else {
+                return Ok(());
+            };
+            let raw = raw.strip_prefix("io:").unwrap_or(raw);
+            let matches = match point {
+                gc::CollectionFailpoint::AfterHorizon => raw == "after_horizon",
+                gc::CollectionFailpoint::BeforeDelete(index) => {
+                    raw.strip_prefix("before_delete:") == Some(index.to_string().as_str())
+                }
+                gc::CollectionFailpoint::AfterDelete(index) => {
+                    raw.strip_prefix("after_delete:") == Some(index.to_string().as_str())
+                }
+                gc::CollectionFailpoint::AfterComplete => raw == "after_complete",
+            };
+            if matches {
+                return Err(git2_core::Error::Io(io::Error::other(format!(
+                    "injected gc failpoint {raw}"
+                ))));
+            }
+            Ok(())
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        |_| Ok(())
+    }
 }
 
 #[cfg(all(unix, debug_assertions))]

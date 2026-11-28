@@ -1110,6 +1110,102 @@ pub fn pending(repo: &RecoveryRepository) -> Result<Option<PendingSummary>> {
     }))
 }
 
+/// Return the recovery views referenced by any active pending record.
+///
+/// Storage reporting uses this to count pending roots as reachable; garbage
+/// collection refuses a non-empty `pending/` before it deletes anything.
+///
+/// # Errors
+///
+/// Returns an error if a pending record is present but unreadable or corrupt.
+pub fn pending_view_ids(store: &RecoveryStore) -> Result<Vec<ContentId>> {
+    let dir = store.pending_dir()?;
+    if !dir.exists(ACTIVE_RECORD)? {
+        if dir.exists(DELEGATED_RECORD)? {
+            let record =
+                DelegatedRecord::decode(&dir.read(DELEGATED_RECORD, MAX_OPERATION_BYTES)?)?;
+            return Ok(vec![record.before_view]);
+        }
+        return Ok(Vec::new());
+    }
+    let record = PendingRecord::decode(&dir.read(ACTIVE_RECORD, MAX_OPERATION_BYTES)?)?;
+    if record.before_view == record.target_view {
+        Ok(vec![record.before_view])
+    } else {
+        Ok(vec![record.before_view, record.target_view])
+    }
+}
+
+/// Return CAS identifiers referenced directly by an active pending plan.
+///
+/// Storage reporting treats these as reachable roots because a recovery may
+/// still need them even when no view names them.
+///
+/// # Errors
+///
+/// Returns an error if the pending record or plan is missing or corrupt.
+pub fn pending_content_ids(store: &RecoveryStore) -> Result<Vec<ContentId>> {
+    let dir = store.pending_dir()?;
+    if !dir.exists(ACTIVE_RECORD)? {
+        return Ok(Vec::new());
+    }
+    let record = PendingRecord::decode(&dir.read(ACTIVE_RECORD, MAX_OPERATION_BYTES)?)?;
+    let plan_bytes = dir.read(PLAN_RECORD, MAX_VIEW_BYTES).map_err(|error| {
+        if matches!(&error, Error::Io(cause) if cause.kind() == std::io::ErrorKind::NotFound) {
+            Error::CorruptRecovery("pending transaction is missing its plan record".to_owned())
+        } else {
+            error
+        }
+    })?;
+    if ContentId::for_bytes(&plan_bytes) != record.plan_id {
+        return Err(Error::CorruptRecovery(
+            "pending plan does not match the active pending transaction".to_owned(),
+        ));
+    }
+    let mut ids = Vec::new();
+    for action in decode_plan(&plan_bytes)? {
+        match action {
+            Action::RehydrateObject { content, .. }
+            | Action::RemoveIndex {
+                expected_before: content,
+            } => ids.push(content),
+            Action::WriteIndex {
+                expected_before,
+                target,
+            } => {
+                if let Some(content) = expected_before {
+                    ids.push(content);
+                }
+                ids.push(target);
+            }
+            Action::WriteWorktreeEntry {
+                expected_before,
+                target,
+                ..
+            } => {
+                if let Some(state) = expected_before {
+                    ids.push(state.content);
+                }
+                ids.push(target.content);
+            }
+            Action::RemoveWorktreeEntry {
+                expected_before, ..
+            } => ids.push(expected_before.content),
+            // Reflog actions (tags 12 and 13) carry only paths, lines and
+            // bytes; like the remaining actions here they name no CAS records.
+            Action::AppendReflog { .. }
+            | Action::RemoveReflog { .. }
+            | Action::EnsureDir { .. }
+            | Action::RemoveEmptyDir { .. }
+            | Action::WriteRef { .. }
+            | Action::RemoveRef { .. }
+            | Action::WritePackedRefs { .. }
+            | Action::WriteHead { .. } => {}
+        }
+    }
+    Ok(ids)
+}
+
 /// Outcome returned by a caller-supplied delegated Git subprocess inside [`run_delegated_with_hook`].
 pub(crate) enum DelegatedExit {
     Success,
