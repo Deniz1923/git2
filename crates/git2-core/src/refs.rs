@@ -378,7 +378,8 @@ pub(crate) fn peel_to_commit(reader: &mut BoundedReader, mut oid: GitOid) -> Res
     ))
 }
 
-/// Resolve `HEAD`, full 40-hex OIDs, local branches, or tags with optional `~N` parent steps.
+/// Resolve `HEAD`, full or unique abbreviated object IDs, local branches, or tags with optional
+/// `~N` parent steps.
 pub(crate) fn resolve_revision_oid(
     meta: &CheckedRoot,
     reader: &mut BoundedReader,
@@ -488,6 +489,12 @@ fn resolve_base_oid(meta: &CheckedRoot, reader: &mut BoundedReader, base: &str) 
         && let Ok(oid) = GitOid::from_hex(base.as_bytes())
     {
         reader.read(oid)?;
+        return Ok(oid);
+    }
+
+    // Unique abbreviated object IDs (minimum four hex digits) work for loose and packed
+    // objects; an ambiguous prefix is refused by the lookup itself.
+    if let Some(oid) = reader.lookup_abbreviated(base)? {
         return Ok(oid);
     }
 

@@ -10,6 +10,8 @@ pub mod branch;
 #[cfg(unix)]
 pub mod commit;
 #[cfg(unix)]
+pub mod diff;
+#[cfg(unix)]
 pub mod log;
 #[cfg(unix)]
 pub mod network;
@@ -30,6 +32,8 @@ pub mod reset;
 pub mod restore;
 #[cfg(unix)]
 pub mod retention;
+#[cfg(unix)]
+pub mod show;
 #[cfg(unix)]
 pub mod stage;
 #[cfg(unix)]

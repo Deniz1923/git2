@@ -1,6 +1,6 @@
 //! Command-line entry point for the experimental git2 client.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -11,6 +11,8 @@ use clap::{Args, Parser, Subcommand};
 use git2_core::branch::{self, BranchOutcome};
 #[cfg(unix)]
 use git2_core::commit::{self, CommitOutcome};
+#[cfg(unix)]
+use git2_core::diff::{self, DiffOptions};
 #[cfg(unix)]
 use git2_core::log::{self, DEFAULT_LOG_COUNT, LogOptions};
 #[cfg(unix)]
@@ -29,6 +31,8 @@ use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::reset::{self, ResetMode, ResetOutcome};
 #[cfg(unix)]
 use git2_core::restore;
+#[cfg(unix)]
+use git2_core::show;
 #[cfg(unix)]
 use git2_core::stage::{self, AddOutcome};
 use git2_core::store::ObjectStore;
@@ -172,6 +176,34 @@ enum Command {
         /// Terminate records with NUL for byte-safe scripting.
         #[arg(short = 'z', long)]
         nul: bool,
+    },
+
+    /// Show Git-style unified diffs or a compact change summary.
+    #[cfg(unix)]
+    Diff {
+        /// Compare HEAD (or the given commit) with the index instead of the working tree.
+        #[arg(long, visible_alias = "cached")]
+        staged: bool,
+
+        /// Show a compact diffstat instead of the full patch.
+        #[arg(long)]
+        stat: bool,
+
+        /// Commit revisions or literal paths; Git-style disambiguation applies without `--`.
+        #[arg(value_name = "ARG")]
+        args: Vec<OsString>,
+
+        /// Literal files or directories relative to the current directory (after `--`).
+        #[arg(last = true, value_name = "PATH")]
+        paths: Vec<OsString>,
+    },
+
+    /// Inspect a commit, tag, tree, or blob object (defaults to HEAD).
+    #[cfg(unix)]
+    Show {
+        /// Revision or object ID to inspect.
+        #[arg(value_name = "OBJECT")]
+        object: Option<String>,
     },
 
     /// Manage configured remote repositories (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`).
@@ -486,6 +518,15 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Status { nul } => run_status(nul),
         #[cfg(unix)]
+        Command::Diff {
+            staged,
+            stat,
+            args,
+            paths,
+        } => run_diff(staged, stat, &args, &paths),
+        #[cfg(unix)]
+        Command::Show { object } => run_show(object.as_deref()),
+        #[cfg(unix)]
         Command::Remote(args) => run_remote(args),
         #[cfg(unix)]
         Command::Clone {
@@ -565,6 +606,44 @@ fn run_status(nul: bool) -> anyhow::Result<()> {
         .lock()
         .write_all(&status.porcelain_v1(nul))
         .context("could not write status to standard output")
+}
+
+#[cfg(unix)]
+fn run_diff(staged: bool, stat: bool, args: &[OsString], paths: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let separator = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == OsStr::new("--"));
+    let (commits, paths) = diff::resolve_diff_args(&repository, &cwd, args, paths, separator)
+        .context("could not resolve diff arguments")?;
+    let output = diff::diff(
+        &repository,
+        &cwd,
+        &DiffOptions {
+            staged,
+            stat,
+            commits: &commits,
+            paths: &paths,
+        },
+    )
+    .context("could not calculate diff")?;
+    io::stdout()
+        .lock()
+        .write_all(&output)
+        .context("could not write diff to standard output")
+}
+
+#[cfg(unix)]
+fn run_show(object: Option<&str>) -> anyhow::Result<()> {
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let output = show::show(&repository, object).context("could not show object")?;
+    io::stdout()
+        .lock()
+        .write_all(&output)
+        .context("could not write object to standard output")
 }
 
 #[cfg(unix)]

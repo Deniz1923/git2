@@ -1,0 +1,898 @@
+//! Read-only, byte-safe unified diff and `--stat` rendering for `git2 diff`.
+//!
+//! The module builds two path-keyed snapshots (a tree, the index, or the filtered worktree),
+//! compares them without touching Git state, and emits Git-compatible text to a byte buffer.
+//! No recovery store is opened and no external `git` process is used.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use bstr::BString;
+use gix::diff::blob::unified_diff::{ConsumeHunk, ContextSize, DiffLineKind, HunkHeader};
+use gix::diff::blob::{Algorithm, Diff, InternedInput, UnifiedDiff, sources};
+
+use crate::object::{Commit, GitOid, ObjectKind, Tree, TreeMode, hash_object};
+use crate::paths::CheckedRoot;
+use crate::recovery::{FileKind, MAX_CAS_BYTES};
+use crate::refs;
+use crate::repository::{LocalRepository, decode_index, validate_index};
+use crate::reset::{resolve_ref_chain, trim_newline};
+use crate::retention::MAX_OBJECT_BYTES;
+use crate::stage::{RepoFilter, resolve_literal_args};
+use crate::store::{BoundedReader, ObjectStore};
+use crate::transaction::escape_path_bytes;
+use crate::{Error, Result};
+
+/// The empty tree object ID, used as the "before" side of an unborn HEAD or a root commit.
+pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Options for one read-only diff.
+#[derive(Debug, Clone, Copy)]
+pub struct DiffOptions<'a> {
+    /// Compare HEAD (or the optional commit) to the index instead of the worktree.
+    pub staged: bool,
+    /// Emit Git's `--stat` summary instead of a unified diff.
+    pub stat: bool,
+    /// Zero, one, or two commit revisions (`HEAD`, branches, tags, object IDs, and `~N`).
+    pub commits: &'a [String],
+    /// Literal CWD-relative file or directory pathspecs.
+    pub paths: &'a [OsString],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SideFile {
+    mode: u32,
+    oid: GitOid,
+    data: Vec<u8>,
+}
+
+type Side = BTreeMap<BString, SideFile>;
+
+#[derive(Debug)]
+struct PreparedPatch<'a> {
+    path: &'a BString,
+    old: Option<&'a SideFile>,
+    new: Option<&'a SideFile>,
+    hunks: Vec<u8>,
+    added: u32,
+    deleted: u32,
+    binary: bool,
+}
+
+/// Resolve `git2 diff` positionals the way Git disambiguates revisions from paths.
+///
+/// `args` holds arguments before `--`; `after_separator` holds those after it. When `separator`
+/// is true, `args` are treated as revisions and `after_separator` as literal paths, preserving
+/// the explicit-separator behavior. Otherwise arguments are consumed left to right: an argument
+/// that resolves as a revision and does not exist as a path is a revision; the first argument
+/// that is not a revision starts the pathspec list and every later argument must exist as a path.
+/// An argument that is both, or neither, is refused.
+///
+/// # Errors
+///
+/// Returns an error if Git metadata or the worktree cannot be read, an argument is both a valid
+/// revision and an existing path, an argument is neither, or a pre-`--` revision is not UTF-8.
+pub fn resolve_diff_args(
+    repo: &LocalRepository,
+    cwd: &Path,
+    args: &[OsString],
+    after_separator: &[OsString],
+    separator: bool,
+) -> Result<(Vec<String>, Vec<OsString>)> {
+    if separator {
+        let mut commits = Vec::with_capacity(args.len());
+        for arg in args {
+            let revision = arg.to_str().ok_or_else(|| {
+                Error::UnsupportedRepository(format!(
+                    "revision {} is not valid UTF-8",
+                    escape_path_bytes(arg.as_bytes())
+                ))
+            })?;
+            commits.push(revision.to_owned());
+        }
+        return Ok((commits, after_separator.to_vec()));
+    }
+
+    let meta = CheckedRoot::open(repo.git_dir())?;
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let worktree = CheckedRoot::open(repo.workdir())?;
+    let mut commits = Vec::new();
+    let mut paths = Vec::new();
+
+    for arg in args {
+        let revision = arg.to_str().and_then(|rev| {
+            refs::resolve_revision_oid(&meta, &mut reader, rev, true)
+                .ok()
+                .map(|_| rev.to_owned())
+        });
+        let path = existing_literal_path(repo.workdir(), cwd, &worktree, arg);
+        if !paths.is_empty() {
+            if path {
+                paths.push(arg.clone());
+            } else {
+                return Err(unknown_argument(arg));
+            }
+            continue;
+        }
+        match (revision, path) {
+            (Some(rev), false) => commits.push(rev),
+            (None, true) => paths.push(arg.clone()),
+            (Some(_), true) => {
+                return Err(Error::UnsupportedRepository(format!(
+                    "ambiguous argument '{}': both revision and filename; use '--' to separate paths from revisions",
+                    arg.to_string_lossy()
+                )));
+            }
+            (None, false) => return Err(unknown_argument(arg)),
+        }
+    }
+    Ok((commits, paths))
+}
+
+fn existing_literal_path(
+    workdir: &Path,
+    cwd: &Path,
+    worktree: &CheckedRoot,
+    arg: &OsString,
+) -> bool {
+    let Ok(normalized) = resolve_literal_args(workdir, cwd, std::slice::from_ref(arg)) else {
+        return false;
+    };
+    let Some(path) = normalized.first() else {
+        return false;
+    };
+    if path.is_empty() {
+        return true;
+    }
+    matches!(worktree.entry_kind(path.as_slice()), Ok(Some(_)))
+}
+
+fn unknown_argument(arg: &OsStr) -> Error {
+    Error::UnsupportedRepository(format!(
+        "ambiguous argument '{}': unknown revision or path not in the working tree",
+        arg.to_string_lossy()
+    ))
+}
+
+/// Render the unified diff between two tree object IDs without a worktree or index.
+///
+/// This is used by `git2 show` for commit patches.
+///
+/// # Errors
+///
+/// Returns an error if either tree or any referenced blob is missing or corrupt, or if a
+/// tree contains a submodule gitlink.
+pub fn diff_trees(repo: &LocalRepository, old_tree: GitOid, new_tree: GitOid) -> Result<Vec<u8>> {
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let old = tree_entries(old_tree, &mut reader)?;
+    let new = tree_entries(new_tree, &mut reader)?;
+    let prepared = prepare_patches(&old, &new, &[])?;
+    Ok(render_unified(&prepared))
+}
+
+/// Compute a diff and return its exact byte output.
+///
+/// # Errors
+///
+/// Returns an error if a revision is unknown or ambiguous, a required object or index is
+/// missing or corrupt, a pathspec escapes the worktree or names internal Git metadata, an
+/// index has unsupported semantics, or a worktree blob cannot be converted for comparison.
+pub fn diff(repo: &LocalRepository, cwd: &Path, options: &DiffOptions<'_>) -> Result<Vec<u8>> {
+    if options.commits.len() > 2 {
+        return Err(Error::UnsupportedRepository(
+            "git2 diff accepts at most two commits".to_owned(),
+        ));
+    }
+    if options.staged && options.commits.len() > 1 {
+        return Err(Error::UnsupportedRepository(
+            "--staged accepts at most one commit".to_owned(),
+        ));
+    }
+
+    let meta = CheckedRoot::open(repo.git_dir())?;
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let (old, new) = collect_sides(repo, options, &meta, &mut reader)?;
+
+    let specs = if options.paths.is_empty() {
+        Vec::new()
+    } else {
+        resolve_literal_args(repo.workdir(), cwd, options.paths)?
+    };
+    let prepared = prepare_patches(&old, &new, &specs)?;
+    if options.stat {
+        Ok(render_stat(&prepared))
+    } else {
+        Ok(render_unified(&prepared))
+    }
+}
+
+fn collect_sides(
+    repo: &LocalRepository,
+    options: &DiffOptions<'_>,
+    meta: &CheckedRoot,
+    reader: &mut BoundedReader,
+) -> Result<(Side, Side)> {
+    let (_, index) = read_index(meta)?;
+    if options.staged {
+        let old = match options.commits.first() {
+            Some(rev) => tree_for_revision(meta, reader, rev)?,
+            None => head_tree(meta, reader)?,
+        };
+        return Ok((old, index_side(reader, &index)?));
+    }
+
+    match options.commits.len() {
+        0 => Ok((index_side(reader, &index)?, worktree_side(repo, &index)?)),
+        1 => Ok((
+            tree_for_revision(meta, reader, &options.commits[0])?,
+            worktree_side(repo, &index)?,
+        )),
+        _ => Ok((
+            tree_for_revision(meta, reader, &options.commits[0])?,
+            tree_for_revision(meta, reader, &options.commits[1])?,
+        )),
+    }
+}
+
+fn read_index(meta: &CheckedRoot) -> Result<(Vec<u8>, gix::index::State)> {
+    let Some(bytes) = meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
+        return Ok((Vec::new(), gix::index::State::new(gix::hash::Kind::Sha1)));
+    };
+    let index = decode_index(&bytes)?;
+    validate_index(&index)?;
+    Ok((bytes, index))
+}
+
+fn index_side(reader: &mut BoundedReader, index: &gix::index::State) -> Result<Side> {
+    let mut out = Side::new();
+    for entry in index.entries() {
+        let path = BString::from(entry.path(index).to_vec());
+        let mut bytes = [0_u8; 20];
+        bytes.copy_from_slice(entry.id.as_slice());
+        let oid = GitOid::from_bytes(bytes);
+        let data = reader.read(oid)?.data;
+        out.insert(
+            path,
+            SideFile {
+                mode: entry.mode.bits(),
+                oid,
+                data,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn worktree_side(repo: &LocalRepository, index: &gix::index::State) -> Result<Side> {
+    let worktree = CheckedRoot::open(repo.workdir())?;
+    let mut filter = RepoFilter::new_clean(repo, index)?;
+    let mut out = Side::new();
+    for entry in index.entries() {
+        let path = BString::from(entry.path(index).to_vec());
+        let Some(captured) = read_worktree_entry(&worktree, path.as_slice())? else {
+            continue;
+        };
+        let (mode, data) = match captured.kind {
+            FileKind::Symlink => (0o120_000, captured.bytes),
+            FileKind::Regular | FileKind::Executable => {
+                let mode = if captured.kind == FileKind::Executable {
+                    0o100_755
+                } else {
+                    0o100_644
+                };
+                (
+                    mode,
+                    filter.convert_to_git(path.as_slice(), &captured.bytes, index)?,
+                )
+            }
+        };
+        out.insert(
+            path,
+            SideFile {
+                mode,
+                oid: hash_object(ObjectKind::Blob, &data),
+                data,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn read_worktree_entry(
+    worktree: &CheckedRoot,
+    path: &[u8],
+) -> Result<Option<crate::paths::CapturedEntry>> {
+    match worktree.read_entry(path, MAX_OBJECT_BYTES as u64) {
+        Err(Error::Io(error))
+            if error.raw_os_error() == Some(rustix::io::Errno::NOTDIR.raw_os_error()) =>
+        {
+            Ok(None)
+        }
+        Err(Error::UnsupportedRepository(message))
+            if message.contains("has a non-directory parent") =>
+        {
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
+fn head_tree(meta: &CheckedRoot, reader: &mut BoundedReader) -> Result<Side> {
+    let raw = meta
+        .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
+        .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
+    let trimmed = trim_newline(&raw);
+    let oid = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
+        let (_, resolved) = resolve_ref_chain(meta, target)?;
+        match resolved {
+            Some(oid) => oid,
+            None => return Ok(Side::new()),
+        }
+    } else {
+        GitOid::from_hex(trimmed)?
+    };
+    let object = reader.read(oid)?;
+    let tree = match object.kind {
+        ObjectKind::Commit => Commit::parse(&object.data)?.tree,
+        ObjectKind::Tree => oid,
+        other => {
+            return Err(Error::UnsupportedRepository(format!(
+                "HEAD points to a {other}, expected commit or tree"
+            )));
+        }
+    };
+    tree_entries(tree, reader)
+}
+
+fn tree_for_revision(meta: &CheckedRoot, reader: &mut BoundedReader, rev: &str) -> Result<Side> {
+    let oid = refs::resolve_revision_oid(meta, reader, rev, true)?;
+    let object = reader.read(oid)?;
+    let tree = match object.kind {
+        ObjectKind::Commit => Commit::parse(&object.data)?.tree,
+        ObjectKind::Tree => oid,
+        other => {
+            return Err(Error::UnsupportedRepository(format!(
+                "revision {rev:?} is a {other}, expected commit or tree"
+            )));
+        }
+    };
+    tree_entries(tree, reader)
+}
+
+fn tree_entries(root: GitOid, reader: &mut BoundedReader) -> Result<Side> {
+    let mut out = Side::new();
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::from([(BString::default(), root)]);
+    while let Some((prefix, tree_oid)) = queue.pop_front() {
+        if !seen.insert(tree_oid) {
+            return Err(Error::CorruptObject(format!(
+                "cycle in tree graph at {tree_oid}"
+            )));
+        }
+        let raw = reader.read(tree_oid)?;
+        if raw.kind != ObjectKind::Tree {
+            return Err(Error::CorruptObject(format!(
+                "object {tree_oid} is a {}, expected tree",
+                raw.kind
+            )));
+        }
+        for entry in Tree::parse(&raw.data)?.entries {
+            let mut path = prefix.clone();
+            path.extend_from_slice(entry.name.as_slice());
+            match entry.mode {
+                TreeMode::Directory => {
+                    path.push(b'/');
+                    queue.push_back((path, entry.oid));
+                }
+                TreeMode::Gitlink => {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "submodule entry {} is not supported",
+                        escape_path_bytes(path.as_slice())
+                    )));
+                }
+                TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
+                    let blob = reader.read(entry.oid)?;
+                    if blob.kind != ObjectKind::Blob {
+                        return Err(Error::CorruptObject(format!(
+                            "tree entry {path:?} points to a {}, expected blob",
+                            blob.kind
+                        )));
+                    }
+                    out.insert(
+                        path,
+                        SideFile {
+                            mode: mode_bits(entry.mode),
+                            oid: entry.oid,
+                            data: blob.data,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+const fn mode_bits(mode: TreeMode) -> u32 {
+    match mode {
+        TreeMode::File => 0o100_644,
+        TreeMode::Executable => 0o100_755,
+        TreeMode::Symlink => 0o120_000,
+        TreeMode::Directory | TreeMode::Gitlink => 0,
+    }
+}
+
+fn prepare_patches<'a>(
+    old: &'a Side,
+    new: &'a Side,
+    specs: &[BString],
+) -> Result<Vec<PreparedPatch<'a>>> {
+    let mut out = Vec::new();
+    for path in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+        if !specs.is_empty() && !specs.iter().any(|spec| path_matches(spec, path)) {
+            continue;
+        }
+        let old_file = old.get(path);
+        let new_file = new.get(path);
+        if let (Some(before), Some(after)) = (old_file, new_file)
+            && before.oid == after.oid
+            && before.mode == after.mode
+        {
+            continue;
+        }
+        let binary = is_binary(old_file.map(|file| file.data.as_slice()))
+            || is_binary(new_file.map(|file| file.data.as_slice()));
+        let (hunks, added, deleted) = if let (Some(before), Some(after)) = (old_file, new_file)
+            && before.oid == after.oid
+        {
+            (Vec::new(), 0, 0)
+        } else if binary {
+            (Vec::new(), 0, 0)
+        } else {
+            render_hunks(
+                old_file.map_or(&[][..], |file| file.data.as_slice()),
+                new_file.map_or(&[][..], |file| file.data.as_slice()),
+            )?
+        };
+        out.push(PreparedPatch {
+            path,
+            old: old_file,
+            new: new_file,
+            hunks,
+            added,
+            deleted,
+            binary,
+        });
+    }
+    Ok(out)
+}
+
+fn path_matches(spec: &[u8], path: &[u8]) -> bool {
+    if spec.is_empty() {
+        return true;
+    }
+    path == spec || (path.starts_with(spec) && path.get(spec.len()).copied() == Some(b'/'))
+}
+
+fn is_binary(data: Option<&[u8]>) -> bool {
+    data.is_some_and(|bytes| bytes.iter().take(8000).any(|&byte| byte == 0))
+}
+
+fn render_hunks(old: &[u8], new: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+    let input = InternedInput::new(sources::byte_lines(old), sources::byte_lines(new));
+    let mut diff = Diff::compute(Algorithm::Myers, &input);
+    diff.postprocess_lines(&input);
+    let added = diff.count_additions();
+    let deleted = diff.count_removals();
+    let mut out = Vec::new();
+    UnifiedDiff::new(
+        &diff,
+        &input,
+        HunkWriter { out: &mut out },
+        ContextSize::symmetrical(3),
+    )
+    .consume()
+    .map_err(Error::Io)?;
+    Ok((out, added, deleted))
+}
+
+struct HunkWriter<'a> {
+    out: &'a mut Vec<u8>,
+}
+
+impl ConsumeHunk for HunkWriter<'_> {
+    type Out = ();
+
+    fn consume_hunk(
+        &mut self,
+        header: HunkHeader,
+        lines: &[(DiffLineKind, &[u8])],
+    ) -> io::Result<()> {
+        self.out.extend_from_slice(b"@@ -");
+        self.out.extend_from_slice(
+            hunk_range(header.before_hunk_start, header.before_hunk_len).as_bytes(),
+        );
+        self.out.extend_from_slice(b" +");
+        self.out.extend_from_slice(
+            hunk_range(header.after_hunk_start, header.after_hunk_len).as_bytes(),
+        );
+        self.out.extend_from_slice(b" @@\n");
+        for &(kind, content) in lines {
+            self.out.push(match kind {
+                DiffLineKind::Context => b' ',
+                DiffLineKind::Add => b'+',
+                DiffLineKind::Remove => b'-',
+            });
+            self.out.extend_from_slice(content);
+            if !content.ends_with(b"\n") {
+                self.out.push(b'\n');
+                self.out
+                    .extend_from_slice(b"\\ No newline at end of file\n");
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Self::Out {}
+}
+
+fn hunk_range(start: u32, len: u32) -> String {
+    match len {
+        0 => format!("{},0", start.saturating_sub(1)),
+        1 => start.to_string(),
+        _ => format!("{start},{len}"),
+    }
+}
+
+fn render_unified(patches: &[PreparedPatch<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for patch in patches {
+        out.extend_from_slice(b"diff --git ");
+        extend_quoted_two(&mut out, b"a/", patch.path);
+        out.push(b' ');
+        extend_quoted_two(&mut out, b"b/", patch.path);
+        out.push(b'\n');
+
+        match (patch.old, patch.new) {
+            (None, Some(new)) => {
+                out.extend_from_slice(b"new file mode ");
+                extend_mode(&mut out, new.mode);
+                out.push(b'\n');
+                extend_index_line(&mut out, None, Some(new), None);
+            }
+            (Some(old), None) => {
+                out.extend_from_slice(b"deleted file mode ");
+                extend_mode(&mut out, old.mode);
+                out.push(b'\n');
+                extend_index_line(&mut out, Some(old), None, None);
+            }
+            (Some(old), Some(new)) => {
+                if old.mode != new.mode {
+                    out.extend_from_slice(b"old mode ");
+                    extend_mode(&mut out, old.mode);
+                    out.extend_from_slice(b"\nnew mode ");
+                    extend_mode(&mut out, new.mode);
+                    out.push(b'\n');
+                }
+                let suffix = (old.mode == new.mode).then_some(new.mode);
+                if old.oid != new.oid {
+                    extend_index_line(&mut out, Some(old), Some(new), suffix);
+                }
+            }
+            (None, None) => {}
+        }
+
+        let content_changed = match (patch.old, patch.new) {
+            (Some(old), Some(new)) => old.oid != new.oid,
+            _ => true,
+        };
+        if patch.binary && content_changed {
+            let old_label = match patch.old {
+                Some(_) => quoted_two(b"a/", patch.path),
+                None => b"/dev/null".to_vec(),
+            };
+            let new_label = match patch.new {
+                Some(_) => quoted_two(b"b/", patch.path),
+                None => b"/dev/null".to_vec(),
+            };
+            out.extend_from_slice(b"Binary files ");
+            out.extend_from_slice(&old_label);
+            out.extend_from_slice(b" and ");
+            out.extend_from_slice(&new_label);
+            out.extend_from_slice(b" differ\n");
+            continue;
+        }
+        if patch.hunks.is_empty() {
+            continue;
+        }
+        let old_label = match patch.old {
+            Some(_) => quoted_file_label(b"a/", patch.path),
+            None => b"/dev/null".to_vec(),
+        };
+        let new_label = match patch.new {
+            Some(_) => quoted_file_label(b"b/", patch.path),
+            None => b"/dev/null".to_vec(),
+        };
+        out.extend_from_slice(b"--- ");
+        out.extend_from_slice(&old_label);
+        out.push(b'\n');
+        out.extend_from_slice(b"+++ ");
+        out.extend_from_slice(&new_label);
+        out.push(b'\n');
+        out.extend_from_slice(&patch.hunks);
+    }
+    out
+}
+
+fn extend_index_line(
+    out: &mut Vec<u8>,
+    old: Option<&SideFile>,
+    new: Option<&SideFile>,
+    suffix: Option<u32>,
+) {
+    let old_hex = old.map_or_else(|| "0".repeat(40), |file| file.oid.to_hex());
+    let new_hex = new.map_or_else(|| "0".repeat(40), |file| file.oid.to_hex());
+    out.extend_from_slice(b"index ");
+    out.extend_from_slice(&old_hex.as_bytes()[..7]);
+    out.extend_from_slice(b"..");
+    out.extend_from_slice(&new_hex.as_bytes()[..7]);
+    if let Some(mode) = suffix {
+        out.push(b' ');
+        extend_mode(out, mode);
+    }
+    out.push(b'\n');
+}
+
+fn extend_mode(out: &mut Vec<u8>, mode: u32) {
+    out.extend_from_slice(format!("{mode:o}").as_bytes());
+}
+
+fn quoted_two(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut combined = Vec::with_capacity(prefix.len() + path.len());
+    combined.extend_from_slice(prefix);
+    combined.extend_from_slice(path);
+    quote_c_style(&combined)
+}
+
+fn extend_quoted_two(out: &mut Vec<u8>, prefix: &[u8], path: &[u8]) {
+    out.extend_from_slice(&quoted_two(prefix, path));
+}
+
+fn quoted_file_label(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut out = quoted_two(prefix, path);
+    if out.contains(&b' ') {
+        out.push(b'\t');
+    }
+    out
+}
+
+fn needs_quote(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&byte| !(0x20..0x7f).contains(&byte) || byte == b'"' || byte == b'\\')
+}
+
+fn quote_c_style(bytes: &[u8]) -> Vec<u8> {
+    if !needs_quote(bytes) {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    out.push(b'"');
+    for &byte in bytes {
+        match byte {
+            0x07 => out.extend_from_slice(b"\\a"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            0x0b => out.extend_from_slice(b"\\v"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x20..=0x7e => out.push(byte),
+            _ => out.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
+        }
+    }
+    out.push(b'"');
+    out
+}
+
+fn decimal_width(value: usize) -> usize {
+    value.checked_ilog10().unwrap_or(0) as usize + 1
+}
+
+fn scale_linear(value: usize, width: usize, max_change: usize) -> usize {
+    if value == 0 {
+        return 0;
+    }
+    1 + value * (width - 1) / max_change
+}
+
+const STAT_WIDTH: usize = 80;
+
+struct StatWidths {
+    name: usize,
+    number: usize,
+    graph: usize,
+    max_change: usize,
+}
+
+struct StatLayout {
+    widths: StatWidths,
+    names: Vec<Vec<u8>>,
+}
+
+fn stat_layout(patches: &[PreparedPatch<'_>]) -> StatLayout {
+    let mut max_change = 0_usize;
+    let mut bin_width = 8_usize;
+    let mut number_width = 0_usize;
+    let mut names = Vec::with_capacity(patches.len());
+    for patch in patches {
+        names.push(quote_c_style(patch.path.as_slice()));
+        if patch.binary {
+            let deleted = patch.old.map_or(0, |file| file.data.len());
+            let added = patch.new.map_or(0, |file| file.data.len());
+            bin_width = bin_width.max(14 + decimal_width(deleted) + decimal_width(added));
+            number_width = number_width.max(3);
+        } else {
+            max_change = max_change.max(patch.added as usize + patch.deleted as usize);
+        }
+    }
+    number_width = number_width.max(decimal_width(max_change));
+
+    let mut graph_width = if max_change + 4 > bin_width {
+        max_change
+    } else {
+        bin_width - 4
+    };
+    let mut name_width = names.iter().map(Vec::len).max().unwrap_or(0);
+    let total = name_width
+        .saturating_add(number_width)
+        .saturating_add(6)
+        .saturating_add(graph_width);
+    if total > STAT_WIDTH {
+        let three_eighths = STAT_WIDTH * 3 / 8;
+        if graph_width > three_eighths.saturating_sub(number_width + 6) {
+            graph_width = three_eighths.saturating_sub(number_width + 6).max(6);
+        }
+        let remaining = STAT_WIDTH.saturating_sub(number_width + 6 + graph_width);
+        if name_width > remaining {
+            name_width = remaining;
+        } else {
+            graph_width = remaining.saturating_sub(name_width);
+        }
+    }
+    StatLayout {
+        widths: StatWidths {
+            name: name_width,
+            number: number_width,
+            graph: graph_width,
+            max_change,
+        },
+        names,
+    }
+}
+
+fn append_stat_line(
+    out: &mut Vec<u8>,
+    patch: &PreparedPatch<'_>,
+    name: &[u8],
+    widths: &StatWidths,
+) -> (usize, usize) {
+    let (shown_name, prefix, available) = if name.len() > widths.name {
+        let keep = widths.name.saturating_sub(3);
+        let tail = &name[name.len() - keep..];
+        let start = tail.iter().position(|&byte| byte == b'/').unwrap_or(0);
+        (&tail[start..], "...", keep)
+    } else {
+        (name, "", widths.name)
+    };
+    out.push(b' ');
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(shown_name);
+    out.extend(std::iter::repeat_n(
+        b' ',
+        available.saturating_sub(shown_name.len()),
+    ));
+    out.extend_from_slice(b" | ");
+
+    if patch.binary {
+        out.extend(std::iter::repeat_n(b' ', widths.number.saturating_sub(3)));
+        out.extend_from_slice(b"Bin");
+        let deleted = patch.old.map_or(0, |file| file.data.len());
+        let added = patch.new.map_or(0, |file| file.data.len());
+        out.extend_from_slice(format!(" {deleted} -> {added} bytes\n").as_bytes());
+        return (0, 0);
+    }
+
+    let added = patch.added as usize;
+    let deleted = patch.deleted as usize;
+    let change = added + deleted;
+    out.extend_from_slice(format!("{change:>width$}", width = widths.number).as_bytes());
+    if change != 0 {
+        out.push(b' ');
+    }
+    let (mut plus, mut minus) = (added, deleted);
+    if widths.graph <= widths.max_change && widths.max_change != 0 {
+        let total = scale_linear(change, widths.graph, widths.max_change);
+        let total = if total < 2 && added != 0 && deleted != 0 {
+            2
+        } else {
+            total
+        };
+        if added < deleted {
+            plus = scale_linear(added, widths.graph, widths.max_change);
+            minus = total - plus;
+        } else {
+            minus = scale_linear(deleted, widths.graph, widths.max_change);
+            plus = total - minus;
+        }
+    }
+    out.extend(std::iter::repeat_n(b'+', plus));
+    out.extend(std::iter::repeat_n(b'-', minus));
+    out.push(b'\n');
+    (added, deleted)
+}
+
+fn render_stat(patches: &[PreparedPatch<'_>]) -> Vec<u8> {
+    if patches.is_empty() {
+        return Vec::new();
+    }
+    let layout = stat_layout(patches);
+    let mut out = Vec::new();
+    let mut total_added = 0_usize;
+    let mut total_deleted = 0_usize;
+    for (patch, name) in patches.iter().zip(layout.names.iter()) {
+        let (added, deleted) = append_stat_line(&mut out, patch, name, &layout.widths);
+        total_added += added;
+        total_deleted += deleted;
+    }
+
+    let plural = if patches.len() == 1 { "" } else { "s" };
+    out.extend_from_slice(format!(" {} file{plural} changed", patches.len()).as_bytes());
+    if total_added != 0 || total_deleted == 0 {
+        let plural = if total_added == 1 { "" } else { "s" };
+        out.extend_from_slice(format!(", {total_added} insertion{plural}(+)").as_bytes());
+    }
+    if total_deleted != 0 || total_added == 0 {
+        let plural = if total_deleted == 1 { "" } else { "s" };
+        out.extend_from_slice(format!(", {total_deleted} deletion{plural}(-)").as_bytes());
+    }
+    out.push(b'\n');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_paths_like_git_with_default_quote_path() {
+        assert_eq!(quote_c_style(b"plain.txt"), b"plain.txt");
+        assert_eq!(
+            quote_c_style(b"raw_\xff tab\tname"),
+            b"\"raw_\\377 tab\\tname\""
+        );
+        assert_eq!(quoted_two(b"a/", b"raw_\xff"), b"\"a/raw_\\377\"");
+    }
+
+    #[test]
+    fn hunk_ranges_follow_git_conventions() {
+        assert_eq!(hunk_range(1, 0), "0,0");
+        assert_eq!(hunk_range(1, 1), "1");
+        assert_eq!(hunk_range(4, 3), "4,3");
+    }
+
+    #[test]
+    fn pathspecs_match_only_exact_paths_or_directory_prefixes() {
+        assert!(path_matches(b"dir", b"dir/file"));
+        assert!(path_matches(b"file", b"file"));
+        assert!(!path_matches(b"file", b"file2"));
+    }
+}

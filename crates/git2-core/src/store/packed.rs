@@ -127,6 +127,33 @@ impl PackedObjects {
         Ok(None)
     }
 
+    /// Collect every object in local packs whose ID starts with `prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a pack index cannot be scanned or an indexed ID is malformed.
+    pub(super) fn lookup_prefix(&self, prefix: gix::hash::Prefix) -> Result<Vec<GitOid>> {
+        let mut out = Vec::new();
+        for bundle in &self.bundles {
+            let mut range = 0..0;
+            bundle.index.lookup_prefix(prefix, Some(&mut range));
+            for index in range {
+                let bytes: [u8; 20] = bundle
+                    .index
+                    .oid_at_index(index)
+                    .as_bytes()
+                    .try_into()
+                    .map_err(|_| {
+                        Error::CorruptObject("packed object ID is not 20 bytes".to_owned())
+                    })?;
+                out.push(GitOid::from_bytes(bytes));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(out)
+    }
+
     /// Verify a delta chain before gix allocates for it.
     ///
     /// gix bounds the declared base and result sizes it reads from delta

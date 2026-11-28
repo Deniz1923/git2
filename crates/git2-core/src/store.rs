@@ -235,6 +235,79 @@ impl BoundedReader {
         }
     }
 
+    /// Resolve a unique abbreviated hexadecimal object ID against loose and packed objects.
+    ///
+    /// Prefixes shorter than four hexadecimal digits, or longer than 39, are ignored so the
+    /// shared revision resolver can fall back to ref names. A prefix matching more than one
+    /// object is refused instead of choosing one arbitrarily.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if an object directory or pack index cannot be read, or if the prefix
+    /// is ambiguous.
+    pub(crate) fn lookup_abbreviated(&mut self, hex: &str) -> Result<Option<GitOid>> {
+        if hex.len() < 4 || hex.len() >= 40 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let prefix = gix::hash::Prefix::from_hex(hex).map_err(|error| {
+            Error::UnsupportedRepository(format!("invalid abbreviated object ID {hex:?}: {error}"))
+        })?;
+        let mut candidates = std::collections::BTreeSet::new();
+
+        let empty_tree = GitOid::from_hex(b"4b825dc642cb6eb9a060e54bf8d69288fbee4904")?;
+        if empty_tree.to_hex().starts_with(hex) {
+            candidates.insert(empty_tree);
+        }
+
+        let bytes = hex.as_bytes();
+        let loose_dirs = if bytes.len() <= 2 {
+            self.root.list_dir_entries(b"")?
+        } else {
+            vec![(
+                bstr::BString::from(&bytes[..2]),
+                crate::paths::PathEntryKind::Directory,
+            )]
+        };
+        for (dir, kind) in loose_dirs {
+            if kind != crate::paths::PathEntryKind::Directory {
+                continue;
+            }
+            if bytes.len() <= 2 && !dir.as_slice().starts_with(bytes) {
+                continue;
+            }
+            for (name, entry_kind) in self.root.list_dir_entries(dir.as_slice())? {
+                if entry_kind == crate::paths::PathEntryKind::Directory {
+                    continue;
+                }
+                let mut full = Vec::with_capacity(40);
+                full.extend_from_slice(dir.as_slice());
+                full.extend_from_slice(name.as_slice());
+                if full.len() == 40
+                    && full.starts_with(bytes)
+                    && full.iter().all(u8::is_ascii_hexdigit)
+                    && let Ok(oid) = GitOid::from_hex(&full)
+                {
+                    candidates.insert(oid);
+                }
+            }
+        }
+
+        if self.packs.is_none() {
+            self.packs = Some(packed::PackedObjects::open(&self.objects_dir, self.limit)?);
+        }
+        if let Some(packs) = &self.packs {
+            candidates.extend(packs.lookup_prefix(prefix)?);
+        }
+
+        match candidates.len() {
+            0 => Ok(None),
+            1 => Ok(candidates.into_iter().next()),
+            count => Err(Error::UnsupportedRepository(format!(
+                "ambiguous object ID prefix {hex:?} matches {count} objects"
+            ))),
+        }
+    }
+
     pub(crate) fn read_physical(&mut self, id: GitOid) -> Result<RawObject> {
         let hex = id.to_hex();
         let path = format!("{}/{}", &hex[..2], &hex[2..]);

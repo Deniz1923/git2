@@ -170,6 +170,8 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     assert!(log_str.contains("offline commit"));
     assert!(log_str.contains("v1"));
 
+    verify_offline_diff_show(dir.path(), &no_path);
+
     assert!(git2(dir.path(), &["checkpoint"], &no_path).status.success());
     assert!(
         git2(dir.path(), &["reset", "--hard", "HEAD~1"], &no_path)
@@ -213,6 +215,35 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     );
 
     git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+fn verify_offline_diff_show(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let diff = git2(repo_dir, &["diff"], no_path);
+    assert!(
+        diff.status.success(),
+        "diff: {}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    assert!(diff.stdout.is_empty());
+    let staged = git2(repo_dir, &["diff", "--cached", "--stat"], no_path);
+    assert!(
+        staged.status.success(),
+        "diff --cached --stat: {}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+    assert!(staged.stdout.is_empty());
+
+    let show = git2(repo_dir, &["show", "HEAD"], no_path);
+    assert!(
+        show.status.success(),
+        "show: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    assert!(
+        String::from_utf8(show.stdout)
+            .unwrap()
+            .contains("offline commit")
+    );
 }
 
 fn verify_offline_branch_switch_tag(repo_dir: &Path, no_path: &[(&str, &str)]) {
