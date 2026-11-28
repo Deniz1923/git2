@@ -6,6 +6,8 @@
 //! building on the same verified local core.
 
 #[cfg(unix)]
+pub mod amend;
+#[cfg(unix)]
 pub mod branch;
 #[cfg(unix)]
 pub mod commit;

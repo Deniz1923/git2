@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 #[cfg(unix)]
+use git2_core::amend::{self, AmendMessage};
+#[cfg(unix)]
 use git2_core::branch::{self, BranchOutcome};
 #[cfg(unix)]
 use git2_core::commit::{self, CommitOutcome};
@@ -82,12 +84,25 @@ enum Command {
         paths: Vec<OsString>,
     },
 
-    /// Record staged changes as a new commit on HEAD or the current branch.
+    /// Record staged changes as a new commit, or amend the current commit.
     #[cfg(unix)]
     Commit {
+        /// Replace the current commit instead of creating a new one.
+        #[arg(long)]
+        amend: bool,
+
         /// Commit message describing the staged snapshot.
-        #[arg(short = 'm', long = "message", value_name = "MESSAGE")]
-        message: String,
+        #[arg(
+            short = 'm',
+            long = "message",
+            value_name = "MESSAGE",
+            required_unless_present_any = ["amend", "no_edit"]
+        )]
+        message: Option<String>,
+
+        /// Reuse the current commit's message without opening an editor (requires --amend).
+        #[arg(long)]
+        no_edit: bool,
     },
 
     /// Show bounded first-parent commit history reachable from HEAD.
@@ -459,7 +474,11 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Add { all, paths } => run_add(all, &paths),
         #[cfg(unix)]
-        Command::Commit { message } => run_commit(&message),
+        Command::Commit {
+            amend,
+            message,
+            no_edit,
+        } => run_commit(amend, message.as_deref(), no_edit),
         #[cfg(unix)]
         Command::Log { max_count } => run_log(max_count),
         #[cfg(unix)]
@@ -652,15 +671,33 @@ fn run_add(all: bool, paths: &[OsString]) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn run_commit(message: &str) -> anyhow::Result<()> {
+fn run_commit(amend: bool, message: Option<&str>, no_edit: bool) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    let outcome = run_commit_apply(&repository, message).context("could not create commit")?;
-    println!(
-        "committed {} (tree {}) at view {} as operation {}",
-        outcome.commit_oid, outcome.tree_oid, outcome.after_view, outcome.operation_id
-    );
+    if amend {
+        let selection = match (message, no_edit) {
+            (Some(message), false) => AmendMessage::Message(message),
+            (None, true) => AmendMessage::NoEdit,
+            _ => bail!("--amend requires exactly one of -m <message> or --no-edit"),
+        };
+        let outcome =
+            run_commit_amend_apply(&repository, selection).context("could not amend commit")?;
+        println!(
+            "amended {} (tree {}) at view {} as operation {}",
+            outcome.commit_oid, outcome.tree_oid, outcome.after_view, outcome.operation_id
+        );
+    } else {
+        if no_edit {
+            bail!("--no-edit requires --amend");
+        }
+        let message = message.ok_or_else(|| anyhow::anyhow!("commit requires -m <message>"))?;
+        let outcome = run_commit_apply(&repository, message).context("could not create commit")?;
+        println!(
+            "committed {} (tree {}) at view {} as operation {}",
+            outcome.commit_oid, outcome.tree_oid, outcome.after_view, outcome.operation_id
+        );
+    }
     Ok(())
 }
 
@@ -1047,6 +1084,22 @@ fn run_commit_apply(
     message: &str,
 ) -> git2_core::Result<CommitOutcome> {
     commit::apply(repository, message)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_commit_amend_apply(
+    repository: &LocalRepository,
+    message: AmendMessage<'_>,
+) -> git2_core::Result<CommitOutcome> {
+    amend::apply_with_hook(repository, message, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_commit_amend_apply(
+    repository: &LocalRepository,
+    message: AmendMessage<'_>,
+) -> git2_core::Result<CommitOutcome> {
+    amend::apply(repository, message)
 }
 
 #[cfg(all(unix, debug_assertions))]

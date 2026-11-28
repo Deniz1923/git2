@@ -231,7 +231,7 @@ pub(crate) fn check_commit_encoding(config: &gix::config::Snapshot<'_>) -> Resul
     Ok(())
 }
 
-fn check_commit_config_and_hooks(repo: &LocalRepository) -> Result<()> {
+pub(crate) fn check_commit_config_and_hooks(repo: &LocalRepository) -> Result<()> {
     let config = repo.inner.config_snapshot();
     if config.boolean("commit.gpgSign") == Some(true) {
         return Err(Error::UnsupportedRepository(
@@ -519,7 +519,9 @@ fn cmp_tree_entries(left: &TreeEntry, right: &TreeEntry) -> std::cmp::Ordering {
     }
 }
 
-fn build_trees_from_index(index: Option<&gix::index::State>) -> Result<Vec<(GitOid, RawObject)>> {
+pub(crate) fn build_trees_from_index(
+    index: Option<&gix::index::State>,
+) -> Result<Vec<(GitOid, RawObject)>> {
     let mut root = TreeNode::default();
     if let Some(index) = index {
         validate_index(index)?;
