@@ -57,10 +57,42 @@ pub(crate) fn plan_with_store(
     target: ContentId,
     command: BString,
 ) -> Result<MutationPlan> {
-    let expected_head = store.head()?;
     let policy = store.policy()?;
     let target_view = store.read_view(target)?;
     let target_index = verify_target_view(store, &target_view, policy)?;
+    plan_prepared(
+        repo,
+        store,
+        target,
+        &target_view,
+        target_index.as_ref(),
+        command,
+        None,
+    )
+}
+
+/// Plan a restore to an already prepared in-memory target view.
+///
+/// `target_bytes` supplies worktree payloads for target files whose CAS records may not
+/// exist yet (for example during a read-only dry run of a path-scoped restore). The
+/// planner otherwise shares the verified restore machinery used by [`plan_with_store`].
+///
+/// # Errors
+///
+/// Returns an error if live state diverges from the captured view, ignore rules leave an
+/// entry ambiguous, an obstruction blocks a path, or an object/action cannot be prepared.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_prepared(
+    repo: &LocalRepository,
+    store: &RecoveryStore,
+    target: ContentId,
+    target_view: &View,
+    target_index: Option<&gix::index::State>,
+    command: BString,
+    target_bytes: Option<&BTreeMap<ContentId, Vec<u8>>>,
+) -> Result<MutationPlan> {
+    let expected_head = store.head()?;
+    let policy = store.policy()?;
 
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
@@ -76,14 +108,15 @@ pub(crate) fn plan_with_store(
         repo.workdir(),
         excludes_file.clone(),
         case,
-        target_index.as_ref(),
-        &target_view,
+        target_index,
+        target_view,
         store,
         policy,
+        target_bytes,
     )?;
 
     let live_map = file_map(&live_view);
-    let target_map = file_map(&target_view);
+    let target_map = file_map(target_view);
     verify_target_files_eligible(&target_map, &target_profile)?;
 
     let worktree = CheckedRoot::open(repo.workdir())?;
@@ -94,7 +127,7 @@ pub(crate) fn plan_with_store(
         excludes_file,
         case,
         live_index.as_ref(),
-        target_index.as_ref(),
+        target_index,
         policy,
     )?;
 
@@ -112,9 +145,9 @@ pub(crate) fn plan_with_store(
         target_profile: &target_profile,
         scan,
     };
-    let mut actions = collect_rehydrate_actions(repo.git_dir(), &target_view)?;
+    let mut actions = collect_rehydrate_actions(repo.git_dir(), target_view)?;
     append_worktree_actions(&mut actions, &plan_ctx)?;
-    append_metadata_actions(&mut actions, &live_view, &target_view);
+    append_metadata_actions(&mut actions, &live_view, target_view);
 
     let changes = MutationPlan::changes_for_actions(&actions);
     Ok(MutationPlan {
@@ -328,6 +361,7 @@ impl IgnoreProfile {
         view: &View,
         store: &RecoveryStore,
         policy: CapturePolicy,
+        bytes_override: Option<&BTreeMap<ContentId, Vec<u8>>>,
     ) -> Result<Self> {
         let max_bytes = usize::try_from(policy.max_file_bytes)
             .unwrap_or(usize::MAX)
@@ -335,7 +369,11 @@ impl IgnoreProfile {
         let mut gitignores = Vec::new();
         for file in &view.files {
             if file.kind != FileKind::Symlink && is_gitignore_path(file.path.as_slice()) {
-                let bytes = store.read_content_bounded(file.content, max_bytes)?;
+                let bytes = match bytes_override.and_then(|overrides| overrides.get(&file.content))
+                {
+                    Some(bytes) => bytes.clone(),
+                    None => store.read_content_bounded(file.content, max_bytes)?,
+                };
                 gitignores.push((file.path.clone(), bytes));
             }
         }

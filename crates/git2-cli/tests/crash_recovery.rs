@@ -317,3 +317,129 @@ fn status_and_checkpoint_report_pending_transaction_cleanly() {
         );
     }
 }
+
+fn init_path_restore_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(
+        dir.path(),
+        &["init", "--quiet", "-b", "main", "--object-format=sha1"],
+    );
+    fs::write(dir.path().join("base.txt"), b"base\n").unwrap();
+    git(dir.path(), &["add", "base.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "initial"]);
+    assert!(git2(dir.path(), &["adopt"], None).status.success());
+    fs::write(dir.path().join("base.txt"), b"precious dirty bytes\n").unwrap();
+    dir
+}
+
+#[test]
+fn path_restore_crash_recover_then_undo_restores_dirty_bytes() {
+    let dir = init_path_restore_repo();
+
+    let crashed = git2(
+        dir.path(),
+        &["restore", "base.txt"],
+        Some("abort:before_action:0"),
+    );
+    assert!(!crashed.status.success());
+    assert!(dir.path().join(".git/git2/pending/active").is_file());
+    assert_eq!(
+        fs::read(dir.path().join("base.txt")).unwrap(),
+        b"precious dirty bytes\n"
+    );
+
+    let rec = git2(dir.path(), &["recover"], None);
+    assert!(
+        rec.status.success(),
+        "recover failed: {}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+    assert!(!dir.path().join(".git/git2/pending/active").exists());
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"base\n");
+
+    let oplog = String::from_utf8(git2(dir.path(), &["oplog"], None).stdout).unwrap();
+    assert_eq!(
+        oplog
+            .lines()
+            .filter(|line| line.contains("git2:restore "))
+            .count(),
+        1,
+        "unexpected oplog: {oplog}"
+    );
+
+    let undone = git2(dir.path(), &["undo"], None);
+    assert!(
+        undone.status.success(),
+        "undo failed: {}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.path().join("base.txt")).unwrap(),
+        b"precious dirty bytes\n"
+    );
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn path_restore_io_failure_before_finalize_rolls_back() {
+    let dir = init_path_restore_repo();
+
+    let failed = git2(
+        dir.path(),
+        &["restore", "base.txt"],
+        Some("io:before_finalize"),
+    );
+    assert!(!failed.status.success());
+    assert!(dir.path().join(".git/git2/pending/active").is_file());
+
+    let rollback = git2(dir.path(), &["recover", "--rollback"], None);
+    assert!(
+        rollback.status.success(),
+        "rollback failed: {}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    assert!(
+        String::from_utf8(rollback.stdout)
+            .unwrap()
+            .contains("rolled back pending transaction")
+    );
+    assert!(!dir.path().join(".git/git2/pending/active").exists());
+    assert_eq!(
+        fs::read(dir.path().join("base.txt")).unwrap(),
+        b"precious dirty bytes\n"
+    );
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn path_restore_after_prepare_abort_recovers_without_operation() {
+    let dir = init_path_restore_repo();
+
+    let crashed = git2(
+        dir.path(),
+        &["restore", "base.txt"],
+        Some("abort:after_prepare"),
+    );
+    assert!(!crashed.status.success());
+    assert_eq!(
+        fs::read(dir.path().join("base.txt")).unwrap(),
+        b"precious dirty bytes\n"
+    );
+
+    let rec = git2(dir.path(), &["recover"], None);
+    assert!(
+        rec.status.success(),
+        "recover failed: {}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+    assert!(!dir.path().join(".git/git2/pending/active").exists());
+    assert_eq!(
+        fs::read(dir.path().join("base.txt")).unwrap(),
+        b"precious dirty bytes\n"
+    );
+    let oplog = String::from_utf8(git2(dir.path(), &["oplog"], None).stdout).unwrap();
+    assert!(
+        !oplog.contains("git2:restore "),
+        "aborted transaction must not append restore: {oplog}"
+    );
+}

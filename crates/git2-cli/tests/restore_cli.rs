@@ -1,0 +1,289 @@
+#![cfg(all(unix, debug_assertions))]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn git2(directory: &Path, arguments: &[&str], failpoint: Option<&str>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_git2"));
+    cmd.args(arguments).current_dir(directory);
+    if let Some(fp) = failpoint {
+        cmd.env("GIT2_TEST_FAILPOINT", fp);
+    }
+    cmd.output().expect("run git2")
+}
+
+fn git(directory: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(arguments)
+        .current_dir(directory)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "git2 test")
+        .env("GIT_AUTHOR_EMAIL", "git2@example.invalid")
+        .env("GIT_COMMITTER_NAME", "git2 test")
+        .env("GIT_COMMITTER_EMAIL", "git2@example.invalid")
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn init_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(
+        dir.path(),
+        &["init", "--quiet", "-b", "main", "--object-format=sha1"],
+    );
+    fs::write(dir.path().join("base.txt"), b"base\n").unwrap();
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/child.txt"), b"child\n").unwrap();
+    git(dir.path(), &["add", "--", "base.txt", "sub/child.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "initial"]);
+    let adopt = git2(dir.path(), &["adopt"], None);
+    assert!(
+        adopt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&adopt.stderr)
+    );
+    dir
+}
+
+#[test]
+fn cli_restore_path_preview_apply_oplog_and_undo() {
+    let dir = init_repo();
+    fs::write(dir.path().join("base.txt"), b"dirty base\n").unwrap();
+    let index_before = fs::read(dir.path().join(".git/index")).unwrap();
+    let head_before = fs::read(dir.path().join(".git/git2/HEAD")).unwrap();
+
+    let preview = git2(dir.path(), &["restore", "--dry-run", "base.txt"], None);
+    assert!(
+        preview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let preview_out = String::from_utf8(preview.stdout).unwrap();
+    assert!(
+        preview_out.contains("worktree base.txt"),
+        "unexpected preview: {preview_out}"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("base.txt")).unwrap(),
+        b"dirty base\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join(".git/index")).unwrap(),
+        index_before
+    );
+    assert_eq!(
+        fs::read(dir.path().join(".git/git2/HEAD")).unwrap(),
+        head_before
+    );
+
+    let applied = git2(dir.path(), &["restore", "base.txt"], None);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied_out = String::from_utf8(applied.stdout).unwrap();
+    assert!(
+        applied_out.starts_with("restored 1 path(s) at view ")
+            && applied_out.contains(" as operation "),
+        "unexpected output: {applied_out}"
+    );
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"base\n");
+    let oplog = String::from_utf8(git2(dir.path(), &["oplog"], None).stdout).unwrap();
+    assert!(
+        oplog.lines().any(|line| line.contains("git2:restore")),
+        "missing restore operation: {oplog}"
+    );
+
+    let undone = git2(dir.path(), &["undo"], None);
+    assert!(
+        undone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.path().join("base.txt")).unwrap(),
+        b"dirty base\n"
+    );
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn cli_restore_staged_worktree_source_and_dash_paths() {
+    let dir = init_repo();
+    fs::write(dir.path().join("-dash.txt"), b"dash\n").unwrap();
+    git(dir.path(), &["add", "--", "-dash.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "dash"]);
+
+    fs::write(dir.path().join("-dash.txt"), b"staged dash\n").unwrap();
+    git(dir.path(), &["add", "--", "-dash.txt"]);
+    let staged = git2(
+        dir.path(),
+        &["restore", "--staged", "--", "-dash.txt"],
+        None,
+    );
+    assert!(
+        staged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+    assert!(git(dir.path(), &["diff", "--cached", "--name-only"]).is_empty());
+
+    fs::write(dir.path().join("base.txt"), b"new base\n").unwrap();
+    git(dir.path(), &["add", "--", "base.txt"]);
+    fs::write(dir.path().join("base.txt"), b"newer base\n").unwrap();
+    let both = git2(
+        dir.path(),
+        &["restore", "--staged", "--worktree", "--", "base.txt"],
+        None,
+    );
+    assert!(
+        both.status.success(),
+        "{}",
+        String::from_utf8_lossy(&both.stderr)
+    );
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"base\n");
+    assert!(git(dir.path(), &["diff", "--cached", "--name-only"]).is_empty());
+
+    let from_subdir = Command::new(env!("CARGO_BIN_EXE_git2"))
+        .args(["restore", "child.txt"])
+        .current_dir(dir.path().join("sub"))
+        .output()
+        .unwrap();
+    assert!(
+        from_subdir.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_subdir.stderr)
+    );
+
+    let source = git2(dir.path(), &["restore", "-s", "HEAD", "base.txt"], None);
+    assert!(
+        source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&source.stderr)
+    );
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn cli_restore_argument_errors_and_unmatched_path() {
+    let dir = init_repo();
+    let view = String::from_utf8(git2(dir.path(), &["checkpoint"], None).stdout)
+        .unwrap()
+        .trim()
+        .rsplit_once(" as view ")
+        .unwrap()
+        .1
+        .to_owned();
+
+    let combined = git2(dir.path(), &["restore", "--view", &view, "base.txt"], None);
+    assert!(!combined.status.success());
+    let stderr = String::from_utf8_lossy(&combined.stderr);
+    assert!(
+        stderr.contains("cannot be used with") || stderr.contains("conflict"),
+        "unexpected clap error: {stderr}"
+    );
+
+    let with_flag = git2(dir.path(), &["restore", "--view", &view, "--staged"], None);
+    assert!(!with_flag.status.success());
+
+    let no_paths = git2(dir.path(), &["restore"], None);
+    assert!(!no_paths.status.success());
+    assert!(String::from_utf8_lossy(&no_paths.stderr).contains("usage: git2 restore"));
+
+    let missing = git2(dir.path(), &["restore", "no-such-file"], None);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("did not match"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"base\n");
+}
+
+#[test]
+fn cli_restore_refuses_pending_transaction() {
+    let dir = init_repo();
+    fs::write(dir.path().join("base.txt"), b"dirty\n").unwrap();
+    let crashed = git2(
+        dir.path(),
+        &["restore", "base.txt"],
+        Some("abort:after_prepare"),
+    );
+    assert!(!crashed.status.success());
+    assert!(dir.path().join(".git/git2/pending/active").is_file());
+
+    let blocked = git2(dir.path(), &["restore", "base.txt"], None);
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("pending transaction"),
+        "{}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    let rec = git2(dir.path(), &["recover"], None);
+    assert!(rec.status.success());
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"dirty\n");
+}
+
+#[test]
+fn cli_restore_executable_from_source_matches_git_mode() {
+    let dir = init_repo();
+    fs::write(dir.path().join("script.sh"), b"echo one\n").unwrap();
+    git(dir.path(), &["add", "--", "script.sh"]);
+    git(dir.path(), &["commit", "-q", "-m", "script"]);
+
+    fs::set_permissions(
+        dir.path().join("script.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(dir.path().join("script.sh"), b"echo two\n").unwrap();
+    git(dir.path(), &["add", "--", "script.sh"]);
+    git(dir.path(), &["commit", "-q", "-m", "script exec"]);
+
+    fs::set_permissions(
+        dir.path().join("script.sh"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fs::write(dir.path().join("script.sh"), b"echo dirty\n").unwrap();
+    let out = git2(
+        dir.path(),
+        &[
+            "restore",
+            "--staged",
+            "--worktree",
+            "-s",
+            "HEAD~1",
+            "script.sh",
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.path().join("script.sh")).unwrap(),
+        b"echo one\n"
+    );
+    assert_eq!(
+        fs::symlink_metadata(dir.path().join("script.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0
+    );
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}

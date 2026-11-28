@@ -1,0 +1,669 @@
+//! Path-scoped `git2 restore` over the verified restore planner and pending journal.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use bstr::{BString, ByteSlice};
+use gix::ignore::glob::pattern::Case;
+use gix::index::entry::{Flags, Mode, Stat};
+
+use crate::object::{Commit, GitOid, ObjectKind, Tag};
+use crate::paths::CheckedRoot;
+use crate::recovery::{
+    ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View, check_view_size,
+};
+use crate::refs;
+use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
+use crate::reset::{
+    flatten_tree, persist_target_view, resolve_ref_chain, serialize_index, trim_newline,
+};
+use crate::restore::{
+    self, IgnoreProfile, MAX_SYMLINK_TARGET_BYTES, decode_view_index_readonly,
+    ensure_no_foreign_locks, file_map, tracked_set,
+};
+use crate::retention::{self, MAX_OBJECT_BYTES};
+use crate::stage::{RepoFilter, resolve_literal_args};
+use crate::store::{BoundedReader, ObjectStore};
+use crate::transaction::{self, Failpoint, MutationPlan, escape_path_bytes};
+use crate::{Error, Result};
+
+const MAX_REVISION_HOPS: usize = 32;
+const MAX_COMMAND_BYTES: usize = 4096;
+
+/// Which surfaces a path-scoped restore updates and where its blobs come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathRestoreOptions {
+    /// Restore the index entries for the matched paths.
+    pub staged: bool,
+    /// Restore the worktree files for the matched paths.
+    pub worktree: bool,
+    /// Revision used as the source (`HEAD` or the index depending on the mode when absent).
+    pub source: Option<String>,
+}
+
+/// Summary returned after a durable path-scoped restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathRestoreOutcome {
+    pub operation_id: ContentId,
+    pub after_view: ContentId,
+    pub matched_paths: usize,
+}
+
+#[derive(Clone, Copy)]
+struct IndexInfo {
+    stat: Stat,
+    flags: Flags,
+    mode: Mode,
+    oid: GitOid,
+}
+
+struct PreparedPath {
+    live_view: View,
+    view: View,
+    index: Option<gix::index::State>,
+    index_bytes: Option<Vec<u8>>,
+    bytes: BTreeMap<ContentId, Vec<u8>>,
+    cas_writes: Vec<Vec<u8>>,
+    command: BString,
+    matched_paths: usize,
+}
+
+impl PreparedPath {
+    fn view_id(&self) -> Result<ContentId> {
+        Ok(ContentId::for_bytes(&self.view.encode()?))
+    }
+}
+
+/// Prepare and preview a literal path-scoped restore without writing any repository state.
+///
+/// # Errors
+///
+/// Returns an error if a pending transaction exists, the repository is not adopted, a path
+/// escapes the worktree or matches nothing, an index entry is unmerged, the source revision or
+/// tree is unsupported, an external filter applies, or the resulting view cannot be verified.
+pub fn plan(
+    repo: &LocalRepository,
+    cwd: &Path,
+    options: &PathRestoreOptions,
+    paths: &[OsString],
+) -> Result<MutationPlan> {
+    let store = RecoveryStore::open(repo.git_dir())?;
+    reject_pending(&store)?;
+    let prepared = prepare(repo, cwd, &store, options, paths)?;
+    let target = prepared.view_id()?;
+    restore::plan_prepared(
+        repo,
+        &store,
+        target,
+        &prepared.view,
+        prepared.index.as_ref(),
+        prepared.command,
+        Some(&prepared.bytes),
+    )
+}
+
+/// Apply a literal path-scoped restore through the pending transaction journal.
+///
+/// # Errors
+///
+/// Returns an error if planning refuses the transition, a foreign Git lock exists, live state
+/// diverges, or durable execution fails.
+pub fn apply(
+    repo: &LocalRepository,
+    cwd: &Path,
+    options: &PathRestoreOptions,
+    paths: &[OsString],
+) -> Result<PathRestoreOutcome> {
+    apply_with_hook(repo, cwd, options, paths, |_| Ok(()))
+}
+
+#[doc(hidden)]
+pub fn apply_with_hook(
+    repo: &LocalRepository,
+    cwd: &Path,
+    options: &PathRestoreOptions,
+    paths: &[OsString],
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<PathRestoreOutcome> {
+    let store = RecoveryStore::open(repo.git_dir())?;
+    let lock = store.try_lock()?;
+    reject_pending(&store)?;
+    repo.import_external_changes_locked(&store, &lock)?;
+    let prepared = prepare(repo, cwd, &store, options, paths)?;
+
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let known_cas = known_cas_for_view(&prepared.live_view);
+    let target = persist_target_view(
+        &store,
+        &objects,
+        &known_cas,
+        prepared.view.head.clone(),
+        prepared.view.refs.clone(),
+        prepared.index_bytes.as_deref(),
+        prepared.view.files.clone(),
+        prepared.cas_writes.clone(),
+    )?;
+    debug_assert_eq!(target, prepared.view_id()?);
+
+    let plan = restore::plan_prepared(
+        repo,
+        &store,
+        target,
+        &prepared.view,
+        prepared.index.as_ref(),
+        prepared.command,
+        Some(&prepared.bytes),
+    )?;
+    ensure_no_foreign_locks(repo.git_dir(), &plan.actions)?;
+    let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
+    Ok(PathRestoreOutcome {
+        operation_id,
+        after_view: target,
+        matched_paths: prepared.matched_paths,
+    })
+}
+
+fn reject_pending(store: &RecoveryStore) -> Result<()> {
+    if store.has_pending()? {
+        return Err(Error::UnsupportedRepository(
+            "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn prepare(
+    repo: &LocalRepository,
+    cwd: &Path,
+    store: &RecoveryStore,
+    options: &PathRestoreOptions,
+    paths: &[OsString],
+) -> Result<PreparedPath> {
+    if paths.is_empty() {
+        return Err(Error::UnsupportedRepository(
+            "nothing specified, nothing restored; provide literal paths".to_owned(),
+        ));
+    }
+    let policy = store.policy()?;
+    let (_, live_view) = repo.capture_live_view_readonly(policy)?;
+    let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
+    let base_index = live_index
+        .clone()
+        .unwrap_or_else(|| gix::index::State::new(gix::hash::Kind::Sha1));
+    let specs = resolve_literal_args(repo.workdir(), cwd, paths)?;
+
+    let (staged, mut worktree) = (options.staged, options.worktree);
+    if !staged && !worktree {
+        worktree = true;
+    }
+
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let meta = CheckedRoot::open(repo.git_dir())?;
+    let source_tree = match options.source.as_deref() {
+        Some(rev) => resolve_source_tree(&meta, &mut reader, rev)?,
+        None if staged => head_tree(&meta, &mut reader, &live_view)?,
+        None => index_tree(&base_index)?,
+    };
+
+    let tracked = tracked_set(Some(&base_index));
+    let live_map = file_map(&live_view);
+    let mut matched = BTreeSet::new();
+    for spec in &specs {
+        let mut found = false;
+        for path in source_tree.keys().chain(tracked.iter()) {
+            if path_matches(spec.as_slice(), path.as_slice()) {
+                matched.insert(path.clone());
+                found = true;
+            }
+        }
+        if !found {
+            return Err(Error::UnsupportedRepository(format!(
+                "pathspec {} did not match any files",
+                escape_path_bytes(spec.as_slice())
+            )));
+        }
+    }
+
+    for entry in base_index.entries() {
+        let path = BString::from(entry.path(&base_index).as_bytes());
+        if matched.contains(&path) {
+            if entry.stage_raw() != 0 {
+                return Err(Error::UnsupportedRepository(format!(
+                    "unmerged entry for {} cannot be restored",
+                    escape_path_bytes(path.as_slice())
+                )));
+            }
+            if entry
+                .flags
+                .contains(gix::index::entry::Flags::INTENT_TO_ADD)
+            {
+                return Err(Error::UnsupportedRepository(format!(
+                    "intent-to-add entry for {} cannot be restored",
+                    escape_path_bytes(path.as_slice())
+                )));
+            }
+        }
+    }
+
+    let mut new_index = extract_index_map(&base_index)?;
+    let mut written_paths = BTreeSet::new();
+    for path in &matched {
+        if let Some((kind, oid)) = source_tree.get(path) {
+            written_paths.insert(path.clone());
+            if staged {
+                new_index.insert(path.clone(), new_index_info(*kind, *oid));
+            } else if let Some(info) = new_index.get_mut(path) {
+                // Worktree-only restore keeps staged content and modes but, like Git, refreshes
+                // stat data for files it rewrites so `git status` does not report false edits.
+                info.stat = Stat::default();
+            }
+        } else if staged {
+            new_index.remove(path);
+        }
+    }
+    if staged {
+        sanitize_index_df(&mut new_index, &written_paths);
+    }
+
+    let index_bytes = Some(index_bytes_from_map(&new_index)?);
+    let decoded_index = index_bytes
+        .as_ref()
+        .map(|bytes| decode_index(bytes))
+        .transpose()?;
+    validate_index(decoded_index.as_ref().unwrap_or(&base_index))?;
+    let new_index_id = index_bytes.as_deref().map(ContentId::for_bytes);
+    let index_changed = live_view.index != new_index_id;
+
+    let mut target_files: BTreeMap<BString, FileRecord> = live_view
+        .files
+        .iter()
+        .map(|file| (file.path.clone(), file.clone()))
+        .collect();
+    let mut bytes = BTreeMap::new();
+    let mut cas_writes = Vec::new();
+    if worktree {
+        let max_file = usize::try_from(policy.max_file_bytes)
+            .unwrap_or(usize::MAX)
+            .min(MAX_CAS_BYTES);
+        let filter_index = decoded_index.as_ref().unwrap_or(&base_index);
+        let mut smudge = RepoFilter::new_smudge(repo, filter_index)?;
+        for path in &matched {
+            if let Some((kind, oid)) = source_tree.get(path) {
+                let obj = reader.read(*oid)?;
+                if obj.kind != ObjectKind::Blob {
+                    return Err(Error::CorruptObject(format!(
+                        "tree entry {} points to {}, expected blob",
+                        escape_path_bytes(path.as_slice()),
+                        obj.kind
+                    )));
+                }
+                let worktree_bytes = if *kind == FileKind::Symlink {
+                    if obj.data.len() > MAX_SYMLINK_TARGET_BYTES {
+                        return Err(Error::UnsupportedRepository(format!(
+                            "target symlink {} exceeds maximum target length",
+                            escape_path_bytes(path.as_slice())
+                        )));
+                    }
+                    obj.data
+                } else {
+                    smudge.convert_to_worktree(path.as_slice(), &obj.data, max_file)?
+                };
+                if worktree_bytes.len() > max_file {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "target file {} exceeds persisted size limit",
+                        escape_path_bytes(path.as_slice())
+                    )));
+                }
+                let state = transaction::EntryState {
+                    kind: *kind,
+                    content: ContentId::for_bytes(&worktree_bytes),
+                };
+                if live_map.get(path) != Some(&state) {
+                    bytes.insert(state.content, worktree_bytes.clone());
+                    cas_writes.push(worktree_bytes.clone());
+                }
+                target_files.insert(
+                    path.clone(),
+                    FileRecord {
+                        path: path.clone(),
+                        kind: *kind,
+                        content: state.content,
+                    },
+                );
+                written_paths.insert(path.clone());
+            } else if tracked.contains(path) {
+                target_files.remove(path);
+            }
+        }
+        sanitize_target_files(&mut target_files, &written_paths, &tracked)?;
+    }
+
+    // A path removed from the index may become ignored on disk. Such files stay on disk
+    // (they are no longer tracked) and the restore planner preserves them as a
+    // reclassified entry, mirroring `git restore --staged`.
+    if staged {
+        let provisional = View {
+            head: live_view.head.clone(),
+            refs: live_view.refs.clone(),
+            index: new_index_id,
+            files: target_files.values().cloned().collect(),
+            retained_objects: Vec::new(),
+        };
+        let excludes = repo.global_excludes_file()?;
+        let case = if repo.ignore_case() {
+            Case::Fold
+        } else {
+            Case::Sensitive
+        };
+        let profile = IgnoreProfile::for_target(
+            repo.git_dir(),
+            repo.workdir(),
+            excludes,
+            case,
+            decoded_index.as_ref(),
+            &provisional,
+            store,
+            policy,
+            Some(&bytes),
+        )?;
+        for path in &matched {
+            if !new_index.contains_key(path) && profile.is_ignored(path.as_slice(), false) {
+                target_files.remove(path);
+            }
+        }
+    }
+
+    if index_changed {
+        cas_writes.push(index_bytes.clone().expect("staged index bytes"));
+    }
+
+    let roots = retention::roots(
+        live_view.head.as_slice(),
+        &live_view.refs,
+        decoded_index.as_ref(),
+    )?;
+    let retained_objects = retention::compute_roots_readonly(&objects, roots)?;
+    check_view_size(
+        live_view.head.len(),
+        &live_view.refs,
+        new_index_id.is_some(),
+        target_files.values().map(|file| file.path.len()),
+        retained_objects.len(),
+    )?;
+    let view = View {
+        head: live_view.head.clone(),
+        refs: live_view.refs.clone(),
+        index: new_index_id,
+        files: target_files.into_values().collect(),
+        retained_objects,
+    };
+    Ok(PreparedPath {
+        live_view,
+        view,
+        index: decoded_index,
+        index_bytes,
+        bytes,
+        cas_writes,
+        command: path_restore_command(options, paths),
+        matched_paths: matched.len(),
+    })
+}
+
+fn path_matches(spec: &[u8], path: &[u8]) -> bool {
+    if spec.is_empty() {
+        return true;
+    }
+    if path == spec {
+        return true;
+    }
+    let mut prefix = spec.to_vec();
+    prefix.push(b'/');
+    path.starts_with(&prefix)
+}
+
+fn dir_prefix(path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.len() + 1);
+    out.extend_from_slice(path);
+    out.push(b'/');
+    out
+}
+
+fn ancestors(path: &[u8]) -> Vec<BString> {
+    let mut out = Vec::new();
+    let mut cur = path;
+    while let Some(slash) = cur.rfind_byte(b'/') {
+        cur = &cur[..slash];
+        if !cur.is_empty() {
+            out.push(BString::from(cur));
+        }
+    }
+    out
+}
+
+fn sanitize_index_df(map: &mut BTreeMap<BString, IndexInfo>, written: &BTreeSet<BString>) {
+    for path in written {
+        let prefix = dir_prefix(path.as_slice());
+        let descendants: Vec<BString> = map
+            .keys()
+            .filter(|candidate| candidate.as_slice().starts_with(&prefix))
+            .cloned()
+            .collect();
+        for descendant in descendants {
+            map.remove(&descendant);
+        }
+        for ancestor in ancestors(path.as_slice()) {
+            map.remove(&ancestor);
+        }
+    }
+}
+
+fn sanitize_target_files(
+    files: &mut BTreeMap<BString, FileRecord>,
+    written: &BTreeSet<BString>,
+    tracked: &BTreeSet<BString>,
+) -> Result<()> {
+    for path in written {
+        let prefix = dir_prefix(path.as_slice());
+        let colliding: Vec<BString> = files
+            .keys()
+            .filter(|candidate| {
+                candidate.as_slice().starts_with(&prefix)
+                    || ancestors(path.as_slice())
+                        .iter()
+                        .any(|ancestor| ancestor.as_slice() == candidate.as_slice())
+            })
+            .cloned()
+            .collect();
+        for collision in colliding {
+            if !tracked.contains(&collision) {
+                return Err(Error::UnsupportedRepository(format!(
+                    "untracked file {} blocks restore of {}",
+                    escape_path_bytes(collision.as_slice()),
+                    escape_path_bytes(path.as_slice())
+                )));
+            }
+            files.remove(&collision);
+        }
+    }
+    Ok(())
+}
+
+fn extract_index_map(index: &gix::index::State) -> Result<BTreeMap<BString, IndexInfo>> {
+    let mut map = BTreeMap::new();
+    for entry in index.entries() {
+        let path = BString::from(entry.path(index).as_bytes());
+        let mode = entry.mode;
+        if !matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE | Mode::SYMLINK) {
+            return Err(Error::UnsupportedRepository(format!(
+                "unsupported staged entry mode {mode:?} for {}",
+                escape_path_bytes(path.as_slice())
+            )));
+        }
+        let oid_bytes: [u8; 20] = entry.id.as_slice().try_into().map_err(|_| {
+            Error::CorruptObject("index entry object id has unexpected length".to_owned())
+        })?;
+        map.insert(
+            path,
+            IndexInfo {
+                stat: entry.stat,
+                flags: entry.flags,
+                mode,
+                oid: GitOid::from_bytes(oid_bytes),
+            },
+        );
+    }
+    Ok(map)
+}
+
+fn new_index_info(kind: FileKind, oid: GitOid) -> IndexInfo {
+    let mode = match kind {
+        FileKind::Regular => Mode::FILE,
+        FileKind::Executable => Mode::FILE_EXECUTABLE,
+        FileKind::Symlink => Mode::SYMLINK,
+    };
+    IndexInfo {
+        stat: Stat::default(),
+        flags: Flags::empty(),
+        mode,
+        oid,
+    }
+}
+
+fn index_bytes_from_map(entries: &BTreeMap<BString, IndexInfo>) -> Result<Vec<u8>> {
+    let mut state = gix::index::State::new(gix::hash::Kind::Sha1);
+    for (path, info) in entries {
+        let oid = gix::ObjectId::from_bytes_or_panic(&info.oid.as_bytes());
+        state.dangerously_push_entry(info.stat, oid, info.flags, info.mode, path.as_bstr());
+    }
+    serialize_index(&mut state)
+}
+
+fn index_tree(index: &gix::index::State) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
+    let mut out = BTreeMap::new();
+    for entry in index.entries() {
+        let path = BString::from(entry.path(index).as_bytes());
+        let kind = match entry.mode {
+            Mode::FILE => FileKind::Regular,
+            Mode::FILE_EXECUTABLE => FileKind::Executable,
+            Mode::SYMLINK => FileKind::Symlink,
+            other => {
+                return Err(Error::UnsupportedRepository(format!(
+                    "unsupported staged entry mode {other:?} for {}",
+                    escape_path_bytes(path.as_slice())
+                )));
+            }
+        };
+        let oid_bytes: [u8; 20] = entry.id.as_slice().try_into().map_err(|_| {
+            Error::CorruptObject("index entry object id has unexpected length".to_owned())
+        })?;
+        out.insert(path, (kind, GitOid::from_bytes(oid_bytes)));
+    }
+    Ok(out)
+}
+
+fn head_tree(
+    meta: &CheckedRoot,
+    reader: &mut BoundedReader,
+    view: &View,
+) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
+    let trimmed = trim_newline(view.head.as_slice());
+    let commit = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
+        let (_, oid) = resolve_ref_chain(meta, target)?;
+        match oid {
+            Some(oid) => refs::peel_to_commit(reader, oid)?,
+            None => return Ok(BTreeMap::new()),
+        }
+    } else {
+        let oid = GitOid::from_hex(trimmed)?;
+        refs::peel_to_commit(reader, oid)?
+    };
+    commit_tree(reader, commit)
+}
+
+fn commit_tree(
+    reader: &mut BoundedReader,
+    commit: GitOid,
+) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
+    let obj = reader.read(commit)?;
+    if obj.kind != ObjectKind::Commit {
+        return Err(Error::CorruptObject(format!(
+            "object {commit} is a {}, expected commit",
+            obj.kind
+        )));
+    }
+    let parsed = Commit::parse(&obj.data)?;
+    let mut out = BTreeMap::new();
+    flatten_tree(reader, parsed.tree, b"", &mut out)?;
+    Ok(out)
+}
+
+fn resolve_source_tree(
+    meta: &CheckedRoot,
+    reader: &mut BoundedReader,
+    revision: &str,
+) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
+    let oid = refs::resolve_revision_oid(meta, reader, revision, false)?;
+    let tree = peel_to_tree(reader, oid)?;
+    let mut out = BTreeMap::new();
+    flatten_tree(reader, tree, b"", &mut out)?;
+    Ok(out)
+}
+
+fn peel_to_tree(reader: &mut BoundedReader, mut oid: GitOid) -> Result<GitOid> {
+    for _ in 0..MAX_REVISION_HOPS {
+        let obj = reader.read(oid)?;
+        match obj.kind {
+            ObjectKind::Tree => return Ok(oid),
+            ObjectKind::Commit => {
+                let commit = Commit::parse(&obj.data)?;
+                return Ok(commit.tree);
+            }
+            ObjectKind::Tag => {
+                let tag = Tag::parse(&obj.data)?;
+                oid = tag.object;
+            }
+            other @ ObjectKind::Blob => {
+                return Err(Error::UnsupportedRepository(format!(
+                    "source object {oid} is a {other}, expected commit, tag, or tree"
+                )));
+            }
+        }
+    }
+    Err(Error::UnsupportedRepository(
+        "source tag chain exceeds maximum indirection depth".to_owned(),
+    ))
+}
+
+fn path_restore_command(options: &PathRestoreOptions, paths: &[OsString]) -> BString {
+    let mut out = String::from("restore");
+    if options.staged {
+        out.push_str(" --staged");
+    }
+    if options.worktree {
+        out.push_str(" --worktree");
+    }
+    if !options.staged && !options.worktree {
+        out.push_str(" --worktree");
+    }
+    if let Some(rev) = &options.source {
+        out.push_str(" -s ");
+        out.push_str(&escape_path_bytes(rev.as_bytes()));
+    }
+    if !paths.is_empty() {
+        out.push_str(" --");
+    }
+    for arg in paths {
+        let escaped = escape_path_bytes(arg.as_bytes());
+        if out.len() + 1 + escaped.len() > MAX_COMMAND_BYTES {
+            out.push_str(" ...");
+            break;
+        }
+        out.push(' ');
+        out.push_str(&escaped);
+    }
+    BString::from(out)
+}
