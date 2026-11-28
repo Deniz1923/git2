@@ -2,12 +2,14 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 
 use bstr::{BString, ByteSlice};
 use gix::ignore::glob::pattern::Case;
 use gix::index::entry::{Flags, Mode, Stat};
 
 use crate::commit;
+use crate::hooks::{self, HookOptions};
 use crate::object::{Commit, GitOid, ObjectKind, hash_object};
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::recovery::{
@@ -54,6 +56,8 @@ pub struct SwitchOutcome {
     pub detached: bool,
     pub branch: Option<BString>,
     pub changed: bool,
+    /// Warnings from post-checkout hooks that failed without aborting the switch.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -86,13 +90,41 @@ struct TargetPlan {
 /// branch/revision is invalid or missing, local staged/unstaged/untracked/ignored state would be
 /// overwritten, a foreign Git lock exists, or durable execution fails.
 pub fn apply(repo: &LocalRepository, target: &SwitchTarget) -> Result<SwitchOutcome> {
-    apply_with_hook(repo, target, |_| Ok(()))
+    apply_with_options(repo, target, HookOptions::resolve(repo, false, false)?)
+}
+
+/// Switch branches or detach `HEAD` with an explicit hook opt-in policy.
+///
+/// # Errors
+///
+/// Returns the same target, dirty-worktree, lock, and durability errors as [`apply`].
+pub fn apply_with_options(
+    repo: &LocalRepository,
+    target: &SwitchTarget,
+    options: HookOptions,
+) -> Result<SwitchOutcome> {
+    apply_with_options_with_hook(repo, target, options, |_| Ok(()))
 }
 
 #[doc(hidden)]
 pub fn apply_with_hook(
     repo: &LocalRepository,
     target: &SwitchTarget,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<SwitchOutcome> {
+    apply_with_options_with_hook(
+        repo,
+        target,
+        HookOptions::resolve(repo, false, false)?,
+        hook,
+    )
+}
+
+#[doc(hidden)]
+pub fn apply_with_options_with_hook(
+    repo: &LocalRepository,
+    target: &SwitchTarget,
+    options: HookOptions,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<SwitchOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?;
@@ -112,17 +144,22 @@ pub fn apply_with_hook(
     let meta = CheckedRoot::open(repo.git_dir())?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let old_commit =
+        resolve_head_commit_oid(&meta, &live_view).unwrap_or_else(|_| GitOid::from_bytes([0; 20]));
 
     let resolved = resolve_switch_target(&meta, &mut reader, &live_view, target)?;
     if resolved.no_op {
-        return Ok(SwitchOutcome {
+        let outcome = SwitchOutcome {
             operation_id: expected_head,
             after_view: live_view_id,
             target_commit: resolved.target_commit,
             detached: resolved.detached,
             branch: resolved.branch,
             changed: false,
-        });
+            warnings: Vec::new(),
+        };
+        drop(lock);
+        return finish_switch(outcome, repo, options, old_commit);
     }
 
     let source_tree = read_current_head_tree(&meta, &mut reader, &live_view)?;
@@ -144,14 +181,17 @@ pub fn apply_with_hook(
     )?;
 
     if actions.is_empty() && target_view_id == live_view_id {
-        return Ok(SwitchOutcome {
+        let outcome = SwitchOutcome {
             operation_id: expected_head,
             after_view: live_view_id,
             target_commit: resolved.target_commit,
             detached: resolved.detached,
             branch: resolved.branch,
             changed: false,
-        });
+            warnings: Vec::new(),
+        };
+        drop(lock);
+        return finish_switch(outcome, repo, options, old_commit);
     }
 
     let changes = MutationPlan::changes_for_actions(&actions);
@@ -164,14 +204,46 @@ pub fn apply_with_hook(
         changes,
     };
     let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
-    Ok(SwitchOutcome {
+    let outcome = SwitchOutcome {
         operation_id,
         after_view: target_view_id,
         target_commit: resolved.target_commit,
         detached: resolved.detached,
         branch: resolved.branch,
         changed: true,
-    })
+        warnings: Vec::new(),
+    };
+    drop(lock);
+    finish_switch(outcome, repo, options, old_commit)
+}
+
+fn resolve_head_commit_oid(meta: &CheckedRoot, live_view: &View) -> Result<GitOid> {
+    let trimmed = trim_newline(live_view.head.as_slice());
+    if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
+        let (_, oid) = crate::reset::resolve_ref_chain(meta, target_ref)?;
+        oid.ok_or_else(|| Error::UnsupportedRepository("HEAD is unborn".to_owned()))
+    } else {
+        GitOid::from_hex(trimmed)
+    }
+}
+
+fn finish_switch(
+    mut outcome: SwitchOutcome,
+    repo: &LocalRepository,
+    options: HookOptions,
+    old_commit: GitOid,
+) -> Result<SwitchOutcome> {
+    if options.enabled() {
+        let args = [
+            OsString::from(old_commit.to_hex()),
+            OsString::from(outcome.target_commit.to_hex()),
+            OsString::from("1"),
+        ];
+        if let Some(warning) = hooks::run_post_hook(repo, "post-checkout", &args, false)? {
+            outcome.warnings.push(warning);
+        }
+    }
+    Ok(outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
