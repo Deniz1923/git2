@@ -380,8 +380,35 @@ fn prepare_reset_state(
     }
 
     let mut tree_entries = BTreeMap::new();
-    flatten_tree(reader, tree_oid, b"", &mut tree_entries)?;
-    let new_index_bytes = build_index_bytes(&tree_entries)?;
+    let mut gitlinks = BTreeMap::new();
+    flatten_tree(reader, tree_oid, b"", &mut tree_entries, &mut gitlinks)?;
+    if mode == ResetMode::Hard && !gitlinks.is_empty() {
+        let worktree = CheckedRoot::open(repo.workdir())?;
+        for path in gitlinks.keys() {
+            if !matches!(
+                worktree.entry_kind(path.as_slice()),
+                Ok(Some(crate::paths::PathEntryKind::Directory))
+            ) {
+                return Err(Error::UnsupportedRepository(format!(
+                    "submodule {} is not checked out; git2 reset --hard never creates or populates submodule worktrees",
+                    escape_path_bytes(path.as_slice())
+                )));
+            }
+        }
+    }
+    let skip_worktree: BTreeSet<BString> = live_index.map_or_else(BTreeSet::new, |index| {
+        index
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry
+                    .flags
+                    .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+            })
+            .map(|entry| BString::from(entry.path(index).to_vec()))
+            .collect()
+    });
+    let new_index_bytes = build_index_bytes(&tree_entries, &gitlinks, &skip_worktree)?;
     let new_index = decode_index(&new_index_bytes)?;
     validate_index(&new_index)?;
     let new_index_id = ContentId::for_bytes(&new_index_bytes);
@@ -421,6 +448,7 @@ fn prepare_reset_state(
             &new_index,
             &live_map,
             &tree_entries,
+            &skip_worktree,
             policy,
             &mut actions,
         )?
@@ -509,12 +537,19 @@ fn prepare_hard_reset(
     new_index: &gix::index::State,
     live_map: &BTreeMap<BString, EntryState>,
     tree_entries: &BTreeMap<BString, (FileKind, GitOid)>,
+    skip_worktree: &BTreeSet<BString>,
     policy: CapturePolicy,
     actions: &mut Vec<Action>,
 ) -> Result<(Vec<FileRecord>, Vec<Vec<u8>>)> {
     let mut filter = RepoFilter::new_smudge(repo, new_index)?;
-    let (target_blobs, mut cas_writes, mut gitignores) =
-        collect_hard_target_blobs(reader, &mut filter, live_map, tree_entries, policy)?;
+    let (target_blobs, mut cas_writes, mut gitignores) = collect_hard_target_blobs(
+        reader,
+        &mut filter,
+        live_map,
+        tree_entries,
+        skip_worktree,
+        policy,
+    )?;
 
     let worktree = CheckedRoot::open(repo.workdir())?;
     let current_profile = IgnoreProfile::for_live(
@@ -617,6 +652,7 @@ fn collect_hard_target_blobs(
     filter: &mut RepoFilter<'_>,
     live_map: &BTreeMap<BString, EntryState>,
     tree_entries: &BTreeMap<BString, (FileKind, GitOid)>,
+    skip_worktree: &BTreeSet<BString>,
     policy: CapturePolicy,
 ) -> Result<(
     BTreeMap<BString, (EntryState, Vec<u8>)>,
@@ -630,6 +666,11 @@ fn collect_hard_target_blobs(
     let mut cas_writes = Vec::new();
     let mut gitignores = Vec::new();
     for (path, (kind, oid)) in tree_entries {
+        if skip_worktree.contains(path) {
+            // Skip-worktree entries are intentionally absent from the worktree and must
+            // stay absent; their flags are restored verbatim in the index.
+            continue;
+        }
         let obj = reader.read(*oid)?;
         if obj.kind != ObjectKind::Blob {
             return Err(Error::CorruptObject(format!(
@@ -710,6 +751,12 @@ fn inspect_hard_worktree(
             let under_target_file = has_ancestor_in(rel.as_slice(), target_file_set);
             match kind {
                 PathEntryKind::Directory => {
+                    if current_profile.is_opaque(rel.as_slice())
+                        || target_profile.is_opaque(rel.as_slice())
+                    {
+                        // Submodule worktrees are opaque during reset.
+                        continue;
+                    }
                     if name.as_slice() == b".git" && !dir.is_empty() {
                         check_nested_git_dir(
                             dir.as_slice(),
@@ -894,6 +941,7 @@ pub(crate) fn flatten_tree(
     tree_oid: GitOid,
     prefix: &[u8],
     out: &mut BTreeMap<BString, (FileKind, GitOid)>,
+    gitlinks: &mut BTreeMap<BString, GitOid>,
 ) -> Result<()> {
     let obj = reader.read(tree_oid)?;
     if obj.kind != ObjectKind::Tree {
@@ -918,12 +966,18 @@ pub(crate) fn flatten_tree(
         let rel = join_rel(prefix, entry.name.as_slice());
         match entry.mode {
             TreeMode::Gitlink => {
-                return Err(Error::UnsupportedRepository(format!(
-                    "submodules are not supported ({})",
-                    escape_path_bytes(rel.as_slice())
-                )));
+                // A gitlink pins a commit in the submodule's object store. Update only the
+                // index entry; never read from or write to the submodule worktree.
+                if gitlinks.insert(rel.clone(), entry.oid).is_some() {
+                    return Err(Error::CorruptObject(format!(
+                        "duplicate tree path {}",
+                        escape_path_bytes(rel.as_slice())
+                    )));
+                }
             }
-            TreeMode::Directory => flatten_tree(reader, entry.oid, rel.as_slice(), out)?,
+            TreeMode::Directory => {
+                flatten_tree(reader, entry.oid, rel.as_slice(), out, gitlinks)?;
+            }
             TreeMode::File => {
                 if out
                     .insert(rel.clone(), (FileKind::Regular, entry.oid))
@@ -964,6 +1018,8 @@ pub(crate) fn flatten_tree(
 
 pub(crate) fn build_index_bytes(
     entries: &BTreeMap<BString, (FileKind, GitOid)>,
+    gitlinks: &BTreeMap<BString, GitOid>,
+    skip_worktree: &BTreeSet<BString>,
 ) -> Result<Vec<u8>> {
     let mut state = gix::index::State::new(gix::hash::Kind::Sha1);
     for (path, (kind, oid)) in entries {
@@ -972,12 +1028,28 @@ pub(crate) fn build_index_bytes(
             FileKind::Executable => gix::index::entry::Mode::FILE_EXECUTABLE,
             FileKind::Symlink => gix::index::entry::Mode::SYMLINK,
         };
+        let flags = if skip_worktree.contains(path) {
+            // gix only writes the extended flag block when EXTENDED is set as well.
+            gix::index::entry::Flags::EXTENDED | gix::index::entry::Flags::SKIP_WORKTREE
+        } else {
+            gix::index::entry::Flags::empty()
+        };
+        let gix_oid = gix::ObjectId::from_bytes_or_panic(&oid.as_bytes());
+        state.dangerously_push_entry(
+            gix::index::entry::Stat::default(),
+            gix_oid,
+            flags,
+            mode,
+            path.as_bstr(),
+        );
+    }
+    for (path, oid) in gitlinks {
         let gix_oid = gix::ObjectId::from_bytes_or_panic(&oid.as_bytes());
         state.dangerously_push_entry(
             gix::index::entry::Stat::default(),
             gix_oid,
             gix::index::entry::Flags::empty(),
-            mode,
+            gix::index::entry::Mode::COMMIT,
             path.as_bstr(),
         );
     }

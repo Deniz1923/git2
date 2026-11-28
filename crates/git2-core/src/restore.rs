@@ -337,7 +337,22 @@ fn verify_target_files_eligible(
 pub(crate) struct IgnoreProfile {
     search: gix::ignore::Search,
     tracked: BTreeSet<BString>,
+    /// Submodule worktrees are opaque: never descend into them or treat their contents as
+    /// untracked state that restore may remove or reclassify.
+    opaque_dirs: BTreeSet<BString>,
     case: Case,
+}
+
+/// Index paths whose mode is a gitlink (`160000`); their worktree directories stay untouched.
+pub(crate) fn gitlink_set(index: Option<&gix::index::State>) -> BTreeSet<BString> {
+    index.map_or_else(BTreeSet::new, |index| {
+        index
+            .entries()
+            .iter()
+            .filter(|entry| entry.mode == gix::index::entry::Mode::COMMIT)
+            .map(|entry| BString::from(entry.path(index).to_vec()))
+            .collect()
+    })
 }
 
 impl IgnoreProfile {
@@ -365,6 +380,7 @@ impl IgnoreProfile {
         Ok(Self {
             search,
             tracked: tracked_set(index),
+            opaque_dirs: gitlink_set(index),
             case,
         })
     }
@@ -412,9 +428,12 @@ impl IgnoreProfile {
         let mut buf = Vec::new();
         let search =
             gix::ignore::Search::from_git_dir(git_dir, excludes_file, &mut buf, Ignore::default())?;
+        let mut opaque_dirs = gitlink_set(live_index);
+        opaque_dirs.extend(gitlink_set(target_index));
         let mut profile = Self {
             search,
             tracked: tracked_set(live_index),
+            opaque_dirs,
             case,
         };
         let mut descend_dirs = tracked_ancestor_dirs(live_index);
@@ -448,7 +467,10 @@ impl IgnoreProfile {
                 }
                 if kind == PathEntryKind::Directory {
                     let sub = join_rel(dir.as_slice(), name.as_slice());
-                    if !profile.is_ignored(sub.as_slice(), true) || descend_dirs.contains(&sub) {
+                    if !profile.is_opaque(sub.as_slice())
+                        && (!profile.is_ignored(sub.as_slice(), true)
+                            || descend_dirs.contains(&sub))
+                    {
                         queue.push_back(sub);
                     }
                 }
@@ -457,7 +479,25 @@ impl IgnoreProfile {
         Ok(profile)
     }
 
+    /// True when `path` is a submodule worktree (or a path inside one) that must stay untouched.
+    pub(crate) fn is_opaque(&self, path: &[u8]) -> bool {
+        if self.opaque_dirs.contains(path.as_bstr()) {
+            return true;
+        }
+        let mut cur = path;
+        while let Some(slash) = cur.rfind_byte(b'/') {
+            cur = &cur[..slash];
+            if self.opaque_dirs.contains(cur.as_bstr()) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn is_ignored(&self, path: &[u8], is_dir: bool) -> bool {
+        if self.is_opaque(path) {
+            return true;
+        }
         if !is_dir && self.tracked.contains(path.as_bstr()) {
             return false;
         }
@@ -525,6 +565,12 @@ fn inspect_worktree(
             let under_target_file = has_ancestor_in(rel.as_slice(), &target_file_set);
             match kind {
                 PathEntryKind::Directory => {
+                    if current_profile.is_opaque(rel.as_slice())
+                        || target_profile.is_opaque(rel.as_slice())
+                    {
+                        // Submodule worktrees are opaque and never part of a recovery view.
+                        continue;
+                    }
                     if name.as_slice() == b".git" && !dir.is_empty() {
                         check_nested_git_dir(
                             dir.as_slice(),

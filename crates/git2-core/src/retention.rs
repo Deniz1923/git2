@@ -244,15 +244,17 @@ fn index_roots(index: &gix::index::State, roots: &mut Graph) -> Result<()> {
                 "intent-to-add entry has a non-placeholder object ID",
             ));
         }
-        if !matches!(
-            entry.mode,
+        match entry.mode {
             gix::index::entry::Mode::FILE
-                | gix::index::entry::Mode::FILE_EXECUTABLE
-                | gix::index::entry::Mode::SYMLINK
-        ) {
-            return Err(metadata_error("unsupported staged entry mode"));
+            | gix::index::entry::Mode::FILE_EXECUTABLE
+            | gix::index::entry::Mode::SYMLINK => {
+                roots.require(Root(raw_oid(entry.id.as_slice())?, Some(ObjectKind::Blob)))?;
+            }
+            // A gitlink pins a commit in the submodule's object store, which is outside this
+            // repository and deliberately out of recovery scope. Record nothing for it.
+            gix::index::entry::Mode::COMMIT => {}
+            _ => return Err(metadata_error("unsupported staged entry mode")),
         }
-        roots.require(Root(raw_oid(entry.id.as_slice())?, Some(ObjectKind::Blob)))?;
     }
     let mut cache: Vec<_> = index.tree().into_iter().collect();
     while let Some(tree) = cache.pop() {
@@ -396,12 +398,9 @@ impl Graph {
                         EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link => {
                             ObjectKind::Blob
                         }
-                        EntryKind::Commit => {
-                            return Err(Error::UnsupportedRepository(
-                                "historical Git trees containing submodule links are not supported"
-                                    .to_owned(),
-                            ));
-                        }
+                        // A gitlink's commit lives in the submodule's object store. Retention
+                        // records nothing for it, just as for an index gitlink.
+                        EntryKind::Commit => continue,
                     };
                     self.require(Root(raw_oid(entry.oid.as_bytes())?, Some(kind)))?;
                 }
