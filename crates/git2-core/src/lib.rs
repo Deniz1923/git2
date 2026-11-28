@@ -31,6 +31,8 @@ pub mod reset;
 #[cfg(unix)]
 pub mod restore;
 #[cfg(unix)]
+pub mod restore_path;
+#[cfg(unix)]
 pub mod retention;
 #[cfg(unix)]
 pub mod stage;

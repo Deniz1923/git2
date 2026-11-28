@@ -32,6 +32,8 @@ use git2_core::reset::{self, ResetMode, ResetOutcome};
 #[cfg(unix)]
 use git2_core::restore;
 #[cfg(unix)]
+use git2_core::restore_path::{self, PathRestoreOptions, PathRestoreOutcome};
+#[cfg(unix)]
 use git2_core::stage::{self, AddOutcome};
 use git2_core::store::ObjectStore;
 #[cfg(unix)]
@@ -125,17 +127,9 @@ enum Command {
     #[cfg(unix)]
     Tag(TagArgs),
 
-    /// Preview or restore a previously recorded recovery view.
+    /// Restore literal paths from the index or a revision, or a recorded recovery view.
     #[cfg(unix)]
-    Restore {
-        /// Full 64-character recovery view identifier.
-        #[arg(long)]
-        view: ContentId,
-
-        /// Preview changes without modifying Git state or recovery history.
-        #[arg(long)]
-        dry_run: bool,
-    },
+    Restore(RestoreArgs),
 
     /// Move HEAD (or the current branch), optionally resetting index and worktree paths.
     #[cfg(unix)]
@@ -280,6 +274,39 @@ struct BranchArgs {
     /// Branch name(s) or start point.
     #[arg(value_name = "ARG")]
     args: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct RestoreArgs {
+    /// Full 64-character recovery view identifier (mutually exclusive with paths and flags).
+    #[arg(
+        long,
+        value_name = "VIEW",
+        conflicts_with_all = ["staged", "worktree", "source", "paths"]
+    )]
+    view: Option<ContentId>,
+
+    /// Restore index entries for the matched paths (source defaults to HEAD).
+    #[arg(long, conflicts_with = "view")]
+    staged: bool,
+
+    /// Restore worktree files for the matched paths (source defaults to the index).
+    #[arg(long, conflicts_with = "view")]
+    worktree: bool,
+
+    /// Revision whose tree supplies the restored blobs.
+    #[arg(short = 's', long, value_name = "REV", conflicts_with = "view")]
+    source: Option<String>,
+
+    /// Preview changes without modifying Git state or recovery history.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Literal files or directories relative to the current directory (use `--` for leading `-`).
+    #[arg(value_name = "PATH")]
+    paths: Vec<OsString>,
 }
 
 #[cfg(unix)]
@@ -488,7 +515,7 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Tag(args) => run_tag(&args),
         #[cfg(unix)]
-        Command::Restore { view, dry_run } => run_restore(view, dry_run),
+        Command::Restore(args) => run_restore(&args),
         #[cfg(unix)]
         Command::Reset {
             soft,
@@ -614,20 +641,48 @@ fn print_preview_changes(changes: &[Change]) {
 }
 
 #[cfg(unix)]
-fn run_restore(view: ContentId, dry_run: bool) -> anyhow::Result<()> {
+fn run_restore(args: &RestoreArgs) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    if dry_run {
-        let plan = restore::plan(&repository, view)
-            .with_context(|| format!("could not plan restore to view {view}"))?;
+    if let Some(view) = args.view {
+        if args.dry_run {
+            let plan = restore::plan(&repository, view)
+                .with_context(|| format!("could not plan restore to view {view}"))?;
+            print_preview_changes(plan.changes());
+            return Ok(());
+        }
+
+        let operation_id = run_restore_apply(&repository, view)
+            .with_context(|| format!("could not restore view {view}"))?;
+        println!("restored view {view} as operation {operation_id}");
+        return Ok(());
+    }
+
+    if args.paths.is_empty() {
+        bail!(
+            "usage: git2 restore [--staged] [--worktree] [-s <source>] [--] <path>... (or --view <id>)"
+        );
+    }
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let options = PathRestoreOptions {
+        staged: args.staged,
+        worktree: args.worktree,
+        source: args.source.clone(),
+    };
+    if args.dry_run {
+        let plan = restore_path::plan(&repository, &cwd, &options, &args.paths)
+            .context("could not plan path restore")?;
         print_preview_changes(plan.changes());
         return Ok(());
     }
 
-    let operation_id = run_restore_apply(&repository, view)
-        .with_context(|| format!("could not restore view {view}"))?;
-    println!("restored view {view} as operation {operation_id}");
+    let outcome = run_restore_path_apply(&repository, &cwd, &options, &args.paths)
+        .context("could not restore paths")?;
+    println!(
+        "restored {} path(s) at view {} as operation {}",
+        outcome.matched_paths, outcome.after_view, outcome.operation_id
+    );
     Ok(())
 }
 
@@ -1116,6 +1171,26 @@ fn run_restore_apply(
     view: ContentId,
 ) -> git2_core::Result<ContentId> {
     restore::apply(repository, view)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_restore_path_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &PathRestoreOptions,
+    paths: &[OsString],
+) -> git2_core::Result<PathRestoreOutcome> {
+    restore_path::apply_with_hook(repository, cwd, options, paths, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_restore_path_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &PathRestoreOptions,
+    paths: &[OsString],
+) -> git2_core::Result<PathRestoreOutcome> {
+    restore_path::apply(repository, cwd, options, paths)
 }
 
 #[cfg(all(unix, debug_assertions))]

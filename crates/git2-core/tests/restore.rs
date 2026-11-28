@@ -1,17 +1,20 @@
 #![cfg(unix)]
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use git2_core::Error;
 use git2_core::recovery::{ContentId, Operation, RecoveryStore};
 use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::restore;
+use git2_core::restore_path::{self, PathRestoreOptions, PathRestoreOutcome};
 use git2_core::store::ObjectStore;
-use git2_core::transaction::{self, escape_path_bytes, format_change_line};
+use git2_core::transaction::{self, Failpoint, escape_path_bytes, format_change_line};
+use git2_core::undo;
 
 fn git_cmd(path: &Path, args: &[&str]) -> Output {
     Command::new("git")
@@ -570,4 +573,703 @@ fn restore_swaps_file_and_directory_and_df_refs() {
     // Verify recovery handles no pending left behind
     let rec = transaction::RecoveryRepository::open(dir.path()).unwrap();
     assert!(transaction::pending(&rec).unwrap().is_none());
+}
+
+// ---- Path-scoped `git2 restore` (Milestone 12) ----
+
+fn git_output(path: &Path, args: &[&str]) -> Vec<u8> {
+    let output = git_cmd(path, args);
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn durable_state(path: &Path) -> (Vec<u8>, Vec<u8>) {
+    // First status refreshes stat-cache data after a worktree rewrite; compare the settled view.
+    let _ = git_cmd(path, &["status", "--porcelain=v1", "-z"]);
+    (
+        git_output(path, &["status", "--porcelain=v1", "-z"]),
+        git_output(path, &["ls-files", "--stage", "-z"]),
+    )
+}
+
+fn init_twin() -> (tempfile::TempDir, tempfile::TempDir) {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    for dir in [first.path(), second.path()] {
+        git(
+            dir,
+            &["init", "--quiet", "-b", "main", "--object-format=sha1"],
+        );
+        fs::create_dir_all(dir.join("dir/sub")).unwrap();
+        fs::write(dir.join("base.txt"), b"base\n").unwrap();
+        fs::write(dir.join("dir/a.txt"), b"a\n").unwrap();
+        fs::write(dir.join("dir/sub/b.txt"), b"b\n").unwrap();
+        git(dir, &["add", "base.txt", "dir"]);
+        git(dir, &["commit", "-q", "-m", "initial"]);
+    }
+    (first, second)
+}
+
+fn path_options(staged: bool, worktree: bool, source: Option<&str>) -> PathRestoreOptions {
+    PathRestoreOptions {
+        staged,
+        worktree,
+        source: source.map(ToOwned::to_owned),
+    }
+}
+
+fn apply_paths(
+    dir: &Path,
+    repo: &LocalRepository,
+    paths: &[OsString],
+    staged: bool,
+    worktree: bool,
+    source: Option<&str>,
+) -> git2_core::Result<PathRestoreOutcome> {
+    restore_path::apply(repo, dir, &path_options(staged, worktree, source), paths)
+}
+
+fn str_paths(paths: &[&str]) -> Vec<OsString> {
+    paths.iter().map(OsString::from).collect()
+}
+
+#[test]
+fn path_restore_worktree_from_index_matches_git() {
+    let (git2_dir, oracle_dir) = init_twin();
+    let repo = LocalRepository::discover(git2_dir.path()).unwrap();
+    let adoption = repo.adopt(AdoptOptions::default()).unwrap();
+    assert_eq!(adoption.view_id, store_view(&repo));
+
+    for dir in [git2_dir.path(), oracle_dir.path()] {
+        fs::write(dir.join("base.txt"), b"dirty base\n").unwrap();
+        fs::remove_file(dir.join("dir/sub/b.txt")).unwrap();
+    }
+    let before = durable_state(git2_dir.path());
+
+    let plan = restore_path::plan(
+        &repo,
+        git2_dir.path(),
+        &path_options(false, true, None),
+        &str_paths(&["base.txt", "dir/sub/b.txt"]),
+    )
+    .unwrap();
+    assert!(!plan.changes().is_empty());
+    assert_eq!(durable_state(git2_dir.path()), before);
+    assert_eq!(
+        fs::read(git2_dir.path().join("base.txt")).unwrap(),
+        b"dirty base\n"
+    );
+
+    apply_paths(
+        git2_dir.path(),
+        &repo,
+        &str_paths(&["base.txt", "dir/sub/b.txt"]),
+        false,
+        true,
+        None,
+    )
+    .unwrap();
+    git(
+        oracle_dir.path(),
+        &["restore", "--", "base.txt", "dir/sub/b.txt"],
+    );
+
+    assert_eq!(
+        durable_state(git2_dir.path()),
+        durable_state(oracle_dir.path())
+    );
+    assert_eq!(
+        fs::read(git2_dir.path().join("base.txt")).unwrap(),
+        fs::read(oracle_dir.path().join("base.txt")).unwrap()
+    );
+    assert_eq!(
+        fs::read(git2_dir.path().join("dir/sub/b.txt")).unwrap(),
+        b"b\n"
+    );
+    git(git2_dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+fn store_view(repo: &LocalRepository) -> ContentId {
+    RecoveryStore::open(repo.git_dir())
+        .unwrap()
+        .current_view()
+        .unwrap()
+}
+
+#[test]
+fn path_restore_staged_and_both_modes_match_git() {
+    let (git2_dir, oracle_dir) = init_twin();
+    let repo = LocalRepository::discover(git2_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    for dir in [git2_dir.path(), oracle_dir.path()] {
+        fs::write(dir.join("base.txt"), b"staged change\n").unwrap();
+        git(dir, &["add", "base.txt"]);
+    }
+
+    apply_paths(
+        git2_dir.path(),
+        &repo,
+        &str_paths(&["base.txt"]),
+        true,
+        false,
+        None,
+    )
+    .unwrap();
+    git(
+        oracle_dir.path(),
+        &["restore", "--staged", "--", "base.txt"],
+    );
+    assert_eq!(
+        durable_state(git2_dir.path()),
+        durable_state(oracle_dir.path())
+    );
+    assert_eq!(
+        fs::read(git2_dir.path().join("base.txt")).unwrap(),
+        b"staged change\n"
+    );
+
+    // Both modes: index and worktree return to HEAD while an extra unstaged edit is discarded.
+    for dir in [git2_dir.path(), oracle_dir.path()] {
+        fs::write(dir.join("base.txt"), b"staged again\n").unwrap();
+        git(dir, &["add", "base.txt"]);
+        fs::write(dir.join("base.txt"), b"unstaged again\n").unwrap();
+    }
+    apply_paths(
+        git2_dir.path(),
+        &repo,
+        &str_paths(&["base.txt"]),
+        true,
+        true,
+        None,
+    )
+    .unwrap();
+    git(
+        oracle_dir.path(),
+        &["restore", "--staged", "--worktree", "--", "base.txt"],
+    );
+    assert_eq!(
+        durable_state(git2_dir.path()),
+        durable_state(oracle_dir.path())
+    );
+    assert_eq!(
+        fs::read(git2_dir.path().join("base.txt")).unwrap(),
+        b"base\n"
+    );
+    git(git2_dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn path_restore_source_absent_file_directory_and_dash_paths_match_git() {
+    let (git2_dir, oracle_dir) = init_twin();
+    let repo = LocalRepository::discover(git2_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    for dir in [git2_dir.path(), oracle_dir.path()] {
+        fs::write(dir.join("gone.txt"), b"only in first commit\n").unwrap();
+        fs::write(dir.join("-dash.txt"), b"dash\n").unwrap();
+        git(dir, &["add", "--", "gone.txt", "-dash.txt"]);
+        git(dir, &["commit", "-q", "-m", "extra files"]);
+        git(dir, &["rm", "-q", "gone.txt"]);
+        git(dir, &["commit", "-q", "-m", "remove gone"]);
+        git(dir, &["branch", "with-gone", "HEAD~1"]);
+        git(dir, &["checkout", "-q", "--detach", "HEAD~1"]);
+        fs::write(dir.join("dir/a.txt"), b"dirty a\n").unwrap();
+        fs::write(dir.join("dir/sub/b.txt"), b"dirty b\n").unwrap();
+        fs::write(dir.join("-dash.txt"), b"dirty dash\n").unwrap();
+    }
+
+    let paths = str_paths(&["gone.txt", "dir", "-dash.txt"]);
+    let source = Some("with-gone");
+    apply_paths(git2_dir.path(), &repo, &paths, true, true, source).unwrap();
+    git(
+        oracle_dir.path(),
+        &[
+            "restore",
+            "--staged",
+            "--worktree",
+            "--source=with-gone",
+            "--",
+            "gone.txt",
+            "dir",
+            "-dash.txt",
+        ],
+    );
+
+    // `with-gone` contains gone.txt, so this source restores it in both repos. To exercise an
+    // absent source path, restore from `main` (which lacks gone.txt) afterwards.
+    assert_eq!(
+        durable_state(git2_dir.path()),
+        durable_state(oracle_dir.path())
+    );
+    assert_eq!(
+        fs::read(git2_dir.path().join("gone.txt")).unwrap(),
+        b"only in first commit\n"
+    );
+
+    apply_paths(
+        git2_dir.path(),
+        &repo,
+        &str_paths(&["gone.txt"]),
+        true,
+        true,
+        Some("main"),
+    )
+    .unwrap();
+    git(
+        oracle_dir.path(),
+        &[
+            "restore",
+            "--staged",
+            "--worktree",
+            "--source=main",
+            "--",
+            "gone.txt",
+        ],
+    );
+    assert_eq!(
+        durable_state(git2_dir.path()),
+        durable_state(oracle_dir.path())
+    );
+    assert!(!git2_dir.path().join("gone.txt").exists());
+    assert_eq!(fs::read(git2_dir.path().join("dir/a.txt")).unwrap(), b"a\n");
+    assert_eq!(
+        fs::read(git2_dir.path().join("-dash.txt")).unwrap(),
+        b"dash\n"
+    );
+    git(git2_dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn path_restore_modes_autocrlf_and_non_utf8_match_git() {
+    let (git2_dir, oracle_dir) = init_twin();
+    let non_utf8 = OsStr::from_bytes(b"raw_\xfe\x80.txt");
+    for dir in [git2_dir.path(), oracle_dir.path()] {
+        git(dir, &["config", "core.autocrlf", "true"]);
+        fs::write(dir.join("dos.txt"), b"line1\r\nline2\r\n").unwrap();
+        fs::write(dir.join("script.sh"), b"#!/bin/sh\necho hi\n").unwrap();
+        let mut perms = fs::metadata(dir.join("script.sh")).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(dir.join("script.sh"), perms).unwrap();
+        symlink("base.txt", dir.join("link.txt")).unwrap();
+        fs::write(dir.join(non_utf8), b"non-utf8 bytes\n").unwrap();
+        git(dir, &["add", "dos.txt", "script.sh", "link.txt"]);
+        let status = Command::new("git")
+            .args([OsStr::new("add"), non_utf8])
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "git2 test")
+            .env("GIT_AUTHOR_EMAIL", "git2@example.invalid")
+            .env("GIT_COMMITTER_NAME", "git2 test")
+            .env("GIT_COMMITTER_EMAIL", "git2@example.invalid")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        git(dir, &["commit", "-q", "-m", "modes"]);
+        fs::write(dir.join("dos.txt"), b"line1\nline2\n").unwrap();
+        fs::write(dir.join("script.sh"), b"#!/bin/sh\necho changed\n").unwrap();
+        fs::remove_file(dir.join("link.txt")).unwrap();
+        symlink("base.txt", dir.join("link.txt")).unwrap();
+        fs::write(dir.join(non_utf8), b"dirty non-utf8\n").unwrap();
+    }
+    let repo = LocalRepository::discover(git2_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    let paths = vec![
+        OsString::from("dos.txt"),
+        OsString::from("script.sh"),
+        OsString::from("link.txt"),
+        OsString::from(non_utf8),
+    ];
+    apply_paths(git2_dir.path(), &repo, &paths, false, true, None).unwrap();
+    let git_args: Vec<&OsStr> = vec![
+        OsStr::new("restore"),
+        OsStr::new("--"),
+        OsStr::new("dos.txt"),
+        OsStr::new("script.sh"),
+        OsStr::new("link.txt"),
+        non_utf8,
+    ];
+    let out = git_bytes_raw(oracle_dir.path(), &git_args);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    assert_eq!(
+        durable_state(git2_dir.path()),
+        durable_state(oracle_dir.path())
+    );
+    assert_eq!(
+        snapshot_worktree_state(git2_dir.path()),
+        snapshot_worktree_state(oracle_dir.path())
+    );
+    assert_eq!(
+        fs::read(git2_dir.path().join("dos.txt")).unwrap(),
+        b"line1\r\nline2\r\n"
+    );
+    assert_eq!(
+        fs::symlink_metadata(git2_dir.path().join("script.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0o111
+    );
+    assert_eq!(
+        fs::read_link(git2_dir.path().join("link.txt")).unwrap(),
+        Path::new("base.txt")
+    );
+    git(git2_dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+fn git_bytes_raw(path: &Path, args: &[&OsStr]) -> Output {
+    Command::new("git")
+        .args(args)
+        .current_dir(path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "git2 test")
+        .env("GIT_AUTHOR_EMAIL", "git2@example.invalid")
+        .env("GIT_COMMITTER_NAME", "git2 test")
+        .env("GIT_COMMITTER_EMAIL", "git2@example.invalid")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn path_restore_refuses_unmatched_pathspec_without_writes() {
+    let dir = init_repo();
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    fs::write(dir.path().join("base.txt"), b"dirty\n").unwrap();
+    let before = durable_state(dir.path());
+    let index_before = fs::read(dir.path().join(".git/index")).unwrap();
+
+    let err = apply_paths(
+        dir.path(),
+        &repo,
+        &str_paths(&["no/such/path"]),
+        false,
+        true,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("did not match"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(durable_state(dir.path()), before);
+    assert_eq!(
+        fs::read(dir.path().join(".git/index")).unwrap(),
+        index_before
+    );
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"dirty\n");
+    assert!(
+        !RecoveryStore::open(repo.git_dir())
+            .unwrap()
+            .has_pending()
+            .unwrap()
+    );
+}
+
+#[test]
+fn path_restore_refuses_unmerged_entry_without_writes() {
+    let dir = init_repo();
+    git(dir.path(), &["checkout", "-q", "-b", "other"]);
+    fs::write(dir.path().join("base.txt"), b"other\n").unwrap();
+    git(dir.path(), &["commit", "-q", "-am", "other edit"]);
+    git(dir.path(), &["checkout", "-q", "main"]);
+    fs::write(dir.path().join("base.txt"), b"main\n").unwrap();
+    git(dir.path(), &["commit", "-q", "-am", "main edit"]);
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    let _ = git_cmd(dir.path(), &["merge", "other"]);
+    let dirty = fs::read(dir.path().join("base.txt")).unwrap();
+
+    let err = apply_paths(
+        dir.path(),
+        &repo,
+        &str_paths(&["base.txt"]),
+        false,
+        true,
+        None,
+    )
+    .unwrap_err();
+    let text = err.to_string().to_lowercase();
+    assert!(
+        text.contains("conflict") || text.contains("unmerged"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), dirty);
+    assert!(
+        !RecoveryStore::open(repo.git_dir())
+            .unwrap()
+            .has_pending()
+            .unwrap()
+    );
+}
+
+#[test]
+fn path_restore_refuses_pending_transaction() {
+    let dir = init_repo();
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    fs::write(dir.path().join("base.txt"), b"dirty\n").unwrap();
+
+    let crashed = restore_path::apply_with_hook(
+        &repo,
+        dir.path(),
+        &path_options(false, true, None),
+        &str_paths(&["base.txt"]),
+        |fp| {
+            if fp == Failpoint::AfterPrepare {
+                Err(Error::UnsupportedRepository("injected stop".to_owned()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(crashed.is_err());
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+    assert!(store.has_pending().unwrap());
+
+    let err = apply_paths(
+        dir.path(),
+        &repo,
+        &str_paths(&["base.txt"]),
+        false,
+        true,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("pending transaction"),
+        "unexpected error: {err}"
+    );
+    let recovery = transaction::RecoveryRepository::open(dir.path()).unwrap();
+    transaction::rollback(&recovery).unwrap();
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"dirty\n");
+    assert!(
+        !RecoveryStore::open(repo.git_dir())
+            .unwrap()
+            .has_pending()
+            .unwrap()
+    );
+}
+
+#[test]
+fn path_restore_failpoints_recover_or_roll_back() {
+    let failpoints = [
+        Failpoint::AfterPrepare,
+        Failpoint::BeforeAction(0),
+        Failpoint::AfterAction(0),
+        Failpoint::BeforeFinalize,
+        Failpoint::AfterOperationWrite,
+        Failpoint::AfterHeadSelection,
+        Failpoint::BeforePendingCleanup,
+    ];
+    for failpoint in failpoints {
+        let dir = init_repo();
+        let repo = LocalRepository::discover(dir.path()).unwrap();
+        repo.adopt(AdoptOptions::default()).unwrap();
+        fs::write(dir.path().join("base.txt"), b"dirty before restore\n").unwrap();
+        let err = restore_path::apply_with_hook(
+            &repo,
+            dir.path(),
+            &path_options(false, true, None),
+            &str_paths(&["base.txt"]),
+            |fp| {
+                if fp == failpoint {
+                    Err(Error::UnsupportedRepository("injected stop".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected stop"));
+        let store = RecoveryStore::open(repo.git_dir()).unwrap();
+        assert!(store.has_pending().unwrap(), "failpoint {failpoint:?}");
+
+        let recovery = transaction::RecoveryRepository::open(dir.path()).unwrap();
+        transaction::recover(&recovery).unwrap();
+        assert!(
+            !RecoveryStore::open(repo.git_dir())
+                .unwrap()
+                .has_pending()
+                .unwrap(),
+            "failpoint {failpoint:?} left pending state"
+        );
+        let expected = if failpoint == Failpoint::AfterPrepare {
+            b"dirty before restore\n".as_slice()
+        } else {
+            b"base\n".as_slice()
+        };
+        assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), expected);
+        git(dir.path(), &["fsck", "--full", "--strict"]);
+    }
+}
+
+#[test]
+fn path_restore_undo_restores_exact_dirty_pre_state() {
+    let dir = init_repo();
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    fs::write(dir.path().join("base.txt"), b"precious dirty bytes\n").unwrap();
+    let dirty = fs::read(dir.path().join("base.txt")).unwrap();
+    let index_before = fs::read(dir.path().join(".git/index")).unwrap();
+    let status_before = durable_state(dir.path());
+
+    let outcome = apply_paths(
+        dir.path(),
+        &repo,
+        &str_paths(&["base.txt"]),
+        false,
+        true,
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome.matched_paths, 1);
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"base\n");
+    let op = RecoveryStore::open(repo.git_dir())
+        .unwrap()
+        .read_operation(outcome.operation_id)
+        .unwrap();
+    assert!(
+        matches!(op.kind, git2_core::recovery::OperationKind::Git2(ref command) if command.starts_with(b"restore")),
+        "unexpected operation kind: {:?}",
+        op.kind
+    );
+
+    undo::apply(&repo).unwrap();
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), dirty);
+    assert_eq!(
+        fs::read(dir.path().join(".git/index")).unwrap(),
+        index_before
+    );
+    assert_eq!(durable_state(dir.path()), status_before);
+    assert!(
+        !RecoveryStore::open(repo.git_dir())
+            .unwrap()
+            .has_pending()
+            .unwrap()
+    );
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn path_restore_preserves_untracked_ignored_and_swaps_file_directory() {
+    let (git2_dir, oracle_dir) = init_twin();
+    for dir in [git2_dir.path(), oracle_dir.path()] {
+        fs::write(dir.join("swap"), b"file form\n").unwrap();
+        fs::write(dir.join(".gitignore"), b"*.log\n").unwrap();
+        git(dir, &["add", "--", "swap", ".gitignore"]);
+        git(dir, &["commit", "-q", "-m", "file form"]);
+        fs::remove_file(dir.join("swap")).unwrap();
+        fs::create_dir(dir.join("swap")).unwrap();
+        fs::write(dir.join("swap/nested.txt"), b"dir form\n").unwrap();
+        git(dir, &["add", "--", "swap/nested.txt"]);
+        git(dir, &["commit", "-q", "-m", "dir form"]);
+        fs::write(dir.join("untracked.txt"), b"leave me\n").unwrap();
+        fs::write(dir.join("secret.log"), b"ignored secret\n").unwrap();
+    }
+    let repo = LocalRepository::discover(git2_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    apply_paths(
+        git2_dir.path(),
+        &repo,
+        &str_paths(&["swap"]),
+        true,
+        true,
+        Some("HEAD~1"),
+    )
+    .unwrap();
+    git(
+        oracle_dir.path(),
+        &[
+            "restore",
+            "--staged",
+            "--worktree",
+            "--source=HEAD~1",
+            "--",
+            "swap",
+        ],
+    );
+    assert_eq!(
+        durable_state(git2_dir.path()),
+        durable_state(oracle_dir.path())
+    );
+    assert_eq!(
+        fs::read(git2_dir.path().join("swap")).unwrap(),
+        b"file form\n"
+    );
+    assert_eq!(
+        fs::read(git2_dir.path().join("untracked.txt")).unwrap(),
+        b"leave me\n"
+    );
+    assert_eq!(
+        fs::read(git2_dir.path().join("secret.log")).unwrap(),
+        b"ignored secret\n"
+    );
+    git(git2_dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn path_restore_accepts_annotated_tag_source_and_dry_run_writes_nothing() {
+    let dir = init_repo();
+    git(
+        dir.path(),
+        &["tag", "-a", "-m", "old tree", "old", "HEAD~0"],
+    );
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    fs::write(dir.path().join("base.txt"), b"dirty\n").unwrap();
+
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+    let head_before = store.head().unwrap();
+    let view_before = store.current_view().unwrap();
+    let index_before = fs::read(dir.path().join(".git/index")).unwrap();
+    let ops_before = oplog_ids(&store).len();
+    let plan = restore_path::plan(
+        &repo,
+        dir.path(),
+        &path_options(false, true, Some("old")),
+        &str_paths(&["base.txt"]),
+    )
+    .unwrap();
+    assert!(
+        plan.changes()
+            .iter()
+            .any(|change| format_change_line(change).contains("base.txt"))
+    );
+    assert_eq!(store.head().unwrap(), head_before);
+    assert_eq!(store.current_view().unwrap(), view_before);
+    assert_eq!(oplog_ids(&store).len(), ops_before);
+    assert_eq!(
+        fs::read(dir.path().join(".git/index")).unwrap(),
+        index_before
+    );
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"dirty\n");
+
+    let outcome = apply_paths(
+        dir.path(),
+        &repo,
+        &str_paths(&["base.txt"]),
+        false,
+        true,
+        Some("old"),
+    )
+    .unwrap();
+    assert_eq!(outcome.matched_paths, 1);
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"base\n");
+    git(dir.path(), &["fsck", "--full", "--strict"]);
 }
