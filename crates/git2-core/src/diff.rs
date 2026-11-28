@@ -96,7 +96,7 @@ pub fn resolve_diff_args(
         return Ok((commits, after_separator.to_vec()));
     }
 
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let worktree = CheckedRoot::open(repo.workdir())?;
@@ -194,7 +194,7 @@ pub fn diff(repo: &LocalRepository, cwd: &Path, options: &DiffOptions<'_>) -> Re
         ));
     }
 
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let (old, new) = collect_sides(repo, options, &meta, &mut reader)?;

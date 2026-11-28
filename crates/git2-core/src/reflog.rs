@@ -258,7 +258,7 @@ pub fn append_action_for_ref(
     committer: &crate::object::Signature,
 ) -> Result<Option<Action>> {
     let path = log_path_for_ref(ref_name)?;
-    let root = CheckedRoot::open(repo.git_dir())?;
+    let root = repo.meta_root()?;
     let exists = log_exists(&root, path.as_slice())?;
     if !ReflogPolicy::from_repo(repo)?.allows(ref_name, exists) {
         return Ok(None);
@@ -364,7 +364,7 @@ pub fn rename_actions(
 ) -> Result<Vec<Action>> {
     let old_path = log_path_for_ref(old_ref)?;
     let new_path = log_path_for_ref(new_ref)?;
-    let root = CheckedRoot::open(repo.git_dir())?;
+    let root = repo.meta_root()?;
     let source_exists = log_exists(&root, old_path.as_slice())?;
     let destination_exists = log_exists(&root, new_path.as_slice())?;
     if !ReflogPolicy::from_repo(repo)?.allows(new_ref, source_exists || destination_exists) {
@@ -388,7 +388,7 @@ pub fn rename_actions(
 /// Returns an error if the ref name is unsupported.
 pub fn remove_action_for_ref(repo: &LocalRepository, ref_name: &[u8]) -> Result<Option<Action>> {
     let path = log_path_for_ref(ref_name)?;
-    let root = CheckedRoot::open(repo.git_dir())?;
+    let root = repo.meta_root()?;
     if !log_exists(&root, path.as_slice())? {
         return Ok(None);
     }

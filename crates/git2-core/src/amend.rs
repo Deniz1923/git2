@@ -122,7 +122,7 @@ pub fn apply_with_options_with_hook(
 
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let choice = signing::resolve_commit_signing(repo, options.sign);
     // The hook-edited message (when present) is the one signed and written; the original
     // `AmendMessage` only decides how the initial hook input was derived.
@@ -158,7 +158,7 @@ pub fn apply_with_options_with_hook(
         &committer,
     )?);
     actions.extend(head_plan.actions);
-    ensure_no_foreign_locks(repo.git_dir(), &actions)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
 
     let target_view_id = persist_commit_view(
         &store,
@@ -198,7 +198,7 @@ pub fn apply_with_options_with_hook(
 }
 
 fn read_head_message(repo: &LocalRepository, live_view: &View) -> Result<BString> {
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let head_oid = resolve_head_commit(&meta, live_view.head.as_slice())?;

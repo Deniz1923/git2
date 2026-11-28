@@ -158,7 +158,7 @@ pub fn apply_with_hook(
         Some(&prepared.bytes),
         None,
     )?;
-    ensure_no_foreign_locks(repo.git_dir(), &plan.actions)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
     let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
     Ok(PathRestoreOutcome {
         operation_id,
@@ -204,7 +204,7 @@ fn prepare(
 
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let source_tree = match options.source.as_deref() {
         Some(rev) => resolve_source_tree(&meta, &mut reader, rev)?,
         None if staged => head_tree(&meta, &mut reader, &live_view)?,

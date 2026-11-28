@@ -52,14 +52,16 @@ impl ObjectStore {
                 "only SHA-1 repositories are supported".to_owned(),
             ));
         }
-        let git_dir = repository.path().to_path_buf();
+        // Loose and packed objects always live in the common dir. For a linked worktree
+        // `repository.path()` is the per-worktree git dir, which has no `objects/`.
+        let git_dir = repository.common_dir().to_path_buf();
         Ok(Self {
             repository,
             git_dir,
         })
     }
 
-    /// Return the canonical Git directory.
+    /// Return the Git directory that owns the object database (the common dir).
     #[must_use]
     pub fn git_dir(&self) -> &Path {
         &self.git_dir

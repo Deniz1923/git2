@@ -28,7 +28,7 @@ const MAX_TAG_DEPTH: usize = 32;
 /// Returns an error if `HEAD` is unborn, the revision is unknown or ambiguous, an object is
 /// missing or corrupt, or an annotated tag chain exceeds the indirection limit.
 pub fn show(repo: &LocalRepository, object: Option<&str>) -> Result<Vec<u8>> {
-    let meta = CheckedRoot::open(repo.git_dir())?;
+    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let mut out = Vec::new();

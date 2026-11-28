@@ -16,7 +16,6 @@ use std::process::{Command, ExitStatus, Stdio};
 use bstr::BString;
 
 use crate::commit::normalize_message_bytes;
-use crate::paths::CheckedRoot;
 use crate::recovery::{FileKind, OperationKind, RecoveryLock, RecoveryStore};
 use crate::repository::{ExternalImport, LocalRepository};
 use crate::{Error, Result};
@@ -85,7 +84,7 @@ fn hook_directory(repo: &LocalRepository) -> Result<Option<PathBuf>> {
         };
         return Ok(Some(resolved));
     }
-    Ok(Some(repo.git_dir().join("hooks")))
+    Ok(Some(repo.common_dir().join("hooks")))
 }
 
 fn hook_presence(repo: &LocalRepository, name: &str) -> Result<HookPresence> {
@@ -230,7 +229,7 @@ pub(crate) fn run_commit_hooks(
     record_hook_view(repo, store, lock, "pre-hook")?;
 
     let edit_path = git_relative(repo, "COMMIT_EDITMSG");
-    CheckedRoot::open(repo.git_dir())?.write_entry_atomic(
+    repo.meta_root()?.write_entry_atomic(
         b"COMMIT_EDITMSG",
         FileKind::Regular,
         initial_message,
