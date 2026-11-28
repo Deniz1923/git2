@@ -73,7 +73,7 @@ impl LogEntry {
     }
 }
 
-fn format_git_date(timestamp: i64, offset_minutes: i16) -> String {
+pub(crate) fn format_git_date(timestamp: i64, offset_minutes: i16) -> String {
     let time = gix::date::Time::new(timestamp, i32::from(offset_minutes) * 60);
     time.format(gix::date::time::format::DEFAULT)
         .unwrap_or_else(|_| {

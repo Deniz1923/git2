@@ -14,6 +14,8 @@ pub mod clean;
 #[cfg(unix)]
 pub mod commit;
 #[cfg(unix)]
+pub mod diff;
+#[cfg(unix)]
 pub mod hooks;
 #[cfg(unix)]
 pub mod log;
@@ -44,6 +46,8 @@ pub mod restore;
 pub mod restore_path;
 #[cfg(unix)]
 pub mod retention;
+#[cfg(unix)]
+pub mod show;
 #[cfg(unix)]
 pub mod signing;
 #[cfg(unix)]
