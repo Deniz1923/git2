@@ -9,6 +9,7 @@
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,9 @@ use std::path::{Path, PathBuf};
 use bstr::{BString, ByteSlice};
 use rustix::fs::{AtFlags, fsync, renameat, unlinkat};
 use rustix::io::Errno;
+use sha1::{Digest as _, Sha1};
 
-use crate::object::{GitOid, parse_canonical_object};
+use crate::object::GitOid;
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{
     CapturePolicy, ContentId, DIGEST_LEN, FileKind, MAX_CAS_BYTES, MAX_OPERATION_BYTES,
@@ -1316,7 +1318,7 @@ pub(crate) fn run_locked_with_hook(
     let before_view = store.read_view(plan.before_view)?;
     let mut known_cas = known_cas_for_view(&before_view);
     known_cas.extend(known_cas_for_view(&target_view));
-    validate_plan_inputs(store, &plan.actions, policy)?;
+    validate_plan_inputs(store, &plan.actions)?;
     let plan_bytes = encode_plan(&plan.actions)?;
     let plan_id = ContentId::for_bytes(&plan_bytes);
 
@@ -1623,42 +1625,17 @@ fn publish_external_if_needed(
     Ok(ext_id)
 }
 
-fn validate_plan_inputs(
-    store: &RecoveryStore,
-    actions: &[Action],
-    policy: CapturePolicy,
-) -> Result<()> {
-    let mut worktree_limit = usize::try_from(policy.max_file_bytes).unwrap_or(usize::MAX);
-    worktree_limit = worktree_limit.min(MAX_CAS_BYTES);
+fn validate_plan_inputs(store: &RecoveryStore, actions: &[Action]) -> Result<()> {
     for action in actions {
         match action {
             Action::RehydrateObject { oid, content } => {
-                let canonical = store.read_content_bounded(*content, MAX_OBJECT_BYTES + 32)?;
-                let object = parse_canonical_object(&canonical)?;
-                if object.id() != *oid {
-                    return Err(Error::CorruptRecovery(format!(
-                        "retained object {content} hashes to {}, expected {oid}",
-                        object.id()
-                    )));
-                }
+                verify_retained_object(store, *oid, *content)?;
             }
-            Action::WriteWorktreeEntry {
-                path,
-                expected_before,
-                target,
-            } => {
+            Action::WriteWorktreeEntry { path, .. } | Action::RemoveWorktreeEntry { path, .. } => {
+                // Path safety is checked here; CAS payloads are verified once before
+                // the transaction is prepared (restore::verify_target_view) and again
+                // incrementally by the streaming writer before publication.
                 checked_split(path.as_slice())?;
-                if let Some(before) = expected_before {
-                    validate_entry_content(store, *before, worktree_limit)?;
-                }
-                validate_entry_content(store, *target, worktree_limit)?;
-            }
-            Action::RemoveWorktreeEntry {
-                path,
-                expected_before,
-            } => {
-                checked_split(path.as_slice())?;
-                validate_entry_content(store, *expected_before, worktree_limit)?;
             }
             Action::EnsureDir { path } | Action::RemoveEmptyDir { path } => {
                 checked_split(path.as_slice())?;
@@ -1696,12 +1673,26 @@ fn validate_plan_inputs(
     Ok(())
 }
 
-fn validate_entry_content(store: &RecoveryStore, entry: EntryState, limit: usize) -> Result<()> {
-    let bytes = store.read_content_bounded(entry.content, limit)?;
-    if entry.kind == FileKind::Symlink && bytes.len() > 64 * 1024 {
-        return Err(Error::UnsupportedRepository(
-            "symlink target exceeds maximum supported length".to_owned(),
-        ));
+/// Verify a retained Git object by hashing its canonical bytes incrementally.
+fn verify_retained_object(store: &RecoveryStore, oid: GitOid, content: ContentId) -> Result<()> {
+    let mut reader = store.content_reader(content, MAX_OBJECT_BYTES + 32)?;
+    let mut hasher = Sha1::new();
+    let mut chunk = vec![0_u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&chunk[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut bytes = [0_u8; OID_LEN];
+    bytes.copy_from_slice(&digest);
+    let actual = GitOid::from_bytes(bytes);
+    if actual != oid {
+        return Err(Error::CorruptRecovery(format!(
+            "retained object {content} hashes to {actual}, expected {oid}"
+        )));
     }
     Ok(())
 }
@@ -2036,16 +2027,8 @@ fn apply_unlocked_action(ctx: &mut TxContext<'_>, idx: usize, action: &Action) -
             match reader.read_physical(*oid) {
                 Ok(_) => Ok(()),
                 Err(Error::ObjectNotFound(_)) => {
-                    let canonical = store.read_content_bounded(*content, MAX_OBJECT_BYTES + 32)?;
-                    let object = parse_canonical_object(&canonical)?;
-                    if object.id() != *oid {
-                        return Err(Error::CorruptRecovery(format!(
-                            "retained object {content} hashes to {}, expected {oid}",
-                            object.id()
-                        )));
-                    }
-                    objects.write(&object)?;
-                    Ok(())
+                    let canonical = store.content_reader(*content, MAX_OBJECT_BYTES + 32)?;
+                    objects.write_canonical_from_reader(*oid, canonical, MAX_OBJECT_BYTES + 32)
                 }
                 Err(error) => Err(error),
             }
@@ -2063,13 +2046,15 @@ fn apply_unlocked_action(ctx: &mut TxContext<'_>, idx: usize, action: &Action) -
             if actual != *expected_before {
                 return Err(divergence_error(path.as_slice()));
             }
-            let bytes = ctx.store.read_content_bounded(
-                target.content,
-                usize::try_from(ctx.policy.max_file_bytes).unwrap_or(usize::MAX),
-            )?;
             let temp_name = worktree_temp_name(ctx.tx_id, idx);
-            ctx.worktree
-                .write_entry_atomic(path.as_slice(), target.kind, &bytes, &temp_name)
+            write_entry_from_cas(
+                &ctx.worktree,
+                ctx.store,
+                path.as_slice(),
+                *target,
+                &temp_name,
+                usize::try_from(ctx.policy.max_file_bytes).unwrap_or(usize::MAX),
+            )
         }
         Action::RemoveWorktreeEntry {
             path,
@@ -2139,16 +2124,14 @@ fn rollback_action(ctx: &TxContext<'_>, idx: usize, action: &Action) -> Result<(
             }
             match expected_before {
                 Some(before) => {
-                    let bytes = ctx.store.read_content_bounded(
-                        before.content,
-                        usize::try_from(ctx.policy.max_file_bytes).unwrap_or(usize::MAX),
-                    )?;
                     let temp_name = worktree_temp_name(ctx.tx_id, idx);
-                    ctx.worktree.write_entry_atomic(
+                    write_entry_from_cas(
+                        &ctx.worktree,
+                        ctx.store,
                         path.as_slice(),
-                        before.kind,
-                        &bytes,
+                        *before,
                         &temp_name,
+                        usize::try_from(ctx.policy.max_file_bytes).unwrap_or(usize::MAX),
                     )
                 }
                 None => ctx.worktree.remove_entry(path.as_slice()),
@@ -2166,16 +2149,14 @@ fn rollback_action(ctx: &TxContext<'_>, idx: usize, action: &Action) -> Result<(
             if actual.is_some() {
                 return Err(divergence_error(path.as_slice()));
             }
-            let bytes = ctx.store.read_content_bounded(
-                expected_before.content,
-                usize::try_from(ctx.policy.max_file_bytes).unwrap_or(usize::MAX),
-            )?;
             let temp_name = worktree_temp_name(ctx.tx_id, idx);
-            ctx.worktree.write_entry_atomic(
+            write_entry_from_cas(
+                &ctx.worktree,
+                ctx.store,
                 path.as_slice(),
-                expected_before.kind,
-                &bytes,
+                *expected_before,
                 &temp_name,
+                usize::try_from(ctx.policy.max_file_bytes).unwrap_or(usize::MAX),
             )
         }
         Action::EnsureDir { path } => match ctx.worktree.entry_kind(path.as_slice())? {
@@ -2238,10 +2219,35 @@ fn rollback_locked_metadata(
 }
 
 fn read_entry_state(root: &CheckedRoot, path: &[u8], limit: u64) -> Result<Option<EntryState>> {
-    Ok(root.read_entry(path, limit)?.map(|entry| EntryState {
-        kind: entry.kind,
-        content: ContentId::for_bytes(&entry.bytes),
-    }))
+    Ok(root
+        .hash_entry(path, limit)?
+        .map(|(kind, content)| EntryState { kind, content }))
+}
+
+/// Restore one worktree entry from the CAS without buffering its content in memory.
+fn write_entry_from_cas(
+    worktree: &CheckedRoot,
+    store: &RecoveryStore,
+    path: &[u8],
+    target: EntryState,
+    temp_name: &str,
+    limit: usize,
+) -> Result<()> {
+    if target.kind == FileKind::Symlink {
+        // Symlink targets are small, bounded records and stay in memory.
+        let bytes = store.read_content_bounded(target.content, limit)?;
+        return worktree.write_entry_atomic(path, target.kind, &bytes, temp_name);
+    }
+    worktree.write_regular_with(
+        path,
+        target.kind == FileKind::Executable,
+        temp_name,
+        |file| {
+            store
+                .read_content_to_writer(target.content, file, limit)
+                .map(|_| ())
+        },
+    )
 }
 
 fn verify_lock_if_present(git_meta: &CheckedRoot, owner: &LockOwner) -> Result<()> {

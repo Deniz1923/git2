@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use bstr::{BStr, BString, ByteSlice};
 use sha1::{Digest, Sha1};
 
-use crate::paths::{CheckedRoot, PathEntryKind};
+use crate::paths::{CheckedRoot, EntryCapture, PathEntryKind};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_FIELD_BYTES, Operation,
     OperationKind, RecoveryLock, RecoveryStore, View, check_view_size,
@@ -194,10 +194,14 @@ impl LocalRepository {
             ));
         }
         let options = options.validate()?;
-        let draft = self.capture_draft(options)?;
+        // Validate every eligible path before the sidecar exists, so refusals leave no
+        // new bytes. Content is not read twice: the streaming capture below hashes and
+        // stores it in one pass.
+        let _validation = self.capture_draft(options, CaptureSink::Validate)?;
         let store = RecoveryStore::initialize(&self.git_dir, options)?;
         let _lock = store.try_lock()?;
         let empty_known = BTreeSet::new();
+        let draft = self.capture_draft(options, CaptureSink::Store(&store))?;
         let persisted = self.persist_draft(&store, draft, &empty_known)?;
         let operation = Operation {
             parent: None,
@@ -271,20 +275,18 @@ impl LocalRepository {
         let parent = store.head()?;
         let before = store.current_view()?;
         let before_view = store.read_view(before)?;
-        let draft = self.capture_draft(store.policy()?)?;
-        let (candidate_id, _, file_count, content_bytes) =
-            self.compute_draft_view_readonly(&draft)?;
-        if candidate_id == before {
+        let known = known_cas_for_view(&before_view);
+        let draft = self.capture_draft(store.policy()?, CaptureSink::EnsureContent(store))?;
+        let persisted = self.persist_draft(store, draft, &known)?;
+        if persisted.view_id == before {
             return Ok(ExternalImport {
                 changed: false,
                 operation_id: parent,
                 view_id: before,
-                file_count,
-                content_bytes,
+                file_count: persisted.file_count,
+                content_bytes: persisted.content_bytes,
             });
         }
-        let known = known_cas_for_view(&before_view);
-        let persisted = self.persist_draft(store, draft, &known)?;
         let operation = Operation {
             parent: Some(parent),
             before,
@@ -323,7 +325,7 @@ impl LocalRepository {
         let before = store.current_view()?;
         let before_view = store.read_view(before)?;
         let known = known_cas_for_view(&before_view);
-        let draft = self.capture_draft(store.policy()?)?;
+        let draft = self.capture_draft(store.policy()?, CaptureSink::EnsureContent(store))?;
         let persisted = self.persist_draft(store, draft, &known)?;
         let operation = Operation {
             parent: Some(parent),
@@ -348,13 +350,7 @@ impl LocalRepository {
         store: &RecoveryStore,
         known: &BTreeSet<ContentId>,
     ) -> Result<ContentId> {
-        let draft = self.capture_draft(store.policy()?)?;
-        if let Ok(current_id) = store.current_view() {
-            let (candidate_id, _, _, _) = self.compute_draft_view_readonly(&draft)?;
-            if candidate_id == current_id {
-                return Ok(current_id);
-            }
-        }
+        let draft = self.capture_draft(store.policy()?, CaptureSink::EnsureContent(store))?;
         Ok(self.persist_draft(store, draft, known)?.view_id)
     }
 
@@ -379,7 +375,7 @@ impl LocalRepository {
         &self,
         policy: AdoptOptions,
     ) -> Result<(ContentId, View)> {
-        let draft = self.capture_draft(policy)?;
+        let draft = self.capture_draft(policy, CaptureSink::Hash)?;
         let (id, view, _, _) = self.compute_draft_view_readonly(&draft)?;
         Ok((id, view))
     }
@@ -435,7 +431,7 @@ impl LocalRepository {
             .unwrap_or(false)
     }
 
-    fn capture_draft(&self, options: AdoptOptions) -> Result<ViewDraft> {
+    fn capture_draft(&self, options: AdoptOptions, sink: CaptureSink<'_>) -> Result<ViewDraft> {
         let metadata = CheckedRoot::open(&self.git_dir)?;
         let head = read_metadata(&metadata, b"HEAD", MAX_FIELD_BYTES)?
             .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
@@ -461,10 +457,11 @@ impl LocalRepository {
         let root = CheckedRoot::open(&self.workdir)?;
         let mut files = Vec::with_capacity(paths.len());
         for path in &paths {
-            // Kinds and bytes come from the worktree itself: an executable bit cleared on
-            // disk must be captured as regular, and a leaf symlink as its raw target.
-            let entry = match root.read_entry(path, options.max_file_bytes) {
-                Ok(Some(entry)) => entry,
+            // Kinds come from the worktree itself: an executable bit cleared on disk must
+            // be captured as regular, and a leaf symlink as its raw target. Regular file
+            // contents are streamed with a stamp check, never buffered in memory.
+            let capture = match root.classify_entry(path, options.max_file_bytes) {
+                Ok(Some(capture)) => capture,
                 Ok(None) => continue,
                 Err(Error::Io(error))
                     if tracked_paths.contains(path)
@@ -481,11 +478,53 @@ impl LocalRepository {
                 }
                 Err(error) => return Err(error),
             };
-            files.push(FileDraft {
-                path: BString::from(path.as_slice()),
-                kind: entry.kind,
-                bytes: entry.bytes,
-            });
+            let draft_path = BString::from(path.as_slice());
+            match capture {
+                EntryCapture::Symlink(target) => {
+                    let content = ContentId::for_bytes(&target);
+                    let length = target.len() as u64;
+                    files.push(FileDraft {
+                        path: draft_path,
+                        kind: FileKind::Symlink,
+                        content,
+                        bytes: Some(target),
+                        length,
+                    });
+                }
+                EntryCapture::Regular(stamp) => {
+                    let content = match sink {
+                        CaptureSink::Validate => ContentId::for_bytes(b""),
+                        CaptureSink::Hash => {
+                            root.hash_regular(path, &stamp, options.max_file_bytes)?
+                        }
+                        CaptureSink::EnsureContent(store) => {
+                            let id = root.hash_regular(path, &stamp, options.max_file_bytes)?;
+                            if !store.has_content(id)? {
+                                root.capture_regular_into_cas(
+                                    path,
+                                    &stamp,
+                                    options.max_file_bytes,
+                                    store,
+                                )?;
+                            }
+                            id
+                        }
+                        CaptureSink::Store(store) => root.capture_regular_into_cas(
+                            path,
+                            &stamp,
+                            options.max_file_bytes,
+                            store,
+                        )?,
+                    };
+                    files.push(FileDraft {
+                        path: draft_path,
+                        kind: stamp.kind,
+                        content,
+                        bytes: None,
+                        length: stamp.size,
+                    });
+                }
+            }
         }
 
         check_view_size(
@@ -606,10 +645,26 @@ struct ViewDraft {
     roots: Vec<Root>,
 }
 
+/// How regular-file content is handled while building a view draft.
+#[derive(Clone, Copy)]
+enum CaptureSink<'a> {
+    /// Classify paths and enforce limits without reading regular-file content.
+    Validate,
+    /// Hash content incrementally without writing to the recovery store.
+    Hash,
+    /// Hash incrementally and stream into CAS only when the id is not yet stored.
+    EnsureContent(&'a RecoveryStore),
+    /// Stream content directly into the recovery store's CAS.
+    Store(&'a RecoveryStore),
+}
+
 struct FileDraft {
     path: BString,
     kind: FileKind,
-    bytes: Vec<u8>,
+    content: ContentId,
+    /// Symlink targets are small and kept for persistence; regular content is streamed.
+    bytes: Option<Vec<u8>>,
+    length: u64,
 }
 
 struct PersistedDraft {
@@ -656,11 +711,11 @@ fn build_candidate_view(
     let mut files = Vec::with_capacity(draft.files.len());
     let mut content_bytes = 0_u64;
     for file in &draft.files {
-        content_bytes = content_bytes.saturating_add(file.bytes.len() as u64);
+        content_bytes = content_bytes.saturating_add(file.length);
         files.push(FileRecord {
             path: file.path.clone(),
             kind: file.kind,
-            content: ContentId::for_bytes(&file.bytes),
+            content: file.content,
         });
     }
     let file_count = files.len();
@@ -683,11 +738,18 @@ fn draft_to_view(
     let mut files = Vec::with_capacity(draft.files.len());
     let mut content_bytes = 0_u64;
     for file in draft.files {
-        content_bytes = content_bytes.saturating_add(file.bytes.len() as u64);
+        content_bytes = content_bytes.saturating_add(file.length);
+        // Regular files were already streamed into the CAS by the capture sink; only
+        // small symlink targets still need their bytes persisted here.
+        let content = match file.bytes {
+            Some(bytes) => persist(&bytes)?,
+            None => file.content,
+        };
+        debug_assert_eq!(content, file.content);
         files.push(FileRecord {
             path: file.path,
             kind: file.kind,
-            content: persist(&file.bytes)?,
+            content,
         });
     }
     let file_count = files.len();
