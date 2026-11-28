@@ -25,6 +25,13 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D017 | Sequence recovery proof before native add/commit, constrain journal, and check semantic index for undo | Accepted |
 | D018 | Track delegated remote/network commands with `pending/delegated`, conflict-safe rollback, and non-undoable push | Accepted |
 | D019 | Separate `switch` for branch/HEAD checkout from `restore` without an overloaded `checkout` command | Accepted |
+| D020 | Explicit, verified `gc` with a durable retention horizon | Accepted |
+| D021 | Delegate multi-step history commands over `pending/delegated` | Accepted |
+| D022 | Explicit `redo`, short ID prefixes, and strict non-HEAD divergence policy | Accepted |
+| D023 | Native reflogs are append-only and outside recovery views | Accepted |
+| D024 | Sign commits and tags with external `gpg` / `ssh-keygen` programs | Accepted |
+| D025 | Opt-in client hooks with durable pre-hook snapshots | Accepted |
+| D026 | Stream CAS capture and restore with bounded memory | Accepted |
 
 ## D001 — ordinary Git remains the repository format
 
@@ -136,7 +143,7 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Decision:** Never silently prune recovery data. Warn about size and later provide explicit reporting/garbage collection.
 
-**Consequences:** Sidecars can grow. A future `git2 gc` must show policy and preserve everything reachable from operation history.
+**Consequences:** Sidecars can grow until the user opts in. D020 defines the explicit, verified `git2 gc` that shows policy, publishes a horizon before deleting, and preserves everything reachable from operation history and pending state.
 
 ## D015 — owner-private recovery format 2
 
@@ -178,15 +185,67 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Consequences:** Command responsibilities stay unambiguous (`branch`/`switch`/`tag` for refs and active branch state, `restore` for snapshot and path restoration), reducing accidental user destruction while matching modern Git conventions.
 
+## D020 — explicit, verified `gc` with a durable retention horizon
+
+**Context:** D014 forbids silent pruning, but an append-only operation log grows without bound. Automatic pruning risks deleting exactly the state a recovery tool is expected to retain, and a collector cannot know which older operations are still meaningful to the user.
+
+**Decision:** Keep pruning strictly explicit. `git2 storage` reports the private sidecar footprint and reachability split; `git2 gc` verifies every operation, view, and CAS record before writing anything, refuses if `pending/` is non-empty (including debris), computes reachability from recovery HEAD through both views of every kept operation plus active pending roots, and deletes only unreachable records. `--keep-last N` / `--keep-days D` are opt-in policies; when one is used, the oldest kept operation ID is durably published in the additive `.git/git2/horizon` file *before* deletion. `oplog` walks the horizon-aware chain; `undo`/`redo` refuse to cross the horizon and direct the user to `git2 restore --view <view>`.
+
+**Consequences:** The format marker and view/operation layouts are unchanged; a collection creates one 65-byte top-level file. Collected parents may be gone, so readers that ignore `horizon` see a missing parent. Collection is O(sidecar size) because verification decompresses and digests every record. Interrupted runs are resumable by recomputing reachability, and deletion never touches a record reachable from the retained chain or pending state.
+
+## D021 — delegate multi-step history commands over `pending/delegated`
+
+**Context:** A native merge/rebase/cherry-pick/revert engine would duplicate large parts of Git and still need conflict-resolution UX. Ordinary `git` can stop mid-operation with unmerged stages and transient state files that a recovery client must not silently ignore.
+
+**Decision:** Extend the D018 delegated wrapper to `merge`, `rebase`, `cherry-pick`, and `revert`. Validate repository/adoption/pending/argument preconditions locally, capture `before_view`, write `pending/delegated` with redacted command text, then invoke installed Git with strict argv, `-c protocol.ext.allow=never`, and non-interactive editors. A clean result appends one undoable `git2:<kind> ...` operation; a conflict keeps the pending record, reports raw conflict paths with `--continue`/`--abort` next steps, and exits 1. `--continue` reuses the original record so the finished operation keeps the original `before_view`; `--abort` rolls back byte-for-byte without calling `git ... --abort`.
+
+**Consequences:** No native merge engine is required (consistent with D013/D018). Conflict state is auditable via `recover --status` and recoverable via `recover` or `recover --rollback`. Revision arguments are UTF-8 strings while conflicting file paths remain raw bytes. Local commands still need no installed `git`; delegated history commands do.
+
+## D022 — explicit `redo`, short ID prefixes, and strict non-HEAD divergence policy
+
+**Context:** Double `undo` was the only way to redo, full 64-hex IDs were awkward to type, and an `undo` that silently merged or discarded user changes after an external edit would violate the non-destructive guarantee. These were open M14 decisions.
+
+**Decision:** Add `git2 redo [--dry-run]` as an explicit, append-only counterpart that re-applies the most recently undone view when the first eligible operation is `git2:undo`. The recovery store resolves both view and operation ID prefixes of 8–64 hex characters (uppercase normalized), looking only in the selected fanout directory and refusing unknown or ambiguous prefixes with the match count; the CLI exposes prefix input only through `restore --view <prefix>` and prints 12-hex operation prefixes in divergence messages. Keep `undo`/`redo` strict and non-destructive: restore only when live state semantically equals the selected operation's `after` view; ignore stat-cache-only index refreshes but refuse any HEAD, refs, index, or worktree divergence, naming the diverging scopes and printing an exact `git2 restore --view <prefix>` command (plus full ID). Substantive external Git changes receive the same actionable hint; no automatic merge, stash, or partial restore is attempted.
+
+**Consequences:** Redo is itself undoable and recoverable through the same journal. Prefix resolution is additive with no schema change; full IDs keep their previous behavior. `restore --view` is the supported escape hatch for intentional divergence, keeping undo/redo auditable. This resolves the open M14 questions on prefix length/collisions, redo UX, and non-HEAD divergence.
+
+## D023 — native reflogs are append-only and outside recovery views
+
+**Context:** Native Git ref mutations should produce reflog entries that ordinary Git tooling can read, but reflogs are not part of the captured state and moving a reflog pointer backward would destroy audit history.
+
+**Decision:** Honor `core.logAllRefUpdates` (`true` default, `always`, `false`) for `commit`, `commit --amend`, `reset`, `branch`, `switch`, `tag`, `undo`, `redo`, and `restore --view`, using Git-compatible line format and identity resolution. Implement appends as two new pending-plan actions (tags 12 `AppendReflog` and 13 `RemoveReflog`) executed immediately before the corresponding ref write, idempotently across failpoint recovery. Reflogs stay append-only: undo/redo append `git2: undo <12hex>` / `git2: redo <12hex>` / `git2: restore <12hex>` lines rather than rewinding; rollback keeps lines already appended. Reflogs are not captured in recovery views and are not restored byte-for-byte.
+
+**Consequences:** Existing tags 1–11 and format 3 decode unchanged; history of a ref is preserved even across undo. `git reflog` shows git2 mutations. The known no-op-switch message mismatch and the fallback identity for non-commit mutations are documented deviations.
+
+## D024 — sign commits and tags with external `gpg` / `ssh-keygen` programs
+
+**Context:** Git-compatible signatures cannot be fabricated locally; embedding a fake signature would be worse than an explicit refusal. Earlier milestones refused signing entirely.
+
+**Decision:** Resolve signing from `commit.gpgSign`, `tag.gpgSign`, `tag.forceSignAnnotated`, `gpg.format`, `user.signingKey`, `gpg.program`, and `gpg.ssh.program`, with CLI overrides (`commit -S/--gpg-sign/--no-gpg-sign`, `tag -s/-u`). Sign the unsigned payload by invoking a strict-argv external program: OpenPGP via `gpg --status-fd=2 -bsau <key>` (requiring `[GNUPG:] SIG_CREATED`) or SSH via `ssh-keygen -Y sign -n git -f <keyfile>`. Embed the result in Git-compatible multi-line `gpgsig` headers or tag payload armor. Signing happens before the pending journal starts; a failed signer cannot mutate refs, index, or objects. Amend drops old signatures and only adds a new one when requested. `x509`, literal `key::` keys, and `gpg.ssh.defaultKeyCommand` are refused.
+
+**Consequences:** `git verify-commit` / `git verify-tag` accept the result, with byte-identical SSH signatures in differential tests. Unsigned local commands remain independent of installed `git`, but signed ones require an external signer. No editor is involved: signed tags require `-m`.
+
+## D025 — opt-in client hooks with durable pre-hook snapshots
+
+**Context:** Executing arbitrary user hooks from a recovery tool can mutate the index, message, or worktree before the main mutation begins. Those mutations must remain recoverable, and users who do not want hooks must not be surprised by them.
+
+**Decision:** Keep hooks disabled by default and refuse active commit hooks with an opt-in hint. Opt in via `git2.runHooks = true` or `--run-hooks`; `--no-verify` skips all commit hooks without an opt-in. Resolve hooks from `core.hooksPath` or `.git/hooks/`, execute only executable files with strict argv and Git's hook environment, stream stdout/stderr, and apply no timeout. Before running commit hooks, write `.git/COMMIT_EDITMSG` and append a durable `git2:pre-hook` snapshot; after hooks mutate state but before the journaled commit, append `git2:hooks`. Re-read the hook-edited message and index so the commit uses the final bytes. A failing `pre-commit`/`prepare-commit-msg`/`commit-msg` aborts without committing; `post-commit` and `post-checkout` failures warn only.
+
+**Consequences:** Hook-only mutations are recoverable with `git2 undo` or `git2 restore --view`; both snapshot operations are eligible for undo. A hook that produces an uncapturable or oversized file returns an explicit error. Hooks can block the command, and their output is streamed rather than embedded in error strings.
+
+## D026 — stream CAS capture and restore with bounded memory
+
+**Context:** Capturing multi-hundred-MiB worktree files into memory before compression made peak RSS proportional to file size and made the 512 MiB scale target impractical in debug builds.
+
+**Decision:** Stream eligible regular-file capture, CAS reads/verification, worktree restore writes, and Git loose-object rehydration in fixed 64 KiB chunks through incremental SHA-256/SHA-1 and zlib, publishing via create-only temporaries and hash verification before rename. Streamed CAS writes use zlib level 1 while legacy writes used level 6; the on-disk format, SHA-256-over-uncompressed-bytes `ContentId`, and dedup semantics are unchanged. Classify a file by `(dev, ino, size, mtime)` before and after streaming and refuse torn captures. Rehydration and restore publish only after verification, so a corrupt CAS cannot leave a partial file.
+
+**Consequences:** A 512 MiB file can be adopted, restored, and undone with resident memory under 128 MiB (asserted in CI). Retention of Git object payloads during capture still buffers individual objects up to 128 MiB, and same-size edits with restored mtimes are not detected a second time; the stat cache and concurrent-Git consistency protocol remain open M16 work.
+
 ## Open decisions
 
-These must be resolved in upcoming roadmap milestones (`v0.2–v1.0`):
+Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), and D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence). Remaining decisions for upcoming milestones (`v0.3–v1.0`):
 
-- consistency/retry policy for concurrent ordinary `git` activity during capture and mutation (`v0.3` M16);
-- short op/view ID prefix minimum length and collision refusal behavior (`v0.3` M14);
-- policy for non-HEAD divergence `undo` vs explicit target-view `restore` (`v0.3` M14);
-- `git2 redo` UX and `oplog` filtering/formatting (`v0.3` M14);
-- explicit `git2 gc` / `git2 storage` retention defaults (`v0.3` M15);
+- consistency/retry policy for concurrent ordinary `git` activity during capture and mutation, including the stat-cached incremental worktree scan (`v0.3` M16; streaming CAS shipped in D026);
 - power-loss filesystem durability testing harness under strict sidecar sync rules (`v1.0` M22);
 - macOS (APFS case-insensitivity/Unicode normalization) and Windows (NTFS handles/ACLs/symlinks) recovery semantics (`v0.5` M20);
 - whether `v1.0` retains `git` subprocess delegation for wire transport or adopts native protocol libraries (`v1.0` M22).

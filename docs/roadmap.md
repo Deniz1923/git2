@@ -1,9 +1,9 @@
 # Roadmap
 
-Last reconciled with `main`: 2026-11-28.
+Last reconciled with `main`: 2026-11-29.
 
 > [!WARNING]
-> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and **v0.2 Milestone 11** are complete on `main`; remaining **v0.2+** milestones are active development. The experimental warning stays in place until every **v1.0** gate passes.
+> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11, 12, 14, 15, 17, and 19** are complete; Milestone 13 (`clean` shipped, `stash` not merged) and Milestone 16 (streaming CAS shipped, stat cache and concurrent-Git checks not merged) are in progress, and Milestone 18 is planned but not merged. The experimental warning stays in place until every **v1.0** gate passes.
 
 ## How to read this roadmap
 
@@ -58,7 +58,7 @@ Make `git2` practical as a daily local Git CLI without falling back to ordinary 
 
 ### Milestone 12 — Diff, Show, Path Restore & Commit Amend
 
-**Status: Planned**
+**Status: Done**
 
 - **Commands:**
   - `git2 diff [--staged | --cached] [--stat] [<commit> [<commit>]] [--] [<path>...]`
@@ -66,7 +66,7 @@ Make `git2` practical as a daily local Git CLI without falling back to ordinary 
   - `git2 restore [--staged] [--worktree] [-s <source>] [--] <path>...` (alongside existing `--view <id>` whole-snapshot restore)
   - `git2 commit --amend [-m <message>] [--no-edit]`
 - **Deliverables:**
-  - Read-only byte-safe unified diff and object inspection (`blob`, `tree`, `commit`, `tag`) without shelling out.
+  - Read-only byte-safe unified diff and object inspection (`blob`, `tree`, `commit`, `tag`) without shelling out, with unique abbreviated Git object IDs accepted in revisions.
   - Path-scoped index/worktree restore transactions that still capture complete pre-operation recovery views before modifying files or `.git/index`.
   - Safe `commit --amend` updating `HEAD`/branch atomically while preserving pre-amend commit & tree objects in private retention for `git2 undo`.
 - **Exit criteria:**
@@ -75,17 +75,17 @@ Make `git2` practical as a daily local Git CLI without falling back to ordinary 
 
 ### Milestone 13 — Stashing & Worktree Hygiene
 
-**Status: Planned**
+**Status: In progress** — `clean` is Done; `stash` is not yet merged and must not be treated as available.
 
 - **Commands:**
-  - `git2 stash [push [-u] [-m <msg>] | list | show | apply | pop | drop [<stash>]]`
-  - `git2 clean [-n|--dry-run] [-f] [-d]`
+  - `git2 stash [push [-u] [-m <msg>] | list | show | apply | pop | drop [<stash>]]` (planned, not merged)
+  - `git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]` (Done)
 - **Deliverables:**
-  - Compatible stash commits and `refs/stash` management (or clean interoperability with Git's `refs/stash` model) inside pending transactions.
-  - Default-dry-run / explicit-`-f` `git2 clean` that snapshots present non-ignored untracked files into `.git/git2/` *before* removing them, turning accidental cleans or `stash drop` mistakes into one-command `git2 undo` recoveries (ignored files remain untouched without `-x` or stay explicitly scoped).
+  - Default-dry-run / explicit-`-f` `git2 clean` that snapshots present non-ignored untracked files into `.git/git2/` *before* removing them, turning accidental cleans into one-command `git2 undo` recoveries (ignored files remain untouched; `-x`/`-X` are not supported). **Delivered.**
+  - Compatible stash commits and `refs/stash` management (or clean interoperability with Git's `refs/stash` model) inside pending transactions. **Not merged.**
 - **Exit criteria:**
-  - Dropped stashes and cleaned non-ignored untracked files are demonstrably recovered byte-for-byte via `git2 undo`.
-  - Interrupted `stash` and `clean` transactions reconcile cleanly with `git2 recover`.
+  - Cleaned non-ignored untracked files are demonstrably recovered byte-for-byte via `git2 undo`; interrupted `clean` transactions reconcile cleanly with `git2 recover`. **Met.**
+  - Dropped stashes are recovered byte-for-byte via `git2 undo`; interrupted `stash` transactions reconcile cleanly with `git2 recover`. **Pending.**
 
 ---
 
@@ -95,14 +95,14 @@ Turn the raw v0.1 format-3 recovery log into a fast, low-overhead, ergonomically
 
 ### Milestone 14 — Recovery UX & Power Workflows
 
-**Status: Planned**
+**Status: Done**
 
 - **Commands & flags:**
   - `git2 redo` (explicit ergonomic counterpart to double-`undo`)
-  - Short unambiguous prefixes (minimum prefix length, collision refusal) for operation IDs and view IDs across `restore`, `oplog`, and recovery errors
-  - `git2 oplog [-n <n>] [--oneline] [--kind <kind>] [--since <ts>]`
-  - `git2 status` optional `-M` / `--find-renames` support matching Git's `R` / `C` porcelain codes
-  - Policy & UX design for non-HEAD divergence undo vs explicit target-view restore
+  - Short unambiguous recovery ID prefixes (8–64 hex, collision refusal) accepted by `restore --view <id|prefix>`; `undo`/`redo` divergence errors print a 12-hex prefix plus the full ID
+  - `git2 oplog [-n <n>] [--oneline] [--kind <kind>] [--since <ts>]` with per-entry change summaries
+  - `git2 status` optional `-M` / `--find-renames[=<n>]` staged-rename detection (`R` codes; no copy detection) and full C-style path quoting in non-`-z` output
+  - Strict, actionable policy for non-HEAD divergence: `undo`/`redo` refuse with scope names and an exact `git2 restore --view <prefix>` hint instead of merging or partially restoring
 - **Deliverables:**
   - Resolved ID-prefix lookup (`git2-core::recovery`) refusing ambiguity cleanly.
   - Clear human/script views of `oplog` transitions (changed file/ref summaries between before/after views).
@@ -111,7 +111,7 @@ Turn the raw v0.1 format-3 recovery log into a fast, low-overhead, ergonomically
 
 ### Milestone 15 — Explicit Storage Management & Garbage Collection
 
-**Status: Planned**
+**Status: Done**
 
 - **Commands:**
   - `git2 storage` (read-only breakdown of `.git/git2/` footprint: `cas/`, `views/`, `operations/`, retained objects, reachable vs unreachable bytes)
@@ -125,15 +125,15 @@ Turn the raw v0.1 format-3 recovery log into a fast, low-overhead, ergonomically
 
 ### Milestone 16 — Streaming Scale & Concurrency Hardening
 
-**Status: Planned**
+**Status: In progress** — streaming CAS / bounded-memory capture and restore are Done; stat caching and concurrent-Git consistency checks are not merged.
 
 - **Deliverables:**
-  - Streaming zlib compression/decompression and incremental SHA-256 hashing for `cas/` reads and writes so capture and restore do not buffer full multi-hundred-MiB blobs in RAM.
-  - Stat-cached incremental worktree scanning (skipping re-hashing unchanged files while re-verifying bytes on hash/size mismatch or config opt-in).
-  - Multi-phase consistency checks comparing captured `HEAD`, refs, index, and file metadata before and after capture/plan preparation, refusing or cleanly retrying when concurrent ordinary `git` activity races an active `git2` command.
+  - Streaming zlib compression/decompression and incremental SHA-256 hashing for `cas/` reads and writes so capture and restore do not buffer full multi-hundred-MiB blobs in RAM. **Delivered** (streamed writes use zlib level 1; the on-disk format and `ContentId` are unchanged).
+  - Stat-cached incremental worktree scanning (skipping re-hashing unchanged files while re-verifying bytes on hash/size mismatch or config opt-in). **Not merged.**
+  - Multi-phase consistency checks comparing captured `HEAD`, refs, index, and file metadata before and after capture/plan preparation, refusing or cleanly retrying when concurrent ordinary `git` activity races an active `git2` command. **Not merged.**
 - **Exit criteria:**
-  - Memory usage stays bounded when capturing/restoring files near the `policy` limit (e.g., 512 MiB+).
-  - Stress tests running concurrent ordinary `git` commands alongside `git2` never silently capture torn or partial state.
+  - Memory usage stays bounded when capturing/restoring files near the `policy` limit (e.g., 512 MiB+). **Met** (512 MiB test, < 128 MiB RSS; Git-object retention during capture still buffers objects up to 128 MiB).
+  - Stress tests running concurrent ordinary `git` commands alongside `git2` never silently capture torn or partial state. **Pending.**
 
 ---
 
@@ -143,7 +143,7 @@ Expand `git2` beyond single-worktree SHA-1 repositories and introduce native/rec
 
 ### Milestone 17 — Conflict-Safe Multi-Step History Operations
 
-**Status: Planned**
+**Status: Done**
 
 - **Commands:**
   - `git2 merge` (`--ff-only`, `--no-ff`, `--abort`, `--continue`)
@@ -156,7 +156,7 @@ Expand `git2` beyond single-worktree SHA-1 repositories and introduce native/rec
 
 ### Milestone 18 — Expanded Repository Support
 
-**Status: Future**
+**Status: Planned** (not merged)
 
 - **Deliverables:**
   - **Linked worktrees:** common-dir discovery, `.git` file support, shared-ref locking vs per-worktree `HEAD`/index/worktree recovery scoping.
@@ -167,14 +167,14 @@ Expand `git2` beyond single-worktree SHA-1 repositories and introduce native/rec
 
 ### Milestone 19 — Hooks, Signing & Reflog Integration
 
-**Status: Future**
+**Status: Done**
 
 - **Deliverables:**
-  - Explicit opt-in policy for Git client hooks (`pre-commit`, `commit-msg`, `post-commit`, etc.) with pre-hook snapshot guarantees so failing/mutating hooks remain safely recoverable.
-  - GPG and SSH commit/tag signing (`commit.gpgSign`, `tag.gpgSign`, `gpg.format`).
-  - Optional Git reflog writes synchronized with native `commit`, `reset`, `branch`, and `switch` transactions.
+  - Explicit opt-in policy for Git client hooks (`pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`, `post-checkout`) via `git2.runHooks` / `--run-hooks` (and `--no-verify` to skip), with `git2:pre-hook` / `git2:hooks` snapshots so failing/mutating hooks remain safely recoverable.
+  - GPG and SSH commit/tag signing (`commit.gpgSign`, `tag.gpgSign`, `tag.forceSignAnnotated`, `gpg.format`, `-S`/`--gpg-sign`, `tag -s`/`-u`), with signing before the journal starts.
+  - Git reflog writes synchronized with native `commit`, `commit --amend`, `reset`, `branch`, `switch`, `tag`, `undo`, `redo`, and `restore --view` transactions via pending-plan tags 12/13.
 - **Exit criteria:**
-  - Opt-in hooks and signed commits/tags match ordinary Git output and `git verify-commit` / `git verify-tag` checks.
+  - Opt-in hooks and signed commits/tags match ordinary Git output and `git verify-commit` / `git verify-tag` checks; reflog lines match Git byte-for-byte under pinned identity/date. **Met.**
 
 ---
 

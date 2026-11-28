@@ -25,20 +25,32 @@ git --version
 │   ├── git2-core/
 │   │   ├── src/
 │   │   │   ├── lib.rs
+│   │   │   ├── amend.rs
 │   │   │   ├── branch.rs
+│   │   │   ├── clean.rs
 │   │   │   ├── commit.rs
+│   │   │   ├── diff.rs
+│   │   │   ├── gc.rs
+│   │   │   ├── history.rs
+│   │   │   ├── hooks.rs
 │   │   │   ├── log.rs
 │   │   │   ├── network.rs
 │   │   │   ├── object.rs
+│   │   │   ├── oplog.rs
 │   │   │   ├── paths.rs
+│   │   │   ├── reflog.rs
 │   │   │   ├── recovery.rs
 │   │   │   ├── recovery/disk.rs
+│   │   │   ├── redo.rs
 │   │   │   ├── refs.rs
 │   │   │   ├── remote.rs
 │   │   │   ├── repository.rs
 │   │   │   ├── reset.rs
 │   │   │   ├── restore.rs
+│   │   │   ├── restore_path.rs
 │   │   │   ├── retention.rs
+│   │   │   ├── show.rs
+│   │   │   ├── signing.rs
 │   │   │   ├── stage.rs
 │   │   │   ├── status.rs
 │   │   │   ├── store.rs
@@ -59,29 +71,42 @@ git --version
 
 Module responsibilities:
 
+- `amend`: `commit --amend` planning, author/parent/header preservation, and journaled ref update;
 - `branch`: native `branch` listing, creation, merge-guarded/force deletion, and D/F-safe renaming over the pending journal;
-- `commit`: native `commit -m` tree/commit/ref construction over the 4-phase pending journal;
+- `clean`: dry-run/force planning, refusals, Git-format lines, and journaled removal of non-ignored untracked files;
+- `commit`: native `commit -m` tree/commit/ref construction over the 4-phase journal, with signing and hook options;
+- `diff`: read-only tree/index/worktree unified diff and `--stat` rendering, plus Git-style revision/path disambiguation;
+- `gc`: storage reporting, reachability scan, horizon selection, verified deletion planning, and crash-safe collection;
+- `history`: delegated `merge` / `rebase` / `cherry-pick` / `revert`, conflict reporting, and continue/abort;
+- `hooks`: opt-in hook resolution, strict-argv execution with Git's hook environment, and pre/post-hook snapshots;
 - `log`: bounded first-parent history traversal from `HEAD`;
 - `network`: `clone`, `fetch`, `pull`, and `push` via strict `git` argv delegation, credential redaction, and `pending/delegated` transactions;
 - `object`: byte-safe Git object model and codecs (blob, tree, commit, and annotated tag);
-- `paths`: descriptor-relative, no-follow worktree & metadata path operations;
-- `recovery` / `recovery::disk`: owner-private SHA-256 zlib CAS store and binary records;
-- `refs`: shared reference validation, D/F conflict checks, packed-ref deletion, tag peeling, and ancestry/revision resolution;
+- `oplog`: read-only history queries, filters, `--since` parsing, and before/after change summaries;
+- `paths`: descriptor-relative, no-follow worktree & metadata path operations, including streaming capture primitives;
+- `reflog`: `core.logAllRefUpdates` policy, Git-compatible line/identity construction, and pending-plan action execution;
+- `recovery` / `recovery::disk`: owner-private SHA-256 zlib CAS store, binary records, streaming CAS I/O, ID-prefix resolution, and the horizon pointer;
+- `redo`: explicit redo planner/applier over the latest undone view;
+- `refs`: shared reference validation, D/F conflict checks, packed-ref deletion, tag peeling, and revision/abbreviated-OID resolution;
 - `remote`: `remote` management (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`) over strict argv delegation;
-- `repository`: discovery, refusal policy, capture, and external import;
+- `repository`: discovery, refusal policy, streaming capture, and external import;
+- `restore`: verified `restore --view` planning and execution (streaming CAS verification);
+- `restore_path`: path-scoped index/worktree restore planning and application;
 - `retention`: reachable Git object closure verification and retention;
-- `transaction`: 4-phase pending journal and crash recovery;
-- `restore`: verified `restore --view` planning and execution;
-- `reset`: native `reset [--soft | --mixed | --hard]` over commits, branches, and tags;
-- `undo`: semantic-index `undo` / redo over completed operations;
+- `show`: read-only commit/tag/tree/blob inspection and first-parent patches;
+- `signing`: `gpg.format` signer resolution, strict-argv `gpg`/`ssh-keygen` invocation, and signature embedding;
 - `stage`: native `add` literal staging with built-in EOL conversion;
-- `status`: merged HEAD/index/worktree status model;
-- `store` / `store::packed`: loose object I/O plus bounded packed-object reads;
-- `switch`: native 2-tree `switch` (`-c` / `-C` / `--detach`) with dirty-worktree overwrite protection;
-- `tag`: native lightweight and annotated `tag` listing, creation, and deletion;
+- `status`: merged HEAD/index/worktree status model with optional rename detection and C-style quoting;
+- `store` / `store::packed`: loose object I/O, bounded packed-object reads, and incremental loose-object rehydration;
+- `switch`: native 2-tree `switch` (`-c` / `-C` / `--detach`) with dirty-worktree overwrite protection and `post-checkout`;
+- `tag`: native lightweight and annotated `tag` listing, creation (optionally signed), and deletion;
+- `transaction`: 4-phase pending journal, crash recovery, and 13 checked primitive actions including reflog appends;
+- `undo`: semantic-index `undo` / redo over completed operations with actionable divergence refusals;
 - CLI `main`: parsing, output, and orchestration only.
 
 ## Common commands
+
+The dev/test profile selects `opt-level = 3` for the hashing/compression dependencies only (`sha2`, `sha1`, `miniz_oxide`, `adler2`, `crc32fast`). This keeps the 512 MiB streaming test practical in debug builds without optimizing the workspace crates themselves.
 
 Fast iteration:
 
@@ -232,9 +257,20 @@ Tests exist to prove Git interoperability and recovery safety using ordinary `gi
   - `stage.rs` & `commit_log.rs`: differential literal staging, built-in EOL conversion, canonical tree/commit construction, bounded `log`, hook/GPG/encoding refusals.
   - `branch_switch_tag.rs`: `branch`, `switch` (2-tree checkout, dirty-worktree preservation/refusal, D/F swaps, `.gitignore`/EOL transitions), `tag` (lightweight & annotated `Tag` codec), and `git prune` + `git2 undo` recovery.
   - `network.rs`: `remote`, `clone` auto-adoption, undoable `fetch`, `pull` (`--ff-only` / `--merge` / `--rebase` + conflict rollback & `REUC` stripping), non-undoable `push`, and credential redaction.
+  - `diff_show.rs`: byte-identical unified diff/`--stat`/`show` output, abbreviated OIDs (loose and packed), literal pathspecs, and read-only behavior.
+  - `restore.rs` (path-restore cases): staged/worktree/source modes, CRLF/modes/non-UTF-8 paths, unmatched paths, failpoints, and `undo` of dirty bytes.
+  - `commit_amend.rs`: byte-identical amend with `-m`/`--no-edit`, parent/author preservation, old-signature dropping, failpoints, and gc/undo round trips.
+  - `recovery_ux.rs`: ID-prefix validation, `redo`, `oplog` filters/summaries, and actionable divergence refusals.
+  - `status_renames.rs`: differential staged-rename detection across thresholds, byte-unsafe paths, and no-`-M` regression guards.
+  - `storage_gc.rs`: reachability/horizon accounting, dry-run parity, pending/corruption refusals, failpoint retries, and undo refusal past the horizon.
+  - `history.rs`: delegated merge/rebase/cherry-pick/revert conflicts, `--continue`/`--abort`, and byte-exact rollback.
+  - `clean.rs`: Git-format dry runs, forced removal parity, nested/oversized refusals, failpoints, and undo.
+  - `streaming.rs`: bounded CAS round trips, dedup across compression levels, torn/corrupt capture refusals, and pruned-object rehydration.
+  - `reflog.rs`, `signing.rs`, `hooks.rs`: differential reflog lines/policy, SSH/OpenPGP signature parity, and opt-in hook snapshots/failures.
 - **CLI (`crates/git2-cli/tests/`):**
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
-  - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `branch`, `switch`, and `tag`).
+  - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.
+  - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `diff`, `show`, `clean`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
 
 ### Testing rules
 
@@ -256,6 +292,8 @@ Tests exist to prove Git interoperability and recovery safety using ordinary `gi
 6. `cargo build --release --workspace`;
 7. `GIT2_BIN="$PWD/target/release/git2" bash scripts/demo.sh`.
 
+<a id="verification-baseline"></a>
+
 ## Verification baseline (`0.1.0-alpha.1`)
 
 - **License audit (`cargo metadata --format-version 1`):** `163` resolved packages total; both workspace crates are `MIT` with `unsafe_code = "forbid"`; all transitive dependencies carry permissive or dual-permissive licenses (`MIT`, `Apache-2.0`, `BSD-3-Clause`, `0BSD`, `Unlicense`, `CC0-1.0`, `Zlib`, `Unicode-3.0`, plus one `MIT OR Apache-2.0 OR LGPL-2.1-or-later` crate usable under `MIT OR Apache-2.0`), with zero copyleft-only or unknown licenses.
@@ -267,7 +305,7 @@ Tests exist to prove Git interoperability and recovery safety using ordinary `gi
   - `git2 log -n 10`: ~2.6 ms;
   - `git2 reset --hard HEAD~1`: ~154.4 ms;
   - `git2 undo`: ~201.7 ms;
-  - `.git/git2/` disk footprint after that full sequence: **161,611 bytes** (`16,075` bytes in `.git/objects/`). Note that `git2` currently buffers eligible files in RAM during capture; streaming CAS is tracked in `v0.3` ([roadmap](roadmap.md)).
+  - `.git/git2/` disk footprint after that full sequence: **161,611 bytes** (`16,075` bytes in `.git/objects/`). Those timings predate streaming CAS: eligible regular-file capture/restore now streams with the dev profile's optimized `sha2`/`sha1`/`miniz_oxide`/`adler2`/`crc32fast`, verified by a 512 MiB bounded-memory CLI test; Git-object retention during capture still buffers individual objects up to 128 MiB ([roadmap](roadmap.md#milestone-16--streaming-scale--concurrency-hardening)).
 
 ## Review checklist
 
