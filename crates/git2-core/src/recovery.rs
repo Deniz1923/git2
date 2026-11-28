@@ -16,7 +16,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use bstr::BString;
+use bstr::{BString, ByteSlice};
 use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 use sha2::{Digest as _, Sha256};
 
@@ -37,6 +37,11 @@ const VIEW_MAGIC: &[u8] = b"git2-view\0\x02";
 const POLICY_MAGIC: &[u8] = b"git2-policy\0\x01";
 pub(crate) const DIGEST_LEN: usize = 32;
 const DIGEST_HEX_LEN: usize = DIGEST_LEN * 2;
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+/// Shortest abbreviated recovery ID accepted by prefix resolution.
+pub const MIN_PREFIX_HEX_LEN: usize = 8;
+/// Length used when abbreviating IDs for human-readable output.
+pub const SHORT_PREFIX_HEX_LEN: usize = 12;
 const OID_LEN: usize = 20;
 /// Safety cap on any declared record count.
 const MAX_RECORDS: usize = 10_000_000;
@@ -137,6 +142,113 @@ fn decode_nibble(byte: u8) -> Result<u8> {
         b'A'..=b'F' => Ok(byte - b'A' + 10),
         _ => Err(Error::CorruptRecovery(format!(
             "invalid hexadecimal byte 0x{byte:02x}"
+        ))),
+    }
+}
+
+/// Which immutable record namespace an abbreviated identifier names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordKind {
+    /// An operation record under `.git/git2/operations/`.
+    Operation,
+    /// A view record under `.git/git2/views/`.
+    View,
+}
+
+impl RecordKind {
+    const fn directory(self) -> &'static str {
+        match self {
+            Self::Operation => "operations",
+            Self::View => "views",
+        }
+    }
+}
+
+impl fmt::Display for RecordKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Operation => formatter.write_str("operation"),
+            Self::View => formatter.write_str("view"),
+        }
+    }
+}
+
+/// A validated abbreviated recovery identifier of 8 to 64 hexadecimal characters.
+///
+/// Lowercase is canonical; uppercase input is accepted and normalized so that a full
+/// 64-character ID behaves exactly as it did before abbreviations were supported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdPrefix(String);
+
+impl IdPrefix {
+    /// Validate an abbreviated operation or view ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptRecovery`] if the input is shorter than
+    /// [`MIN_PREFIX_HEX_LEN`], longer than 64 characters, or not hexadecimal.
+    pub fn parse(text: &[u8]) -> Result<Self> {
+        if text.len() < MIN_PREFIX_HEX_LEN || text.len() > DIGEST_HEX_LEN {
+            return Err(Error::CorruptRecovery(format!(
+                "recovery ID prefix must be between {MIN_PREFIX_HEX_LEN} and {DIGEST_HEX_LEN} hexadecimal characters, got {}",
+                text.len()
+            )));
+        }
+        let mut hex = String::with_capacity(text.len());
+        for &byte in text {
+            let nibble = decode_nibble(byte).map_err(|_| {
+                Error::CorruptRecovery(format!(
+                    "recovery ID prefix contains non-hexadecimal byte 0x{byte:02x}"
+                ))
+            })?;
+            hex.push(char::from(HEX_DIGITS[usize::from(nibble)]));
+        }
+        Ok(Self(hex))
+    }
+
+    /// Return the normalized lowercase hexadecimal prefix.
+    #[must_use]
+    pub fn as_hex(&self) -> &str {
+        &self.0
+    }
+
+    /// Report whether this is a complete 64-character identifier.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.0.len() == DIGEST_HEX_LEN
+    }
+}
+
+/// Resolve a validated prefix against an explicit list of candidate IDs.
+///
+/// Full 64-character identifiers are returned directly without consulting `candidates`.
+///
+/// # Errors
+///
+/// Returns [`Error::UnsupportedRepository`] when no candidate matches the prefix or
+/// when more than one candidate matches, and [`Error::CorruptRecovery`] if a full
+/// identifier is malformed.
+pub fn resolve_from_candidates(
+    kind: RecordKind,
+    prefix: &IdPrefix,
+    candidates: impl IntoIterator<Item = ContentId>,
+) -> Result<ContentId> {
+    let hex = prefix.as_hex();
+    if prefix.is_full() {
+        return ContentId::from_hex(hex.as_bytes());
+    }
+    let matches: Vec<ContentId> = candidates
+        .into_iter()
+        .filter(|candidate| candidate.to_hex().starts_with(hex))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(Error::UnsupportedRepository(format!(
+            "unknown {kind} ID prefix {hex}; no stored record matches"
+        ))),
+        [id] => Ok(*id),
+        many => Err(Error::UnsupportedRepository(format!(
+            "ambiguous {kind} ID prefix {hex} matches {} records; use more characters",
+            many.len()
         ))),
     }
 }
@@ -882,6 +994,49 @@ impl RecoveryStore {
     pub fn current_view(&self) -> Result<ContentId> {
         self.read_operation(self.head()?)
             .map(|operation| operation.after)
+    }
+
+    /// Resolve an abbreviated operation or view ID against records stored on disk.
+    ///
+    /// Only the single two-character fanout directory named by the prefix is
+    /// inspected. Ambiguous prefixes are refused with the number of matching
+    /// records; full 64-character identifiers keep their existing behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fanout directory cannot be inspected, or if the
+    /// prefix matches zero or more than one stored record.
+    pub fn resolve_prefix(&self, kind: RecordKind, prefix: &IdPrefix) -> Result<ContentId> {
+        if prefix.is_full() {
+            return ContentId::from_hex(prefix.as_hex().as_bytes());
+        }
+        let hex = prefix.as_hex();
+        let parent = self.directory.open_child(kind.directory(), true)?;
+        let fanout = &hex[..2];
+        let dir = match parent.open_child(fanout, true) {
+            Ok(dir) => dir,
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return resolve_from_candidates(kind, prefix, std::iter::empty());
+            }
+            Err(error) => return Err(error),
+        };
+        let suffix = &hex[2..];
+        let mut candidates = Vec::new();
+        for name in dir.list_names()? {
+            let Ok(name) = name.to_str() else {
+                continue;
+            };
+            if name.len() != DIGEST_HEX_LEN - 2 || !name.starts_with(suffix) {
+                continue;
+            }
+            let mut full = String::with_capacity(DIGEST_HEX_LEN);
+            full.push_str(fanout);
+            full.push_str(name);
+            if let Ok(id) = ContentId::from_hex(full.as_bytes()) {
+                candidates.push(id);
+            }
+        }
+        resolve_from_candidates(kind, prefix, candidates)
     }
 
     /// Report whether an active or delegated pending transaction record exists.

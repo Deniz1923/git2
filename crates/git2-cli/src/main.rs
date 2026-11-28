@@ -20,7 +20,11 @@ use git2_core::network::{
 };
 use git2_core::object::{GitOid, ObjectKind, hash_object};
 #[cfg(unix)]
-use git2_core::recovery::{ContentId, OperationKind, RecoveryStore};
+use git2_core::oplog::{self, OplogOptions};
+#[cfg(unix)]
+use git2_core::recovery::{ContentId, IdPrefix, RecordKind, RecoveryStore};
+#[cfg(unix)]
+use git2_core::redo::{self, RedoOutcome};
 #[cfg(unix)]
 use git2_core::remote::{self, RemoteAction, RemoteOutput};
 #[cfg(unix)]
@@ -113,9 +117,9 @@ enum Command {
     /// Preview or restore a previously recorded recovery view.
     #[cfg(unix)]
     Restore {
-        /// Full 64-character recovery view identifier.
+        /// Recovery view identifier: full 64-character ID or a unique prefix (at least 8 hex characters).
         #[arg(long)]
-        view: ContentId,
+        view: String,
 
         /// Preview changes without modifying Git state or recovery history.
         #[arg(long)]
@@ -150,6 +154,14 @@ enum Command {
         dry_run: bool,
     },
 
+    /// Redo the latest undone operation by re-applying its view as a new operation.
+    #[cfg(unix)]
+    Redo {
+        /// Preview changes without modifying Git state or recovery history.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Inspect, reconcile, or roll back an interrupted pending transaction.
     #[cfg(unix)]
     Recover {
@@ -164,7 +176,7 @@ enum Command {
 
     /// Show the immutable local operation history, newest first.
     #[cfg(unix)]
-    Oplog,
+    Oplog(OplogArgs),
 
     /// Show changes between HEAD, the index, and the working tree.
     #[cfg(unix)]
@@ -240,6 +252,26 @@ enum Command {
 
     /// Inspect the object layer while the user-facing commands are built.
     Debug(DebugArgs),
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+struct OplogArgs {
+    /// Limit the number of matching operations shown (newest first).
+    #[arg(short = 'n', long = "max-count", value_name = "N")]
+    max_count: Option<usize>,
+
+    /// Print one abbreviated line per operation.
+    #[arg(long)]
+    oneline: bool,
+
+    /// Show only this exact kind (`reset` also matches `git2:reset`).
+    #[arg(long, value_name = "KIND")]
+    kind: Option<String>,
+
+    /// Show operations at or after Unix seconds, YYYY-MM-DD, or YYYY-MM-DDTHH:MM:SSZ.
+    #[arg(long, value_name = "TIME")]
+    since: Option<String>,
 }
 
 #[cfg(unix)]
@@ -469,7 +501,7 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Tag(args) => run_tag(&args),
         #[cfg(unix)]
-        Command::Restore { view, dry_run } => run_restore(view, dry_run),
+        Command::Restore { view, dry_run } => run_restore(&view, dry_run),
         #[cfg(unix)]
         Command::Reset {
             soft,
@@ -480,9 +512,11 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Undo { dry_run } => run_undo(dry_run),
         #[cfg(unix)]
+        Command::Redo { dry_run } => run_redo(dry_run),
+        #[cfg(unix)]
         Command::Recover { status, rollback } => run_recover(status, rollback),
         #[cfg(unix)]
-        Command::Oplog => run_oplog(),
+        Command::Oplog(args) => run_oplog(&args),
         #[cfg(unix)]
         Command::Status { nul } => run_status(nul),
         #[cfg(unix)]
@@ -594,11 +628,22 @@ fn print_preview_changes(changes: &[Change]) {
     }
 }
 
+/// Resolve the one user-supplied view ID argument, full or abbreviated.
 #[cfg(unix)]
-fn run_restore(view: ContentId, dry_run: bool) -> anyhow::Result<()> {
+fn resolve_view_argument(store: &RecoveryStore, raw: &str) -> anyhow::Result<ContentId> {
+    let prefix = IdPrefix::parse(raw.as_bytes()).context("invalid --view identifier")?;
+    store
+        .resolve_prefix(RecordKind::View, &prefix)
+        .with_context(|| format!("could not resolve --view {raw}"))
+}
+
+#[cfg(unix)]
+fn run_restore(view: &str, dry_run: bool) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let store = RecoveryStore::open(repository.git_dir()).context("repository is not adopted")?;
+    let view = resolve_view_argument(&store, view)?;
     if dry_run {
         let plan = restore::plan(&repository, view)
             .with_context(|| format!("could not plan restore to view {view}"))?;
@@ -693,6 +738,24 @@ fn run_undo(dry_run: bool) -> anyhow::Result<()> {
     let outcome = run_undo_apply(&repository).context("could not undo latest operation")?;
     println!(
         "undid operation to view {} as operation {}",
+        outcome.restored_view, outcome.operation_id
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_redo(dry_run: bool) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    if dry_run {
+        let plan = redo::plan(&repository).context("could not plan redo")?;
+        print_preview_changes(plan.changes());
+        return Ok(());
+    }
+    let outcome = run_redo_apply(&repository).context("could not redo latest operation")?;
+    println!(
+        "redid operation to view {} as operation {}",
         outcome.restored_view, outcome.operation_id
     );
     Ok(())
@@ -1093,6 +1156,16 @@ fn run_undo_apply(repository: &LocalRepository) -> git2_core::Result<UndoOutcome
     undo::apply(repository)
 }
 
+#[cfg(all(unix, debug_assertions))]
+fn run_redo_apply(repository: &LocalRepository) -> git2_core::Result<RedoOutcome> {
+    redo::apply_with_hook(repository, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_redo_apply(repository: &LocalRepository) -> git2_core::Result<RedoOutcome> {
+    redo::apply(repository)
+}
+
 #[cfg(unix)]
 fn run_recover(status: bool, rollback: bool) -> anyhow::Result<()> {
     let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
@@ -1411,7 +1484,17 @@ fn run_push_apply(
 }
 
 #[cfg(unix)]
-fn run_oplog() -> anyhow::Result<()> {
+fn run_oplog(args: &OplogArgs) -> anyhow::Result<()> {
+    let since = args
+        .since
+        .as_deref()
+        .map(|value| oplog::parse_since(value.as_bytes()).context("invalid --since"))
+        .transpose()?;
+    let options = OplogOptions {
+        max_count: args.max_count,
+        kind: args.kind.as_deref().map(oplog::kind_filter),
+        since,
+    };
     let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
     let store = if let Some(summary) =
         transaction::pending(&recovery).context("could not inspect pending transaction")?
@@ -1430,23 +1513,15 @@ fn run_oplog() -> anyhow::Result<()> {
             .context("could not import changes made outside git2")?;
         RecoveryStore::open(repository.git_dir()).context("repository is not adopted")?
     };
-    let mut id = Some(store.head().context("recovery history has no HEAD")?);
-    while let Some(operation_id) = id {
-        let operation = store
-            .read_operation(operation_id)
-            .with_context(|| format!("could not read operation {operation_id}"))?;
-        let kind = match &operation.kind {
-            OperationKind::Adopt => "adopt".to_owned(),
-            OperationKind::ExternalGit => "external-git".to_owned(),
-            OperationKind::Git2(command) => {
-                format!("git2:{}", String::from_utf8_lossy(command.as_ref()))
-            }
-        };
-        println!(
-            "{operation_id} {} {kind} {} -> {}",
-            operation.timestamp_seconds, operation.before, operation.after
-        );
-        id = operation.parent;
+    let entries = oplog::read(&store, &options).context("could not read operation history")?;
+    let mut stdout = io::stdout().lock();
+    for entry in &entries {
+        if args.oneline {
+            writeln!(stdout, "{}", oplog::format_oneline(entry))?;
+        } else {
+            writeln!(stdout, "{}", oplog::format_default_line(entry))?;
+            writeln!(stdout, "{}", oplog::format_summary_line(&entry.summary))?;
+        }
     }
     Ok(())
 }

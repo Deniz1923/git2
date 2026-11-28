@@ -15,9 +15,13 @@ pub mod log;
 pub mod network;
 pub mod object;
 #[cfg(unix)]
+pub mod oplog;
+#[cfg(unix)]
 pub mod paths;
 #[cfg(unix)]
 pub mod recovery;
+#[cfg(unix)]
+pub mod redo;
 #[cfg(unix)]
 pub(crate) mod refs;
 #[cfg(unix)]

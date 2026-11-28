@@ -9,11 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, Stat, fstat, linkat, mkdirat, open, openat, renameat, statat,
-    unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, linkat, mkdirat, open, openat, renameat,
+    statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::process::geteuid;
+
+use bstr::BString;
 
 use crate::{Error, Result};
 
@@ -71,6 +73,25 @@ impl Directory {
             Err(Errno::NOENT) => Ok(false),
             Err(error) => Err(io::Error::from(error).into()),
         }
+    }
+
+    /// List immediate entry names without following any symlink inside the directory.
+    pub(crate) fn list_names(&self) -> Result<Vec<BString>> {
+        let mut dir = io_result(Dir::read_from(&*self.0))?;
+        let mut names = Vec::new();
+        loop {
+            let entry = match dir.read() {
+                Some(Ok(entry)) => entry,
+                Some(Err(error)) => return Err(io::Error::from(error).into()),
+                None => break,
+            };
+            let name = entry.file_name().to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            names.push(BString::from(name.to_vec()));
+        }
+        Ok(names)
     }
 
     pub(crate) fn read(&self, name: &str, limit: usize) -> Result<Vec<u8>> {
