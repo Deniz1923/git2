@@ -12,6 +12,10 @@ use git2_core::branch::{self, BranchOutcome};
 #[cfg(unix)]
 use git2_core::commit::{self, CommitOutcome};
 #[cfg(unix)]
+use git2_core::history::{
+    self, HistoryKind, HistoryOutcome, HistoryStatus, MergeOptions, PickOptions, RebaseOptions,
+};
+#[cfg(unix)]
 use git2_core::log::{self, DEFAULT_LOG_COUNT, LogOptions};
 #[cfg(unix)]
 use git2_core::network::{
@@ -238,6 +242,22 @@ enum Command {
     #[cfg(unix)]
     Push(PushArgs),
 
+    /// Merge a commit into the current branch (delegated to Git, conflict-recoverable).
+    #[cfg(unix)]
+    Merge(MergeArgs),
+
+    /// Rebase the current branch onto an upstream (delegated to Git, conflict-recoverable).
+    #[cfg(unix)]
+    Rebase(RebaseArgs),
+
+    /// Cherry-pick commits onto the current branch (delegated to Git, conflict-recoverable).
+    #[cfg(unix)]
+    CherryPick(PickArgs),
+
+    /// Revert commits on the current branch (delegated to Git, conflict-recoverable).
+    #[cfg(unix)]
+    Revert(PickArgs),
+
     /// Inspect the object layer while the user-facing commands are built.
     Debug(DebugArgs),
 }
@@ -420,6 +440,69 @@ enum RemoteCommand {
     },
 }
 
+/// Shared `--continue` / `--abort` lifecycle flags for delegated history commands.
+#[cfg(unix)]
+#[derive(Args)]
+struct ContinueAbortArgs {
+    /// Finish a stopped operation after resolving conflicts in Git.
+    #[arg(long = "continue", conflicts_with = "abort")]
+    continue_op: bool,
+
+    /// Abort a stopped operation and restore the pre-command view byte-for-byte.
+    #[arg(long, conflicts_with = "continue_op")]
+    abort: bool,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct MergeArgs {
+    /// Refuse a non-fast-forward merge instead of creating a merge commit.
+    #[arg(long, group = "merge_mode", conflicts_with_all = ["continue_op", "abort"])]
+    ff_only: bool,
+
+    /// Always create a merge commit, even for a fast-forward update.
+    #[arg(long, group = "merge_mode", conflicts_with_all = ["continue_op", "abort"])]
+    no_ff: bool,
+
+    /// Merge commit message (passed to Git as `-m <msg>`).
+    #[arg(short = 'm', long = "message", value_name = "MESSAGE", conflicts_with_all = ["continue_op", "abort"])]
+    message: Option<String>,
+
+    #[command(flatten)]
+    action: ContinueAbortArgs,
+
+    /// Commit, branch, tag, or revision to merge.
+    #[arg(value_name = "COMMIT", required_unless_present_any = ["continue_op", "abort"])]
+    commit: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+struct RebaseArgs {
+    /// Replay commits onto `<NEWBASE>` instead of `<UPSTREAM>`.
+    #[arg(long, value_name = "NEWBASE", conflicts_with_all = ["continue_op", "abort"])]
+    onto: Option<String>,
+
+    #[command(flatten)]
+    action: ContinueAbortArgs,
+
+    /// Upstream revision to rebase onto.
+    #[arg(value_name = "UPSTREAM", required_unless_present_any = ["continue_op", "abort"])]
+    upstream: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+struct PickArgs {
+    #[command(flatten)]
+    action: ContinueAbortArgs,
+
+    /// Commits or commit ranges to apply, in order.
+    #[arg(value_name = "COMMIT", required_unless_present_any = ["continue_op", "abort"])]
+    commits: Vec<String>,
+}
+
 #[derive(Args)]
 struct DebugArgs {
     #[command(subcommand)]
@@ -508,6 +591,14 @@ fn main() -> anyhow::Result<()> {
         Command::Pull(args) => run_pull(args),
         #[cfg(unix)]
         Command::Push(args) => run_push(args),
+        #[cfg(unix)]
+        Command::Merge(args) => run_merge(args),
+        #[cfg(unix)]
+        Command::Rebase(args) => run_rebase(&args),
+        #[cfg(unix)]
+        Command::CherryPick(args) => run_cherry_pick(&args),
+        #[cfg(unix)]
+        Command::Revert(args) => run_revert(&args),
         Command::Debug(args) => run_debug(args.command),
     }
 }
@@ -1344,6 +1435,242 @@ fn run_push(args: PushArgs) -> anyhow::Result<()> {
         println!("pushed at view {after_view} as operation {op_id}");
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn run_merge(args: MergeArgs) -> anyhow::Result<()> {
+    if let Some(outcome) = history_action(&args.action, HistoryKind::Merge)? {
+        return report_history(&outcome, &args.commit.unwrap_or_default());
+    }
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let commit = args.commit.clone().unwrap_or_default();
+    let outcome = run_merge_apply(
+        &repository,
+        &MergeOptions {
+            ff_only: args.ff_only,
+            no_ff: args.no_ff,
+            message: args.message.clone(),
+            commit: commit.clone(),
+        },
+    )
+    .context("could not merge through Git")?;
+    report_history(&outcome, &commit)
+}
+
+#[cfg(unix)]
+fn run_rebase(args: &RebaseArgs) -> anyhow::Result<()> {
+    if let Some(outcome) = history_action(&args.action, HistoryKind::Rebase)? {
+        return report_history(&outcome, args.upstream.as_deref().unwrap_or_default());
+    }
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let upstream = args.upstream.clone().unwrap_or_default();
+    let detail = match &args.onto {
+        Some(newbase) => format!("--onto {newbase} {upstream}"),
+        None => upstream.clone(),
+    };
+    let outcome = run_rebase_apply(
+        &repository,
+        &RebaseOptions {
+            onto: args.onto.clone(),
+            upstream,
+        },
+    )
+    .context("could not rebase through Git")?;
+    report_history(&outcome, &detail)
+}
+
+#[cfg(unix)]
+fn run_cherry_pick(args: &PickArgs) -> anyhow::Result<()> {
+    if let Some(outcome) = history_action(&args.action, HistoryKind::CherryPick)? {
+        return report_history(&outcome, &args.commits.join(" "));
+    }
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let detail = args.commits.join(" ");
+    let outcome = run_pick_apply(
+        &repository,
+        HistoryKind::CherryPick,
+        &PickOptions {
+            commits: args.commits.clone(),
+        },
+    )
+    .context("could not cherry-pick through Git")?;
+    report_history(&outcome, &detail)
+}
+
+#[cfg(unix)]
+fn run_revert(args: &PickArgs) -> anyhow::Result<()> {
+    if let Some(outcome) = history_action(&args.action, HistoryKind::Revert)? {
+        return report_history(&outcome, &args.commits.join(" "));
+    }
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let detail = args.commits.join(" ");
+    let outcome = run_pick_apply(
+        &repository,
+        HistoryKind::Revert,
+        &PickOptions {
+            commits: args.commits.clone(),
+        },
+    )
+    .context("could not revert through Git")?;
+    report_history(&outcome, &detail)
+}
+
+#[cfg(unix)]
+fn history_action(
+    action: &ContinueAbortArgs,
+    kind: HistoryKind,
+) -> anyhow::Result<Option<HistoryOutcome>> {
+    if !action.continue_op && !action.abort {
+        return Ok(None);
+    }
+    let recovery =
+        RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+    let outcome = if action.continue_op {
+        run_history_continue_apply(&recovery, kind)
+            .with_context(|| format!("could not continue {kind} through Git"))?
+    } else {
+        history::abort(&recovery, kind).with_context(|| format!("could not abort {kind}"))?
+    };
+    Ok(Some(outcome))
+}
+
+#[cfg(unix)]
+fn report_history(outcome: &HistoryOutcome, detail: &str) -> anyhow::Result<()> {
+    let label = if detail.is_empty() {
+        outcome.kind.to_string()
+    } else {
+        format!("{} {}", outcome.kind, detail)
+    };
+    match outcome.status {
+        HistoryStatus::Applied => println!(
+            "{label} at view {} as operation {}",
+            outcome.after_view,
+            outcome
+                .operation_id
+                .context("applied history has no operation")?
+        ),
+        HistoryStatus::UpToDate => {
+            println!("{label}: already up to date at view {}", outcome.after_view);
+        }
+        HistoryStatus::Aborted => println!(
+            "aborted {}; restored pre-operation view {}",
+            outcome.kind, outcome.before_view
+        ),
+        HistoryStatus::Stopped => {
+            // Conflicts are an expected intermediate state, not an anyhow error: print the
+            // byte-safe report ourselves and exit non-zero without an `Error:` prefix.
+            {
+                let mut stderr = io::stderr().lock();
+                if outcome.conflicts.is_empty() {
+                    writeln!(stderr, "{label} stopped with conflicts")?;
+                } else {
+                    writeln!(stderr, "{label} stopped with conflicts in:")?;
+                    for path in &outcome.conflicts {
+                        stderr.write_all(b"  ")?;
+                        stderr.write_all(path.as_slice())?;
+                        stderr.write_all(b"\n")?;
+                    }
+                }
+                writeln!(
+                    stderr,
+                    "Resolve them with `git add <path>`, then run `git2 {} --continue`; or run `git2 {} --abort` to restore view {}",
+                    outcome.kind, outcome.kind, outcome.before_view
+                )?;
+            }
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_merge_apply(
+    repository: &LocalRepository,
+    options: &MergeOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    history::merge_with_hook(repository, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_merge_apply(
+    repository: &LocalRepository,
+    options: &MergeOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    history::merge(repository, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_rebase_apply(
+    repository: &LocalRepository,
+    options: &RebaseOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    history::rebase_with_hook(repository, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_rebase_apply(
+    repository: &LocalRepository,
+    options: &RebaseOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    history::rebase(repository, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_pick_apply(
+    repository: &LocalRepository,
+    kind: HistoryKind,
+    options: &PickOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    match kind {
+        HistoryKind::CherryPick => {
+            history::cherry_pick_with_hook(repository, options, test_failpoint_hook())
+        }
+        HistoryKind::Revert => {
+            history::revert_with_hook(repository, options, test_failpoint_hook())
+        }
+        HistoryKind::Merge | HistoryKind::Rebase => Err(git2_core::Error::UnsupportedRepository(
+            "pick helper only supports cherry-pick and revert".to_owned(),
+        )),
+    }
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_pick_apply(
+    repository: &LocalRepository,
+    kind: HistoryKind,
+    options: &PickOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    match kind {
+        HistoryKind::CherryPick => history::cherry_pick(repository, options),
+        HistoryKind::Revert => history::revert(repository, options),
+        HistoryKind::Merge | HistoryKind::Rebase => Err(git2_core::Error::UnsupportedRepository(
+            "pick helper only supports cherry-pick and revert".to_owned(),
+        )),
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_history_continue_apply(
+    recovery: &RecoveryRepository,
+    kind: HistoryKind,
+) -> git2_core::Result<HistoryOutcome> {
+    history::continue_operation_with_hook(recovery, kind, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_history_continue_apply(
+    recovery: &RecoveryRepository,
+    kind: HistoryKind,
+) -> git2_core::Result<HistoryOutcome> {
+    history::continue_operation(recovery, kind)
 }
 
 #[cfg(all(unix, debug_assertions))]

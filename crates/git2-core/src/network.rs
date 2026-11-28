@@ -451,10 +451,26 @@ pub(crate) fn run_git_command(
     args: &[OsString],
     capture_stdout: bool,
 ) -> Result<GitCommandOutput> {
+    run_git_command_with_env(cwd, args, capture_stdout, &[])
+}
+
+/// Run `git` with the standard safety options plus extra environment variables.
+///
+/// Used by delegated history operations to force non-interactive editors while keeping the same
+/// strict argv construction as the network commands.
+pub(crate) fn run_git_command_with_env(
+    cwd: Option<&Path>,
+    args: &[OsString],
+    capture_stdout: bool,
+    extra_env: &[(&str, &str)],
+) -> Result<GitCommandOutput> {
     let mut cmd = Command::new("git");
     cmd.arg("-c").arg("protocol.ext.allow=never").args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
     }
     if capture_stdout {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
