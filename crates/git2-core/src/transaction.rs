@@ -1272,6 +1272,106 @@ fn handle_delegated_failure(
     }
 }
 
+/// Outcome of resuming an existing delegated record with `git <cmd> --continue`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DelegatedContinueOutcome {
+    pub(crate) command: BString,
+    pub(crate) before_view: ContentId,
+    pub(crate) operation_id: Option<ContentId>,
+    pub(crate) after_view: ContentId,
+    pub(crate) still_conflicted: bool,
+}
+
+/// Run a delegated Git `--continue` step inside the original `pending/delegated` record.
+///
+/// Unlike [`run_delegated_with_hook`], this reuses the durable record written by the original
+/// command, so the eventual operation keeps the original `before_view` and command text. When Git
+/// stops again (for example a second conflicting commit in a rebase) the pending record stays
+/// active and `still_conflicted` is true.
+pub(crate) fn run_delegated_continue_with_hook(
+    repo: &RecoveryRepository,
+    kind: &[u8],
+    mut hook: impl FnMut(Failpoint) -> Result<()>,
+    op: impl FnOnce() -> Result<()>,
+) -> Result<DelegatedContinueOutcome> {
+    let store = RecoveryStore::open(repo.git_dir())?;
+    let _lock = store.try_lock()?;
+    let pending_dir = store.pending_dir()?;
+    if pending_dir.exists(ACTIVE_RECORD)? {
+        return Err(Error::UnsupportedRepository(
+            "a native pending transaction exists; reconcile it with `git2 recover` first"
+                .to_owned(),
+        ));
+    }
+    let record =
+        DelegatedRecord::decode(&pending_dir.read(DELEGATED_RECORD, MAX_OPERATION_BYTES)?)?;
+    if !command_has_kind(&record.command, kind) {
+        return Err(Error::UnsupportedRepository(format!(
+            "pending delegated command `{}` does not match this continue command",
+            String::from_utf8_lossy(record.command.as_slice())
+        )));
+    }
+    let current_head = store.head()?;
+    if current_head != record.parent {
+        return Err(Error::CorruptRecovery(format!(
+            "recovery HEAD {current_head} does not match delegated pending parent {}",
+            record.parent
+        )));
+    }
+    hook(Failpoint::AfterPrepare)?;
+    // `git rebase --continue` and `git cherry-pick --continue` exit non-zero when a later commit
+    // stops again. That is a normal partial result, not a failed continuation: keep the original
+    // record active and report the new conflicts.
+    let op_result = op();
+    if has_git_conflict_state(repo.git_dir())? {
+        return Ok(DelegatedContinueOutcome {
+            command: record.command,
+            before_view: record.before_view,
+            operation_id: None,
+            after_view: record.before_view,
+            still_conflicted: true,
+        });
+    }
+    if let Err(error) = op_result {
+        return Err(Error::UnsupportedRepository(format!(
+            "{error}\n`{}` did not finish; resolve any remaining conflicts in Git and run the matching `git2 ... --continue` again, or run `git2 ... --abort` to restore view {}",
+            String::from_utf8_lossy(record.command.as_slice()),
+            record.before_view
+        )));
+    }
+    match finish_delegated(repo, &store, &pending_dir, &record, &mut hook)? {
+        RecoveryOutcome::Finalized {
+            operation_id,
+            after_view,
+        } => Ok(DelegatedContinueOutcome {
+            command: record.command,
+            before_view: record.before_view,
+            operation_id: Some(operation_id),
+            after_view,
+            still_conflicted: false,
+        }),
+        RecoveryOutcome::Aborted { before_view } | RecoveryOutcome::RolledBack { before_view } => {
+            Ok(DelegatedContinueOutcome {
+                command: record.command,
+                before_view,
+                operation_id: None,
+                after_view: before_view,
+                still_conflicted: false,
+            })
+        }
+        RecoveryOutcome::Clean => Err(Error::CorruptRecovery(
+            "delegated continue completed without a pending record".to_owned(),
+        )),
+    }
+}
+
+fn command_has_kind(command: &[u8], kind: &[u8]) -> bool {
+    command == kind
+        || command
+            .strip_prefix(kind)
+            .is_some_and(|rest| rest.first() == Some(&b' '))
+}
+
 /// Execute a validated mutation plan atomically and record one new recovery operation.
 ///
 /// # Errors
@@ -2416,6 +2516,20 @@ fn recover_delegated(
             record.parent
         )));
     }
+    finish_delegated(repo, store, pending_dir, &record, hook)
+}
+
+/// Finalize a delegated record whose Git work is complete and whose conflicts are resolved.
+///
+/// Shared by `git2 recover` and by `--continue` for delegated history commands so both strip
+/// `REUC`, capture one after-view, and append one undoable operation with the original before-view.
+fn finish_delegated(
+    repo: &RecoveryRepository,
+    store: &RecoveryStore,
+    pending_dir: &crate::recovery::disk::Directory,
+    record: &DelegatedRecord,
+    hook: &mut impl FnMut(Failpoint) -> Result<()>,
+) -> Result<RecoveryOutcome> {
     if has_git_conflict_state(repo.git_dir())? {
         return Err(Error::UnsupportedRepository(format!(
             "repository has unresolved merge/rebase conflicts from `{}`; resolve them in Git and re-run `git2 recover`, or abort and restore view {} with `git2 recover --rollback`",
@@ -2438,7 +2552,7 @@ fn recover_delegated(
         parent: Some(record.parent),
         before: record.before_view,
         after: after_view,
-        kind: OperationKind::Git2(record.command),
+        kind: OperationKind::Git2(record.command.clone()),
         timestamp_seconds: record.timestamp_seconds,
     };
     let operation_id = store.put_operation(&operation)?;

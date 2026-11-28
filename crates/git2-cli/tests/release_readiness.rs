@@ -319,6 +319,74 @@ fn verify_offline_diff_show(repo_dir: &Path, no_path: &[(&str, &str)]) {
     );
 }
 
+#[test]
+fn delegated_history_commands_require_git_on_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path();
+    git(work, &["init", "--quiet", "-b", "main"]);
+    git(work, &["config", "user.name", "Offline User"]);
+    git(work, &["config", "user.email", "offline@example.invalid"]);
+    fs::write(work.join("a.txt"), b"base\n").unwrap();
+    git(work, &["add", "a.txt"]);
+    git(work, &["commit", "--quiet", "-m", "base"]);
+    assert!(git2(work, &["adopt"], &[("PATH", "")]).status.success());
+
+    // Start commands validate through strict-argv `git rev-parse` before any pending is written,
+    // so an empty PATH is an explicit delegation refusal, not a silent local success.
+    for arguments in [
+        vec!["merge", "HEAD"],
+        vec!["rebase", "HEAD"],
+        vec!["cherry-pick", "HEAD"],
+        vec!["revert", "HEAD"],
+    ] {
+        let output = git2(work, &arguments, &[("PATH", "")]);
+        assert!(
+            !output.status.success(),
+            "{arguments:?} must be delegated: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("git executable not found") || stderr.contains("require installed Git"),
+            "{arguments:?}: {stderr}"
+        );
+        assert!(!work.join(".git/git2/pending/delegated").exists());
+    }
+
+    // `--continue` also delegates to Git: with a real pending record it fails on empty PATH and
+    // leaves the record intact for a later retry.
+    git(work, &["checkout", "--quiet", "-b", "side"]);
+    fs::write(work.join("a.txt"), b"side\n").unwrap();
+    git(work, &["commit", "--quiet", "-am", "side"]);
+    git(work, &["checkout", "--quiet", "main"]);
+    fs::write(work.join("a.txt"), b"local\n").unwrap();
+    git(work, &["commit", "--quiet", "-am", "local"]);
+    let before = String::from_utf8(git(work, &["rev-parse", "HEAD"]).stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let conflicted = git2(work, &["merge", "side"], &[]);
+    assert_eq!(conflicted.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&conflicted.stderr);
+    assert!(!stderr.starts_with("Error:"), "{stderr}");
+    assert!(stderr.contains("stopped with conflicts"), "{stderr}");
+    let continued = git2(work, &["merge", "--continue"], &[("PATH", "")]);
+    assert!(!continued.status.success());
+    let stderr = String::from_utf8_lossy(&continued.stderr);
+    assert!(
+        stderr.contains("git executable not found") || stderr.contains("require installed Git"),
+        "{stderr}"
+    );
+    assert!(work.join(".git/git2/pending/delegated").exists());
+    assert!(git2(work, &["merge", "--abort"], &[]).status.success());
+    assert_eq!(
+        String::from_utf8(git(work, &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim(),
+        before
+    );
+}
+
 fn verify_offline_branch_switch_tag(repo_dir: &Path, no_path: &[(&str, &str)]) {
     assert!(
         git2(repo_dir, &["branch", "topic"], no_path)

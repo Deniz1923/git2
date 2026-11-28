@@ -16,6 +16,8 @@ pub mod commit;
 #[cfg(unix)]
 pub mod diff;
 #[cfg(unix)]
+pub mod history;
+#[cfg(unix)]
 pub mod hooks;
 #[cfg(unix)]
 pub mod log;
