@@ -11,12 +11,14 @@ use std::time::SystemTime;
 use bstr::{BStr, BString, ByteSlice};
 use sha1::{Digest, Sha1};
 
+use crate::consistency::{self, EntryFingerprint};
 use crate::paths::{CheckedRoot, EntryCapture, PathEntryKind};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_FIELD_BYTES, Operation,
     OperationKind, RecoveryLock, RecoveryStore, View, check_view_size,
 };
 use crate::retention::{self, Root};
+use crate::statcache::StatCache;
 use crate::store::ObjectStore;
 use crate::{Error, Result};
 
@@ -350,7 +352,8 @@ impl LocalRepository {
         store: &RecoveryStore,
         known: &BTreeSet<ContentId>,
     ) -> Result<ContentId> {
-        let draft = self.capture_draft(store.policy()?, CaptureSink::EnsureContent(store))?;
+        let draft =
+            self.capture_draft_for_plan(store.policy()?, CaptureSink::EnsureContent(store))?;
         Ok(self.persist_draft(store, draft, known)?.view_id)
     }
 
@@ -431,7 +434,71 @@ impl LocalRepository {
             .unwrap_or(false)
     }
 
+    /// Capture a draft with optimistic multi-phase consistency checks.
+    ///
+    /// Cheap Git-metadata fingerprints are read before and after the scan, and every captured
+    /// file's stat identity is re-checked afterwards. A changing repository is retried a bounded
+    /// number of times before refusing with a clear retry error, so no torn view is persisted.
     fn capture_draft(&self, options: AdoptOptions, sink: CaptureSink<'_>) -> Result<ViewDraft> {
+        self.capture_draft_with_locks(options, sink, true)
+    }
+
+    /// Capture for a mutation plan, whose journal already owns lock attribution and must be able
+    /// to leave a durable pending record when it meets a foreign lock.
+    fn capture_draft_for_plan(
+        &self,
+        options: AdoptOptions,
+        sink: CaptureSink<'_>,
+    ) -> Result<ViewDraft> {
+        self.capture_draft_with_locks(options, sink, false)
+    }
+
+    fn capture_draft_with_locks(
+        &self,
+        options: AdoptOptions,
+        sink: CaptureSink<'_>,
+        check_locks: bool,
+    ) -> Result<ViewDraft> {
+        for attempt in 0..consistency::CAPTURE_RETRIES {
+            if check_locks {
+                consistency::ensure_no_foreign_locks(&self.git_dir)?;
+            }
+            let before = consistency::MetadataFingerprint::capture(&self.git_dir)?;
+            match self.capture_draft_once(options, sink) {
+                Ok(draft) => {
+                    if check_locks {
+                        consistency::ensure_no_foreign_locks(&self.git_dir)?;
+                    }
+                    let after = consistency::MetadataFingerprint::capture(&self.git_dir)?;
+                    let files_stable = consistency::fingerprints_match(
+                        &self.workdir,
+                        &draft.entry_fingerprints,
+                        options.max_file_bytes,
+                    )?;
+                    if before == after && files_stable {
+                        return Ok(draft);
+                    }
+                }
+                Err(error) if consistency::is_race_error(&error) => {
+                    if attempt + 1 == consistency::CAPTURE_RETRIES {
+                        return Err(consistency::retry_error());
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            if attempt + 1 == consistency::CAPTURE_RETRIES {
+                return Err(consistency::retry_error());
+            }
+        }
+        Err(consistency::retry_error())
+    }
+
+    fn capture_draft_once(
+        &self,
+        options: AdoptOptions,
+        sink: CaptureSink<'_>,
+    ) -> Result<ViewDraft> {
         let metadata = CheckedRoot::open(&self.git_dir)?;
         let head = read_metadata(&metadata, b"HEAD", MAX_FIELD_BYTES)?
             .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
@@ -454,9 +521,51 @@ impl LocalRepository {
             paths.insert(path);
         }
 
+        let (files, stat_cache, entry_fingerprints) =
+            self.capture_files(&paths, &tracked_paths, options, sink)?;
+
+        check_view_size(
+            head.len(),
+            &refs,
+            index_bytes.is_some(),
+            files.iter().map(|file| file.path.len()),
+            0,
+        )?;
+        Ok(ViewDraft {
+            head: head.into(),
+            refs,
+            index: index_bytes,
+            files,
+            roots,
+            stat_cache,
+            entry_fingerprints,
+        })
+    }
+
+    /// Classify and hash all eligible worktree paths, consulting and refreshing the stat cache.
+    fn capture_files(
+        &self,
+        paths: &BTreeSet<Vec<u8>>,
+        tracked_paths: &BTreeSet<Vec<u8>>,
+        options: AdoptOptions,
+        sink: CaptureSink<'_>,
+    ) -> Result<CapturedFiles> {
+        let use_cache = sink.store().is_some()
+            && self.inner.config_snapshot().boolean("git2.statCache") != Some(false);
+        let cache = if use_cache {
+            sink.store().and_then(RecoveryStore::read_stat_cache)
+        } else {
+            None
+        };
+        let mut refreshed = if use_cache {
+            Some(StatCache::new())
+        } else {
+            None
+        };
         let root = CheckedRoot::open(&self.workdir)?;
         let mut files = Vec::with_capacity(paths.len());
-        for path in &paths {
+        let mut entry_fingerprints = Vec::with_capacity(paths.len());
+        for path in paths {
             // Kinds come from the worktree itself: an executable bit cleared on disk must
             // be captured as regular, and a leaf symlink as its raw target. Regular file
             // contents are streamed with a stamp check, never buffered in memory.
@@ -478,69 +587,71 @@ impl LocalRepository {
                 }
                 Err(error) => return Err(error),
             };
+            let fingerprint = EntryFingerprint::from_capture(&capture);
             let draft_path = BString::from(path.as_slice());
             match capture {
                 EntryCapture::Symlink(target) => {
                     let content = ContentId::for_bytes(&target);
                     let length = target.len() as u64;
                     files.push(FileDraft {
-                        path: draft_path,
+                        path: draft_path.clone(),
                         kind: FileKind::Symlink,
                         content,
                         bytes: Some(target),
                         length,
                     });
+                    entry_fingerprints.push((draft_path, fingerprint));
                 }
                 EntryCapture::Regular(stamp) => {
-                    let content = match sink {
-                        CaptureSink::Validate => ContentId::for_bytes(b""),
-                        CaptureSink::Hash => {
-                            root.hash_regular(path, &stamp, options.max_file_bytes)?
-                        }
-                        CaptureSink::EnsureContent(store) => {
-                            let id = root.hash_regular(path, &stamp, options.max_file_bytes)?;
-                            if !store.has_content(id)? {
-                                root.capture_regular_into_cas(
-                                    path,
-                                    &stamp,
-                                    options.max_file_bytes,
-                                    store,
-                                )?;
+                    let cached = cache
+                        .as_ref()
+                        .and_then(|entries| entries.lookup(path, &stamp.stat))
+                        .filter(|id| {
+                            sink.store()
+                                .is_some_and(|store| store.has_content(*id).unwrap_or(false))
+                        });
+                    let content = match cached {
+                        Some(id) => id,
+                        None => match sink {
+                            CaptureSink::Validate => ContentId::for_bytes(b""),
+                            CaptureSink::Hash => {
+                                root.hash_regular(path, &stamp, options.max_file_bytes)?
                             }
-                            id
-                        }
-                        CaptureSink::Store(store) => root.capture_regular_into_cas(
-                            path,
-                            &stamp,
-                            options.max_file_bytes,
-                            store,
-                        )?,
+                            CaptureSink::EnsureContent(store) => {
+                                let id = root.hash_regular(path, &stamp, options.max_file_bytes)?;
+                                if !store.has_content(id)? {
+                                    root.capture_regular_into_cas(
+                                        path,
+                                        &stamp,
+                                        options.max_file_bytes,
+                                        store,
+                                    )?;
+                                }
+                                id
+                            }
+                            CaptureSink::Store(store) => root.capture_regular_into_cas(
+                                path,
+                                &stamp,
+                                options.max_file_bytes,
+                                store,
+                            )?,
+                        },
                     };
+                    if let Some(entries) = &mut refreshed {
+                        entries.insert(&draft_path, stamp.stat, content);
+                    }
                     files.push(FileDraft {
-                        path: draft_path,
+                        path: draft_path.clone(),
                         kind: stamp.kind,
                         content,
                         bytes: None,
-                        length: stamp.size,
+                        length: stamp.stat.size,
                     });
+                    entry_fingerprints.push((draft_path, fingerprint));
                 }
             }
         }
-
-        check_view_size(
-            head.len(),
-            &refs,
-            index_bytes.is_some(),
-            files.iter().map(|file| file.path.len()),
-            0,
-        )?;
-        Ok(ViewDraft {
-            head: head.into(),
-            refs,
-            index: index_bytes,
-            files,
-            roots,
-        })
+        Ok((files, refreshed, entry_fingerprints))
     }
 
     fn persist_draft(
@@ -549,6 +660,9 @@ impl LocalRepository {
         draft: ViewDraft,
         known_cas: &BTreeSet<ContentId>,
     ) -> Result<PersistedDraft> {
+        if let Some(cache) = &draft.stat_cache {
+            store.write_stat_cache(cache)?;
+        }
         let objects = ObjectStore::from_repository(self.inner.clone())?;
         let retained = retention::retain_roots_with_known(
             store,
@@ -637,12 +751,23 @@ impl gix::dir::walk::Delegate for UntrackedDelegate {
     }
 }
 
+/// Files, rebuilt cache, and change fingerprints produced by one worktree scan.
+type CapturedFiles = (
+    Vec<FileDraft>,
+    Option<StatCache>,
+    Vec<(BString, EntryFingerprint)>,
+);
+
 struct ViewDraft {
     head: BString,
     refs: Vec<(BString, BString)>,
     index: Option<Vec<u8>>,
     files: Vec<FileDraft>,
     roots: Vec<Root>,
+    /// A rebuilt stat cache, present only for captures that may write recovery state.
+    stat_cache: Option<StatCache>,
+    /// Post-capture change fingerprints for every included worktree path.
+    entry_fingerprints: Vec<(BString, EntryFingerprint)>,
 }
 
 /// How regular-file content is handled while building a view draft.
@@ -656,6 +781,15 @@ enum CaptureSink<'a> {
     EnsureContent(&'a RecoveryStore),
     /// Stream content directly into the recovery store's CAS.
     Store(&'a RecoveryStore),
+}
+
+impl CaptureSink<'_> {
+    fn store(&self) -> Option<&RecoveryStore> {
+        match self {
+            Self::EnsureContent(store) | Self::Store(store) => Some(*store),
+            Self::Validate | Self::Hash => None,
+        }
+    }
 }
 
 struct FileDraft {

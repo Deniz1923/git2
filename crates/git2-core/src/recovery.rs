@@ -21,6 +21,7 @@ use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncode
 use sha2::{Digest as _, Sha256};
 
 use crate::object::GitOid;
+use crate::statcache::{MAX_STAT_CACHE_BYTES, StatCache};
 use crate::{Error, Result};
 
 pub(crate) mod disk;
@@ -907,6 +908,26 @@ impl RecoveryStore {
             Err(error) => return Err(error),
         };
         dir.exists(&hex[2..])
+    }
+
+    /// Read the rebuildable stat cache, ignoring any corrupt or unknown-version record.
+    pub(crate) fn read_stat_cache(&self) -> Option<StatCache> {
+        match self.directory.read("statcache", MAX_STAT_CACHE_BYTES) {
+            Ok(bytes) => StatCache::decode(&bytes).ok(),
+            Err(Error::Io(cause)) if cause.kind() == io::ErrorKind::NotFound => None,
+            // Derived data: a cache that cannot be read is simply rebuilt.
+            Err(_) => None,
+        }
+    }
+
+    /// Atomically replace the rebuildable stat cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cache cannot be encoded or published durably.
+    pub(crate) fn write_stat_cache(&self, cache: &StatCache) -> Result<()> {
+        let bytes = cache.encode();
+        self.directory.write_pointer("statcache", &bytes)
     }
 
     /// Persist an immutable view and return its identifier.
