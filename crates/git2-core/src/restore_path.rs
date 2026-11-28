@@ -567,6 +567,17 @@ fn index_tree(index: &gix::index::State) -> Result<BTreeMap<BString, (FileKind, 
     Ok(out)
 }
 
+/// Path-scoped restore does not recurse into submodules; whole-snapshot recovery covers gitlinks.
+fn refuse_gitlinks(gitlinks: &BTreeMap<BString, GitOid>) -> Result<()> {
+    if let Some(path) = gitlinks.keys().next() {
+        return Err(Error::UnsupportedRepository(format!(
+            "path-scoped restore of submodule {} is not supported; use `git2 restore --view` instead",
+            escape_path_bytes(path.as_slice())
+        )));
+    }
+    Ok(())
+}
+
 fn head_tree(
     meta: &CheckedRoot,
     reader: &mut BoundedReader,
@@ -599,7 +610,9 @@ fn commit_tree(
     }
     let parsed = Commit::parse(&obj.data)?;
     let mut out = BTreeMap::new();
-    flatten_tree(reader, parsed.tree, b"", &mut out)?;
+    let mut gitlinks = BTreeMap::new();
+    flatten_tree(reader, parsed.tree, b"", &mut out, &mut gitlinks)?;
+    refuse_gitlinks(&gitlinks)?;
     Ok(out)
 }
 
@@ -611,7 +624,9 @@ fn resolve_source_tree(
     let oid = refs::resolve_revision_oid(meta, reader, revision, false)?;
     let tree = peel_to_tree(reader, oid)?;
     let mut out = BTreeMap::new();
-    flatten_tree(reader, tree, b"", &mut out)?;
+    let mut gitlinks = BTreeMap::new();
+    flatten_tree(reader, tree, b"", &mut out, &mut gitlinks)?;
+    refuse_gitlinks(&gitlinks)?;
     Ok(out)
 }
 

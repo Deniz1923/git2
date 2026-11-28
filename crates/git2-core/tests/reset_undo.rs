@@ -325,7 +325,7 @@ fn reset_hard_untracked_collision_and_ignored_obstruction() {
 }
 
 #[test]
-fn reset_refuses_invalid_revisions_gitlinks_and_unborn_head() {
+fn reset_refuses_invalid_revisions_and_unborn_head() {
     // 1. Unborn HEAD
     let unborn = tempfile::tempdir().unwrap();
     git(unborn.path(), &["init", "--quiet", "-b", "main"]);
@@ -358,7 +358,9 @@ fn reset_refuses_invalid_revisions_gitlinks_and_unborn_head() {
         .to_owned();
     assert!(reset::apply(&repo, ResetMode::Mixed, &blob_oid).is_err());
 
-    // 3. Synthetic commit with a gitlink tree entry is refused by Mixed / Hard reset
+    // 3. A synthetic commit with a gitlink tree entry updates only the index entry. The
+    // opaque submodule directory must already exist: git2 never creates one.
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
     let objects = ObjectStore::open(repo.git_dir()).unwrap();
     let gitlink_tree = Tree {
         entries: vec![TreeEntry {
@@ -387,8 +389,14 @@ fn reset_refuses_invalid_revisions_gitlinks_and_unborn_head() {
             data: commit.serialize(),
         })
         .unwrap();
-    let err = reset::apply(&repo, ResetMode::Hard, &bad_commit_oid.to_hex()).unwrap_err();
-    assert!(err.to_string().contains("submodules"), "{err}");
+    reset::apply(&repo, ResetMode::Hard, &bad_commit_oid.to_hex()).unwrap();
+    let index = String::from_utf8(git(dir.path(), &["ls-files", "--stage"])).unwrap();
+    assert!(
+        index
+            .lines()
+            .any(|line| line.starts_with("160000 ") && line.ends_with("\tsub")),
+        "gitlink must be pinned in the index: {index}"
+    );
 }
 
 fn setup_release_demo_repo() -> (tempfile::TempDir, String) {

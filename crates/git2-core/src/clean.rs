@@ -17,7 +17,8 @@ use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::recovery::{ContentId, RecoveryStore, View};
 use crate::repository::LocalRepository;
 use crate::restore::{
-    component_count, decode_view_index_readonly, file_map, join_rel, mark_ancestors, tracked_set,
+    component_count, decode_view_index_readonly, file_map, gitlink_set, join_rel, mark_ancestors,
+    tracked_set,
 };
 use crate::stage::resolve_literal_args;
 use crate::transaction::{self, Action, Failpoint, MutationPlan};
@@ -224,11 +225,12 @@ fn build_plan(
 ) -> Result<CleanPlan> {
     let live_index = decode_view_index_readonly(repo.git_dir(), live_view)?;
     let tracked = tracked_set(live_index.as_ref());
+    let gitlinks = gitlink_set(live_index.as_ref());
     let live_files = file_map(live_view);
     let worktree = CheckedRoot::open(repo.workdir())?;
-    let scan = scan_worktree(&worktree)?;
+    let scan = scan_worktree(&worktree, &gitlinks)?;
     let scope = resolve_scope(repo, cwd, options, &scan)?;
-    let classes = classify_dirs(&tracked, &live_files, &scan);
+    let classes = classify_dirs(&tracked, &gitlinks, &live_files, &scan);
     let dir_targets = collect_dir_targets(&classes, &scope, &cwd_relative(repo, cwd)?)?;
     let removed_files =
         collect_removed_files(&live_files, &tracked, &scope, &dir_targets, &classes);
@@ -275,6 +277,7 @@ struct DirectoryClasses<'a> {
 /// cleans its untracked files one by one instead.
 fn classify_dirs<'a>(
     tracked: &BTreeSet<BString>,
+    gitlinks: &BTreeSet<BString>,
     live_files: &'a BTreeMap<BString, transaction::EntryState>,
     scan: &'a WorktreeScan,
 ) -> DirectoryClasses<'a> {
@@ -282,6 +285,8 @@ fn classify_dirs<'a>(
     for path in tracked {
         mark_ancestors(path, &mut dirs_with_tracked);
     }
+    // A gitlink's directory holds a submodule worktree that clean must never remove.
+    dirs_with_tracked.extend(gitlinks.iter().cloned());
     let wholly: BTreeSet<&[u8]> = scan
         .existing_dirs
         .iter()
@@ -482,7 +487,7 @@ fn worktree_dir(repo: &LocalRepository, path: &[u8]) -> Result<bool> {
     ))
 }
 
-fn scan_worktree(root: &CheckedRoot) -> Result<WorktreeScan> {
+fn scan_worktree(root: &CheckedRoot, gitlinks: &BTreeSet<BString>) -> Result<WorktreeScan> {
     let mut existing_dirs = BTreeSet::new();
     let mut disk_files = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -493,6 +498,9 @@ fn scan_worktree(root: &CheckedRoot) -> Result<WorktreeScan> {
                 continue;
             }
             let rel = join_rel(dir.as_slice(), name.as_slice());
+            if gitlinks.contains(&rel) {
+                continue;
+            }
             match kind {
                 PathEntryKind::Directory => {
                     existing_dirs.insert(rel.clone());

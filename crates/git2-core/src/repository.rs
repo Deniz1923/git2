@@ -138,9 +138,10 @@ impl LocalRepository {
             ));
         }
         let config = inner.config_snapshot();
-        if config.boolean("core.sparseCheckout") == Some(true) {
+        if config.boolean("index.sparse") == Some(true) {
             return Err(Error::UnsupportedRepository(
-                "sparse indexes and sparse checkouts are not supported".to_owned(),
+                "sparse indexes are not supported; use `git sparse-checkout set --no-sparse-index`"
+                    .to_owned(),
             ));
         }
         if has_promisor_pack(&git_dir)?
@@ -148,7 +149,8 @@ impl LocalRepository {
             || config.string("extensions.partialClone").is_some()
         {
             return Err(Error::UnsupportedRepository(
-                "partial clones are not supported".to_owned(),
+                "partial clones are not supported: recovery retention requires every reachable Git object to be present locally, which a promisor pack or remote cannot guarantee"
+                    .to_owned(),
             ));
         }
 
@@ -580,7 +582,16 @@ impl LocalRepository {
         let empty_index = gix::index::State::new(self.inner.object_hash());
         let index = index.unwrap_or(&empty_index);
         let should_interrupt = AtomicBool::new(false);
-        let mut collector = UntrackedDelegate::default();
+        let gitlinks: BTreeSet<Vec<u8>> = index
+            .entries()
+            .iter()
+            .filter(|entry| entry.mode == gix::index::entry::Mode::COMMIT)
+            .map(|entry| entry.path(index).to_vec())
+            .collect();
+        let mut collector = UntrackedDelegate {
+            gitlinks,
+            ..UntrackedDelegate::default()
+        };
         let walk_options = self
             .inner
             .dirwalk_options()
@@ -599,7 +610,8 @@ impl LocalRepository {
             .map_err(|error| Error::Gix(error.to_string()))?;
         if let Some((path, kind)) = collector.refused {
             return Err(Error::UnsupportedRepository(format!(
-                "untracked entry {path:?} cannot be captured faithfully (disk kind {kind:?})"
+                "untracked entry {path:?} cannot be captured faithfully (disk kind {kind:?}); \
+                 nested repositories and uninitialized submodules are out of recovery scope"
             )));
         }
         Ok(collector.untracked)
@@ -610,6 +622,8 @@ impl LocalRepository {
 #[derive(Default)]
 struct UntrackedDelegate {
     untracked: Vec<Vec<u8>>,
+    /// Submodule worktrees are opaque. Their directories are never captured as untracked files.
+    gitlinks: BTreeSet<Vec<u8>>,
     refused: Option<(BString, Option<gix::dir::entry::Kind>)>,
 }
 
@@ -620,6 +634,14 @@ impl gix::dir::walk::Delegate for UntrackedDelegate {
         _collapsed_directory_status: Option<gix::dir::entry::Status>,
     ) -> gix::dir::walk::Action {
         if !matches!(entry.status, gix::dir::entry::Status::Untracked) {
+            return gix::dir::walk::Action::Continue(());
+        }
+        if self.gitlinks.contains(entry.rela_path.as_ref())
+            || self
+                .gitlinks
+                .iter()
+                .any(|gitlink| entry.rela_path.as_ref().starts_with(gitlink.as_slice()))
+        {
             return gix::dir::walk::Action::Continue(());
         }
         if !matches!(
@@ -911,8 +933,11 @@ pub(crate) fn decode_index(bytes: &[u8]) -> Result<gix::index::State> {
 ///
 /// # Errors
 ///
-/// Returns an error if the index is split, sparse by marker or skip-worktree flag, has
-/// unresolved conflict stages, or contains gitlink modes.
+/// Returns an error if the index is split or sparse by marker, or has unresolved conflict stages.
+///
+/// Skip-worktree entries are allowed: they are intentionally absent from the worktree and their
+/// flags are restored verbatim from the raw index. Gitlink (`160000`) entries are allowed as
+/// opaque pinned commit pointers; no submodule object is retained or touched.
 pub(crate) fn validate_index(index: &gix::index::State) -> Result<()> {
     if index.link().is_some() {
         return Err(Error::UnsupportedRepository(
@@ -921,26 +946,14 @@ pub(crate) fn validate_index(index: &gix::index::State) -> Result<()> {
     }
     if index.is_sparse() {
         return Err(Error::UnsupportedRepository(
-            "sparse indexes and sparse checkouts are not supported".to_owned(),
+            "sparse indexes are not supported; use `git sparse-checkout set --no-sparse-index`"
+                .to_owned(),
         ));
     }
     for entry in index.entries() {
-        if entry
-            .flags
-            .contains(gix::index::entry::Flags::SKIP_WORKTREE)
-        {
-            return Err(Error::UnsupportedRepository(
-                "sparse indexes and sparse checkouts are not supported".to_owned(),
-            ));
-        }
         if entry.stage_raw() != 0 {
             return Err(Error::UnsupportedRepository(
                 "an index with unresolved conflicts is not supported".to_owned(),
-            ));
-        }
-        if entry.mode == gix::index::entry::Mode::COMMIT {
-            return Err(Error::UnsupportedRepository(
-                "submodules are not supported".to_owned(),
             ));
         }
     }

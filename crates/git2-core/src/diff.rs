@@ -164,8 +164,8 @@ fn unknown_argument(arg: &OsStr) -> Error {
 ///
 /// # Errors
 ///
-/// Returns an error if either tree or any referenced blob is missing or corrupt, or if a
-/// tree contains a submodule gitlink.
+/// Returns an error if either tree or any referenced blob is missing or corrupt. Submodule
+/// gitlinks are rendered as `Subproject commit <oid>` lines without reading submodule objects.
 pub fn diff_trees(repo: &LocalRepository, old_tree: GitOid, new_tree: GitOid) -> Result<Vec<u8>> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
@@ -256,6 +256,10 @@ fn index_side(reader: &mut BoundedReader, index: &gix::index::State) -> Result<S
         let mut bytes = [0_u8; 20];
         bytes.copy_from_slice(entry.id.as_slice());
         let oid = GitOid::from_bytes(bytes);
+        if entry.mode == gix::index::entry::Mode::COMMIT {
+            out.insert(path, gitlink_file(oid));
+            continue;
+        }
         let data = reader.read(oid)?.data;
         out.insert(
             path,
@@ -269,11 +273,28 @@ fn index_side(reader: &mut BoundedReader, index: &gix::index::State) -> Result<S
     Ok(out)
 }
 
+/// The one-line pseudo-file Git shows for a pinned submodule commit.
+fn gitlink_file(oid: GitOid) -> SideFile {
+    let mut data = b"Subproject commit ".to_vec();
+    data.extend_from_slice(oid.to_hex().as_bytes());
+    data.push(b'\n');
+    SideFile {
+        mode: 0o160_000,
+        oid,
+        data,
+    }
+}
+
 fn worktree_side(repo: &LocalRepository, index: &gix::index::State) -> Result<Side> {
     let worktree = CheckedRoot::open(repo.workdir())?;
     let mut filter = RepoFilter::new_clean(repo, index)?;
     let mut out = Side::new();
     for entry in index.entries() {
+        if entry.mode == gix::index::entry::Mode::COMMIT {
+            // A submodule worktree is opaque: its checked-out commit is not part of the
+            // superproject's worktree side, so `git diff` emits no patch for it by default.
+            continue;
+        }
         let path = BString::from(entry.path(index).to_vec());
         let Some(captured) = read_worktree_entry(&worktree, path.as_slice())? else {
             continue;
@@ -391,10 +412,9 @@ fn tree_entries(root: GitOid, reader: &mut BoundedReader) -> Result<Side> {
                     queue.push_back((path, entry.oid));
                 }
                 TreeMode::Gitlink => {
-                    return Err(Error::UnsupportedRepository(format!(
-                        "submodule entry {} is not supported",
-                        escape_path_bytes(path.as_slice())
-                    )));
+                    // The pinned commit lives in the submodule's object store; render it without
+                    // reading any object from this repository.
+                    out.insert(path, gitlink_file(entry.oid));
                 }
                 TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
                     let blob = reader.read(entry.oid)?;
@@ -424,7 +444,8 @@ const fn mode_bits(mode: TreeMode) -> u32 {
         TreeMode::File => 0o100_644,
         TreeMode::Executable => 0o100_755,
         TreeMode::Symlink => 0o120_000,
-        TreeMode::Directory | TreeMode::Gitlink => 0,
+        TreeMode::Directory => 0,
+        TreeMode::Gitlink => 0o160_000,
     }
 }
 

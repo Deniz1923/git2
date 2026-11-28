@@ -549,8 +549,9 @@ fn refuses_split_index() {
 }
 
 #[test]
-fn refuses_sparse_checkout_with_regular_index() {
-    // A sparse checkout marks index entries the recovery engine cannot restore.
+fn adopts_sparse_checkout_with_regular_index() {
+    // A sparse checkout with a regular (non-sparse) index stores skip-worktree entries whose
+    // worktree files are intentionally absent; capture must not treat them as deletions.
     let directory = repository();
     std::fs::create_dir_all(directory.path().join("kept")).unwrap();
     std::fs::create_dir_all(directory.path().join("pruned")).unwrap();
@@ -572,8 +573,42 @@ fn refuses_sparse_checkout_with_regular_index() {
             "kept",
         ],
     );
+    let repository = LocalRepository::discover(directory.path()).unwrap();
+    let adoption = repository.adopt(AdoptOptions::default()).unwrap();
+    assert_eq!(adoption.file_count, 1);
+    let view = RecoveryStore::open(repository.git_dir())
+        .unwrap()
+        .read_view(adoption.view_id)
+        .unwrap();
+    assert_eq!(view_file(&view, b"kept/file.txt").kind, FileKind::Regular);
+    assert!(
+        view.files
+            .iter()
+            .all(|file| file.path.as_slice() != b"pruned/file.txt")
+    );
+    assert!(!directory.path().join("pruned/file.txt").exists());
+}
+
+#[test]
+fn refuses_sparse_index() {
+    // A sparse index stores sparse-directory entries that the recovery format cannot encode.
+    let directory = repository();
+    std::fs::create_dir_all(directory.path().join("kept")).unwrap();
+    std::fs::create_dir_all(directory.path().join("pruned")).unwrap();
+    std::fs::write(directory.path().join("kept").join("file.txt"), b"kept\n").unwrap();
+    std::fs::write(
+        directory.path().join("pruned").join("file.txt"),
+        b"pruned\n",
+    )
+    .unwrap();
+    git(directory.path(), &["add", "."]);
+    commit(directory.path(), "base");
+    git(
+        directory.path(),
+        &["sparse-checkout", "set", "--cone", "--sparse-index", "kept"],
+    );
     assert_refused_before_sidecar(
-        "sparse checkout",
+        "sparse index",
         directory.path(),
         &directory.path().join(".git"),
     );

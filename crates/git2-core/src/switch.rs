@@ -61,9 +61,17 @@ pub struct SwitchOutcome {
     pub warnings: Vec<String>,
 }
 
+/// A tree entry that switch may update in the index. Gitlinks are index-only: their worktree
+/// directories are opaque and never materialized, removed, or inspected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwitchEntryKind {
+    File(FileKind),
+    Gitlink,
+}
+
 #[derive(Clone, Copy)]
 struct IndexEntryInfo {
-    kind: FileKind,
+    kind: SwitchEntryKind,
     mode: Mode,
     oid: GitOid,
     flags: Flags,
@@ -260,8 +268,8 @@ fn build_switch_plan(
     objects: &ObjectStore,
     reader: &mut BoundedReader,
     known_cas: &BTreeSet<ContentId>,
-    source_tree: &BTreeMap<BString, (FileKind, GitOid)>,
-    target_tree: &BTreeMap<BString, (FileKind, GitOid)>,
+    source_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
+    target_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
     live_view: &View,
     live_index: Option<&gix::index::State>,
     resolved: &TargetPlan,
@@ -499,7 +507,7 @@ fn read_current_head_tree(
     meta: &CheckedRoot,
     reader: &mut BoundedReader,
     live_view: &View,
-) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
+) -> Result<BTreeMap<BString, (SwitchEntryKind, GitOid)>> {
     let trimmed = trim_newline(live_view.head.as_slice());
     let head_commit = if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
         let (_, oid) = crate::reset::resolve_ref_chain(meta, target_ref)?;
@@ -517,7 +525,7 @@ fn read_current_head_tree(
 fn read_commit_tree(
     reader: &mut BoundedReader,
     commit_oid: GitOid,
-) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
+) -> Result<BTreeMap<BString, (SwitchEntryKind, GitOid)>> {
     let obj = reader.read(commit_oid)?;
     if obj.kind != ObjectKind::Commit {
         return Err(Error::CorruptObject(format!(
@@ -526,8 +534,18 @@ fn read_commit_tree(
         )));
     }
     let commit = Commit::parse(&obj.data)?;
-    let mut tree_entries = BTreeMap::new();
-    flatten_tree(reader, commit.tree, b"", &mut tree_entries)?;
+    let mut files = BTreeMap::new();
+    let mut gitlinks = BTreeMap::new();
+    flatten_tree(reader, commit.tree, b"", &mut files, &mut gitlinks)?;
+    let mut tree_entries: BTreeMap<BString, (SwitchEntryKind, GitOid)> = files
+        .into_iter()
+        .map(|(path, (kind, oid))| (path, (SwitchEntryKind::File(kind), oid)))
+        .collect();
+    tree_entries.extend(
+        gitlinks
+            .into_iter()
+            .map(|(path, oid)| (path, (SwitchEntryKind::Gitlink, oid))),
+    );
     Ok(tree_entries)
 }
 
@@ -540,7 +558,7 @@ struct PreparedSwitch {
 
 struct TwoTreePlan {
     remove_paths: BTreeSet<BString>,
-    write_targets: BTreeMap<BString, (FileKind, GitOid)>,
+    write_targets: BTreeMap<BString, (SwitchEntryKind, GitOid)>,
     new_index_entries: BTreeMap<BString, IndexEntryInfo>,
 }
 
@@ -548,8 +566,8 @@ struct TwoTreePlan {
 fn prepare_two_tree_checkout(
     repo: &LocalRepository,
     reader: &mut BoundedReader,
-    source_tree: &BTreeMap<BString, (FileKind, GitOid)>,
-    target_tree: &BTreeMap<BString, (FileKind, GitOid)>,
+    source_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
+    target_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
     live_view: &View,
     live_index: Option<&gix::index::State>,
     policy: CapturePolicy,
@@ -685,9 +703,10 @@ fn extract_index_map(index: &gix::index::State) -> Result<BTreeMap<BString, Inde
     for entry in index.entries() {
         let path = BString::from(entry.path(index).as_bytes());
         let kind = match entry.mode {
-            Mode::FILE => FileKind::Regular,
-            Mode::FILE_EXECUTABLE => FileKind::Executable,
-            Mode::SYMLINK => FileKind::Symlink,
+            Mode::FILE => SwitchEntryKind::File(FileKind::Regular),
+            Mode::FILE_EXECUTABLE => SwitchEntryKind::File(FileKind::Executable),
+            Mode::SYMLINK => SwitchEntryKind::File(FileKind::Symlink),
+            Mode::COMMIT => SwitchEntryKind::Gitlink,
             _ => {
                 return Err(Error::UnsupportedRepository(format!(
                     "unsupported staged entry mode {:?} for {}",
@@ -719,8 +738,8 @@ fn plan_two_tree_paths(
     worktree: &CheckedRoot,
     clean_filter: &mut RepoFilter<'_>,
     base_index: &gix::index::State,
-    source_tree: &BTreeMap<BString, (FileKind, GitOid)>,
-    target_tree: &BTreeMap<BString, (FileKind, GitOid)>,
+    source_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
+    target_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
     current_index: &BTreeMap<BString, IndexEntryInfo>,
     policy: CapturePolicy,
 ) -> Result<TwoTreePlan> {
@@ -739,6 +758,81 @@ fn plan_two_tree_paths(
             continue;
         }
         let i = current_index.get(path).copied();
+        if matches!(o, Some((SwitchEntryKind::Gitlink, _)))
+            || matches!(t, Some((SwitchEntryKind::Gitlink, _)))
+        {
+            // Submodule directories stay exactly as they are; only the pinned index entry moves.
+            let old_oid = match o {
+                Some((SwitchEntryKind::Gitlink, oid)) => Some(oid),
+                None => None,
+                _ => {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "file/directory conflict at {} blocks switch",
+                        escape_path_bytes(path.as_slice())
+                    )));
+                }
+            };
+            let target_oid = match t {
+                Some((SwitchEntryKind::Gitlink, oid)) => Some(oid),
+                None => None,
+                _ => {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "file/directory conflict at {} blocks switch",
+                        escape_path_bytes(path.as_slice())
+                    )));
+                }
+            };
+            if target_oid.is_some()
+                && !matches!(
+                    worktree.entry_kind(path.as_slice()),
+                    Ok(Some(PathEntryKind::Directory))
+                )
+            {
+                return Err(Error::UnsupportedRepository(format!(
+                    "submodule {} is not checked out; git2 switch never creates or populates submodule worktrees",
+                    escape_path_bytes(path.as_slice())
+                )));
+            }
+            match i {
+                Some(idx) if idx.kind == SwitchEntryKind::Gitlink => {
+                    if old_oid.is_none_or(|oid| idx.oid != oid)
+                        && target_oid.is_none_or(|oid| idx.oid != oid)
+                    {
+                        return Err(Error::UnsupportedRepository(format!(
+                            "local staged changes to {} would be overwritten by switch",
+                            escape_path_bytes(path.as_slice())
+                        )));
+                    }
+                    match target_oid {
+                        Some(oid) => {
+                            new_index_entries.insert(
+                                path.clone(),
+                                new_index_entry(SwitchEntryKind::Gitlink, oid, idx.flags),
+                            );
+                        }
+                        None => {
+                            new_index_entries.remove(path);
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "file/directory conflict at {} blocks switch",
+                        escape_path_bytes(path.as_slice())
+                    )));
+                }
+                None if target_oid.is_some() => {
+                    // Git leaves an unpopulated submodule directory to the caller; so do we.
+                    let oid = target_oid.expect("checked above");
+                    new_index_entries.insert(
+                        path.clone(),
+                        new_index_entry(SwitchEntryKind::Gitlink, oid, Flags::empty()),
+                    );
+                }
+                None => {}
+            }
+            continue;
+        }
         match (o, t) {
             (Some(old_entry), None) => match i {
                 Some(idx_entry)
@@ -790,6 +884,14 @@ fn plan_two_tree_paths(
             },
             (None, Some(new_entry)) => {
                 if let Some(idx_entry) = i {
+                    if idx_entry.flags.contains(Flags::SKIP_WORKTREE) && !idx_entry.is_intent_to_add
+                    {
+                        new_index_entries.insert(
+                            path.clone(),
+                            new_index_entry(new_entry.0, new_entry.1, idx_entry.flags),
+                        );
+                        continue;
+                    }
                     if !idx_entry.is_intent_to_add
                         && (idx_entry.kind, idx_entry.oid) == new_entry
                         && let Some(disk) =
@@ -819,11 +921,22 @@ fn plan_two_tree_paths(
                         escape_path_bytes(path.as_slice())
                     )));
                 }
-                new_index_entries.insert(path.clone(), new_index_entry(new_entry.0, new_entry.1));
+                new_index_entries.insert(
+                    path.clone(),
+                    new_index_entry(new_entry.0, new_entry.1, Flags::empty()),
+                );
                 write_targets.insert(path.clone(), new_entry);
             }
             (Some(old_entry), Some(new_entry)) => {
                 if let Some(idx_entry) = i {
+                    if idx_entry.flags.contains(Flags::SKIP_WORKTREE) && !idx_entry.is_intent_to_add
+                    {
+                        new_index_entries.insert(
+                            path.clone(),
+                            new_index_entry(new_entry.0, new_entry.1, idx_entry.flags),
+                        );
+                        continue;
+                    }
                     if !idx_entry.is_intent_to_add
                         && (idx_entry.kind, idx_entry.oid) == new_entry
                         && let Some(disk) =
@@ -866,8 +979,10 @@ fn plan_two_tree_paths(
                             escape_path_bytes(path.as_slice())
                         )));
                     }
-                    new_index_entries
-                        .insert(path.clone(), new_index_entry(new_entry.0, new_entry.1));
+                    new_index_entries.insert(
+                        path.clone(),
+                        new_index_entry(new_entry.0, new_entry.1, idx_entry.flags),
+                    );
                     write_targets.insert(path.clone(), new_entry);
                 } else {
                     return Err(Error::UnsupportedRepository(format!(
@@ -911,30 +1026,35 @@ fn optional_entry_kind(
     }
 }
 
-fn new_index_entry(kind: FileKind, oid: GitOid) -> IndexEntryInfo {
+fn new_index_entry(kind: SwitchEntryKind, oid: GitOid, flags: Flags) -> IndexEntryInfo {
     let mode = match kind {
-        FileKind::Regular => Mode::FILE,
-        FileKind::Executable => Mode::FILE_EXECUTABLE,
-        FileKind::Symlink => Mode::SYMLINK,
+        SwitchEntryKind::File(FileKind::Regular) => Mode::FILE,
+        SwitchEntryKind::File(FileKind::Executable) => Mode::FILE_EXECUTABLE,
+        SwitchEntryKind::File(FileKind::Symlink) => Mode::SYMLINK,
+        SwitchEntryKind::Gitlink => Mode::COMMIT,
     };
     IndexEntryInfo {
         kind,
         mode,
         oid,
-        flags: Flags::empty(),
+        flags,
         stat: Stat::default(),
-        is_intent_to_add: false,
+        is_intent_to_add: flags.contains(Flags::INTENT_TO_ADD),
     }
 }
 
 fn disk_entry_matches(
     path: &[u8],
     disk: &crate::paths::CapturedEntry,
-    expected_kind: FileKind,
+    expected_kind: SwitchEntryKind,
     expected_oid: GitOid,
     clean_filter: &mut RepoFilter<'_>,
     base_index: &gix::index::State,
 ) -> Result<bool> {
+    let SwitchEntryKind::File(expected_kind) = expected_kind else {
+        // A submodule worktree is opaque; its checked-out commit is not a blob in this store.
+        return Ok(false);
+    };
     if disk.kind != expected_kind {
         return Ok(false);
     }
@@ -960,7 +1080,7 @@ fn materialize_written_blobs(
     reader: &mut BoundedReader,
     filter: &mut RepoFilter<'_>,
     live_map: &BTreeMap<BString, EntryState>,
-    write_targets: &BTreeMap<BString, (FileKind, GitOid)>,
+    write_targets: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
     policy: CapturePolicy,
 ) -> Result<(
     BTreeMap<BString, (EntryState, Vec<u8>)>,
@@ -974,6 +1094,11 @@ fn materialize_written_blobs(
     let mut cas_writes = Vec::new();
     let mut gitignores = Vec::new();
     for (path, (kind, oid)) in write_targets {
+        let file_kind = match kind {
+            SwitchEntryKind::File(kind) => *kind,
+            // Gitlinks are index-only; their worktree directories are not materialized.
+            SwitchEntryKind::Gitlink => continue,
+        };
         let obj = reader.read(*oid)?;
         if obj.kind != ObjectKind::Blob {
             return Err(Error::CorruptObject(format!(
@@ -982,7 +1107,7 @@ fn materialize_written_blobs(
                 obj.kind
             )));
         }
-        let worktree_bytes = if *kind == FileKind::Symlink {
+        let worktree_bytes = if file_kind == FileKind::Symlink {
             if obj.data.len() > MAX_SYMLINK_TARGET_BYTES {
                 return Err(Error::UnsupportedRepository(format!(
                     "target symlink {} exceeds maximum target length",
@@ -1000,10 +1125,10 @@ fn materialize_written_blobs(
             )));
         }
         let state = EntryState {
-            kind: *kind,
+            kind: file_kind,
             content: ContentId::for_bytes(&worktree_bytes),
         };
-        if *kind != FileKind::Symlink && is_gitignore_path(path.as_slice()) {
+        if file_kind != FileKind::Symlink && is_gitignore_path(path.as_slice()) {
             gitignores.push((path.clone(), worktree_bytes.clone()));
         }
         if live_map.get(path) != Some(&state) {
@@ -1051,6 +1176,12 @@ fn inspect_switch_worktree(
             let under_write_file = has_ancestor_in(rel.as_slice(), write_file_set);
             match kind {
                 PathEntryKind::Directory => {
+                    if current_profile.is_opaque(rel.as_slice())
+                        || target_profile.is_opaque(rel.as_slice())
+                    {
+                        // Submodule worktrees are opaque during switch.
+                        continue;
+                    }
                     if name.as_slice() == b".git" && !dir.is_empty() {
                         check_nested_git_dir(
                             dir.as_slice(),

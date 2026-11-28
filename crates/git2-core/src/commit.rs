@@ -608,6 +608,7 @@ pub(crate) fn build_trees_from_index(
                 Mode::FILE => TreeMode::File,
                 Mode::FILE_EXECUTABLE => TreeMode::Executable,
                 Mode::SYMLINK => TreeMode::Symlink,
+                Mode::COMMIT => TreeMode::Gitlink,
                 _ => {
                     return Err(Error::UnsupportedRepository(format!(
                         "unsupported staged entry mode {:?} for {}",

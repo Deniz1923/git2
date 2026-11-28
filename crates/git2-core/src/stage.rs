@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::io::{self, Read as _};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -99,6 +100,7 @@ pub fn apply_with_hook(
         &base_index,
         &mut filter_ctx,
         &targets.staged,
+        &targets.gitlinks,
         policy,
     )?;
 
@@ -191,18 +193,100 @@ fn scan_stage_targets(
         None,
         policy,
     )?;
+    let skip_worktree: BTreeSet<BString> = base_index
+        .entries()
+        .iter()
+        .filter(|entry| {
+            entry
+                .flags
+                .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+        })
+        .map(|entry| BString::from(entry.path(base_index).to_vec()))
+        .collect();
     let normalized_targets = if all {
         Vec::new()
     } else {
-        resolve_literal_args(repo.workdir(), cwd, paths)?
+        let targets = resolve_literal_args(repo.workdir(), cwd, paths)?;
+        refuse_outside_sparse_cone(repo, base_index, &targets)?;
+        targets
     };
     collect_stage_targets(
+        repo,
         &worktree,
         &ignore_profile,
         &live_tracked,
+        &skip_worktree,
         all,
         &normalized_targets,
     )
+}
+
+/// Refuse explicit paths outside the sparse-checkout cone, matching Git's `git add` behaviour
+/// without `--sparse` (which git2 does not implement).
+fn refuse_outside_sparse_cone(
+    repo: &LocalRepository,
+    index: &gix::index::State,
+    targets: &[BString],
+) -> Result<()> {
+    if repo.inner.config_snapshot().boolean("core.sparseCheckout") != Some(true) {
+        return Ok(());
+    }
+    let sparse_file = repo.git_dir().join("info").join("sparse-checkout");
+    let patterns = match fs::read(&sparse_file) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let case = if repo.ignore_case() {
+        Case::Fold
+    } else {
+        Case::Sensitive
+    };
+    let mut search = gix::ignore::Search::default();
+    search.add_patterns_buffer(
+        &patterns,
+        &sparse_file,
+        None,
+        gix::ignore::search::Ignore::default(),
+    );
+    for path in targets {
+        if index.entry_by_path(path.as_bstr()).is_some_and(|entry| {
+            entry
+                .flags
+                .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+        }) {
+            return Err(Error::UnsupportedRepository(format!(
+                "path {} is outside the sparse checkout cone; git2 add requires paths inside the cone",
+                escape_path_bytes(path.as_slice())
+            )));
+        }
+        let outside = search
+            .pattern_matching_relative_path(path.as_bstr(), None, case)
+            .is_some_and(|matched| matched.pattern.is_negative());
+        // Also check ancestor directories: cone patterns exclude whole directories.
+        let ancestor_outside = {
+            let mut cur = path.as_slice();
+            let mut outside = false;
+            while let Some(slash) = cur.rfind_byte(b'/') {
+                cur = &cur[..slash];
+                if search
+                    .pattern_matching_relative_path(cur.as_bstr(), Some(true), case)
+                    .is_some_and(|matched| matched.pattern.is_negative())
+                {
+                    outside = true;
+                    break;
+                }
+            }
+            outside
+        };
+        if outside || ancestor_outside {
+            return Err(Error::UnsupportedRepository(format!(
+                "path {} is outside the sparse checkout cone; git2 add requires paths inside the cone",
+                escape_path_bytes(path.as_slice())
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn resolve_literal_args(
@@ -322,47 +406,133 @@ fn join_components(components: &[Vec<u8>]) -> BString {
 
 struct StageTargets {
     staged: BTreeSet<BString>,
+    /// Populated submodules whose current `HEAD` is staged as an opaque gitlink.
+    gitlinks: BTreeMap<BString, GitOid>,
     removed: BTreeSet<BString>,
 }
 
+/// Return true when `rel` is a directory with a Git metadata marker of its own.
+fn is_populated_submodule(repo: &LocalRepository, rel: &[u8]) -> Result<bool> {
+    if rel.is_empty() {
+        return Ok(false);
+    }
+    let marker = repo
+        .workdir()
+        .join(Path::new(OsStr::from_bytes(rel)))
+        .join(".git");
+    match fs::symlink_metadata(marker) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Resolve the commit pinned by a populated submodule worktree.
+///
+/// The submodule's own worktree and index are never modified or captured; only its `HEAD`
+/// commit is read so it can be written as a gitlink in the superproject index.
+fn submodule_head(repo: &LocalRepository, rel: &[u8]) -> Result<GitOid> {
+    let sub_dir = repo.workdir().join(Path::new(OsStr::from_bytes(rel)));
+    let git_marker = sub_dir.join(".git");
+    fs::symlink_metadata(&git_marker).map_err(|_| {
+        Error::UnsupportedRepository(format!(
+            "submodule {} is not populated; initialize it before staging",
+            escape_path_bytes(rel)
+        ))
+    })?;
+    let sub_repo = gix::open(&sub_dir).map_err(|error| {
+        Error::UnsupportedRepository(format!(
+            "cannot open submodule {}: {error}",
+            escape_path_bytes(rel)
+        ))
+    })?;
+    let oid = sub_repo.head_id().map_err(|error| {
+        Error::UnsupportedRepository(format!(
+            "submodule {} has no checked-out commit: {error}",
+            escape_path_bytes(rel)
+        ))
+    })?;
+    let bytes: [u8; 20] = oid.detach().as_slice().try_into().map_err(|_| {
+        Error::CorruptObject("submodule HEAD has an unexpected object ID length".to_owned())
+    })?;
+    Ok(GitOid::from_bytes(bytes))
+}
+
 fn stage_whole_worktree(
+    repo: &LocalRepository,
     worktree: &CheckedRoot,
     ignore_profile: &IgnoreProfile,
     live_tracked: &BTreeSet<BString>,
+    skip_worktree: &BTreeSet<BString>,
     out: &mut StageTargets,
 ) -> Result<()> {
-    walk_directory_stage(worktree, ignore_profile, live_tracked, b"", &mut out.staged)?;
+    walk_directory_stage(
+        repo,
+        worktree,
+        ignore_profile,
+        live_tracked,
+        b"",
+        &mut out.staged,
+        &mut out.gitlinks,
+    )?;
     for tracked in live_tracked {
-        if entry_kind_or_absent(worktree, tracked.as_slice())?.is_none() {
+        if !skip_worktree.contains(tracked)
+            && entry_kind_or_absent(worktree, tracked.as_slice())?.is_none()
+        {
             out.removed.insert(tracked.clone());
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn collect_stage_targets(
+    repo: &LocalRepository,
     worktree: &CheckedRoot,
     ignore_profile: &IgnoreProfile,
     live_tracked: &BTreeSet<BString>,
+    skip_worktree: &BTreeSet<BString>,
     all: bool,
     targets: &[BString],
 ) -> Result<StageTargets> {
     let mut out = StageTargets {
         staged: BTreeSet::new(),
+        gitlinks: BTreeMap::new(),
         removed: BTreeSet::new(),
     };
     if all {
-        stage_whole_worktree(worktree, ignore_profile, live_tracked, &mut out)?;
+        stage_whole_worktree(
+            repo,
+            worktree,
+            ignore_profile,
+            live_tracked,
+            skip_worktree,
+            &mut out,
+        )?;
         return Ok(out);
     }
 
     for rel in targets {
         if rel.is_empty() {
-            stage_whole_worktree(worktree, ignore_profile, live_tracked, &mut out)?;
+            stage_whole_worktree(
+                repo,
+                worktree,
+                ignore_profile,
+                live_tracked,
+                skip_worktree,
+                &mut out,
+            )?;
             continue;
         }
         match entry_kind_or_absent(worktree, rel.as_slice())? {
             Some(PathEntryKind::Directory) => {
+                if is_populated_submodule(repo, rel.as_slice())? {
+                    let oid = submodule_head(repo, rel.as_slice())?;
+                    out.gitlinks.insert(rel.clone(), oid);
+                    out.removed
+                        .retain(|path| !path.starts_with(&dir_prefix(rel.as_slice())));
+                    continue;
+                }
                 let prefix = dir_prefix(rel.as_slice());
                 let has_tracked_under = has_tracked_prefix(live_tracked, prefix.as_slice());
                 if ignore_profile.is_ignored(rel.as_slice(), true) && !has_tracked_under {
@@ -372,14 +542,18 @@ fn collect_stage_targets(
                     )));
                 }
                 walk_directory_stage(
+                    repo,
                     worktree,
                     ignore_profile,
                     live_tracked,
                     rel.as_slice(),
                     &mut out.staged,
+                    &mut out.gitlinks,
                 )?;
                 for tracked in tracked_with_prefix(live_tracked, prefix.as_slice()) {
-                    if entry_kind_or_absent(worktree, tracked.as_slice())?.is_none() {
+                    if !skip_worktree.contains(tracked)
+                        && entry_kind_or_absent(worktree, tracked.as_slice())?.is_none()
+                    {
                         out.removed.insert(tracked.clone());
                     }
                 }
@@ -406,13 +580,15 @@ fn collect_stage_targets(
             None => {
                 let prefix = dir_prefix(rel.as_slice());
                 let mut matched = false;
-                if live_tracked.contains(rel) {
+                if live_tracked.contains(rel) && !skip_worktree.contains(rel) {
                     out.removed.insert(rel.clone());
                     matched = true;
                 }
                 for tracked in tracked_with_prefix(live_tracked, prefix.as_slice()) {
-                    out.removed.insert(tracked.clone());
-                    matched = true;
+                    if !skip_worktree.contains(tracked) {
+                        out.removed.insert(tracked.clone());
+                        matched = true;
+                    }
                 }
                 if !matched {
                     return Err(Error::UnsupportedRepository(format!(
@@ -445,11 +621,13 @@ fn tracked_with_prefix<'a>(
 }
 
 fn walk_directory_stage(
+    repo: &LocalRepository,
     worktree: &CheckedRoot,
     ignore_profile: &IgnoreProfile,
     live_tracked: &BTreeSet<BString>,
     root_dir: &[u8],
     staged: &mut BTreeSet<BString>,
+    gitlinks: &mut BTreeMap<BString, GitOid>,
 ) -> Result<()> {
     let mut queue = VecDeque::new();
     queue.push_back(BString::from(root_dir));
@@ -466,6 +644,11 @@ fn walk_directory_stage(
                             "nested repository at {} cannot be staged",
                             escape_path_bytes(dir.as_slice())
                         )));
+                    }
+                    if is_populated_submodule(repo, rel.as_slice())? {
+                        let oid = submodule_head(repo, rel.as_slice())?;
+                        gitlinks.insert(rel, oid);
+                        continue;
                     }
                     let prefix = dir_prefix(rel.as_slice());
                     let has_tracked_child = has_tracked_prefix(live_tracked, prefix.as_slice());
@@ -732,7 +915,7 @@ impl<'repo> RepoFilter<'repo> {
 }
 
 struct PreparedBlob {
-    kind: FileKind,
+    mode: gix::index::entry::Mode,
     oid: GitOid,
     missing_from_objects: Option<Vec<u8>>,
 }
@@ -743,9 +926,20 @@ fn convert_and_prepare_blobs(
     index: &gix::index::State,
     filter: &mut RepoFilter<'_>,
     staged_paths: &BTreeSet<BString>,
+    gitlinks: &BTreeMap<BString, GitOid>,
     policy: CapturePolicy,
 ) -> Result<BTreeMap<BString, PreparedBlob>> {
     let mut prepared = BTreeMap::new();
+    for (path, oid) in gitlinks {
+        prepared.insert(
+            path.clone(),
+            PreparedBlob {
+                mode: gix::index::entry::Mode::COMMIT,
+                oid: *oid,
+                missing_from_objects: None,
+            },
+        );
+    }
     for path in staged_paths {
         checked_split(path.as_slice())?;
         let captured = worktree
@@ -777,7 +971,7 @@ fn convert_and_prepare_blobs(
         prepared.insert(
             path.clone(),
             PreparedBlob {
-                kind: captured.kind,
+                mode: blob_mode(captured.kind),
                 oid,
                 missing_from_objects,
             },
@@ -816,7 +1010,7 @@ fn index_entries_differ(
                 || entry
                     .flags
                     .contains(gix::index::entry::Flags::INTENT_TO_ADD)
-                || entry.mode != blob_mode(blob.kind)
+                || entry.mode != blob.mode
                 || entry.id.as_slice() != blob.oid.as_bytes()
             {
                 return true;
@@ -850,7 +1044,7 @@ fn rebuild_staged_index(
                 && !entry
                     .flags
                     .contains(gix::index::entry::Flags::INTENT_TO_ADD)
-                && entry.mode == blob_mode(blob.kind)
+                && entry.mode == blob.mode
                 && entry.id.as_slice() == blob.oid.as_bytes()
             {
                 preserved.insert(path, (entry.stat, entry.flags));
@@ -866,13 +1060,17 @@ fn rebuild_staged_index(
         );
     }
     for (path, blob) in staged {
-        let mode = blob_mode(blob.kind);
-        let (stat, flags) = preserved.get(path).copied().unwrap_or((
+        let (mut stat, mut flags) = preserved.get(path).copied().unwrap_or((
             gix::index::entry::Stat::default(),
             gix::index::entry::Flags::empty(),
         ));
+        if blob.mode == gix::index::entry::Mode::COMMIT {
+            // Git does not keep stat data for a gitlink and never marks it skip-worktree here.
+            stat = gix::index::entry::Stat::default();
+            flags.remove(gix::index::entry::Flags::SKIP_WORKTREE);
+        }
         let gix_oid = gix::ObjectId::from_bytes_or_panic(&blob.oid.as_bytes());
-        next.dangerously_push_entry(stat, gix_oid, flags, mode, path.as_bstr());
+        next.dangerously_push_entry(stat, gix_oid, flags, blob.mode, path.as_bstr());
     }
     serialize_index(&mut next)
 }

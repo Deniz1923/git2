@@ -185,7 +185,10 @@ impl LocalRepository {
             .status(gix::progress::Discard)
             .map_err(|error| Error::Gix(error.to_string()))?
             .untracked_files(gix::status::UntrackedFiles::Files)
-            .index_worktree_submodules(None);
+            // Git reports initialized submodules whose checked-out commit, index, or worktree
+            // differs from the pinned gitlink (` M sub`). `AsConfigured` honours
+            // `diff.ignoreSubmodules` / `submodule.<name>.ignore` the same way Git does.
+            .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: false });
         let platform = if options.find_renames {
             let percentage = options.rename_threshold.unwrap_or(0.5);
             let rewrites = gix::diff::Rewrites {
