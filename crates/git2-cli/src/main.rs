@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
@@ -31,6 +32,8 @@ use git2_core::reset::{self, ResetMode, ResetOutcome};
 use git2_core::restore;
 #[cfg(unix)]
 use git2_core::stage::{self, AddOutcome};
+#[cfg(unix)]
+use git2_core::status::StatusOptions;
 use git2_core::store::ObjectStore;
 #[cfg(unix)]
 use git2_core::switch::{self, SwitchOutcome, SwitchTarget};
@@ -54,6 +57,65 @@ const WARN_STORE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+/// Similarity threshold accepted by `git2 status -M` / `--find-renames`.
+///
+/// The value is a fraction in `0.0..=1.0`, parsed exactly like Git's
+/// `parse_rename_score`: digits form `num / 10^digits` (so `-M9` is `0.9` and
+/// `-M100` is `0.1`), a `.` restarts the fraction, and `%` sets the scale to
+/// `100` (`100%` therefore requires an exact rename).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct RenameThreshold(f32);
+
+#[cfg(unix)]
+impl FromStr for RenameThreshold {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        // Direct port of Git's `parse_rename_score` in diff.c.
+        let bytes = value.as_bytes();
+        let mut num: u64 = 0;
+        let mut scale: u64 = 1;
+        let mut dot = false;
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if !dot && byte == b'.' {
+                scale = 1;
+                dot = true;
+            } else if byte == b'%' {
+                scale = if dot { scale * 100 } else { 100 };
+                index += 1;
+                break;
+            } else if byte.is_ascii_digit() {
+                if scale < 100_000 {
+                    scale *= 10;
+                    num = num * 10 + u64::from(byte - b'0');
+                }
+            } else {
+                break;
+            }
+            index += 1;
+        }
+        if index != bytes.len() {
+            return Err(format!(
+                "invalid rename similarity '{value}'; expected a percentage"
+            ));
+        }
+        // Git's internal score is `num >= scale ? MAX_SCORE : num * MAX_SCORE / scale`.
+        // Permille keeps sub-percent thresholds exact and converts losslessly to f32.
+        let permille = if num >= scale {
+            1000_u16
+        } else {
+            u16::try_from(num * 1000 / scale).expect("num < scale bounds the quotient")
+        };
+        // Git treats a parsed score of zero as "unset" and falls back to its
+        // 50% default, so `-M0` and `-M0%` behave like a bare `-M`.
+        let permille = if permille == 0 { 500 } else { permille };
+        Ok(Self(f32::from(permille) / 1000.0))
+    }
 }
 
 #[derive(Subcommand)]
@@ -172,6 +234,20 @@ enum Command {
         /// Terminate records with NUL for byte-safe scripting.
         #[arg(short = 'z', long)]
         nul: bool,
+
+        /// Detect renames between HEAD and the index (default 50% similarity).
+        ///
+        /// Values follow Git: `-M9` is 90%, `-M100` is 10%, and only a trailing
+        /// `%` makes the number a literal percentage (`-M100%` is exact).
+        /// Examples: `-M90`, `-M90%`, `--find-renames=90`, `-M.9`.
+        #[arg(
+            short = 'M',
+            long = "find-renames",
+            num_args = 0..=1,
+            default_missing_value = "50",
+            value_name = "n"
+        )]
+        find_renames: Option<RenameThreshold>,
     },
 
     /// Manage configured remote repositories (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`).
@@ -484,7 +560,7 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Oplog => run_oplog(),
         #[cfg(unix)]
-        Command::Status { nul } => run_status(nul),
+        Command::Status { nul, find_renames } => run_status(nul, find_renames),
         #[cfg(unix)]
         Command::Remote(args) => run_remote(args),
         #[cfg(unix)]
@@ -551,7 +627,7 @@ fn run_checkpoint() -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn run_status(nul: bool) -> anyhow::Result<()> {
+fn run_status(nul: bool, find_renames: Option<RenameThreshold>) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
@@ -560,7 +636,13 @@ fn run_status(nul: bool) -> anyhow::Result<()> {
             .import_external_changes()
             .context("could not import changes made outside git2")?;
     }
-    let status = repository.status().context("could not calculate status")?;
+    let options = StatusOptions {
+        find_renames: find_renames.is_some(),
+        rename_threshold: find_renames.map(|threshold| threshold.0),
+    };
+    let status = repository
+        .status_with_options(options)
+        .context("could not calculate status")?;
     io::stdout()
         .lock()
         .write_all(&status.porcelain_v1(nul))

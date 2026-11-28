@@ -43,6 +43,26 @@ pub struct StatusEntry {
     pub path: BString,
     pub staged: Option<StatusCode>,
     pub worktree: Option<StatusCode>,
+    /// For a staged rename or copy, the HEAD path the entry was rewritten from.
+    ///
+    /// `path` is always the destination (current) path. This is `None` for every
+    /// other change type.
+    pub source_path: Option<BString>,
+}
+
+/// Options controlling rename detection for [`LocalRepository::status_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatusOptions {
+    /// Detect rewrites (renames) between `HEAD` and the index.
+    ///
+    /// When `false`, rewrite tracking is disabled so the result contains plain
+    /// delete/add pairs regardless of `status.renames` / `diff.renames` config.
+    pub find_renames: bool,
+    /// Similarity threshold as a fraction in `0.0..=1.0` when `find_renames` is `true`.
+    ///
+    /// `None` uses Git's default of 50 percent. `Some(1.0)` requires an exact
+    /// rename, while `Some(0.0)` accepts any delete/add pair.
+    pub rename_threshold: Option<f32>,
 }
 
 /// A deterministic, path-sorted repository status.
@@ -58,10 +78,13 @@ impl RepositoryStatus {
         self.entries.is_empty()
     }
 
-    /// Encode Git-compatible two-column porcelain for simple non-rename entries.
+    /// Encode Git-compatible two-column porcelain v1.
     ///
-    /// Paths are emitted as raw bytes. With `nul_terminated`, records end in NUL and are
-    /// unambiguous for every Unix path; otherwise they end in a newline for readability.
+    /// With `nul_terminated`, every path is emitted as raw bytes, records are
+    /// NUL-delimited, and a rewrite emits the destination path followed by the
+    /// source path. Otherwise every path is C-quoted exactly like Git's porcelain,
+    /// records end in a newline, and a rewrite is rendered as
+    /// `<source> -> <destination>`.
     #[must_use]
     pub fn porcelain_v1(&self, nul_terminated: bool) -> Vec<u8> {
         let mut output = Vec::new();
@@ -74,26 +97,107 @@ impl RepositoryStatus {
                 output.push(entry.worktree.map_or(b' ', StatusCode::as_byte));
             }
             output.push(b' ');
-            output.extend_from_slice(entry.path.as_ref());
+            if let Some(source) = &entry.source_path {
+                if nul_terminated {
+                    output.extend_from_slice(entry.path.as_ref());
+                    output.push(0);
+                    output.extend_from_slice(source.as_ref());
+                    output.push(0);
+                    continue;
+                }
+                quote_c_style(source.as_ref(), &mut output);
+                output.extend_from_slice(b" -> ");
+                quote_c_style(entry.path.as_ref(), &mut output);
+            } else if nul_terminated {
+                output.extend_from_slice(entry.path.as_ref());
+            } else {
+                quote_c_style(entry.path.as_ref(), &mut output);
+            }
             output.push(terminator);
         }
         output
     }
 }
 
+/// Append a Git-style C-quoted path, leaving paths that need no quoting untouched.
+fn quote_c_style(path: &[u8], out: &mut Vec<u8>) {
+    let needs_quoting = path
+        .iter()
+        .any(|&byte| byte == b'"' || byte == b'\\' || byte <= 0x20 || byte == 0x7f || byte >= 0x80);
+    if !needs_quoting {
+        out.extend_from_slice(path);
+        return;
+    }
+    out.push(b'"');
+    for &byte in path {
+        match byte {
+            b'\x07' => out.extend_from_slice(b"\\a"),
+            b'\x08' => out.extend_from_slice(b"\\b"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\x0b' => out.extend_from_slice(b"\\v"),
+            b'\x0c' => out.extend_from_slice(b"\\f"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x20..=0x7e => out.push(byte),
+            other => {
+                out.push(b'\\');
+                out.push(b'0' + ((other >> 6) & 0x07));
+                out.push(b'0' + ((other >> 3) & 0x07));
+                out.push(b'0' + (other & 0x07));
+            }
+        }
+    }
+    out.push(b'"');
+}
+
 impl LocalRepository {
-    /// Compare HEAD, the index, and the working tree.
+    /// Compare HEAD, the index, and the working tree without rename detection.
+    ///
+    /// Use [`Self::status_with_options`] to request renames with an explicit
+    /// similarity threshold, as `git status -M` does.
     ///
     /// # Errors
     ///
     /// Returns an error if Git metadata, objects, ignores, or working-copy paths cannot be read.
     pub fn status(&self) -> Result<RepositoryStatus> {
-        let statuses = self
+        self.status_with_options(StatusOptions::default())
+    }
+
+    /// Compare HEAD, the index, and the working tree with optional rename detection.
+    ///
+    /// With [`StatusOptions::find_renames`] set, rewrites between HEAD and the index
+    /// are detected with the requested similarity threshold by gix's status rewrite
+    /// tracker. Without it, rewrite tracking is disabled outright so callers get the
+    /// same delete/add pairs as `git status` with `diff.renames=false`.
+    ///
+    /// Index-to-worktree rewrites are intentionally not enabled: Git reports those
+    /// only for intent-to-add entries, which gix's tracker does not model, and
+    /// enabling it would falsely report ordinary work-tree renames.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Git metadata, objects, ignores, or working-copy paths cannot be read.
+    pub fn status_with_options(&self, options: StatusOptions) -> Result<RepositoryStatus> {
+        let platform = self
             .inner
             .status(gix::progress::Discard)
             .map_err(|error| Error::Gix(error.to_string()))?
             .untracked_files(gix::status::UntrackedFiles::Files)
-            .index_worktree_submodules(None)
+            .index_worktree_submodules(None);
+        let platform = if options.find_renames {
+            let percentage = options.rename_threshold.unwrap_or(0.5);
+            let rewrites = gix::diff::Rewrites {
+                percentage: Some(percentage),
+                ..gix::diff::Rewrites::default()
+            };
+            platform
+                .tree_index_track_renames(gix::status::tree_index::TrackRenames::Given(rewrites))
+        } else {
+            platform.tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+        };
+        let statuses = platform
             .into_iter(Vec::<BString>::new())
             .map_err(|error| Error::Gix(error.to_string()))?;
         let mut entries = BTreeMap::<Vec<u8>, StatusEntry>::new();
@@ -126,32 +230,42 @@ impl LocalRepository {
                     entry_for(&mut entries, path).worktree = Some(code);
                 }
                 gix::status::Item::TreeIndex(change) => {
-                    let code = match &change {
-                        gix::diff::index::Change::Addition { .. } => StatusCode::Added,
-                        gix::diff::index::Change::Deletion { .. } => StatusCode::Deleted,
+                    let (code, source) = match &change {
+                        gix::diff::index::Change::Addition { .. } => (StatusCode::Added, None),
+                        gix::diff::index::Change::Deletion { .. } => (StatusCode::Deleted, None),
                         gix::diff::index::Change::Modification {
                             previous_entry_mode,
                             entry_mode,
                             ..
                         } => {
-                            if (*previous_entry_mode == gix::index::entry::Mode::SYMLINK)
+                            let code = if (*previous_entry_mode == gix::index::entry::Mode::SYMLINK)
                                 == (*entry_mode == gix::index::entry::Mode::SYMLINK)
                             {
                                 StatusCode::Modified
                             } else {
                                 StatusCode::TypeChanged
-                            }
+                            };
+                            (code, None)
                         }
-                        gix::diff::index::Change::Rewrite { copy, .. } => {
-                            if *copy {
+                        gix::diff::index::Change::Rewrite {
+                            source_location,
+                            copy,
+                            ..
+                        } => {
+                            let code = if *copy {
                                 StatusCode::Copied
                             } else {
                                 StatusCode::Renamed
-                            }
+                            };
+                            (code, Some(BString::from(source_location.as_ref().to_vec())))
                         }
                     };
                     let path = change.location().to_vec();
-                    entry_for(&mut entries, path).staged = Some(code);
+                    let entry = entry_for(&mut entries, path);
+                    entry.staged = Some(code);
+                    if source.is_some() {
+                        entry.source_path = source;
+                    }
                 }
             }
         }
@@ -174,6 +288,7 @@ fn entry_for(entries: &mut BTreeMap<Vec<u8>, StatusEntry>, path: Vec<u8>) -> &mu
         path: BString::from(path),
         staged: None,
         worktree: None,
+        source_path: None,
     })
 }
 
@@ -189,14 +304,44 @@ mod tests {
                     path: BString::from(vec![b'a', 0xff]),
                     staged: Some(StatusCode::Modified),
                     worktree: Some(StatusCode::Deleted),
+                    source_path: None,
                 },
                 StatusEntry {
                     path: BString::from("new"),
                     staged: None,
                     worktree: Some(StatusCode::Untracked),
+                    source_path: None,
                 },
             ],
         };
         assert_eq!(status.porcelain_v1(true), b"MD a\xff\0?? new\0");
+    }
+
+    #[test]
+    fn porcelain_encodes_renames_in_both_forms() {
+        let status = RepositoryStatus {
+            entries: vec![StatusEntry {
+                path: BString::from("new name.txt"),
+                staged: Some(StatusCode::Renamed),
+                worktree: Some(StatusCode::Modified),
+                source_path: Some(BString::from("old\tname.txt")),
+            }],
+        };
+        assert_eq!(
+            status.porcelain_v1(true),
+            b"RM new name.txt\0old\tname.txt\0"
+        );
+        assert_eq!(
+            status.porcelain_v1(false),
+            b"RM \"old\\tname.txt\" -> \"new name.txt\"\n"
+        );
+    }
+
+    #[test]
+    fn porcelain_quote_c_style_matches_git() {
+        let mut out = Vec::new();
+        quote_c_style(b"plain.txt", &mut out);
+        quote_c_style(b"tab\ttab \"q\" \\ \xff\x01", &mut out);
+        assert_eq!(out, b"plain.txt\"tab\\ttab \\\"q\\\" \\\\ \\377\\001\"");
     }
 }
