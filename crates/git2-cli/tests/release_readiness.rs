@@ -183,6 +183,8 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     assert_eq!(fs::read(dir.path().join("v1.txt")).unwrap(), b"v1 edited\n");
     assert_eq!(fs::read(dir.path().join("v2.txt")).unwrap(), b"v2 new\n");
 
+    verify_offline_redo(dir.path(), &no_path);
+
     verify_offline_branch_switch_tag(dir.path(), &no_path);
 
     let dry_restore = git2(
@@ -205,6 +207,8 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
             .contains("git2:commit")
     );
 
+    verify_offline_oplog_flags(dir.path(), &no_path);
+
     let rec_status = git2(dir.path(), &["recover", "--status"], &no_path);
     assert!(rec_status.status.success());
     assert_eq!(
@@ -213,6 +217,42 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     );
 
     git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+fn verify_offline_redo(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    assert!(git2(repo_dir, &["redo"], no_path).status.success());
+    assert_eq!(fs::read(repo_dir.join("v1.txt")).unwrap(), b"v1\n");
+    assert!(!repo_dir.join("v2.txt").exists());
+    assert!(git2(repo_dir, &["undo"], no_path).status.success());
+    assert_eq!(fs::read(repo_dir.join("v1.txt")).unwrap(), b"v1 edited\n");
+    assert_eq!(fs::read(repo_dir.join("v2.txt")).unwrap(), b"v2 new\n");
+}
+
+fn verify_offline_oplog_flags(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let oneline = git2(repo_dir, &["oplog", "-n", "2", "--oneline"], no_path);
+    assert!(
+        oneline.status.success(),
+        "oplog --oneline: {}",
+        String::from_utf8_lossy(&oneline.stderr)
+    );
+    let oneline_text = String::from_utf8(oneline.stdout).unwrap();
+    assert!(oneline_text.lines().count() <= 2, "{oneline_text}");
+    assert!(oneline_text.contains("git2:"), "{oneline_text}");
+
+    let by_kind = git2(repo_dir, &["oplog", "--kind", "git2:undo"], no_path);
+    assert!(by_kind.status.success());
+    assert!(
+        String::from_utf8(by_kind.stdout)
+            .unwrap()
+            .contains("git2:undo")
+    );
+
+    let since = git2(repo_dir, &["oplog", "--since", "1970-01-01"], no_path);
+    assert!(
+        since.status.success(),
+        "oplog --since: {}",
+        String::from_utf8_lossy(&since.stderr)
+    );
 }
 
 fn verify_offline_branch_switch_tag(repo_dir: &Path, no_path: &[(&str, &str)]) {

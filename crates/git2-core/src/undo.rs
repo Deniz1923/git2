@@ -11,7 +11,9 @@ use bstr::BString;
 use gix::index::entry::Flags;
 
 use crate::paths::CheckedRoot;
-use crate::recovery::{ContentId, MAX_CAS_BYTES, OperationKind, RecoveryStore, View};
+use crate::recovery::{
+    ContentId, MAX_CAS_BYTES, Operation, OperationKind, RecoveryStore, SHORT_PREFIX_HEX_LEN, View,
+};
 use crate::repository::{LocalRepository, decode_index, validate_index};
 use crate::restore;
 use crate::transaction::{Failpoint, MutationPlan};
@@ -97,6 +99,22 @@ fn resolve_undo_target(
     live_view: &View,
     live_index_bytes: Option<&[u8]>,
 ) -> Result<ContentId> {
+    let (_, operation) =
+        select_eligible_operation(store, live_view_id, live_view, live_index_bytes)?;
+    Ok(operation.before)
+}
+
+/// Pick the operation an `undo`-family command acts on.
+///
+/// Both `undo` and `redo` use the same cursor rule: semantically empty
+/// `external-git` imports are skipped, while adoption, checkpoints, pushes,
+/// and substantive outside changes are refused before any mutation.
+pub(crate) fn select_eligible_operation(
+    store: &RecoveryStore,
+    live_view_id: ContentId,
+    live_view: &View,
+    live_index_bytes: Option<&[u8]>,
+) -> Result<(ContentId, Operation)> {
     let mut cursor = store.head()?;
     loop {
         let operation = store.read_operation(cursor)?;
@@ -122,9 +140,13 @@ fn resolve_undo_target(
                     cursor = parent;
                     continue;
                 }
+                let scopes = diverged_scopes(store, &before_view, None, &after_view, None)?;
                 return Err(Error::UnsupportedRepository(format!(
-                    "latest history entry {} is an outside change (`external-git`); use `git2 restore --view {}` to restore the state before it",
-                    cursor, operation.before
+                    "latest history entry {} is an outside change (`external-git`) that changed {}; restore the state before it with `git2 restore --view {}` (full view id {})",
+                    cursor,
+                    describe_scopes(&scopes),
+                    short_prefix(operation.before),
+                    operation.before
                 )));
             }
             OperationKind::Adopt => {
@@ -159,15 +181,67 @@ fn resolve_undo_target(
                     &expected_after,
                     None,
                 )? {
+                    let scopes =
+                        diverged_scopes(store, live_view, live_index_bytes, &expected_after, None)?;
                     return Err(Error::UnsupportedRepository(format!(
-                        "current repository state diverged from operation {}'s recorded after-view {}; use `git2 checkpoint` or `git2 restore --view {}` explicitly",
-                        cursor, operation.after, operation.before
+                        "current repository state diverged from operation {}'s recorded after-view {} (diverging scope: {}); restore the target state explicitly with `git2 restore --view {}` (full view id {})",
+                        cursor,
+                        operation.after,
+                        describe_scopes(&scopes),
+                        short_prefix(operation.before),
+                        operation.before
                     )));
                 }
-                return Ok(operation.before);
+                return Ok((cursor, operation));
             }
         }
     }
+}
+
+fn short_prefix(id: ContentId) -> String {
+    id.to_hex()[..SHORT_PREFIX_HEX_LEN].to_owned()
+}
+
+fn describe_scopes(scopes: &[&str]) -> String {
+    if scopes.is_empty() {
+        "unrecognized scope".to_owned()
+    } else {
+        scopes.join(", ")
+    }
+}
+
+/// Name the modeled scopes that differ between two views, ignoring index stat-cache noise.
+fn diverged_scopes(
+    store: &RecoveryStore,
+    left: &View,
+    left_index_override: Option<&[u8]>,
+    right: &View,
+    right_index_override: Option<&[u8]>,
+) -> Result<Vec<&'static str>> {
+    let mut scopes = Vec::new();
+    if left.head != right.head {
+        scopes.push("HEAD");
+    }
+    if left.refs != right.refs {
+        scopes.push("refs");
+    }
+    let index_changed = match (left.index, right.index) {
+        (None, None) => false,
+        (Some(left_id), Some(right_id)) if left_id == right_id => false,
+        (Some(left_id), Some(right_id)) => {
+            let left_bytes = load_index_bytes(store, left_id, left_index_override)?;
+            let right_bytes = load_index_bytes(store, right_id, right_index_override)?;
+            semantic_index_entries(&left_bytes)? != semantic_index_entries(&right_bytes)?
+        }
+        _ => true,
+    };
+    if index_changed {
+        scopes.push("index");
+    }
+    if left.files != right.files {
+        scopes.push("worktree");
+    }
+    Ok(scopes)
 }
 
 /// Compare two views semantically, allowing raw index stat-cache differences while

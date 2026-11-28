@@ -1,0 +1,410 @@
+//! Read-only operation-history queries with filters and change summaries.
+//!
+//! The CLI owns argument parsing and printing; this module computes the
+//! newest-first entries, applies exact filters, and derives byte-safe summary
+//! text by comparing each operation's durable before/after views.
+
+use std::collections::BTreeMap;
+
+use bstr::BString;
+
+use crate::recovery::{
+    ContentId, FileRecord, Operation, OperationKind, RecoveryStore, SHORT_PREFIX_HEX_LEN,
+};
+use crate::transaction::escape_path_bytes;
+use crate::{Error, Result};
+
+/// Filters applied while walking the operation history, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OplogOptions {
+    /// Maximum number of matching entries to return; `None` means unlimited.
+    pub max_count: Option<usize>,
+    /// Exact kind match, accepted with or without the `git2:` prefix.
+    pub kind: Option<BString>,
+    /// Inclusive lower bound in Unix seconds.
+    pub since: Option<i64>,
+}
+
+/// One durable operation together with its rendered kind and change summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OplogEntry {
+    /// The operation's SHA-256 identifier.
+    pub id: ContentId,
+    /// The immutable operation record.
+    pub operation: Operation,
+    /// Human-readable kind, such as `adopt`, `external-git`, or `git2:reset --hard HEAD~1`.
+    pub kind: BString,
+    /// Counts and names derived from the before/after views.
+    pub summary: ChangeSummary,
+}
+
+/// Counts and names of differences between two recovery views.
+///
+/// Lists preserve the byte-sorted order of the underlying views and are
+/// truncated only when formatted, never when computed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeSummary {
+    /// Worktree paths present only in the after view.
+    pub files_added: Vec<BString>,
+    /// Worktree paths whose kind or content changed.
+    pub files_modified: Vec<BString>,
+    /// Worktree paths present only in the before view.
+    pub files_removed: Vec<BString>,
+    /// Whether the raw index identifier differs.
+    pub index_changed: bool,
+    /// Reference names present only in the after view.
+    pub refs_added: Vec<BString>,
+    /// Reference names whose value differs.
+    pub refs_updated: Vec<BString>,
+    /// Reference names present only in the before view.
+    pub refs_deleted: Vec<BString>,
+    /// Whether the raw `HEAD` bytes differ.
+    pub head_moved: bool,
+}
+
+impl ChangeSummary {
+    /// Compare two stored views and summarize every modeled scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either view is missing, unsafe, or corrupt.
+    pub fn between(store: &RecoveryStore, before: ContentId, after: ContentId) -> Result<Self> {
+        let before_view = store.read_view(before)?;
+        let after_view = store.read_view(after)?;
+
+        let before_files: BTreeMap<Vec<u8>, &FileRecord> = before_view
+            .files
+            .iter()
+            .map(|file| (file.path.to_vec(), file))
+            .collect();
+        let after_files: BTreeMap<Vec<u8>, &FileRecord> = after_view
+            .files
+            .iter()
+            .map(|file| (file.path.to_vec(), file))
+            .collect();
+        let mut files_added = Vec::new();
+        let mut files_modified = Vec::new();
+        let mut files_removed = Vec::new();
+        for (path, after_file) in &after_files {
+            match before_files.get(path.as_slice()) {
+                None => files_added.push(BString::from(path.as_slice())),
+                Some(before_file)
+                    if before_file.kind != after_file.kind
+                        || before_file.content != after_file.content =>
+                {
+                    files_modified.push(after_file.path.clone());
+                }
+                Some(_) => {}
+            }
+        }
+        for path in before_files.keys() {
+            if !after_files.contains_key(path.as_slice()) {
+                files_removed.push(BString::from(path.as_slice()));
+            }
+        }
+
+        let before_refs: BTreeMap<Vec<u8>, &BString> = before_view
+            .refs
+            .iter()
+            .map(|(name, value)| (name.to_vec(), value))
+            .collect();
+        let after_refs: BTreeMap<Vec<u8>, &BString> = after_view
+            .refs
+            .iter()
+            .map(|(name, value)| (name.to_vec(), value))
+            .collect();
+        let mut refs_added = Vec::new();
+        let mut refs_updated = Vec::new();
+        let mut refs_deleted = Vec::new();
+        for (name, after_value) in &after_refs {
+            match before_refs.get(name.as_slice()) {
+                None => refs_added.push(BString::from(name.as_slice())),
+                Some(before_value) if before_value != after_value => {
+                    refs_updated.push(BString::from(name.as_slice()));
+                }
+                Some(_) => {}
+            }
+        }
+        for name in before_refs.keys() {
+            if !after_refs.contains_key(name.as_slice()) {
+                refs_deleted.push(BString::from(name.as_slice()));
+            }
+        }
+
+        Ok(Self {
+            files_added,
+            files_modified,
+            files_removed,
+            index_changed: before_view.index != after_view.index,
+            refs_added,
+            refs_updated,
+            refs_deleted,
+            head_moved: before_view.head != after_view.head,
+        })
+    }
+
+    /// Compact single-token-per-scope summary used by `--oneline`.
+    #[must_use]
+    pub fn oneline(&self) -> String {
+        format!(
+            "files+{}/~{}/-{},index:{},refs+{}/~{}/-{},head:{}",
+            self.files_added.len(),
+            self.files_modified.len(),
+            self.files_removed.len(),
+            changed_word(self.index_changed, "changed", "same"),
+            self.refs_added.len(),
+            self.refs_updated.len(),
+            self.refs_deleted.len(),
+            changed_word(self.head_moved, "moved", "same")
+        )
+    }
+}
+
+/// Normalize a textual `--kind` value into the byte-safe filter used by [`read`].
+#[must_use]
+pub fn kind_filter(text: &str) -> BString {
+    BString::from(text.as_bytes())
+}
+
+/// Render an operation kind exactly as the existing default `oplog` output does.
+#[must_use]
+pub fn kind_label(kind: &OperationKind) -> String {
+    match kind {
+        OperationKind::Adopt => "adopt".to_owned(),
+        OperationKind::ExternalGit => "external-git".to_owned(),
+        OperationKind::Git2(command) => {
+            format!("git2:{}", String::from_utf8_lossy(command.as_ref()))
+        }
+    }
+}
+
+/// Walk the durable history newest first, applying `options` before computing summaries.
+///
+/// # Errors
+///
+/// Returns an error if the recovery `HEAD`, an operation record, or a referenced
+/// before/after view is missing or corrupt.
+pub fn read(store: &RecoveryStore, options: &OplogOptions) -> Result<Vec<OplogEntry>> {
+    let mut entries = Vec::new();
+    let mut cursor = Some(store.head()?);
+    while let Some(id) = cursor {
+        if options
+            .max_count
+            .is_some_and(|limit| entries.len() >= limit)
+        {
+            break;
+        }
+        let operation = store.read_operation(id)?;
+        cursor = operation.parent;
+        if options
+            .since
+            .is_some_and(|since| operation.timestamp_seconds < since)
+        {
+            continue;
+        }
+        if let Some(wanted) = &options.kind
+            && !kind_matches(&operation.kind, wanted.as_slice())
+        {
+            continue;
+        }
+        let kind = BString::from(kind_label(&operation.kind).into_bytes());
+        let summary = ChangeSummary::between(store, operation.before, operation.after)?;
+        entries.push(OplogEntry {
+            id,
+            operation,
+            kind,
+            summary,
+        });
+    }
+    Ok(entries)
+}
+
+/// Format the unchanged default `oplog` record line.
+#[must_use]
+pub fn format_default_line(entry: &OplogEntry) -> String {
+    format!(
+        "{} {} {} {} -> {}",
+        entry.id,
+        entry.operation.timestamp_seconds,
+        kind_label(&entry.operation.kind),
+        entry.operation.before,
+        entry.operation.after
+    )
+}
+
+/// Format one abbreviated `--oneline` record.
+#[must_use]
+pub fn format_oneline(entry: &OplogEntry) -> String {
+    let hex = entry.id.to_hex();
+    format!(
+        "{} {} {} {}",
+        &hex[..SHORT_PREFIX_HEX_LEN],
+        entry.operation.timestamp_seconds,
+        kind_label(&entry.operation.kind),
+        entry.summary.oneline()
+    )
+}
+
+/// Format the additional human-readable summary line printed after each default record.
+#[must_use]
+pub fn format_summary_line(summary: &ChangeSummary) -> String {
+    format!(
+        "  summary: files +{} added{}, ~{} modified{}, -{} removed{}; index {}; \
+         refs +{} added{}, ~{} updated{}, -{} deleted{}; HEAD {}",
+        summary.files_added.len(),
+        format_names(&summary.files_added),
+        summary.files_modified.len(),
+        format_names(&summary.files_modified),
+        summary.files_removed.len(),
+        format_names(&summary.files_removed),
+        changed_word(summary.index_changed, "changed", "unchanged"),
+        summary.refs_added.len(),
+        format_names(&summary.refs_added),
+        summary.refs_updated.len(),
+        format_names(&summary.refs_updated),
+        summary.refs_deleted.len(),
+        format_names(&summary.refs_deleted),
+        changed_word(summary.head_moved, "moved", "unchanged")
+    )
+}
+
+/// Parse `--since` as Unix seconds, `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+///
+/// # Errors
+///
+/// Returns [`Error::UnsupportedRepository`] for an unknown layout, out-of-range
+/// date or time component, or a number that does not fit in a signed 64-bit integer.
+pub fn parse_since(text: &[u8]) -> Result<i64> {
+    if let Ok(value) = std::str::from_utf8(text)
+        && let Ok(seconds) = value.parse::<i64>()
+    {
+        return Ok(seconds);
+    }
+    let (date, time) = match text.len() {
+        10 => (text, None),
+        20 if text[10] == b'T' && text[19] == b'Z' => (&text[..10], Some(&text[11..19])),
+        _ => return Err(invalid_since(text)),
+    };
+    let (year, month, day) = parse_date(date)?;
+    let (hour, minute, second) = match time {
+        None => (0_i64, 0_i64, 0_i64),
+        Some(time) => parse_time(time, text)?,
+    };
+    Ok(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn invalid_since(text: &[u8]) -> Error {
+    Error::UnsupportedRepository(format!(
+        "invalid --since value {}; expected Unix seconds, YYYY-MM-DD, or YYYY-MM-DDTHH:MM:SSZ",
+        escape_path_bytes(text)
+    ))
+}
+
+fn parse_date(text: &[u8]) -> Result<(i64, i64, i64)> {
+    let parts: Vec<&[u8]> = text.split(|&byte| byte == b'-').collect();
+    let [year, month, day] = parts.as_slice() else {
+        return Err(invalid_since(text));
+    };
+    if year.len() != 4 || month.len() != 2 || day.len() != 2 {
+        return Err(invalid_since(text));
+    }
+    let year = parse_u64_field(year, text)?;
+    let month = parse_u64_field(month, text)?;
+    let day = parse_u64_field(day, text)?;
+    if !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+    {
+        return Err(invalid_since(text));
+    }
+    Ok((year, month, day))
+}
+
+fn parse_time(text: &[u8], whole: &[u8]) -> Result<(i64, i64, i64)> {
+    let parts: Vec<&[u8]> = text.split(|&byte| byte == b':').collect();
+    let [hour, minute, second] = parts.as_slice() else {
+        return Err(invalid_since(whole));
+    };
+    if hour.len() != 2 || minute.len() != 2 || second.len() != 2 {
+        return Err(invalid_since(whole));
+    }
+    let hour = parse_u64_field(hour, whole)?;
+    let minute = parse_u64_field(minute, whole)?;
+    let second = parse_u64_field(second, whole)?;
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(invalid_since(whole));
+    }
+    Ok((hour, minute, second))
+}
+
+fn parse_u64_field(text: &[u8], whole: &[u8]) -> Result<i64> {
+    if text.is_empty() || !text.iter().all(u8::is_ascii_digit) {
+        return Err(invalid_since(whole));
+    }
+    let mut value = 0_i64;
+    for &byte in text {
+        value = value
+            .checked_mul(10)
+            .and_then(|accumulator| accumulator.checked_add(i64::from(byte - b'0')))
+            .ok_or_else(|| invalid_since(whole))?;
+    }
+    Ok(value)
+}
+
+const fn is_leap_year(year: i64) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+const fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Days since 1970-01-01 in the proleptic Gregorian calendar (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let shifted_year = year - i64::from(month <= 2);
+    let era = if shifted_year >= 0 {
+        shifted_year
+    } else {
+        shifted_year - 399
+    } / 400;
+    let year_of_era = shifted_year - era * 400;
+    let shifted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn kind_matches(kind: &OperationKind, wanted: &[u8]) -> bool {
+    let wanted = wanted.strip_prefix(b"git2:").unwrap_or(wanted);
+    let label = kind_label(kind);
+    let label = label.as_bytes();
+    label.strip_prefix(b"git2:").unwrap_or(label) == wanted
+}
+
+fn changed_word(flag: bool, yes: &'static str, no: &'static str) -> &'static str {
+    if flag { yes } else { no }
+}
+
+/// Maximum number of names shown before the summary abbreviates the rest.
+const NAME_SUMMARY_LIMIT: usize = 5;
+
+fn format_names(names: &[BString]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    let shown = names.len().min(NAME_SUMMARY_LIMIT);
+    let mut rendered: Vec<String> = names[..shown]
+        .iter()
+        .map(|name| escape_path_bytes(name.as_slice()))
+        .collect();
+    if names.len() > shown {
+        rendered.push(format!("... and {} more", names.len() - shown));
+    }
+    format!(" ({})", rendered.join(", "))
+}

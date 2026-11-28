@@ -50,7 +50,15 @@ fn adopt_command_creates_one_baseline() {
     let oplog = git2(directory.path(), &["oplog"]);
     assert!(oplog.status.success());
     let history = String::from_utf8(oplog.stdout).unwrap();
-    assert_eq!(history.lines().count(), 2);
+    // Two records plus one added change-summary line per record.
+    assert_eq!(history.lines().count(), 4);
+    assert_eq!(
+        history
+            .lines()
+            .filter(|line| line.starts_with("  summary:"))
+            .count(),
+        2
+    );
     assert!(history.contains("external-git"));
     assert!(history.contains("adopt"));
 
