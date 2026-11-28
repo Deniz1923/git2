@@ -2,7 +2,7 @@
 
 ## Status and compatibility
 
-The recovery sidecar format is currently version 3 and is experimental. Format 1 and format 2 stores are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All v0.1 recovery, local mutation, and delegated remote commands (`adopt`, `checkpoint`, `status`, `oplog`, `restore --view <id> [--dry-run]`, `recover [--status | --rollback]`, `reset`, `undo`, `add`, `commit`, `log`, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 3 stores.
+The recovery sidecar format is currently version 3 and is experimental. Format 1 and format 2 stores are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All recovery, local mutation, and delegated remote commands (`adopt`, `checkpoint`, `status`, `oplog`, `restore --view <id> [--dry-run]`, `recover [--status | --rollback]`, `reset`, `undo`, `add`, `commit`, `log`, `branch`, `switch`, `tag`, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 3 stores.
 
 The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 3 keeps the format 2 binary view, operation, and policy record layouts intact and adds RFC 1950 zlib compression to on-disk `cas/` entries. git2 does not monitor ordinary Git in the background.
 
@@ -261,7 +261,7 @@ Operation kind codes:
 | --- | --- | --- |
 | `1` | Adoption baseline | None |
 | `2` | State imported from ordinary Git/external edits | None |
-| `3` | `git2` command (`checkpoint`, `restore`, `reset`, `add`, `commit`, `undo`, `fetch`, `pull`, `push`, `remote`; rendered by `oplog` as `git2:<command>`) | One length-prefixed command byte string |
+| `3` | `git2` command (`checkpoint`, `restore`, `reset`, `add`, `commit`, `branch`, `switch`, `tag`, `undo`, `fetch`, `pull`, `push`, `remote`; rendered by `oplog` as `git2:<command>`) | One length-prefixed command byte string |
 
 Timestamps are whole seconds relative to the Unix epoch. They are descriptive, not part of ordering; parent links define order. Times before the epoch are represented as negative values.
 

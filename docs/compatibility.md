@@ -118,7 +118,7 @@ tracked-file content conversion or configured executable filters. Ignored files 
 deliberately excluded from the v0.1 guarantee; ignored nested repositories and special
 entries stay outside it too.
 
-`git2 add` applies built-in `.gitattributes`, `core.autocrlf`, `core.eol`, and ignore/literal path rules via `gix` and refuses active external `filter=` clean/process drivers and non-UTF-8 `working-tree-encoding`. Similarly, `git2 reset --hard` applies built-in checkout EOL conversion via `gix` and refuses active external smudge/process filters.
+`git2 add` applies built-in `.gitattributes`, `core.autocrlf`, `core.eol`, and ignore/literal path rules via `gix` and refuses active external `filter=` clean/process drivers and non-UTF-8 `working-tree-encoding`. Similarly, `git2 reset --hard` and `git2 switch` apply built-in checkout EOL conversion via `gix` and refuse active external smudge/process filters.
 
 ## Concurrency limitations
 
@@ -126,10 +126,10 @@ An advisory lock excludes a second cooperating git2 writer. Ordinary Git does no
 
 ## Known alpha risks
 
-- `git2 commit` refuses active commit hooks (`pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`), `commit.gpgSign = true`, non-UTF-8 `i18n.commitEncoding`, and blank/unchanged commits rather than executing external hook scripts or signing binaries.
+- `git2 commit` refuses active commit hooks (`pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`), `commit.gpgSign = true`, non-UTF-8 `i18n.commitEncoding`, and blank/unchanged commits rather than executing external hook scripts or signing binaries (and annotated `git2 tag -a` similarly refuses `tag.gpgSign` / `tag.forceSignAnnotated`).
 - Captures and bounded recovery reads still use memory. This is not a streaming or large-repository backup.
 - Retention saves only the Git object closure available at capture time, and ordinary Git can still prune objects that were never captured.
-- git2 does not monitor ordinary Git in the background. Outside changes are imported only when `status`, `oplog`, `checkpoint`, `restore`, `reset`, `undo`, `add`, or `commit` runs, and a checkpoint is a capture rather than a backup.
+- git2 does not monitor ordinary Git in the background. Outside changes are imported only when `status`, `oplog`, `checkpoint`, `restore`, `reset`, `undo`, `add`, `commit`, `branch` (create/delete/rename), `switch`, `tag` (create/delete), `fetch`, `pull`, `push`, or mutating `remote` (`remove`/`rename`) runs, and a checkpoint is a capture rather than a backup.
 - Ordinary Git can race capture despite the git2 advisory lock.
 - Recovery-store sync errors are reported and process crash failpoints are tested across every transaction phase, though hardware power-loss testing is not yet implemented.
 - Object-not-found classification in packed fallback relies partly on dependency error text and needs a typed error path.

@@ -13,7 +13,7 @@ Before any mutation, `git2` validates supported repository invariants and **refu
 - SHA-256 object format;
 - submodules / gitlinks in index or retained trees, split indexes, sparse indexes (`SKIP_WORKTREE` / `core.sparseCheckout`), resolve-undo (`REUC`) index extensions, unresolved merge conflicts, or in-progress `MERGE_HEAD` / `rebase-*` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `BISECT_LOG` / `sequencer`;
 - active external `filter=` clean/smudge/process drivers (`git2 add`, `git2 reset --hard`) or non-UTF-8 `working-tree-encoding`;
-- active executable commit hooks (`pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`), `commit.gpgSign = true`, non-UTF-8 `i18n.commitEncoding`, or `INTENT_TO_ADD` (`git add -N`) index entries during `git2 commit`;
+- active executable commit hooks (`pre-commit`, `prepare-commit-msg`, `commit-msg`, `post-commit`), `commit.gpgSign = true`, `tag.gpgSign = true` / `tag.forceSignAnnotated = true`, non-UTF-8 `i18n.commitEncoding`, or `INTENT_TO_ADD` (`git add -N`) index entries during `git2 commit` / annotated `git2 tag -a`;
 - pre-existing foreign `.git/*.lock` files (`index.lock`, `HEAD.lock`, `packed-refs.lock`, or target ref `.lock`);
 - legacy format `1` or format `2` `.git/git2/` recovery stores (which are left untouched on disk).
 
@@ -21,7 +21,7 @@ Ignored files, Git config files, reflogs, file ownership/ACLs/timestamps, and em
 
 ## 2. Recovering from an interrupted `git2` command
 
-Every mutating `git2` command (`restore`, `reset`, `undo`, `add`, `commit`) writes an immutable plan and pending state into `.git/git2/pending/` **before** touching Git's index, refs, `HEAD`, or working tree.
+Every native mutating `git2` command (`restore`, `reset`, `undo`, `add`, `commit`, `branch`, `switch`, `tag`) writes an immutable plan and pending state into `.git/git2/pending/` **before** touching Git's index, refs, `HEAD`, or working tree (and delegated network mutations write `.git/git2/pending/delegated`).
 
 If a process crashes or is killed mid-command, other `git2` commands stop and instruct you to inspect `.git/git2/pending/`:
 

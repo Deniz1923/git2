@@ -50,5 +50,5 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Known limitations
 
-- Cross-platform recovery support (`macOS`/`Windows`), recovery GC/pruning, and multi-step merge/rebase/branch commands remain planned (`v0.2+`).
+- Cross-platform recovery support (`macOS`/`Windows`), recovery GC/pruning, `diff`/`stash`, and multi-step `merge`/`rebase` commands remain planned (`v0.2+`).
 - Still experimental and not recommended for important repositories (`publish = false`, awaiting separate authorization before any public tag/release).
