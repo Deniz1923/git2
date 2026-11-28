@@ -29,6 +29,13 @@ All notable project changes are recorded here. The project has not made a suppor
 - Delegated network and remote commands (`clone` with auto-adoption, `remote`, undoable `fetch`, `--ff-only` default + conflict-recoverable `--merge`/`--rebase` `pull`, and non-undoable `push`) built on `.git/git2/pending/delegated`, conflict-safe `git2 recover --rollback`, `REUC` index stripping on manual conflict recovery, `-c protocol.ext.allow=never` / `refs/git2/*` / `-`-flag guards, URL credential redaction, and core + CLI integration/crash tests.
 - Milestone 11 (`branch`, `switch`, `tag`): annotated `Tag` object codec (`parse`/`serialize`) in `git2-core::object`, shared ref/peeling/ancestry plumbing (`refs.rs`, upgrading `reset` to peel tags), transactional `git2 branch [-v | <name> | -d/-D | -m]`, `git2 switch [-c|-C|--detach]` (2-tree checkout with dirty-worktree overwrite protection, D/F swaps, `.gitignore`/EOL support), `git2 tag [-l | <name> | -a -m | -d]`, full `git2 undo`/redo + crash recovery + offline `PATH=""` tests.
 - Consolidated architecture, CLI, compatibility, recovery-format, multi-release (`v0.1`–`v1.0`) roadmap, development/testing, contribution, and security documentation.
+- Milestone 12: read-only `git2 diff [--staged|--cached] [--stat] [<commit> [<commit>]] [--] [<path>...]` and `git2 show [<object>]`, unique abbreviated Git object IDs (≥4 hex, loose and packed) in the shared revision resolver, path-scoped `git2 restore [--staged] [--worktree] [-s <rev>] [--dry-run] -- <paths>`, and `git2 commit --amend [-m <message> | --no-edit]`.
+- Milestone 13: `git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]` with preview-by-default, captured removals, and `git2 undo` recovery. (`stash` remains unimplemented.)
+- Milestone 14: `git2 redo [--dry-run]`, 8–64 hex recovery ID prefixes for `restore --view`, `git2 oplog [-n] [--oneline] [--kind] [--since]` with before/after change summaries, actionable undo/redo divergence refusals with explicit `git2 restore --view` hints, `git2 status -M/--find-renames[=<n>]` staged-rename detection, and full Git C-style path quoting in non-`-z` status.
+- Milestone 15: `git2 storage [--porcelain]` and `git2 gc [--dry-run] [--keep-last N | --keep-days D] [--porcelain]`, plus the additive `.git/git2/horizon` record with horizon-aware `oplog`, `undo`, and `redo`.
+- Milestone 16: streaming CAS capture/restore/rehydration with bounded memory (512 MiB test stays under 128 MiB RSS); dev profile optimizes `sha2`, `sha1`, `miniz_oxide`, `adler2`, and `crc32fast`. Stat caching and concurrent-Git consistency checks are not merged.
+- Milestone 17: delegated `git2 merge`, `rebase`, `cherry-pick`, and `revert` with `--continue`/`--abort` over `pending/delegated`; conflict stops exit 1 with raw conflict paths and next steps.
+- Milestone 19: Git reflog writes under `core.logAllRefUpdates` (pending-plan tags 12 `AppendReflog` and 13 `RemoveReflog`), GPG/SSH signing (`commit -S/--gpg-sign/--no-gpg-sign`, `tag -s/-u`, `gpg.format`), and opt-in client hooks (`git2.runHooks`, `--run-hooks`, `--no-verify`) with `git2:pre-hook`/`git2:hooks` snapshots.
 
 ### Changed
 
@@ -40,6 +47,11 @@ All notable project changes are recorded here. The project has not made a suppor
 - Narrowed the declared target to Linux, SHA-1, non-bare, single-worktree repositories.
 - Refuse shallow, split-index, alternate-object, reftable, separate metadata, and other unsupported repository layouts before recording recovery data.
 - Format 1 and format 2 sidecars are refused and left untouched; there is no automatic migration.
+- Native ref mutations now append Git-compatible reflog entries instead of leaving reflogs unchanged; reflogs remain append-only and outside recovery views.
+- Commit/amend signing and annotated-tag signing are supported instead of refused; amending drops stale signatures and adds a new one only when requested.
+- Active commit hooks are opt-in (`git2.runHooks` / `--run-hooks`) instead of always refused; `--no-verify` skips them.
+- `git2 status` non-`-z` output now uses full Git C-style quoting for every path field; without `-M`, rename detection is explicitly disabled even if config enables it.
+- Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; the format, `ContentId`, and dedup semantics are unchanged.
 
 ### Removed
 
@@ -50,5 +62,6 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Known limitations
 
-- Cross-platform recovery support (`macOS`/`Windows`), recovery GC/pruning, `diff`/`stash`, and multi-step `merge`/`rebase` commands remain planned (`v0.2+`).
+- `stash` (M13), the stat cache and concurrent-Git consistency checks (M16), and expanded repository formats (M18) are not merged; `git2 gc` prunes only explicitly with a horizon.
+- Merge commits in `show` have no combined diff; `status` has no copy detection; `clean` refuses nested repositories; signed tags and amended commits require `-m`/`--no-edit` (no editor). See the full deviation list in [compatibility](docs/compatibility.md).
 - Still experimental and not recommended for important repositories (`publish = false`, awaiting separate authorization before any public tag/release).

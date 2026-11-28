@@ -2,9 +2,9 @@
 
 ## Status and compatibility
 
-The recovery sidecar format is currently version 3 and is experimental. Format 1 and format 2 stores are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All recovery, local mutation, and delegated remote commands (`adopt`, `checkpoint`, `status`, `oplog`, `restore --view <id> [--dry-run]`, `recover [--status | --rollback]`, `reset`, `undo`, `add`, `commit`, `log`, `branch`, `switch`, `tag`, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 3 stores.
+The recovery sidecar format is currently version 3 and is experimental. Format 1 and format 2 stores are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All recovery, local mutation, inspection, storage-management, and delegated commands (`adopt`, `checkpoint`, `status`, `oplog`, `restore --view <id|prefix> [--dry-run]`, path-scoped `restore`, `recover [--status | --rollback]`, `reset`, `undo`, `redo`, `add`, `clean`, `commit`, `commit --amend`, `log`, `branch`, `switch`, `tag`, `diff`, `show`, `storage`, `gc`, `merge`, `rebase`, `cherry-pick`, `revert`, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 3 stores. `diff` and `show` are read-only and do not open the store.
 
-The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 3 keeps the format 2 binary view, operation, and policy record layouts intact and adds RFC 1950 zlib compression to on-disk `cas/` entries. git2 does not monitor ordinary Git in the background.
+The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 3 keeps the format 2 binary view, operation, and policy record layouts intact and adds RFC 1950 zlib compression to on-disk `cas/` entries. The additive `.git/git2/horizon` pointer and the two reflog action tags below do not change the format marker or existing record layouts; tags 1–11 decode unchanged. Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
 
 If initialization or adoption is interrupted and the store has no format, policy, or HEAD, git2 reports the missing entry. Preserve the incomplete directory separately before trying adoption again; git2 does not automatically remove it.
 
@@ -15,6 +15,7 @@ The format is private to one clone. It is stored below the Git directory and nev
   format
   policy
   HEAD
+  horizon        (optional; written by `git2 gc`)
   lock
   cas/<2 hex>/<62 hex>
   views/<2 hex>/<62 hex>
@@ -46,7 +47,7 @@ Version 3 does not:
 - encrypt recovery content;
 - authenticate content against a secret key;
 - deltify CAS payloads across records;
-- garbage-collect unreachable records;
+- garbage-collect unreachable records automatically — `git2 gc` is an explicit, verified operation that publishes a horizon before deleting anything;
 - preserve ACLs, ownership, xattrs, or timestamps;
 - capture ignored files, config, hooks, or reflogs;
 - monitor ordinary Git in the background — checkpoints are explicit captures;
@@ -101,6 +102,18 @@ It points to an entry in `operations/`, not directly to a view. The selected ope
 
 `set_head` verifies the selected operation, its immediate parent when present, and its before/after views before publishing the pointer. It does not walk the entire history or verify every referenced CAS payload.
 
+### `horizon`
+
+An optional additive pointer, created only by a successful `git2 gc` with a keep policy. Exact bytes:
+
+```text
+<64 hex>\n
+```
+
+That is 64 lowercase hexadecimal characters naming an operation on the current parent chain, followed by one LF (65 bytes total) — the same layout as `HEAD`, using the same create-new/fsync/rename/fsync publication discipline. It names the **oldest kept** operation. A store that has never been collected has no `horizon` file and `horizon()` returns `None`.
+
+A missing file means "no collection"; a present but malformed file is corruption, never silently ignored: a missing trailing newline is reported as `git2 horizon has no newline`, and a non-hex body is reported by `ContentId::from_hex`. `RecoveryStore::chain()` walks from `HEAD` toward the root but stops after reading the horizon operation, never reading its parent; `oplog` uses that chain, while `undo`/`redo` refuse to cross the horizon with gc's "undo cannot cross removed history" message. Because a collected parent may have been deleted, readers that ignore `horizon` can mistake it for corruption.
+
 ### `lock`
 
 `lock` is opened as a regular file and protected with a non-blocking exclusive advisory file lock. The file may remain after a process exits; lock ownership is associated with the open file descriptor and is released by the operating system.
@@ -125,7 +138,7 @@ Decoder limits:
 - counts and lengths must fit the current platform’s `usize`;
 - trailing bytes after the declared record are rejected.
 
-Before allocation, decoders also verify that each record count is plausible for bytes remaining. Whole views are limited to 64 MiB and operations to 1 MiB; short control files have tighter limits. CAS payloads are capped at 1 GiB independent of the configured per-worktree-file limit. Readers check size before and during I/O and check digests after reading; encoders preflight field/count and total-size limits before building output. Capture still materializes file bytes in memory, and these checks do not make it a streaming backup tool.
+Before allocation, decoders also verify that each record count is plausible for bytes remaining. Whole views are limited to 64 MiB and operations to 1 MiB; short control files have tighter limits. CAS payloads are capped at 1 GiB independent of the configured per-worktree-file limit. Readers check size before and during I/O and check digests after reading; encoders preflight field/count and total-size limits before building output. Eligible regular-file capture, restore, and Git-object rehydration stream in 64 KiB chunks with incremental SHA-256/SHA-1 and zlib; retention of Git object payloads during capture still materializes individual objects up to 128 MiB, so these checks do not make it a streaming backup tool.
 
 ## CAS records
 
@@ -139,7 +152,9 @@ Current CAS consumers:
 - symlink target bytes;
 - canonical bytes of retained Git objects (blob, tree, commit, and tag payloads with their framing).
 
-Reads bound the compressed file size (`limit + 1 MiB`), inflate incrementally with a strict `limit` cap on uncompressed bytes, reject truncated streams (including truncated Adler-32 trailers) and any trailing bytes after the zlib stream end, and recompute SHA-256 over the uncompressed bytes to reject mismatches. Writing an ID whose `cas/` entry already exists reads and decompresses the existing record and verifies that its uncompressed bytes match byte for byte; different existing content is treated as corruption.
+Reads bound the compressed file size (`limit + 1 MiB`), inflate incrementally with a strict `limit` cap on uncompressed bytes, reject truncated streams (including truncated Adler-32 trailers: `truncated compressed CAS content <id>`) and any trailing bytes after the zlib stream end (`compressed CAS content <id> has trailing bytes`), and recompute SHA-256 over the uncompressed bytes (`recovery content <id> has the wrong digest`). Writing an ID whose `cas/` entry already exists reads and decompresses the existing record and verifies that its uncompressed bytes match byte for byte; different existing content is treated as corruption (`immutable record <name> has unexpected content`).
+
+Streamed writes (`put_content_from_reader`) use `Compression::fast()` (zlib level 1) and 64 KiB chunks, publishing through a create-only temporary and digest verification before the rename; legacy in-memory writes use level 6. Both produce RFC 1950 streams, the filename remains SHA-256 of the *uncompressed* payload, and dedup compares decompressed windows, so a level-1 write deduplicates against a level-6 record with identical bytes. Streamed restore writes into a staged temporary sibling and renames only after verification, so a corrupt CAS payload never leaves a partially written worktree file. A file that changes dev/ino/size/mtime between classification and streaming is refused (`eligible file "<path>" changed while being captured`).
 
 ## View records
 
@@ -261,7 +276,7 @@ Operation kind codes:
 | --- | --- | --- |
 | `1` | Adoption baseline | None |
 | `2` | State imported from ordinary Git/external edits | None |
-| `3` | `git2` command (`checkpoint`, `restore`, `reset`, `add`, `commit`, `branch`, `switch`, `tag`, `undo`, `fetch`, `pull`, `push`, `remote`; rendered by `oplog` as `git2:<command>`) | One length-prefixed command byte string |
+| `3` | `git2` command (`checkpoint`, `restore` (view and path forms), `reset`, `add`, `clean`, `commit`, `commit --amend`, `branch`, `switch`, `tag`, `undo`, `redo`, `merge`, `rebase`, `cherry-pick`, `revert`, `fetch`, `pull`, `push`, `remote`, `pre-hook`, `hooks`; rendered by `oplog` as `git2:<command>`) | One length-prefixed command byte string |
 
 Timestamps are whole seconds relative to the Unix epoch. They are descriptive, not part of ordering; parent links define order. Times before the epoch are represented as negative values.
 
@@ -286,7 +301,7 @@ On Unix, rename replaces an existing mutable pointer such as `HEAD` atomically. 
 
 File and directory sync failures are reported as errors. A failure after publication can leave the new entry visible without a durability guarantee. This is not a mutation journal or proof of recovery after power loss.
 
-## Reachability
+## Reachability and collection
 
 The reachable history is:
 
@@ -296,18 +311,25 @@ HEAD
       → before view
       → after view
       → parent operation
-          → ...
+          → ...            (stops after the horizon operation, when present)
 ```
 
-Views reference CAS content. The store may contain unreachable CAS, view, or operation records after an interrupted write or deduplication race. There is no garbage collector; unreachable immutable data is harmless except for disk use.
+Views reference CAS content: raw index bytes, regular/executable file content, symlink targets, and canonical bytes of retained Git objects (blob, tree, commit, tag). Active pending records add roots: every view ID and every CAS-bearing content ID named by `pending/active` and `pending/plan` are retained even when no operation references them. Reflog actions (tags 12 and 13) and ref/dir/HEAD actions carry no CAS IDs; all CAS-carrying action variants remain reachable roots. `pending/` is also checked for emptiness — any entry, including debris, refuses collection before the first deletion.
 
-Future garbage collection must begin from HEAD, walk all parent operations, retain both before and after views, retain every CAS ID referenced by those views, report the deletion plan, and never prune silently.
+The store may contain unreachable CAS, view, or operation records after an interrupted write or deduplication race. There is no automatic garbage collector; unreachable immutable data is harmless except for disk use. `git2 storage` reports the footprint under the advisory lock, splitting reachable and unreachable bytes. `git2 gc` performs explicit collection:
+
+1. Verify every `cas/`, `views/`, and `operations/` record (decode + digest + bounded compressed CAS verification) before the first write; any failure refuses with zero deletions.
+2. Compute reachability from HEAD along the horizon-aware chain, including both views of each kept operation, every CAS ID they reference, and active pending roots.
+3. With `--keep-last N`, keep the newest N operations; with `--keep-days D`, keep the contiguous recent prefix from HEAD whose timestamps are within D days (HEAD is always kept). Publish the oldest kept operation ID in the durable `horizon` pointer **before** deleting anything.
+4. Delete in order: horizon pointer (when newly written), operations oldest-first, views, then unreferenced CAS/retained objects and temp debris, removing each fanout directory when it becomes empty. Interrupted runs recompute reachability and finish idempotently.
+
+Without a keep flag, only unreachable records are deleted and no horizon is written. `--dry-run` computes the identical plan without taking the advisory lock or writing a byte. Collection never prunes a record reachable from the retained chain or from pending state.
 
 ## Pending transactions
 
 The transaction layer (`crates/git2-core/src/transaction.rs`) drives two pending-state formats under `.git/git2/pending/`:
 
-- a constrained 4-phase state machine (`Prepared -> Applying -> Finalizing -> Committed`) over 11 fixed primitive checked actions (`pending/active` + `pending/plan`) for local mutations;
+- a constrained 4-phase state machine (`Prepared -> Applying -> Finalizing -> Committed`) over 13 fixed primitive checked actions (`pending/active` + `pending/plan`) for local mutations;
 - a delegated subprocess journal (`PendingPhase::Delegated = 5`, `pending/delegated`) for `git`-delegated network and remote-tracking mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`).
 
 ### `pending/active` (`b"git2-pending\0\x01"`)
@@ -363,10 +385,14 @@ Action tags:
 | `9` | `RemoveRef` | `name: bytes`, `expected_before: bytes` |
 | `10` | `WritePackedRefs` | `expected_before: u8 marker + optional bytes`, `target: u8 marker + optional bytes` |
 | `11` | `WriteHead` | `expected_before: bytes`, `target: bytes` |
+| `12` | `AppendReflog` | `path: bytes`, `line: bytes`, `move_marker: u8` (`0`=none, `1`=source follows), `move_source: bytes` only when marker = `1` |
+| `13` | `RemoveReflog` | `path: bytes` |
+
+Tag 12 is executed immediately before the corresponding ref write. The line is the exact Git reflog record `<old-hex> <new-hex> <Name <email>> <unix-ts> <tz>\t<message>\n`; a created ref uses 40 zero hex. The append uses `O_APPEND` + `write_all` + file `fsync` + parent-directory `fsync`. Replay is idempotent: if the log already ends with the exact line it is skipped, and a recognized partial line is completed rather than duplicated (an 81-byte prefix heuristic). When `move_marker = 1`, an existing log is moved from `move_source` to `path` first (branch rename / D/F ref layout). Tag 13 removes a deleted branch or tag reflog and prunes empty log directories. Reflog lines are append-only history: rollback restores refs but keeps lines already appended, and `undo`/`redo`/`restore` append new lines instead of rewinding old ones. Reflogs are not captured in recovery views.
 
 ### `pending/delegated` (`b"git2-delegated\0\x01"`)
 
-Whole record limit: 1 MiB (`MAX_OPERATION_BYTES`). Written and synced after capturing `before_view` and before spawning installed `git` for remote/network mutations. Note that in-memory `PendingPhase::Delegated = 5` is reported by `git2 recover --status` whenever `pending/delegated` is present (there is no `pending/active` or `pending/plan` file for delegated transactions).
+Whole record limit: 1 MiB (`MAX_OPERATION_BYTES`). Written and synced after capturing `before_view` and before spawning installed `git` for remote/network mutations and for delegated history commands (`merge`, `rebase`, `cherry-pick`, `revert`). Note that in-memory `PendingPhase::Delegated = 5` is reported by `git2 recover --status` whenever `pending/delegated` is present (there is no `pending/active` or `pending/plan` file for delegated transactions). `--continue` runs inside the original pending record so the single appended operation keeps the original `before_view`; `--abort` rolls the record back byte-for-byte without calling the matching `git ... --abort`.
 
 ```text
 magic:                    16 bytes ("git2-delegated\0\x01")
@@ -408,8 +434,10 @@ The `restore` planner and executor implement the modeled restoration checks:
 
 Operator recovery guidance:
 
-- **Pending transaction (`pending/active` or `pending/delegated` exists):** run `git2 recover --status` (read-only) or `git2 oplog` (read-only warning mode), then run `git2 recover` to finish cleanly or `git2 recover --rollback` to return to `before_view` if recovery `HEAD` has not yet moved (and abort any conflicted delegated pull).
+- **Pending transaction (`pending/active` or `pending/delegated` exists):** run `git2 recover --status` (read-only) or `git2 oplog` (read-only warning mode), then run `git2 recover` to finish cleanly or `git2 recover --rollback` to return to `before_view` if recovery `HEAD` has not yet moved (and abort any conflicted delegated pull or history operation).
 - **Unknown Git lock (`*.lock` mismatch):** inspect or stop any concurrent Git/editor process holding `.git/*.lock` before re-running `git2 recover`; git2 never deletes an unattributed lock.
+- **Diverged live state:** `undo`/`redo` refuse and name the diverging scopes with an exact `git2 restore --view <12-hex>` hint; `restore --view` remains the supported explicit escape hatch.
+- **Collected history (horizon present):** `oplog` stops at the horizon; `undo`/`redo` refuse to cross it. Use `git2 restore --view <view>` for an older kept view. Never hand-edit or remove the `horizon` pointer.
 - **Corrupted or legacy sidecar:** do not hand-edit `.git/git2/`; preserve `.git/git2/` externally for diagnosis (format 1/2 stores are never auto-migrated or removed).
 
 ## Format-change checklist
