@@ -698,6 +698,9 @@ fn undo_restores_pre_amend_commit_after_gc_and_redo_returns_amendment() {
     assert_ne!(outcome.commit_oid, old);
 
     // Pre-amend commit and tree stay readable from private retention after Git prunes them.
+    // Reflogs now keep the pre-amend OID reachable, so expire them first to model a genuine
+    // pruning of Git's ordinary reachability roots.
+    git(dir.path(), &["reflog", "expire", "--expire=now", "--all"]);
     git(
         dir.path(),
         &["-c", "gc.packRefs=false", "gc", "--prune=now", "--quiet"],

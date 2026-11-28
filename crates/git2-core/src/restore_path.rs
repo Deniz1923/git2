@@ -101,6 +101,7 @@ pub fn plan(
         prepared.index.as_ref(),
         prepared.command,
         Some(&prepared.bytes),
+        None,
     )
 }
 
@@ -155,6 +156,7 @@ pub fn apply_with_hook(
         prepared.index.as_ref(),
         prepared.command,
         Some(&prepared.bytes),
+        None,
     )?;
     ensure_no_foreign_locks(repo.git_dir(), &plan.actions)?;
     let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;

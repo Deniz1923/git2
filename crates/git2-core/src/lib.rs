@@ -27,6 +27,8 @@ pub mod recovery;
 #[cfg(unix)]
 pub mod redo;
 #[cfg(unix)]
+pub mod reflog;
+#[cfg(unix)]
 pub(crate) mod refs;
 #[cfg(unix)]
 pub mod remote;

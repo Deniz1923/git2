@@ -30,17 +30,24 @@ pub(crate) const MAX_SYMLINK_TARGET_BYTES: usize = 64 * 1024;
 /// required target object fails verification, ignore-rule changes leave an uncaptured entry
 /// ambiguous, or an ignored entry blocks replacement or directory creation.
 pub fn plan(repo: &LocalRepository, target: ContentId) -> Result<MutationPlan> {
-    plan_with_command(
+    let message = format!(
+        "git2: restore {}",
+        &target.to_hex()[..crate::reflog::REFLOG_ID_HEX_LEN]
+    );
+    plan_with_command_and_reflog(
         repo,
         target,
         BString::from(format!("restore --view {target}")),
+        Some(message.as_bytes()),
     )
 }
 
-pub(crate) fn plan_with_command(
+/// Plan a restore while appending `reflog_message` for every ref that moves.
+pub(crate) fn plan_with_command_and_reflog(
     repo: &LocalRepository,
     target: ContentId,
     command: BString,
+    reflog_message: Option<&[u8]>,
 ) -> Result<MutationPlan> {
     let store = RecoveryStore::open(repo.git_dir())?;
     if store.has_pending()? {
@@ -48,7 +55,7 @@ pub(crate) fn plan_with_command(
             "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
         ));
     }
-    plan_with_store(repo, &store, target, command)
+    plan_with_store(repo, &store, target, command, reflog_message)
 }
 
 pub(crate) fn plan_with_store(
@@ -56,6 +63,7 @@ pub(crate) fn plan_with_store(
     store: &RecoveryStore,
     target: ContentId,
     command: BString,
+    reflog_message: Option<&[u8]>,
 ) -> Result<MutationPlan> {
     let policy = store.policy()?;
     let target_view = store.read_view(target)?;
@@ -68,6 +76,7 @@ pub(crate) fn plan_with_store(
         target_index.as_ref(),
         command,
         None,
+        reflog_message,
     )
 }
 
@@ -90,6 +99,7 @@ pub(crate) fn plan_prepared(
     target_index: Option<&gix::index::State>,
     command: BString,
     target_bytes: Option<&BTreeMap<ContentId, Vec<u8>>>,
+    reflog_message: Option<&[u8]>,
 ) -> Result<MutationPlan> {
     let expected_head = store.head()?;
     let policy = store.policy()?;
@@ -147,7 +157,7 @@ pub(crate) fn plan_prepared(
     };
     let mut actions = collect_rehydrate_actions(repo.git_dir(), target_view)?;
     append_worktree_actions(&mut actions, &plan_ctx)?;
-    append_metadata_actions(&mut actions, &live_view, target_view);
+    append_metadata_actions(&mut actions, repo, &live_view, target_view, reflog_message)?;
 
     let changes = MutationPlan::changes_for_actions(&actions);
     Ok(MutationPlan {
@@ -176,22 +186,29 @@ pub fn apply_with_hook(
     target: ContentId,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<ContentId> {
-    apply_with_command_and_hook(
+    let message = format!(
+        "git2: restore {}",
+        &target.to_hex()[..crate::reflog::REFLOG_ID_HEX_LEN]
+    );
+    apply_with_command_and_reflog(
         repo,
         target,
         BString::from(format!("restore --view {target}")),
+        Some(message.as_bytes()),
         hook,
     )
 }
 
-pub(crate) fn apply_with_command_and_hook(
+/// Apply a verified restore, appending `reflog_message` for each ref that moves.
+pub(crate) fn apply_with_command_and_reflog(
     repo: &LocalRepository,
     target: ContentId,
     command: BString,
+    reflog_message: Option<&[u8]>,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<ContentId> {
     repo.import_external_changes()?;
-    let mutation_plan = plan_with_command(repo, target, command)?;
+    let mutation_plan = plan_with_command_and_reflog(repo, target, command, reflog_message)?;
     ensure_no_foreign_locks(repo.git_dir(), &mutation_plan.actions)?;
     transaction::run_with_hook(repo, &mutation_plan, hook)
 }
@@ -714,7 +731,14 @@ fn collect_rehydrate_actions(git_dir: &Path, target_view: &View) -> Result<Vec<A
     Ok(actions)
 }
 
-fn append_metadata_actions(actions: &mut Vec<Action>, live_view: &View, target_view: &View) {
+#[allow(clippy::too_many_lines)]
+fn append_metadata_actions(
+    actions: &mut Vec<Action>,
+    repo: &LocalRepository,
+    live_view: &View,
+    target_view: &View,
+    reflog_message: Option<&[u8]>,
+) -> Result<()> {
     match (live_view.index, target_view.index) {
         (before, Some(after)) if before != Some(after) => actions.push(Action::WriteIndex {
             expected_before: before,
@@ -740,6 +764,11 @@ fn append_metadata_actions(actions: &mut Vec<Action>, live_view: &View, target_v
             .then_with(|| Reverse(&left.0).cmp(&Reverse(&right.0)))
     });
     for (name, expected_before) in remove_refs {
+        if reflog_message.is_some()
+            && let Some(log_action) = crate::reflog::remove_action_for_ref(repo, name.as_slice())?
+        {
+            actions.push(log_action);
+        }
         actions.push(Action::RemoveRef {
             name,
             expected_before,
@@ -762,7 +791,31 @@ fn append_metadata_actions(actions: &mut Vec<Action>, live_view: &View, target_v
             .cmp(&component_count(right.0.as_slice()))
             .then_with(|| left.0.cmp(&right.0))
     });
+    let committer = reflog_message
+        .map(|_| crate::reflog::committer(repo))
+        .transpose()?;
+    let head_ref = crate::refs::view_head_target_ref(live_view)?;
+    let mut head_log_appended = false;
     for (name, expected_before, target) in write_refs {
+        if let (Some(message), Some(committer)) = (reflog_message, committer.as_ref()) {
+            let old_oid = crate::refs::lookup_ref_in_view(live_view, name.as_slice())?
+                .resolved_oid
+                .unwrap_or_else(crate::reflog::zero_oid);
+            let new_oid = crate::refs::lookup_ref_in_view(target_view, name.as_slice())?
+                .resolved_oid
+                .unwrap_or_else(crate::reflog::zero_oid);
+            let log_actions = crate::reflog::ref_update_actions(
+                repo,
+                name.as_slice(),
+                head_ref.as_deref().map(Vec::as_slice),
+                old_oid,
+                new_oid,
+                message,
+                committer,
+            )?;
+            head_log_appended |= log_actions.len() > 1;
+            actions.extend(log_actions);
+        }
         actions.push(Action::WriteRef {
             name,
             expected_before,
@@ -778,11 +831,25 @@ fn append_metadata_actions(actions: &mut Vec<Action>, live_view: &View, target_v
     }
 
     if live_view.head != target_view.head {
+        if !head_log_appended
+            && let (Some(message), Some(committer)) = (reflog_message, committer.as_ref())
+            && let Some(action) = crate::reflog::append_action_for_ref(
+                repo,
+                b"HEAD",
+                crate::reflog::head_oid(live_view)?,
+                crate::reflog::head_oid(target_view)?,
+                message,
+                committer,
+            )?
+        {
+            actions.push(action);
+        }
         actions.push(Action::WriteHead {
             expected_before: live_view.head.clone(),
             target: target_view.head.clone(),
         });
     }
+    Ok(())
 }
 
 pub(crate) fn file_map(view: &View) -> BTreeMap<BString, EntryState> {

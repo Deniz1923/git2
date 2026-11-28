@@ -8,6 +8,7 @@ use crate::commit;
 use crate::object::{GitOid, ObjectKind, RawObject, Tag};
 use crate::paths::CheckedRoot;
 use crate::recovery::{ContentId, RecoveryStore};
+use crate::reflog;
 use crate::refs;
 use crate::repository::{LocalRepository, known_cas_for_view};
 use crate::reset::rebuild_refs;
@@ -105,11 +106,22 @@ pub fn create_lightweight_with_hook(
     loose.insert(full_ref.clone(), oid_line.clone());
     let new_refs = rebuild_refs(packed, loose);
 
-    let actions = vec![Action::WriteRef {
+    let message = reflog::tag_message(&mut reader, target_oid)?;
+    let mut actions = reflog::append_action_for_ref(
+        repo,
+        full_ref.as_slice(),
+        reflog::zero_oid(),
+        target_oid,
+        message.as_slice(),
+        &reflog::committer(repo)?,
+    )?
+    .into_iter()
+    .collect::<Vec<_>>();
+    actions.push(Action::WriteRef {
         name: full_ref,
         expected_before: None,
         target: oid_line,
-    }];
+    });
     ensure_no_foreign_locks(repo.git_dir(), &actions)?;
 
     let known_cas = known_cas_for_view(&live_view);
@@ -163,6 +175,7 @@ pub fn create_annotated(
 }
 
 #[doc(hidden)]
+#[allow(clippy::too_many_lines)]
 pub fn create_annotated_with_hook(
     repo: &LocalRepository,
     name: &str,
@@ -218,7 +231,7 @@ pub fn create_annotated_with_hook(
         object: target_oid,
         object_kind: target_obj.kind,
         name: BString::from(name),
-        tagger: Some(tagger),
+        tagger: Some(tagger.clone()),
         extra_headers: Vec::new(),
         message: normalized_message,
     };
@@ -236,6 +249,15 @@ pub fn create_annotated_with_hook(
     let (packed, mut loose) = split_refs(&live_view.refs);
     loose.insert(full_ref.clone(), oid_line.clone());
     let new_refs = rebuild_refs(packed, loose);
+    let message = reflog::tag_message(&mut reader, target_oid)?;
+    actions.extend(reflog::append_action_for_ref(
+        repo,
+        full_ref.as_slice(),
+        reflog::zero_oid(),
+        tag_oid,
+        message.as_slice(),
+        &tagger,
+    )?);
     actions.push(Action::WriteRef {
         name: full_ref,
         expected_before: None,
@@ -333,7 +355,10 @@ pub fn delete_with_hook(
     }
 
     let deleted = refs::plan_ref_deletion(&live_view, full_ref.as_slice())?;
-    let (new_refs, actions, tag_oid) = (deleted.refs, deleted.actions, deleted.resolved_oid);
+    let (new_refs, mut actions, tag_oid) = (deleted.refs, deleted.actions, deleted.resolved_oid);
+    if let Some(log_action) = reflog::remove_action_for_ref(repo, full_ref.as_slice())? {
+        actions.insert(0, log_action);
+    }
     ensure_no_foreign_locks(repo.git_dir(), &actions)?;
 
     let objects = ObjectStore::open(repo.git_dir())?;
