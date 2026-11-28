@@ -7,13 +7,14 @@
 //! limit, with a final size check so drift during a read fails instead of persisting a
 //! truncated prefix.
 
+use std::cell::Cell;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::SystemTime;
 
 use bstr::BString;
 use rustix::fs::{
@@ -51,14 +52,61 @@ pub struct CapturedEntry {
     pub bytes: Vec<u8>,
 }
 
+/// The stat identity of a worktree entry, used for change detection and the rebuildable cache.
+///
+/// Every field is read with no-follow metadata calls so symlinks and in-place rewrites cannot
+/// masquerade as unchanged content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FileStat {
+    pub(crate) size: u64,
+    pub(crate) mtime_sec: i64,
+    pub(crate) mtime_nsec: i64,
+    pub(crate) ctime_sec: i64,
+    pub(crate) ctime_nsec: i64,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) mode: u32,
+}
+
+impl FileStat {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
+            size: metadata.len(),
+            mtime_sec: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            ctime_sec: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            mode: metadata.mode(),
+        }
+    }
+}
+
 /// Metadata captured before a regular file is streamed, used to detect drift.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RegularStamp {
     pub(crate) kind: FileKind,
-    pub(crate) size: u64,
-    dev: u64,
-    ino: u64,
-    modified: SystemTime,
+    pub(crate) stat: FileStat,
+}
+
+// Diagnostic counter: tests prove that a warm stat cache reuses content ids without reading
+// worktree files again.
+thread_local! {
+    static CAPTURE_READ_COUNT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Reset the diagnostic count of captured file-content streams.
+#[doc(hidden)]
+pub fn reset_capture_read_count() {
+    CAPTURE_READ_COUNT.with(|count| count.set(0));
+}
+
+/// Return the diagnostic count of captured file-content streams since the last reset.
+#[must_use]
+#[doc(hidden)]
+pub fn capture_read_count() -> u64 {
+    CAPTURE_READ_COUNT.with(Cell::get)
 }
 
 /// The result of classifying an entry without reading regular-file content.
@@ -195,11 +243,31 @@ impl CheckedRoot {
             } else {
                 FileKind::Executable
             },
-            size,
-            dev: descriptor_stat.st_dev,
-            ino: descriptor_stat.st_ino,
-            modified: metadata.modified()?,
+            stat: FileStat::from_metadata(&metadata),
         })))
+    }
+
+    /// Read a regular entry's stat identity without reading or following its content.
+    pub(crate) fn stat_regular(&self, path: &[u8]) -> Result<Option<FileStat>> {
+        let (parents, leaf) = checked_split(path)?;
+        let Some(parent) = traverse_parents_ro(self.fd.as_fd(), path, &parents, false)? else {
+            return Ok(None);
+        };
+        let file = match openat(
+            parent.as_fd(),
+            OsStr::from_bytes(leaf),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(file) => File::from(file),
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        let descriptor_stat = fstat(file.as_fd()).map_err(io::Error::from)?;
+        if !FileType::from_raw_mode(descriptor_stat.st_mode).is_file() {
+            return Ok(None);
+        }
+        Ok(Some(FileStat::from_metadata(&file.metadata()?)))
     }
 
     /// Stream-hash a regular entry previously classified in `stamp`.
@@ -210,11 +278,12 @@ impl CheckedRoot {
         limit: u64,
     ) -> Result<ContentId> {
         let file = self.open_stamped(path, stamp, limit)?;
+        CAPTURE_READ_COUNT.with(|count| count.set(count.get() + 1));
         let mut hasher = Sha256::new();
         let mut chunk = [0_u8; READ_CHUNK_BYTES];
         let mut read_bytes = 0_u64;
-        while read_bytes < stamp.size {
-            let want = usize::try_from((stamp.size - read_bytes).min(chunk.len() as u64))
+        while read_bytes < stamp.stat.size {
+            let want = usize::try_from((stamp.stat.size - read_bytes).min(chunk.len() as u64))
                 .unwrap_or(chunk.len());
             let read_now = read(file.as_fd(), &mut chunk[..want]).map_err(io::Error::from)?;
             if read_now == 0 {
@@ -239,6 +308,7 @@ impl CheckedRoot {
         store: &RecoveryStore,
     ) -> Result<ContentId> {
         let file = self.open_stamped(path, stamp, limit)?;
+        CAPTURE_READ_COUNT.with(|count| count.set(count.get() + 1));
         let id =
             store.put_content_from_reader(&file, usize::try_from(limit).unwrap_or(usize::MAX))?;
         check_unchanged(path, &file, stamp)?;
@@ -283,13 +353,10 @@ impl CheckedRoot {
         if !FileType::from_raw_mode(descriptor_stat.st_mode).is_file() {
             return Err(changed_error(path));
         }
-        if descriptor_stat.st_dev != stamp.dev || descriptor_stat.st_ino != stamp.ino {
+        if FileStat::from_metadata(&file.metadata()?) != stamp.stat {
             return Err(changed_error(path));
         }
         let metadata = file.metadata()?;
-        if metadata.len() != stamp.size || metadata.modified()? != stamp.modified {
-            return Err(changed_error(path));
-        }
         if metadata.len() > limit {
             return Err(capture_size_error(path, metadata.len(), limit));
         }
@@ -613,11 +680,8 @@ impl CheckedRoot {
 
 fn check_unchanged(path: &[u8], file: &File, stamp: &RegularStamp) -> Result<()> {
     let descriptor_stat = fstat(file.as_fd()).map_err(io::Error::from)?;
-    let metadata = file.metadata()?;
-    if descriptor_stat.st_dev != stamp.dev
-        || descriptor_stat.st_ino != stamp.ino
-        || metadata.len() != stamp.size
-        || metadata.modified()? != stamp.modified
+    if !FileType::from_raw_mode(descriptor_stat.st_mode).is_file()
+        || FileStat::from_metadata(&file.metadata()?) != stamp.stat
     {
         return Err(changed_error(path));
     }

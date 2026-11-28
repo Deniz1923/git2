@@ -19,6 +19,7 @@ use rustix::fs::{AtFlags, fsync, renameat, unlinkat};
 use rustix::io::Errno;
 use sha1::{Digest as _, Sha1};
 
+use crate::consistency;
 use crate::object::GitOid;
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{
@@ -1460,6 +1461,31 @@ pub(crate) fn run_locked_with_hook(
     hook(Failpoint::BeforePendingWrite)?;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
     hook(Failpoint::AfterPrepare)?;
+
+    // Re-verify the worktree paths this plan is about to touch immediately before entering
+    // `Applying`. Ref/index state is already compare-and-swapped by the primitive actions;
+    // this closes the remaining window where ordinary Git could rewrite a file after the
+    // pre-operation view was captured. No Git state has been touched yet, so a refusal can
+    // drop the prepared record cleanly.
+    if let Err(error) = consistency::verify_worktree_preconditions(
+        repo.workdir(),
+        &before_view,
+        &plan.actions,
+        policy.max_file_bytes,
+    ) {
+        let _ = pending_dir.remove_if_exists(ACTIVE_RECORD);
+        let _ = pending_dir.remove_if_exists(PLAN_RECORD);
+        return Err(error);
+    }
+    // A plan may affect files that are not explicit worktree actions (for example the file
+    // whose bytes `add` stages), so re-capture the whole live view with the warm cache. This
+    // also re-checks HEAD, refs, and index bytes one last time.
+    let rechecked = repo.capture_and_persist_view_with_known(store, &known_cas)?;
+    if rechecked != plan.before_view {
+        let _ = pending_dir.remove_if_exists(ACTIVE_RECORD);
+        let _ = pending_dir.remove_if_exists(PLAN_RECORD);
+        return Err(consistency::retry_error());
+    }
 
     let mut context = TxContext::new(repo.git_dir(), repo.workdir(), store, policy, tx_id)?;
     apply_actions(&mut context, &mut record, &plan.actions, &mut hook)?;

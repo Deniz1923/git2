@@ -14,6 +14,8 @@ pub mod clean;
 #[cfg(unix)]
 pub mod commit;
 #[cfg(unix)]
+pub mod consistency;
+#[cfg(unix)]
 pub mod diff;
 #[cfg(unix)]
 pub mod history;
@@ -54,6 +56,8 @@ pub mod show;
 pub mod signing;
 #[cfg(unix)]
 pub mod stage;
+#[cfg(unix)]
+pub mod statcache;
 #[cfg(unix)]
 pub mod status;
 pub mod store;
