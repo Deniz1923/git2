@@ -166,7 +166,7 @@ Path-form behavior:
 - the complete target view is built from the current view with only matched paths replaced, planned through the same restore planner and committed through the 4-phase journal as a `git2:restore ...` operation, reversible with `git2 undo` (including byte-exact dirty-file restoration);
 - apply prints `restored <N> path(s) at view <64-hex> as operation <64-hex>`; `--dry-run` writes nothing.
 
-Path-form refusals include pathspecs matching nothing, unmerged or intent-to-add index entries, untracked paths blocking a file↔directory swap, invalid sources, and the existing restore refusals (pending transaction, foreign locks, diverged live view, missing/corrupt CAS, ignored obstructions, nested repositories).
+Path-form refusals include pathspecs matching nothing, unmerged or intent-to-add index entries, skip-worktree (sparse) paths, gitlink↔file transitions, untracked paths blocking a file↔directory swap, invalid sources, and the existing restore refusals (pending transaction, foreign locks, diverged live view, missing/corrupt CAS, ignored obstructions, nested repositories).
 
 ## `git2 recover`
 

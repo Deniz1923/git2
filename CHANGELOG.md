@@ -46,6 +46,11 @@ All notable project changes are recorded here. The project has not made a suppor
 - Ignored directories are never removed by restore, undo, reset, switch, or clean, including empty, populated, explicitly named, nested, and non-UTF-8-named ignored directories; `clean -fd` now matches Git and untracked parents containing ignored entries keep their ignored contents.
 - Opt-in `post-commit` and `post-checkout` hooks that change the worktree or index are snapshotted as durable `git2:hooks` operations (including on non-zero hook exit), so `undo` no longer refuses with an `external-git` divergence; silent hooks append no history.
 - Reflog appends are replay-aware: a fresh reset records its own line even when the previous line is byte-identical, reconciliation does not duplicate a completed line, and short torn tails are completed or truncated without the old 81-byte prefix heuristic. Stat-cache racy-clean checks now compare whole seconds so coarse timestamps cannot record stale content.
+- `stash push` builds its worktree commit the way Git does: a staged add deleted from the worktree (`AD`) keeps its staged blob, a HEAD-tracked file left on disk after `git rm --cached` is stashed, and clean files are no longer rewritten under `core.autocrlf`.
+- In linked worktrees, the checked-out-elsewhere guard also covers branches that live only in `packed-refs`, and `restore`, `clean`, and `add` read `info/exclude` from the common Git directory.
+- `reset` and the restore planner (restore, undo, redo, stash) refuse gitlink↔file transitions before any pending record is written; `recover` aborts cleanly when the first journal action cannot be applied, and `rollback` reverses only completed actions.
+- Path-scoped `restore` refuses skip-worktree paths and preserves existing index flags; `switch` and `reset` mark newly added paths outside the sparse cone as skip-worktree instead of materializing them.
+- Capture retries instead of failing when a file or lock disappears mid-scan because ordinary Git renamed it.
 
 ### Changed
 
