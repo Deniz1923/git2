@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use sha1::{Digest as _, Sha1};
 
-use crate::object::{GitOid, ObjectKind, RawObject, canonical_object_parts};
+use crate::object::{
+    GitOid, ObjectFormat, ObjectHasher, ObjectKind, RawObject, canonical_object_parts,
+    hash_object_in,
+};
 use crate::{Error, Result};
 
 #[cfg(unix)]
@@ -22,6 +24,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct ObjectStore {
     repository: gix::Repository,
     git_dir: PathBuf,
+    format: ObjectFormat,
 }
 
 impl ObjectStore {
@@ -29,7 +32,7 @@ impl ObjectStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if no repository is found or if it does not use SHA-1 objects.
+    /// Returns an error if no repository is found or its object format is unsupported.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self> {
         let repository =
             gix::discover(path.as_ref()).map_err(|error| Error::Gix(error.to_string()))?;
@@ -40,24 +43,21 @@ impl ObjectStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if `path` is not a repository or if it does not use SHA-1 objects.
+    /// Returns an error if `path` is not a repository or its object format is unsupported.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let repository = gix::open(path.as_ref()).map_err(|error| Error::Gix(error.to_string()))?;
         Self::from_repository(repository)
     }
 
     pub(crate) fn from_repository(repository: gix::Repository) -> Result<Self> {
-        if repository.object_hash() != gix::hash::Kind::Sha1 {
-            return Err(Error::UnsupportedRepository(
-                "only SHA-1 repositories are supported".to_owned(),
-            ));
-        }
+        let format = ObjectFormat::from_gix(repository.object_hash())?;
         // Loose and packed objects always live in the common dir. For a linked worktree
         // `repository.path()` is the per-worktree git dir, which has no `objects/`.
         let git_dir = repository.common_dir().to_path_buf();
         Ok(Self {
             repository,
             git_dir,
+            format,
         })
     }
 
@@ -65,6 +65,12 @@ impl ObjectStore {
     #[must_use]
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
+    }
+
+    /// Return the repository's object format.
+    #[must_use]
+    pub fn object_format(&self) -> ObjectFormat {
+        self.format
     }
 
     /// Read an object, using the loose format directly and gix as a packed-object fallback.
@@ -89,7 +95,7 @@ impl ObjectStore {
 
         let object = self
             .repository
-            .try_find_object(gix::hash::ObjectId::from(id.as_bytes()))
+            .try_find_object(gix::hash::ObjectId::from_bytes_or_panic(id.as_slice()))
             .map_err(|error| Error::Gix(error.to_string()))?
             .ok_or(Error::ObjectNotFound(id))?;
         Ok(RawObject {
@@ -112,6 +118,7 @@ impl ObjectStore {
             objects_dir,
             packs: None,
             limit,
+            format: self.format,
         })
     }
 
@@ -121,7 +128,7 @@ impl ObjectStore {
     ///
     /// Returns an error if the object cannot be compressed or persisted.
     pub fn write(&self, object: &RawObject) -> Result<GitOid> {
-        let id = object.id();
+        let id = object.id_in(self.format);
         let target = self.loose_path(id);
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_file() => {
@@ -267,7 +274,7 @@ impl ObjectStore {
             .create_new(true)
             .open(&temporary)?;
         let outcome = (|| -> Result<()> {
-            let mut hasher = Sha1::new();
+            let mut hasher = ObjectHasher::new(self.format);
             {
                 let mut encoder = ZlibEncoder::new(&mut file, Compression::fast());
                 let mut chunk = vec![0_u8; 64 * 1024];
@@ -291,10 +298,7 @@ impl ObjectStore {
                 encoder.finish()?;
             }
             file.sync_all()?;
-            let digest = hasher.finalize();
-            let mut bytes = [0_u8; 20];
-            bytes.copy_from_slice(&digest);
-            if GitOid::from_bytes(bytes) != expected {
+            if hasher.finish() != expected {
                 return Err(Error::CorruptObject(format!(
                     "streamed loose object {expected} did not match its identifier"
                 )));
@@ -349,14 +353,21 @@ pub(crate) struct BoundedReader {
     objects_dir: PathBuf,
     packs: Option<packed::PackedObjects>,
     limit: usize,
+    format: ObjectFormat,
 }
 
 #[cfg(unix)]
 impl BoundedReader {
+    /// Return the repository object format used by this reader.
+    #[must_use]
+    pub(crate) fn format(&self) -> ObjectFormat {
+        self.format
+    }
+
     pub(crate) fn read(&mut self, id: GitOid) -> Result<RawObject> {
         match self.read_physical(id) {
             Err(Error::ObjectNotFound(_))
-                if gix::hash::ObjectId::from(id.as_bytes()).is_empty_tree() =>
+                if gix::hash::ObjectId::from_bytes_or_panic(id.as_slice()).is_empty_tree() =>
             {
                 Ok(RawObject {
                     kind: ObjectKind::Tree,
@@ -378,7 +389,10 @@ impl BoundedReader {
     /// Returns an error if an object directory or pack index cannot be read, or if the prefix
     /// is ambiguous.
     pub(crate) fn lookup_abbreviated(&mut self, hex: &str) -> Result<Option<GitOid>> {
-        if hex.len() < 4 || hex.len() >= 40 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if hex.len() < 4
+            || hex.len() >= self.format.hex_len()
+            || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
             return Ok(None);
         }
         let prefix = gix::hash::Prefix::from_hex(hex).map_err(|error| {
@@ -386,7 +400,7 @@ impl BoundedReader {
         })?;
         let mut candidates = std::collections::BTreeSet::new();
 
-        let empty_tree = GitOid::from_hex(b"4b825dc642cb6eb9a060e54bf8d69288fbee4904")?;
+        let empty_tree = hash_object_in(ObjectKind::Tree, b"", self.format);
         if empty_tree.to_hex().starts_with(hex) {
             candidates.insert(empty_tree);
         }
@@ -411,10 +425,10 @@ impl BoundedReader {
                 if entry_kind == crate::paths::PathEntryKind::Directory {
                     continue;
                 }
-                let mut full = Vec::with_capacity(40);
+                let mut full = Vec::with_capacity(self.format.hex_len());
                 full.extend_from_slice(dir.as_slice());
                 full.extend_from_slice(name.as_slice());
-                if full.len() == 40
+                if full.len() == self.format.hex_len()
                     && full.starts_with(bytes)
                     && full.iter().all(u8::is_ascii_hexdigit)
                     && let Ok(oid) = GitOid::from_hex(&full)
@@ -425,7 +439,11 @@ impl BoundedReader {
         }
 
         if self.packs.is_none() {
-            self.packs = Some(packed::PackedObjects::open(&self.objects_dir, self.limit)?);
+            self.packs = Some(packed::PackedObjects::open(
+                &self.objects_dir,
+                self.limit,
+                self.format,
+            )?);
         }
         if let Some(packs) = &self.packs {
             candidates.extend(packs.lookup_prefix(prefix)?);
@@ -454,7 +472,11 @@ impl BoundedReader {
             return decode_loose(entry.bytes.as_slice(), id, Some(self.limit));
         }
         if self.packs.is_none() {
-            self.packs = Some(packed::PackedObjects::open(&self.objects_dir, self.limit)?);
+            self.packs = Some(packed::PackedObjects::open(
+                &self.objects_dir,
+                self.limit,
+                self.format,
+            )?);
         }
         let object = self
             .packs
@@ -507,7 +529,7 @@ fn object_too_large(id: GitOid, limit: usize) -> Error {
 }
 
 fn verify_object_id(object: &RawObject, expected: GitOid) -> Result<()> {
-    let actual = object.id();
+    let actual = object.id_in(expected.format());
     if actual != expected {
         return Err(Error::CorruptObject(format!(
             "Git object {expected} has content that hashes to {actual}"

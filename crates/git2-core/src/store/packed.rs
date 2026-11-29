@@ -14,7 +14,7 @@ use gix_pack::Bundle;
 use gix_pack::cache::Never;
 use gix_pack::data::entry::Header;
 
-use crate::object::{GitOid, RawObject};
+use crate::object::{GitOid, ObjectFormat, RawObject};
 use crate::{Error, Result};
 
 /// Longest delta chain accepted before an object is refused.
@@ -24,6 +24,7 @@ const MAX_DELTA_DEPTH: usize = 64;
 pub(super) struct PackedObjects {
     bundles: Vec<Bundle>,
     limit: usize,
+    format: ObjectFormat,
 }
 
 impl PackedObjects {
@@ -38,7 +39,7 @@ impl PackedObjects {
     ///
     /// Returns an error if a pack path is not local, or a pack or index cannot
     /// be opened.
-    pub(super) fn open(objects_dir: &Path, limit: usize) -> Result<Self> {
+    pub(super) fn open(objects_dir: &Path, limit: usize, format: ObjectFormat) -> Result<Self> {
         let packs_dir = objects_dir.join("pack");
         let metadata = match fs::symlink_metadata(&packs_dir) {
             Ok(metadata) => metadata,
@@ -46,6 +47,7 @@ impl PackedObjects {
                 return Ok(Self {
                     bundles: Vec::new(),
                     limit,
+                    format,
                 });
             }
             Err(error) => return Err(error.into()),
@@ -89,13 +91,17 @@ impl PackedObjects {
                 )));
             }
             let Bundle { pack, index } =
-                Bundle::at(&index_path, gix::hash::Kind::Sha1).map_err(gix_error)?;
+                Bundle::at(&index_path, format.to_gix()).map_err(gix_error)?;
             bundles.push(Bundle {
                 pack: pack.with_alloc_limit_bytes(Some(limit)),
                 index,
             });
         }
-        Ok(Self { bundles, limit })
+        Ok(Self {
+            bundles,
+            limit,
+            format,
+        })
     }
 
     /// Read one object, or return `None` when no pack contains it.
@@ -106,7 +112,7 @@ impl PackedObjects {
     /// deeper than the depth limit, or needs more inflated delta instructions
     /// than the byte limit allows.
     pub(super) fn read(&self, id: GitOid) -> Result<Option<RawObject>> {
-        let oid = gix::hash::ObjectId::from(id.as_bytes());
+        let oid = gix::hash::ObjectId::from_bytes_or_panic(id.as_slice());
         for bundle in &self.bundles {
             let Some(index) = bundle.index.lookup(oid) else {
                 continue;
@@ -138,15 +144,10 @@ impl PackedObjects {
             let mut range = 0..0;
             bundle.index.lookup_prefix(prefix, Some(&mut range));
             for index in range {
-                let bytes: [u8; 20] = bundle
-                    .index
-                    .oid_at_index(index)
-                    .as_bytes()
-                    .try_into()
-                    .map_err(|_| {
-                        Error::CorruptObject("packed object ID is not 20 bytes".to_owned())
-                    })?;
-                out.push(GitOid::from_bytes(bytes));
+                out.push(GitOid::from_raw(
+                    bundle.index.oid_at_index(index).as_bytes(),
+                    self.format,
+                )?);
             }
         }
         out.sort_unstable();

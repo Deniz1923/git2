@@ -71,7 +71,7 @@ pub fn run_with_hook(
 ) -> Result<RemoteOutput> {
     validate_remote_action(action)?;
     if RecoveryStore::exists(repo.git_dir())? {
-        let store = RecoveryStore::open(repo.git_dir())?;
+        let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
         if store.has_pending()? {
             return Err(Error::UnsupportedRepository(
                 "a pending transaction exists; reconcile or inspect it with `recover` first"

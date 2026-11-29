@@ -4,56 +4,238 @@ use std::fmt;
 use std::str::FromStr;
 
 use bstr::BString;
-use sha1::{Digest, Sha1};
+use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
 
 use crate::{Error, Result};
 
 const SHA1_LEN: usize = 20;
 const SHA1_HEX_LEN: usize = SHA1_LEN * 2;
+const SHA256_LEN: usize = 32;
+const SHA256_HEX_LEN: usize = SHA256_LEN * 2;
+const MAX_OID_LEN: usize = SHA256_LEN;
 
-/// A validated SHA-1 Git object identifier.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GitOid([u8; SHA1_LEN]);
+/// The object hashing algorithm used by a repository.
+///
+/// Git records this choice in `extensions.objectFormat`. SHA-1 repositories use 20-byte object
+/// IDs and 40 hexadecimal characters; SHA-256 repositories use 32 bytes and 64 characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ObjectFormat {
+    /// Git's original SHA-1 object format.
+    Sha1,
+    /// The SHA-256 object format enabled by `git init --object-format=sha256`.
+    Sha256,
+}
 
-impl GitOid {
-    /// Construct an identifier from its raw digest.
+impl ObjectFormat {
+    /// Length of a raw object ID in bytes.
     #[must_use]
-    pub const fn from_bytes(bytes: [u8; SHA1_LEN]) -> Self {
-        Self(bytes)
+    pub const fn raw_len(self) -> usize {
+        match self {
+            Self::Sha1 => SHA1_LEN,
+            Self::Sha256 => SHA256_LEN,
+        }
     }
 
-    /// Return the raw SHA-1 digest.
+    /// Length of a hexadecimal object ID in characters.
     #[must_use]
-    pub const fn as_bytes(self) -> [u8; SHA1_LEN] {
-        self.0
+    pub const fn hex_len(self) -> usize {
+        self.raw_len() * 2
     }
 
-    /// Parse a full 40-character hexadecimal object identifier.
+    /// The one-byte code stored in versioned recovery records.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Sha1 => 1,
+            Self::Sha256 => 2,
+        }
+    }
+
+    /// Parse the object-format byte stored in versioned recovery records.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidOid`] if `hex` is not exactly 40 hexadecimal bytes.
-    pub fn from_hex(hex: &[u8]) -> Result<Self> {
-        if hex.len() != SHA1_HEX_LEN {
+    /// Returns [`Error::CorruptRecovery`] for an unknown code.
+    pub fn from_code(code: u8) -> Result<Self> {
+        match code {
+            1 => Ok(Self::Sha1),
+            2 => Ok(Self::Sha256),
+            other => Err(Error::CorruptRecovery(format!(
+                "unknown Git object format code {other}"
+            ))),
+        }
+    }
+
+    /// Convert from gix's hash kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsupportedRepository`] if gix reports an unknown hash.
+    pub fn from_gix(kind: gix::hash::Kind) -> Result<Self> {
+        match kind {
+            gix::hash::Kind::Sha1 => Ok(Self::Sha1),
+            gix::hash::Kind::Sha256 => Ok(Self::Sha256),
+            _ => Err(Error::UnsupportedRepository(
+                "unsupported Git object hash".to_owned(),
+            )),
+        }
+    }
+
+    /// Convert to gix's hash kind.
+    #[must_use]
+    pub const fn to_gix(self) -> gix::hash::Kind {
+        match self {
+            Self::Sha1 => gix::hash::Kind::Sha1,
+            Self::Sha256 => gix::hash::Kind::Sha256,
+        }
+    }
+
+    /// Return the all-zero object ID for this format.
+    #[must_use]
+    pub fn zero(self) -> GitOid {
+        GitOid {
+            format: self,
+            bytes: [0; MAX_OID_LEN],
+        }
+    }
+
+    /// Parse a full hexadecimal object ID, requiring the given format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidOid`] if `hex` is not exactly this format's hexadecimal length or
+    /// contains a non-hexadecimal byte.
+    pub fn parse_hex(self, hex: &[u8]) -> Result<GitOid> {
+        GitOid::from_hex_for(hex, self)
+    }
+}
+
+impl fmt::Display for ObjectFormat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        })
+    }
+}
+
+/// A validated Git object identifier carrying its own hash format.
+///
+/// The format is part of the value so ids are never silently reinterpreted when a repository's
+/// `extensions.objectFormat` is known.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitOid {
+    format: ObjectFormat,
+    bytes: [u8; MAX_OID_LEN],
+}
+
+impl GitOid {
+    /// Construct a SHA-1 identifier from its raw 20-byte digest.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; SHA1_LEN]) -> Self {
+        let mut raw = [0_u8; MAX_OID_LEN];
+        let mut index = 0;
+        while index < SHA1_LEN {
+            raw[index] = bytes[index];
+            index += 1;
+        }
+        Self {
+            format: ObjectFormat::Sha1,
+            bytes: raw,
+        }
+    }
+
+    /// Construct a SHA-256 identifier from its raw 32-byte digest.
+    #[must_use]
+    pub const fn from_sha256(bytes: [u8; SHA256_LEN]) -> Self {
+        Self {
+            format: ObjectFormat::Sha256,
+            bytes,
+        }
+    }
+
+    /// Construct an identifier from raw bytes and an explicit object format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidOid`] if `bytes` is not the format's raw length.
+    pub fn from_raw(bytes: &[u8], format: ObjectFormat) -> Result<Self> {
+        let mut raw = [0_u8; MAX_OID_LEN];
+        let len = format.raw_len();
+        if bytes.len() != len {
             return Err(Error::InvalidOid(format!(
-                "expected {SHA1_HEX_LEN} hexadecimal characters, got {}",
+                "expected {len} raw object bytes for {format}, got {}",
+                bytes.len()
+            )));
+        }
+        raw[..len].copy_from_slice(bytes);
+        Ok(Self { format, bytes: raw })
+    }
+
+    /// Return this identifier's hash format.
+    #[must_use]
+    pub const fn format(self) -> ObjectFormat {
+        self.format
+    }
+
+    /// Return the raw digest bytes (20 for SHA-1, 32 for SHA-256).
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.format.raw_len()]
+    }
+
+    /// Return true when every digest byte is zero.
+    #[must_use]
+    pub fn is_zero(self) -> bool {
+        self.as_slice().iter().all(|byte| *byte == 0)
+    }
+
+    /// Parse a full hexadecimal object identifier, inferring the format from its length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidOid`] if `hex` is not exactly 40 or 64 hexadecimal bytes.
+    pub fn from_hex(hex: &[u8]) -> Result<Self> {
+        let format = match hex.len() {
+            SHA1_HEX_LEN => ObjectFormat::Sha1,
+            SHA256_HEX_LEN => ObjectFormat::Sha256,
+            other => {
+                return Err(Error::InvalidOid(format!(
+                    "expected {SHA1_HEX_LEN} or {SHA256_HEX_LEN} hexadecimal characters, got {other}"
+                )));
+            }
+        };
+        Self::from_hex_for(hex, format)
+    }
+
+    /// Parse a full hexadecimal object identifier with an explicitly known format.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidOid`] if `hex` is not the format's exact length or contains a
+    /// non-hexadecimal byte.
+    pub fn from_hex_for(hex: &[u8], format: ObjectFormat) -> Result<Self> {
+        let hex_len = format.hex_len();
+        if hex.len() != hex_len {
+            return Err(Error::InvalidOid(format!(
+                "expected {hex_len} hexadecimal characters for {format}, got {}",
                 hex.len()
             )));
         }
-
-        let mut bytes = [0_u8; SHA1_LEN];
+        let mut raw = [0_u8; MAX_OID_LEN];
         for (index, pair) in hex.as_chunks::<2>().0.iter().enumerate() {
-            bytes[index] = (decode_nibble(pair[0])? << 4) | decode_nibble(pair[1])?;
+            raw[index] = (decode_nibble(pair[0])? << 4) | decode_nibble(pair[1])?;
         }
-        Ok(Self(bytes))
+        Ok(Self { format, bytes: raw })
     }
 
     /// Format the identifier as lowercase hexadecimal.
     #[must_use]
     pub fn to_hex(self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut output = String::with_capacity(SHA1_HEX_LEN);
-        for byte in self.0 {
+        let mut output = String::with_capacity(self.format.hex_len());
+        for byte in self.as_slice() {
             output.push(char::from(HEX[usize::from(byte >> 4)]));
             output.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
@@ -149,10 +331,16 @@ pub struct RawObject {
 }
 
 impl RawObject {
-    /// Compute the identifier Git assigns to this object.
+    /// Compute the SHA-1 identifier Git assigns to this object.
     #[must_use]
     pub fn id(&self) -> GitOid {
         hash_object(self.kind, &self.data)
+    }
+
+    /// Compute this object's identifier with an explicit repository object format.
+    #[must_use]
+    pub fn id_in(&self, format: ObjectFormat) -> GitOid {
+        hash_object_in(self.kind, &self.data, format)
     }
 
     /// Produce the bytes Git hashes and compresses for a loose object.
@@ -178,16 +366,85 @@ pub fn canonical_object_bytes(kind: ObjectKind, data: &[u8]) -> Vec<u8> {
 /// Hash object data exactly as Git does for SHA-1 repositories.
 #[must_use]
 pub fn hash_object(kind: ObjectKind, data: &[u8]) -> GitOid {
-    let mut hasher = Sha1::new();
-    hasher.update(kind.as_bytes());
-    hasher.update(b" ");
-    hasher.update(data.len().to_string().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(data);
-    let digest = hasher.finalize();
-    let mut bytes = [0_u8; SHA1_LEN];
-    bytes.copy_from_slice(&digest);
-    GitOid(bytes)
+    hash_object_in(kind, data, ObjectFormat::Sha1)
+}
+
+/// Hash object data using the repository's declared object format.
+///
+/// The canonical `<kind> <length>\0<data>` framing is identical for both formats; only the
+/// digest algorithm and resulting identifier length change.
+#[must_use]
+pub fn hash_object_in(kind: ObjectKind, data: &[u8], format: ObjectFormat) -> GitOid {
+    // Build the canonical header without assuming anything about `data`'s contents.
+    let length = data.len().to_string();
+    let prefix = [kind.as_bytes(), b" ", length.as_bytes(), b"\0"].concat();
+    let mut raw = [0_u8; MAX_OID_LEN];
+    match format {
+        ObjectFormat::Sha1 => {
+            let mut hasher = Sha1::new();
+            hasher.update(&prefix);
+            hasher.update(data);
+            let digest = hasher.finalize();
+            raw[..SHA1_LEN].copy_from_slice(&digest);
+        }
+        ObjectFormat::Sha256 => {
+            let mut hasher = Sha256::new();
+            hasher.update(&prefix);
+            hasher.update(data);
+            let digest = hasher.finalize();
+            raw[..SHA256_LEN].copy_from_slice(&digest);
+        }
+    }
+    GitOid { format, bytes: raw }
+}
+
+/// Incrementally hash canonical object bytes with the repository's object format.
+pub(crate) struct ObjectHasher {
+    format: ObjectFormat,
+    sha1: Option<Sha1>,
+    sha256: Option<Sha256>,
+}
+
+impl ObjectHasher {
+    /// Create a hasher for `format`.
+    #[must_use]
+    pub(crate) fn new(format: ObjectFormat) -> Self {
+        Self {
+            format,
+            sha1: (format == ObjectFormat::Sha1).then(Sha1::new),
+            sha256: (format == ObjectFormat::Sha256).then(Sha256::new),
+        }
+    }
+
+    /// Feed another chunk of canonical object bytes into the digest.
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        if let Some(hasher) = &mut self.sha1 {
+            hasher.update(bytes);
+        }
+        if let Some(hasher) = &mut self.sha256 {
+            hasher.update(bytes);
+        }
+    }
+
+    /// Finish and return the object identifier.
+    #[must_use]
+    pub(crate) fn finish(self) -> GitOid {
+        let mut raw = [0_u8; MAX_OID_LEN];
+        match self.format {
+            ObjectFormat::Sha1 => {
+                let hasher = self.sha1.expect("SHA-1 hasher is initialized");
+                raw[..SHA1_LEN].copy_from_slice(&hasher.finalize());
+            }
+            ObjectFormat::Sha256 => {
+                let hasher = self.sha256.expect("SHA-256 hasher is initialized");
+                raw[..SHA256_LEN].copy_from_slice(&hasher.finalize());
+            }
+        }
+        GitOid {
+            format: self.format,
+            bytes: raw,
+        }
+    }
 }
 
 /// Parse uncompressed canonical loose-object bytes.
@@ -575,12 +832,25 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// Parse binary tree object data.
+    /// Parse binary tree object data using SHA-1 object ids.
     ///
     /// # Errors
     ///
     /// Returns [`Error::CorruptObject`] if an entry has an invalid mode, name, or object ID.
-    pub fn parse(mut data: &[u8]) -> Result<Self> {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        Self::parse_in(data, ObjectFormat::Sha1)
+    }
+
+    /// Parse binary tree object data using the repository's object format.
+    ///
+    /// Tree entries carry raw ids, so their length must come from the repository format rather
+    /// than being inferred from the surrounding bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptObject`] if an entry has an invalid mode, name, or object ID.
+    pub fn parse_in(mut data: &[u8], format: ObjectFormat) -> Result<Self> {
+        let raw_len = format.raw_len();
         let mut entries = Vec::new();
         while !data.is_empty() {
             let space = data
@@ -595,19 +865,14 @@ impl Tree {
                 .ok_or_else(|| Error::CorruptObject("tree entry has no NUL".to_owned()))?;
             let name = BString::from(&data[..nul]);
             data = &data[nul + 1..];
-            if data.len() < SHA1_LEN {
+            if data.len() < raw_len {
                 return Err(Error::CorruptObject(
                     "tree entry has a short object id".to_owned(),
                 ));
             }
-            let mut oid = [0_u8; SHA1_LEN];
-            oid.copy_from_slice(&data[..SHA1_LEN]);
-            data = &data[SHA1_LEN..];
-            entries.push(TreeEntry {
-                mode,
-                name,
-                oid: GitOid::from_bytes(oid),
-            });
+            let oid = GitOid::from_raw(&data[..raw_len], format)?;
+            data = &data[raw_len..];
+            entries.push(TreeEntry { mode, name, oid });
         }
         Ok(Self { entries })
     }
@@ -621,7 +886,7 @@ impl Tree {
             output.push(b' ');
             output.extend_from_slice(entry.name.as_ref());
             output.push(0);
-            output.extend_from_slice(&entry.oid.as_bytes());
+            output.extend_from_slice(entry.oid.as_slice());
         }
         output
     }

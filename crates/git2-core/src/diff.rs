@@ -14,7 +14,7 @@ use bstr::BString;
 use gix::diff::blob::unified_diff::{ConsumeHunk, ContextSize, DiffLineKind, HunkHeader};
 use gix::diff::blob::{Algorithm, Diff, InternedInput, UnifiedDiff, sources};
 
-use crate::object::{Commit, GitOid, ObjectKind, Tree, TreeMode, hash_object};
+use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tree, TreeMode, hash_object_in};
 use crate::paths::CheckedRoot;
 use crate::recovery::{FileKind, MAX_CAS_BYTES};
 use crate::refs;
@@ -239,7 +239,7 @@ fn collect_sides(
     meta: &CheckedRoot,
     reader: &mut BoundedReader,
 ) -> Result<(Side, Side)> {
-    let (_, index) = read_index(meta)?;
+    let (_, index) = read_index(meta, repo.object_format())?;
     if options.staged {
         let old = match options.commits.first() {
             Some(rev) => tree_for_revision(meta, reader, rev)?,
@@ -261,9 +261,9 @@ fn collect_sides(
     }
 }
 
-fn read_index(meta: &CheckedRoot) -> Result<(Vec<u8>, gix::index::State)> {
+fn read_index(meta: &CheckedRoot, format: ObjectFormat) -> Result<(Vec<u8>, gix::index::State)> {
     let Some(bytes) = meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
-        return Ok((Vec::new(), gix::index::State::new(gix::hash::Kind::Sha1)));
+        return Ok((Vec::new(), gix::index::State::new(format.to_gix())));
     };
     let index = decode_index(&bytes)?;
     validate_index(&index)?;
@@ -274,9 +274,7 @@ fn index_side(reader: &mut BoundedReader, index: &gix::index::State) -> Result<S
     let mut out = Side::new();
     for entry in index.entries() {
         let path = BString::from(entry.path(index).to_vec());
-        let mut bytes = [0_u8; 20];
-        bytes.copy_from_slice(entry.id.as_slice());
-        let oid = GitOid::from_bytes(bytes);
+        let oid = GitOid::from_raw(entry.id.as_slice(), reader.format())?;
         if entry.mode == gix::index::entry::Mode::COMMIT {
             out.insert(path, gitlink_file(oid));
             continue;
@@ -338,7 +336,7 @@ fn worktree_side(repo: &LocalRepository, index: &gix::index::State) -> Result<Si
             path,
             SideFile {
                 mode,
-                oid: hash_object(ObjectKind::Blob, &data),
+                oid: hash_object_in(ObjectKind::Blob, &data, repo.object_format()),
                 data,
             },
         );
@@ -371,7 +369,7 @@ fn head_tree(meta: &CheckedRoot, reader: &mut BoundedReader) -> Result<Side> {
         .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
     let trimmed = trim_newline(&raw);
     let oid = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
-        let (_, resolved) = resolve_ref_chain(meta, target)?;
+        let (_, resolved) = resolve_ref_chain(meta, target, reader.format())?;
         match resolved {
             Some(oid) => oid,
             None => return Ok(Side::new()),
@@ -424,7 +422,7 @@ fn tree_entries(root: GitOid, reader: &mut BoundedReader) -> Result<Side> {
                 raw.kind
             )));
         }
-        for entry in Tree::parse(&raw.data)?.entries {
+        for entry in Tree::parse_in(&raw.data, reader.format())?.entries {
             let mut path = prefix.clone();
             path.extend_from_slice(entry.name.as_slice());
             match entry.mode {
@@ -678,8 +676,26 @@ fn extend_index_line(
     new: Option<&SideFile>,
     suffix: Option<u32>,
 ) {
-    let old_hex = old.map_or_else(|| "0".repeat(40), |file| file.oid.to_hex());
-    let new_hex = new.map_or_else(|| "0".repeat(40), |file| file.oid.to_hex());
+    let old_hex = old.map_or_else(
+        || {
+            "0".repeat(
+                old.or(new)
+                    .map_or(crate::object::ObjectFormat::Sha1, |f| f.oid.format())
+                    .hex_len(),
+            )
+        },
+        |file| file.oid.to_hex(),
+    );
+    let new_hex = new.map_or_else(
+        || {
+            "0".repeat(
+                old.or(new)
+                    .map_or(crate::object::ObjectFormat::Sha1, |f| f.oid.format())
+                    .hex_len(),
+            )
+        },
+        |file| file.oid.to_hex(),
+    );
     out.extend_from_slice(b"index ");
     out.extend_from_slice(&old_hex.as_bytes()[..7]);
     out.extend_from_slice(b"..");

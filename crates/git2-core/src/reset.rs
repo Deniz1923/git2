@@ -7,7 +7,7 @@ use bstr::{BString, ByteSlice};
 use gix::ignore::glob::pattern::Case;
 use sha1::{Digest, Sha1};
 
-use crate::object::{Commit, GitOid, ObjectKind, Tree, TreeMode};
+use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tree, TreeMode};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View,
@@ -102,7 +102,7 @@ pub fn apply_with_hook(
     rev: &str,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<ResetOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -219,6 +219,7 @@ pub(crate) fn parse_tilde_suffix(rev: &str) -> Result<(&str, usize)> {
 pub(crate) fn resolve_ref_chain(
     meta: &CheckedRoot,
     start_ref: &[u8],
+    format: ObjectFormat,
 ) -> Result<(BString, Option<GitOid>)> {
     let mut current = BString::from(start_ref);
     for _ in 0..32 {
@@ -245,7 +246,7 @@ pub(crate) fn resolve_ref_chain(
         }
         return Ok((
             current.clone(),
-            resolve_packed_ref_oid(meta, current.as_slice())?,
+            resolve_packed_ref_oid(meta, current.as_slice(), format)?,
         ));
     }
     Err(Error::UnsupportedRepository(
@@ -256,11 +257,12 @@ pub(crate) fn resolve_ref_chain(
 pub(crate) fn resolve_packed_ref_oid(
     meta: &CheckedRoot,
     ref_name: &[u8],
+    format: ObjectFormat,
 ) -> Result<Option<GitOid>> {
     let Some(packed) = meta.read_file_raw(b"packed-refs", MAX_CAS_BYTES as u64)? else {
         return Ok(None);
     };
-    for entry in gix::refs::packed::Iter::new(&packed, gix::hash::Kind::Sha1)
+    for entry in gix::refs::packed::Iter::new(&packed, format.to_gix())
         .map_err(|error| Error::UnsupportedRepository(format!("invalid packed-refs: {error}")))?
     {
         let reference = entry.map_err(|error| {
@@ -356,6 +358,7 @@ struct PreparedReset {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn prepare_reset_state(
     repo: &LocalRepository,
     store: &RecoveryStore,
@@ -408,7 +411,12 @@ fn prepare_reset_state(
             .map(|entry| BString::from(entry.path(index).to_vec()))
             .collect()
     });
-    let new_index_bytes = build_index_bytes(&tree_entries, &gitlinks, &skip_worktree)?;
+    let new_index_bytes = build_index_bytes(
+        &tree_entries,
+        &gitlinks,
+        &skip_worktree,
+        repo.object_format(),
+    )?;
     let new_index = decode_index(&new_index_bytes)?;
     validate_index(&new_index)?;
     let new_index_id = ContentId::for_bytes(&new_index_bytes);
@@ -952,7 +960,7 @@ pub(crate) fn flatten_tree(
             obj.kind
         )));
     }
-    let tree = Tree::parse(&obj.data)?;
+    let tree = Tree::parse_in(&obj.data, reader.format())?;
     for entry in tree.entries {
         if entry.name.as_slice() == b".git"
             || entry.name.as_slice() == b"."
@@ -1022,8 +1030,9 @@ pub(crate) fn build_index_bytes(
     entries: &BTreeMap<BString, (FileKind, GitOid)>,
     gitlinks: &BTreeMap<BString, GitOid>,
     skip_worktree: &BTreeSet<BString>,
+    format: ObjectFormat,
 ) -> Result<Vec<u8>> {
-    let mut state = gix::index::State::new(gix::hash::Kind::Sha1);
+    let mut state = gix::index::State::new(format.to_gix());
     for (path, (kind, oid)) in entries {
         let mode = match kind {
             FileKind::Regular => gix::index::entry::Mode::FILE,
@@ -1036,7 +1045,7 @@ pub(crate) fn build_index_bytes(
         } else {
             gix::index::entry::Flags::empty()
         };
-        let gix_oid = gix::ObjectId::from_bytes_or_panic(&oid.as_bytes());
+        let gix_oid = gix::ObjectId::from_bytes_or_panic(oid.as_slice());
         state.dangerously_push_entry(
             gix::index::entry::Stat::default(),
             gix_oid,
@@ -1046,7 +1055,7 @@ pub(crate) fn build_index_bytes(
         );
     }
     for (path, oid) in gitlinks {
-        let gix_oid = gix::ObjectId::from_bytes_or_panic(&oid.as_bytes());
+        let gix_oid = gix::ObjectId::from_bytes_or_panic(oid.as_slice());
         state.dangerously_push_entry(
             gix::index::entry::Stat::default(),
             gix_oid,
@@ -1055,10 +1064,13 @@ pub(crate) fn build_index_bytes(
             path.as_bstr(),
         );
     }
-    serialize_index(&mut state)
+    serialize_index(&mut state, format)
 }
 
-pub(crate) fn serialize_index(state: &mut gix::index::State) -> Result<Vec<u8>> {
+pub(crate) fn serialize_index(
+    state: &mut gix::index::State,
+    format: ObjectFormat,
+) -> Result<Vec<u8>> {
     state.sort_entries();
 
     let mut out = Vec::new();
@@ -1069,8 +1081,11 @@ pub(crate) fn serialize_index(state: &mut gix::index::State) -> Result<Vec<u8>> 
     state
         .write_to(&mut out, options)
         .map_err(|error| Error::Gix(error.to_string()))?;
-    let digest = Sha1::digest(&out);
-    out.extend_from_slice(digest.as_slice());
+    let digest = match format {
+        ObjectFormat::Sha1 => Sha1::digest(&out).to_vec(),
+        ObjectFormat::Sha256 => sha2::Sha256::digest(&out).to_vec(),
+    };
+    out.extend_from_slice(&digest);
     Ok(out)
 }
 
@@ -1093,7 +1108,12 @@ pub(crate) fn persist_target_view(
         .map(|bytes| retention::persist_cas_with_known(store, bytes, known_cas))
         .transpose()?;
     let decoded_index = index_bytes.map(decode_index).transpose()?;
-    let roots = retention::roots(head.as_slice(), &refs, decoded_index.as_ref())?;
+    let roots = retention::roots(
+        head.as_slice(),
+        &refs,
+        decoded_index.as_ref(),
+        objects.object_format(),
+    )?;
     check_view_size(
         head.len(),
         &refs,
@@ -1115,6 +1135,7 @@ pub(crate) fn persist_target_view(
         index,
         files,
         retained_objects,
+        object_format: objects.object_format(),
     };
     store.put_view(&view)
 }

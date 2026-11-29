@@ -11,6 +11,7 @@ use bstr::BString;
 use git2_core::Error;
 use git2_core::gc::{self, CollectionFailpoint, Options};
 use git2_core::object::GitOid;
+use git2_core::object::ObjectFormat;
 use git2_core::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, Operation, OperationKind, RecoveryStore,
     RetainedObject, View,
@@ -69,6 +70,7 @@ fn view_for(content: ContentId, retained: Option<(GitOid, ContentId)>) -> View {
             kind: FileKind::Regular,
             content,
         }],
+        object_format: ObjectFormat::Sha1,
         retained_objects: retained
             .map(|(oid, content)| vec![RetainedObject { oid, content }])
             .unwrap_or_default(),

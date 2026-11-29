@@ -10,7 +10,7 @@ use gix::index::entry::{Flags, Mode, Stat};
 
 use crate::commit;
 use crate::hooks::{self, HookOptions};
-use crate::object::{Commit, GitOid, ObjectKind, hash_object};
+use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, hash_object_in};
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View,
@@ -140,7 +140,7 @@ pub fn apply_with_options_with_hook(
     options: HookOptions,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<SwitchOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -158,7 +158,7 @@ pub fn apply_with_options_with_hook(
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let old_commit =
-        resolve_head_commit_oid(&meta, &live_view).unwrap_or_else(|_| GitOid::from_bytes([0; 20]));
+        resolve_head_commit_oid(&meta, &live_view).unwrap_or_else(|_| ObjectFormat::Sha1.zero());
 
     let resolved = resolve_switch_target(&meta, &mut reader, &live_view, target)?;
     if resolved.no_op {
@@ -235,7 +235,7 @@ pub fn apply_with_options_with_hook(
 fn resolve_head_commit_oid(meta: &CheckedRoot, live_view: &View) -> Result<GitOid> {
     let trimmed = trim_newline(live_view.head.as_slice());
     if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = crate::reset::resolve_ref_chain(meta, target_ref)?;
+        let (_, oid) = crate::reset::resolve_ref_chain(meta, target_ref, live_view.object_format)?;
         oid.ok_or_else(|| Error::UnsupportedRepository("HEAD is unborn".to_owned()))
     } else {
         GitOid::from_hex(trimmed)
@@ -371,7 +371,7 @@ fn switch_reflog_actions(
         Some((full_ref, branch_message)) => reflog::append_action_for_ref(
             repo,
             full_ref.as_slice(),
-            reflog::zero_oid(),
+            reflog::zero_oid_in(repo.object_format()),
             resolved.target_commit,
             branch_message.as_slice(),
             committer,
@@ -510,7 +510,7 @@ fn read_current_head_tree(
 ) -> Result<BTreeMap<BString, (SwitchEntryKind, GitOid)>> {
     let trimmed = trim_newline(live_view.head.as_slice());
     let head_commit = if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = crate::reset::resolve_ref_chain(meta, target_ref)?;
+        let (_, oid) = crate::reset::resolve_ref_chain(meta, target_ref, live_view.object_format)?;
         match oid {
             Some(oid) => refs::peel_to_commit(reader, oid)?,
             None => return Ok(BTreeMap::new()),
@@ -572,9 +572,9 @@ fn prepare_two_tree_checkout(
     live_index: Option<&gix::index::State>,
     policy: CapturePolicy,
 ) -> Result<PreparedSwitch> {
-    let empty_index = gix::index::State::new(gix::hash::Kind::Sha1);
+    let empty_index = gix::index::State::new(repo.object_format().to_gix());
     let base_index = live_index.unwrap_or(&empty_index);
-    let current_index_map = extract_index_map(base_index)?;
+    let current_index_map = extract_index_map(base_index, repo.object_format())?;
     let worktree = CheckedRoot::open(repo.workdir())?;
     let mut clean_filter = RepoFilter::new_clean(repo, base_index)?;
 
@@ -588,7 +588,8 @@ fn prepare_two_tree_checkout(
         policy,
     )?;
 
-    let new_index_bytes = serialize_switch_index(&two_tree.new_index_entries)?;
+    let new_index_bytes =
+        serialize_switch_index(&two_tree.new_index_entries, repo.object_format())?;
     let new_index = crate::repository::decode_index(&new_index_bytes)?;
     crate::repository::validate_index(&new_index)?;
     let new_index_id = ContentId::for_bytes(&new_index_bytes);
@@ -698,7 +699,10 @@ fn prepare_two_tree_checkout(
     })
 }
 
-fn extract_index_map(index: &gix::index::State) -> Result<BTreeMap<BString, IndexEntryInfo>> {
+fn extract_index_map(
+    index: &gix::index::State,
+    format: ObjectFormat,
+) -> Result<BTreeMap<BString, IndexEntryInfo>> {
     let mut map = BTreeMap::new();
     for entry in index.entries() {
         let path = BString::from(entry.path(index).as_bytes());
@@ -715,15 +719,13 @@ fn extract_index_map(index: &gix::index::State) -> Result<BTreeMap<BString, Inde
                 )));
             }
         };
-        let oid_bytes: [u8; 20] = entry.id.as_slice().try_into().map_err(|_| {
-            Error::CorruptObject("index entry object id has unexpected length".to_owned())
-        })?;
+        let oid = GitOid::from_raw(entry.id.as_slice(), format)?;
         map.insert(
             path,
             IndexEntryInfo {
                 kind,
                 mode: entry.mode,
-                oid: GitOid::from_bytes(oid_bytes),
+                oid,
                 flags: entry.flags,
                 stat: entry.stat,
                 is_intent_to_add: entry.flags.contains(Flags::INTENT_TO_ADD),
@@ -1063,16 +1065,19 @@ fn disk_entry_matches(
     } else {
         clean_filter.convert_to_git(path, &disk.bytes, base_index)?
     };
-    Ok(hash_object(ObjectKind::Blob, &git_bytes) == expected_oid)
+    Ok(hash_object_in(ObjectKind::Blob, &git_bytes, expected_oid.format()) == expected_oid)
 }
 
-fn serialize_switch_index(entries: &BTreeMap<BString, IndexEntryInfo>) -> Result<Vec<u8>> {
-    let mut state = gix::index::State::new(gix::hash::Kind::Sha1);
+fn serialize_switch_index(
+    entries: &BTreeMap<BString, IndexEntryInfo>,
+    format: ObjectFormat,
+) -> Result<Vec<u8>> {
+    let mut state = gix::index::State::new(format.to_gix());
     for (path, info) in entries {
-        let gix_oid = gix::ObjectId::from_bytes_or_panic(&info.oid.as_bytes());
+        let gix_oid = gix::ObjectId::from_bytes_or_panic(info.oid.as_slice());
         state.dangerously_push_entry(info.stat, gix_oid, info.flags, info.mode, path.as_bstr());
     }
-    serialize_index(&mut state)
+    serialize_index(&mut state, format)
 }
 
 #[allow(clippy::type_complexity)]

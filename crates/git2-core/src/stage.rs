@@ -12,7 +12,7 @@ use gix::attrs::StateRef;
 use gix::ignore::glob::pattern::Case;
 use gix::prelude::Find;
 
-use crate::object::{GitOid, ObjectKind, RawObject, hash_object};
+use crate::object::{GitOid, ObjectFormat, ObjectKind, RawObject, hash_object_in};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{CapturePolicy, ContentId, FileKind, RecoveryStore, View, check_view_size};
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
@@ -72,7 +72,7 @@ pub fn apply_with_hook(
         ));
     }
 
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -87,7 +87,7 @@ pub fn apply_with_hook(
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
     let base_index = live_index
         .clone()
-        .unwrap_or_else(|| gix::index::State::new(gix::hash::Kind::Sha1));
+        .unwrap_or_else(|| gix::index::State::new(repo.object_format().to_gix()));
     let targets = scan_stage_targets(repo, cwd, all, paths, &base_index, policy)?;
 
     let objects = ObjectStore::open(repo.git_dir())?;
@@ -129,6 +129,7 @@ pub fn apply_with_hook(
         &staged_entries,
         &staged_ancestors,
         &staged_set,
+        repo.object_format(),
     )?;
     let decoded_new = decode_index(&new_index_bytes)?;
     validate_index(&decoded_new)?;
@@ -452,10 +453,7 @@ fn submodule_head(repo: &LocalRepository, rel: &[u8]) -> Result<GitOid> {
             escape_path_bytes(rel)
         ))
     })?;
-    let bytes: [u8; 20] = oid.detach().as_slice().try_into().map_err(|_| {
-        Error::CorruptObject("submodule HEAD has an unexpected object ID length".to_owned())
-    })?;
-    Ok(GitOid::from_bytes(bytes))
+    GitOid::from_raw(oid.detach().as_slice(), repo.object_format())
 }
 
 fn stage_whole_worktree(
@@ -962,7 +960,7 @@ fn convert_and_prepare_blobs(
             filter.convert_to_git(path.as_slice(), &captured.bytes, index)?
         };
 
-        let oid = hash_object(ObjectKind::Blob, &blob_bytes);
+        let oid = hash_object_in(ObjectKind::Blob, &blob_bytes, reader.format());
         let missing_from_objects = match reader.read(oid) {
             Ok(_) => None,
             Err(Error::ObjectNotFound(_)) => Some(blob_bytes),
@@ -1011,7 +1009,7 @@ fn index_entries_differ(
                     .flags
                     .contains(gix::index::entry::Flags::INTENT_TO_ADD)
                 || entry.mode != blob.mode
-                || entry.id.as_slice() != blob.oid.as_bytes()
+                || entry.id.as_slice() != blob.oid.as_slice()
             {
                 return true;
             }
@@ -1027,10 +1025,11 @@ fn rebuild_staged_index(
     staged: &BTreeMap<BString, PreparedBlob>,
     staged_ancestors: &BTreeSet<BString>,
     staged_set: &BTreeSet<&[u8]>,
+    format: ObjectFormat,
 ) -> Result<Vec<u8>> {
     let mut preserved: BTreeMap<BString, (gix::index::entry::Stat, gix::index::entry::Flags)> =
         BTreeMap::new();
-    let mut next = gix::index::State::new(gix::hash::Kind::Sha1);
+    let mut next = gix::index::State::new(format.to_gix());
     for entry in base.entries() {
         let path = BString::from(entry.path(base).to_vec());
         if removed.contains(&path)
@@ -1045,7 +1044,7 @@ fn rebuild_staged_index(
                     .flags
                     .contains(gix::index::entry::Flags::INTENT_TO_ADD)
                 && entry.mode == blob.mode
-                && entry.id.as_slice() == blob.oid.as_bytes()
+                && entry.id.as_slice() == blob.oid.as_slice()
             {
                 preserved.insert(path, (entry.stat, entry.flags));
             }
@@ -1069,10 +1068,10 @@ fn rebuild_staged_index(
             stat = gix::index::entry::Stat::default();
             flags.remove(gix::index::entry::Flags::SKIP_WORKTREE);
         }
-        let gix_oid = gix::ObjectId::from_bytes_or_panic(&blob.oid.as_bytes());
+        let gix_oid = gix::ObjectId::from_bytes_or_panic(blob.oid.as_slice());
         next.dangerously_push_entry(stat, gix_oid, flags, blob.mode, path.as_bstr());
     }
-    serialize_index(&mut next)
+    serialize_index(&mut next, format)
 }
 
 type PendingBlobMap = BTreeMap<GitOid, (ContentId, Vec<u8>)>;
@@ -1133,6 +1132,7 @@ fn persist_stage_view(
         live_view.head.as_slice(),
         &live_view.refs,
         Some(decoded_index),
+        objects.object_format(),
     )?;
     check_view_size(
         live_view.head.len(),
@@ -1156,6 +1156,7 @@ fn persist_stage_view(
         index: Some(index_id),
         files: live_view.files.clone(),
         retained_objects,
+        object_format: objects.object_format(),
     };
     store.put_view(&view)
 }

@@ -108,7 +108,7 @@ pub fn plan(repo: &LocalRepository, cwd: &Path, options: &CleanOptions) -> Resul
             "run `git2 adopt` before cleaning untracked files".to_owned(),
         ));
     }
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
             "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
@@ -154,7 +154,7 @@ pub fn apply_with_hook(
             "run `git2 adopt` before cleaning untracked files".to_owned(),
         ));
     }
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(

@@ -5,7 +5,7 @@ use std::io;
 
 use bstr::{BString, ByteSlice};
 
-use crate::object::{Commit, GitOid, ObjectKind, Tag};
+use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tag};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{MAX_CAS_BYTES, View};
 use crate::reset::{parse_tilde_suffix, resolve_ref_chain, trim_newline};
@@ -61,7 +61,7 @@ pub(crate) fn lookup_ref_in_view(view: &View, full_ref: &[u8]) -> Result<ViewRef
     let loose_bytes = loose.get(full_ref.as_bstr()).cloned();
     let packed_oid = packed
         .as_deref()
-        .map(|bytes| find_packed_ref_oid(bytes.as_slice(), full_ref))
+        .map(|bytes| find_packed_ref_oid(bytes.as_slice(), full_ref, view.object_format))
         .transpose()?
         .flatten();
 
@@ -85,7 +85,9 @@ pub(crate) fn lookup_ref_in_view(view: &View, full_ref: &[u8]) -> Result<ViewRef
             }
             found = packed
                 .as_deref()
-                .map(|bytes| find_packed_ref_oid(bytes.as_slice(), current.as_slice()))
+                .map(|bytes| {
+                    find_packed_ref_oid(bytes.as_slice(), current.as_slice(), view.object_format)
+                })
                 .transpose()?
                 .flatten();
             break;
@@ -151,14 +153,13 @@ pub(crate) fn find_loose_symrefs_targeting(view: &View, target_ref: &[u8]) -> Ve
 pub(crate) fn read_refs_with_prefix(
     meta: &CheckedRoot,
     prefix: &[u8],
+    format: ObjectFormat,
 ) -> Result<BTreeMap<BString, GitOid>> {
     let mut out = BTreeMap::new();
     if let Some(packed) = meta.read_file_raw(b"packed-refs", MAX_CAS_BYTES as u64)? {
-        for entry in
-            gix::refs::packed::Iter::new(&packed, gix::hash::Kind::Sha1).map_err(|error| {
-                Error::UnsupportedRepository(format!("invalid packed-refs: {error}"))
-            })?
-        {
+        for entry in gix::refs::packed::Iter::new(&packed, format.to_gix()).map_err(|error| {
+            Error::UnsupportedRepository(format!("invalid packed-refs: {error}"))
+        })? {
             let reference = entry.map_err(|error| {
                 Error::UnsupportedRepository(format!("corrupt packed-refs entry: {error}"))
             })?;
@@ -188,7 +189,7 @@ pub(crate) fn read_refs_with_prefix(
                     if name.ends_with(b".lock") {
                         continue;
                     }
-                    let (_, oid) = resolve_ref_chain(meta, rel.as_slice())?;
+                    let (_, oid) = resolve_ref_chain(meta, rel.as_slice(), format)?;
                     if let (Some(short), Some(oid)) = (rel.strip_prefix(prefix), oid) {
                         out.insert(BString::from(short), oid);
                     }
@@ -213,11 +214,10 @@ pub(crate) fn collect_view_ref_names(view: &View) -> Result<BTreeSet<BString>> {
             continue;
         }
         if name.as_slice() == b"packed-refs" {
-            for entry in gix::refs::packed::Iter::new(val.as_slice(), gix::hash::Kind::Sha1)
+            for entry in gix::refs::packed::Iter::new(val.as_slice(), view.object_format.to_gix())
                 .map_err(|error| {
-                    Error::UnsupportedRepository(format!("invalid packed-refs: {error}"))
-                })?
-            {
+                Error::UnsupportedRepository(format!("invalid packed-refs: {error}"))
+            })? {
                 let reference = entry.map_err(|error| {
                     Error::UnsupportedRepository(format!("corrupt packed-refs entry: {error}"))
                 })?;
@@ -456,8 +456,12 @@ pub(crate) fn commit_subject(reader: &mut BoundedReader, oid: GitOid) -> Result<
     Ok(BString::from(trim_newline(&msg[..line_end])))
 }
 
-fn find_packed_ref_oid(packed: &[u8], ref_name: &[u8]) -> Result<Option<GitOid>> {
-    for entry in gix::refs::packed::Iter::new(packed, gix::hash::Kind::Sha1)
+fn find_packed_ref_oid(
+    packed: &[u8],
+    ref_name: &[u8],
+    format: ObjectFormat,
+) -> Result<Option<GitOid>> {
+    for entry in gix::refs::packed::Iter::new(packed, format.to_gix())
         .map_err(|error| Error::UnsupportedRepository(format!("invalid packed-refs: {error}")))?
     {
         let reference = entry.map_err(|error| {
@@ -477,7 +481,7 @@ fn resolve_base_oid(meta: &CheckedRoot, reader: &mut BoundedReader, base: &str) 
             .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
         let trimmed = trim_newline(&raw_head);
         if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-            let (leaf_ref, oid) = resolve_ref_chain(meta, target_ref)?;
+            let (leaf_ref, oid) = resolve_ref_chain(meta, target_ref, reader.format())?;
             return oid.ok_or_else(|| {
                 Error::UnsupportedRepository(format!(
                     "unborn branch {}",
@@ -488,7 +492,7 @@ fn resolve_base_oid(meta: &CheckedRoot, reader: &mut BoundedReader, base: &str) 
         return GitOid::from_hex(trimmed);
     }
 
-    if base.len() == 40
+    if base.len() == reader.format().hex_len()
         && let Ok(oid) = GitOid::from_hex(base.as_bytes())
     {
         reader.read(oid)?;
@@ -511,12 +515,12 @@ fn resolve_base_oid(meta: &CheckedRoot, reader: &mut BoundedReader, base: &str) 
         )));
     }
     let branch_oid = if branch_valid {
-        resolve_ref_chain(meta, branch_ref.as_bytes())?.1
+        resolve_ref_chain(meta, branch_ref.as_bytes(), reader.format())?.1
     } else {
         None
     };
     let tag_oid = if tag_valid {
-        resolve_ref_chain(meta, tag_ref.as_bytes())?.1
+        resolve_ref_chain(meta, tag_ref.as_bytes(), reader.format())?.1
     } else {
         None
     };

@@ -8,7 +8,9 @@ use bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::{Flags, Mode};
 
 use crate::hooks::{self, HookOptions};
-use crate::object::{Commit, GitOid, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode};
+use crate::object::{
+    Commit, GitOid, ObjectFormat, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode,
+};
 use crate::paths::{CheckedRoot, checked_split};
 use crate::recovery::{ContentId, RecoveryStore, View, check_view_size};
 use crate::reflog;
@@ -109,7 +111,7 @@ pub fn apply_with_options_with_hook(
 ) -> Result<CommitOutcome> {
     let mut normalized_message = normalize_message(message)?;
 
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -157,7 +159,7 @@ pub fn apply_with_options_with_hook(
     let meta = repo.meta_root()?;
     let parent = resolve_parent_commit(&meta, &mut reader, live_view.head.as_slice())?;
 
-    let mut generated = build_trees_from_index(live_index.as_ref())?;
+    let mut generated = build_trees_from_index(live_index.as_ref(), repo.object_format())?;
     let root_tree_oid = generated.last().expect("root tree is always produced").0;
     ensure_commit_has_changes(parent, root_tree_oid, live_index.as_ref())?;
 
@@ -183,7 +185,7 @@ pub fn apply_with_options_with_hook(
         kind: ObjectKind::Commit,
         data: commit.serialize(),
     };
-    let commit_oid = commit_raw.id();
+    let commit_oid = commit_raw.id_in(repo.object_format());
     generated.push((commit_oid, commit_raw));
 
     let head_plan = crate::reset::plan_head_update(&live_view, commit_oid)?;
@@ -192,7 +194,7 @@ pub fn apply_with_options_with_hook(
         persist_pending_objects(&store, &mut reader, &known_cas, generated)?;
 
     let head_ref = crate::refs::view_head_target_ref(&live_view)?;
-    let old_oid = parent.map_or_else(reflog::zero_oid, |(oid, _)| oid);
+    let old_oid = parent.map_or_else(|| reflog::zero_oid_in(repo.object_format()), |(oid, _)| oid);
     let subject = reflog::subject(normalized_message.as_slice());
     let mut reflog_message = BString::from(if parent.is_some() {
         b"commit: ".to_vec()
@@ -471,7 +473,7 @@ fn resolve_parent_commit(
 ) -> Result<Option<(GitOid, GitOid)>> {
     let trimmed = trim_newline(raw_head);
     let parent_oid = if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = resolve_ref_chain(meta, target_ref)?;
+        let (_, oid) = resolve_ref_chain(meta, target_ref, reader.format())?;
         let Some(oid) = oid else {
             return Ok(None);
         };
@@ -530,13 +532,17 @@ impl TreeNode {
         Ok(())
     }
 
-    fn serialize_bottom_up(self, out: &mut Vec<(GitOid, RawObject)>) -> GitOid {
+    fn serialize_bottom_up(
+        self,
+        out: &mut Vec<(GitOid, RawObject)>,
+        format: ObjectFormat,
+    ) -> GitOid {
         let mut entries = Vec::with_capacity(self.files.len() + self.dirs.len());
         for (name, (mode, oid)) in self.files {
             entries.push(TreeEntry { mode, name, oid });
         }
         for (name, child) in self.dirs {
-            let child_oid = child.serialize_bottom_up(out);
+            let child_oid = child.serialize_bottom_up(out, format);
             entries.push(TreeEntry {
                 mode: TreeMode::Directory,
                 name,
@@ -548,7 +554,7 @@ impl TreeNode {
             kind: ObjectKind::Tree,
             data: Tree { entries }.serialize(),
         };
-        let oid = raw.id();
+        let oid = raw.id_in(format);
         out.push((oid, raw));
         oid
     }
@@ -587,6 +593,7 @@ fn cmp_tree_entries(left: &TreeEntry, right: &TreeEntry) -> std::cmp::Ordering {
 
 pub(crate) fn build_trees_from_index(
     index: Option<&gix::index::State>,
+    format: ObjectFormat,
 ) -> Result<Vec<(GitOid, RawObject)>> {
     let mut root = TreeNode::default();
     if let Some(index) = index {
@@ -617,21 +624,13 @@ pub(crate) fn build_trees_from_index(
                     )));
                 }
             };
-            let oid_bytes: [u8; 20] = entry.id.as_slice().try_into().map_err(|_| {
-                Error::CorruptObject("index entry object id has unexpected length".to_owned())
-            })?;
+            let oid = GitOid::from_raw(entry.id.as_slice(), format)?;
             let (dirs, leaf) = checked_split(path.as_bytes())?;
-            root.insert(
-                &dirs,
-                leaf,
-                mode,
-                GitOid::from_bytes(oid_bytes),
-                path.as_bytes(),
-            )?;
+            root.insert(&dirs, leaf, mode, oid, path.as_bytes())?;
         }
     }
     let mut generated = Vec::new();
-    root.serialize_bottom_up(&mut generated);
+    root.serialize_bottom_up(&mut generated, format);
     Ok(generated)
 }
 
@@ -646,7 +645,7 @@ pub(crate) fn persist_commit_view(
     refs: Vec<(BString, BString)>,
     pending_objects: &BTreeMap<GitOid, (RawObject, ContentId)>,
 ) -> Result<ContentId> {
-    let roots = retention::roots(head.as_slice(), &refs, live_index)?;
+    let roots = retention::roots(head.as_slice(), &refs, live_index, objects.object_format())?;
     check_view_size(
         head.len(),
         &refs,
@@ -669,6 +668,7 @@ pub(crate) fn persist_commit_view(
         index: live_view.index,
         files: live_view.files.clone(),
         retained_objects,
+        object_format: objects.object_format(),
     };
     store.put_view(&view)
 }

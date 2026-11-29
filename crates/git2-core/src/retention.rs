@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use bstr::{BStr, BString, ByteSlice};
 
-use crate::object::{GitOid, ObjectKind, RawObject, canonical_object_parts, hash_object};
+use crate::object::{
+    GitOid, ObjectFormat, ObjectKind, RawObject, canonical_object_parts, hash_object_in,
+};
 use crate::recovery::{ContentId, RecoveryStore, RetainedObject, View};
 use crate::repository::{decode_index, validate_index};
 use crate::store::ObjectStore;
 use crate::{Error, Result};
 
-const HASH: gix::hash::Kind = gix::hash::Kind::Sha1;
 pub(crate) const MAX_OBJECT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_OBJECTS: usize = 1_000_000;
 const MAX_SYMBOLIC_HOPS: usize = 32;
@@ -107,7 +108,7 @@ fn walk_objects(
     mut persist: impl FnMut(&[u8]) -> Result<ContentId>,
 ) -> Result<Vec<RetainedObject>> {
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    walk(roots, |id, graph| {
+    walk(objects.object_format(), roots, |id, graph| {
         if let Some(pending) = pending_objects
             && let Some((raw, content)) = pending.get(&id)
         {
@@ -133,10 +134,11 @@ fn walk_objects(
 ///
 /// Returns an error for missing, invalid, unexpected, or incorrectly typed objects or roots.
 pub fn verify(store: &RecoveryStore, view: &View) -> Result<()> {
+    let format = view.object_format;
     let index = view.index.map(|id| store.read_content(id)).transpose()?;
     let index = index.as_deref().map(decode_index).transpose()?;
-    let roots = roots(&view.head, &view.refs, index.as_ref())?;
-    let retained = walk(roots, |id, graph| {
+    let roots = roots(&view.head, &view.refs, index.as_ref(), format)?;
+    let retained = walk(format, roots, |id, graph| {
         let position = view
             .retained_objects
             .binary_search_by_key(&id, |entry| entry.oid)
@@ -144,7 +146,7 @@ pub fn verify(store: &RecoveryStore, view: &View) -> Result<()> {
         let content = view.retained_objects[position].content;
         let canonical = store.read_content_bounded(content, MAX_OBJECT_BYTES + 32)?;
         let (kind, data) = canonical_object_parts(&canonical)?;
-        if data.len() > MAX_OBJECT_BYTES || hash_object(kind, data) != id {
+        if data.len() > MAX_OBJECT_BYTES || hash_object_in(kind, data, format) != id {
             return Err(Error::CorruptRecovery(format!(
                 "retained Git object {id} has the wrong size or digest"
             )));
@@ -164,8 +166,9 @@ pub(crate) fn roots(
     head: &[u8],
     refs: &[(BString, BString)],
     index: Option<&gix::index::State>,
+    format: ObjectFormat,
 ) -> Result<Vec<Root>> {
-    let mut roots = Graph::default();
+    let mut roots = Graph::new(format);
     let mut packed = BTreeMap::new();
     let mut loose = BTreeMap::new();
     let mut has_packed_refs = false;
@@ -175,15 +178,15 @@ pub(crate) fn roots(
             if std::mem::replace(&mut has_stash_log, true) {
                 return Err(metadata_error("duplicate stash reflog file"));
             }
-            for entry in crate::reflog::parse_stash_log(bytes.as_slice())? {
+            for entry in crate::reflog::parse_stash_log_in(bytes.as_slice(), format)? {
                 roots.require(Root(entry.new, None))?;
             }
         } else if name.as_slice() == b"packed-refs" {
             if std::mem::replace(&mut has_packed_refs, true) {
                 return Err(metadata_error("duplicate packed-refs file"));
             }
-            for reference in
-                gix::refs::packed::Iter::new(bytes.as_ref(), HASH).map_err(metadata_error)?
+            for reference in gix::refs::packed::Iter::new(bytes.as_ref(), format.to_gix())
+                .map_err(metadata_error)?
             {
                 let reference = reference.map_err(metadata_error)?;
                 let name = reference.name.as_bstr();
@@ -224,7 +227,7 @@ pub(crate) fn roots(
         }
     }
     if let Some(index) = index {
-        index_roots(index, &mut roots)?;
+        index_roots(index, &mut roots, format)?;
     }
     Ok(roots
         .objects
@@ -233,7 +236,7 @@ pub(crate) fn roots(
         .collect())
 }
 
-fn index_roots(index: &gix::index::State, roots: &mut Graph) -> Result<()> {
+fn index_roots(index: &gix::index::State, roots: &mut Graph, format: ObjectFormat) -> Result<()> {
     validate_index(index)?;
     if index.resolve_undo().is_some() {
         return Err(Error::UnsupportedRepository(
@@ -245,7 +248,7 @@ fn index_roots(index: &gix::index::State, roots: &mut Graph) -> Result<()> {
             .flags
             .contains(gix::index::entry::Flags::INTENT_TO_ADD)
         {
-            if entry.id.is_null() || entry.id == gix::hash::ObjectId::empty_blob(HASH) {
+            if entry.id.is_null() || entry.id == gix::hash::ObjectId::empty_blob(format.to_gix()) {
                 continue;
             }
             return Err(metadata_error(
@@ -256,7 +259,10 @@ fn index_roots(index: &gix::index::State, roots: &mut Graph) -> Result<()> {
             gix::index::entry::Mode::FILE
             | gix::index::entry::Mode::FILE_EXECUTABLE
             | gix::index::entry::Mode::SYMLINK => {
-                roots.require(Root(raw_oid(entry.id.as_slice())?, Some(ObjectKind::Blob)))?;
+                roots.require(Root(
+                    raw_oid(entry.id.as_slice(), format)?,
+                    Some(ObjectKind::Blob),
+                ))?;
             }
             // A gitlink pins a commit in the submodule's object store, which is outside this
             // repository and deliberately out of recovery scope. Record nothing for it.
@@ -267,7 +273,10 @@ fn index_roots(index: &gix::index::State, roots: &mut Graph) -> Result<()> {
     let mut cache: Vec<_> = index.tree().into_iter().collect();
     while let Some(tree) = cache.pop() {
         if tree.num_entries.is_some() {
-            roots.require(Root(raw_oid(tree.id.as_slice())?, Some(ObjectKind::Tree)))?;
+            roots.require(Root(
+                raw_oid(tree.id.as_slice(), format)?,
+                Some(ObjectKind::Tree),
+            ))?;
         }
         cache.extend(&tree.children);
     }
@@ -322,8 +331,8 @@ fn metadata_error(error: impl std::fmt::Display) -> Error {
     Error::CorruptRecovery(format!("cannot determine Git object roots: {error}"))
 }
 
-#[derive(Default)]
 struct Graph {
+    format: ObjectFormat,
     pending: Vec<Root>,
     objects: BTreeMap<GitOid, Node>,
 }
@@ -334,8 +343,16 @@ struct Node {
 }
 
 impl Graph {
+    fn new(format: ObjectFormat) -> Self {
+        Self {
+            format,
+            pending: Vec::new(),
+            objects: BTreeMap::new(),
+        }
+    }
+
     fn require(&mut self, root @ Root(id, expected): Root) -> Result<()> {
-        if id.as_bytes() == [0; 20] {
+        if id.as_slice() == [0; 20] {
             return Err(Error::ObjectNotFound(id));
         }
         let full = self.objects.len() >= MAX_OBJECTS;
@@ -377,7 +394,7 @@ impl Graph {
             ObjectKind::Commit => {
                 let mut found_tree = false;
                 let mut found_committer = false;
-                for token in gix::objs::CommitRefIter::from_bytes(bytes, HASH) {
+                for token in gix::objs::CommitRefIter::from_bytes(bytes, self.format.to_gix()) {
                     let (id, kind) = match token.map_err(parse_error)? {
                         Token::Tree { id } => {
                             found_tree = true;
@@ -390,7 +407,7 @@ impl Graph {
                         }
                         _ => continue,
                     };
-                    self.require(Root(raw_oid(id.as_slice())?, Some(kind)))?;
+                    self.require(Root(raw_oid(id.as_slice(), self.format)?, Some(kind)))?;
                 }
                 if !found_tree || !found_committer {
                     return Err(Error::CorruptObject(
@@ -399,7 +416,7 @@ impl Graph {
                 }
             }
             ObjectKind::Tree => {
-                for entry in gix::objs::TreeRefIter::from_bytes(bytes, HASH) {
+                for entry in gix::objs::TreeRefIter::from_bytes(bytes, self.format.to_gix()) {
                     let entry = entry.map_err(parse_error)?;
                     let kind = match entry.mode.kind() {
                         EntryKind::Tree => ObjectKind::Tree,
@@ -410,11 +427,15 @@ impl Graph {
                         // records nothing for it, just as for an index gitlink.
                         EntryKind::Commit => continue,
                     };
-                    self.require(Root(raw_oid(entry.oid.as_bytes())?, Some(kind)))?;
+                    self.require(Root(
+                        raw_oid(entry.oid.as_bytes(), self.format)?,
+                        Some(kind),
+                    ))?;
                 }
             }
             ObjectKind::Tag => {
-                let tag = gix::objs::TagRef::from_bytes(bytes, HASH).map_err(parse_error)?;
+                let tag = gix::objs::TagRef::from_bytes(bytes, self.format.to_gix())
+                    .map_err(parse_error)?;
                 let target = GitOid::from_hex(tag.target.as_ref())?;
                 self.require(Root(
                     target,
@@ -427,11 +448,8 @@ impl Graph {
     }
 }
 
-fn raw_oid(bytes: &[u8]) -> Result<GitOid> {
-    let oid = bytes
-        .try_into()
-        .map_err(|_| metadata_error("expected SHA-1 object ID"))?;
-    Ok(GitOid::from_bytes(oid))
+fn raw_oid(bytes: &[u8], format: ObjectFormat) -> Result<GitOid> {
+    GitOid::from_raw(bytes, format).map_err(|_| metadata_error("unexpected Git object ID length"))
 }
 
 fn check_kind(id: GitOid, expected: Option<ObjectKind>, actual: ObjectKind) -> Result<()> {
@@ -446,10 +464,11 @@ fn check_kind(id: GitOid, expected: Option<ObjectKind>, actual: ObjectKind) -> R
 }
 
 fn walk(
+    format: ObjectFormat,
     roots: impl IntoIterator<Item = Root>,
     mut read: impl FnMut(GitOid, &mut Graph) -> Result<(ObjectKind, ContentId)>,
 ) -> Result<Vec<RetainedObject>> {
-    let mut graph = Graph::default();
+    let mut graph = Graph::new(format);
     for root in roots {
         graph.require(root)?;
     }

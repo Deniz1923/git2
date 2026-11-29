@@ -18,7 +18,7 @@ use gix::objs::Write as _;
 use crate::commit::{self, PendingObjectMap};
 use crate::diff;
 use crate::object::{
-    Commit, GitOid, ObjectKind, RawObject, Signature, Tree, TreeMode, hash_object,
+    Commit, GitOid, ObjectFormat, ObjectKind, RawObject, Signature, Tree, TreeMode, hash_object_in,
 };
 use crate::recovery::{ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View};
 use crate::reflog::{self, StashLogEntry};
@@ -127,7 +127,7 @@ fn read_stash_log(repo: &LocalRepository) -> Result<Vec<StashLogEntry>> {
     let meta = repo.meta_root()?;
     let bytes = meta.read_file_raw(STASH_LOG, MAX_OBJECT_BYTES as u64)?;
     match bytes {
-        Some(bytes) => reflog::parse_stash_log(&bytes),
+        Some(bytes) => reflog::parse_stash_log_in(&bytes, repo.object_format()),
         None => Ok(Vec::new()),
     }
 }
@@ -241,7 +241,7 @@ pub fn push_with_hook(
     options: &StashOptions,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<Option<PushOutcome>> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -259,7 +259,7 @@ pub fn push_with_hook(
 
     let now = gix::date::Time::now_local_or_utc();
     let head_oid = reflog::head_oid(&live_view)?;
-    if head_oid == reflog::zero_oid() {
+    if head_oid == reflog::zero_oid_in(live_view.object_format) {
         return Err(Error::UnsupportedRepository(
             "You do not have the initial commit yet".to_owned(),
         ));
@@ -279,7 +279,7 @@ pub fn push_with_hook(
 
     let (index_map, index_gitlinks, skip_worktree) = live_index
         .as_ref()
-        .map(split_index)
+        .map(|index| split_index(index, repo.object_format()))
         .transpose()?
         .unwrap_or_default();
 
@@ -289,12 +289,12 @@ pub fn push_with_hook(
         live_index.as_ref().unwrap_or_else(|| {
             // An unborn HEAD was refused above; a missing index still gets an empty filter input.
             static EMPTY: std::sync::OnceLock<gix::index::State> = std::sync::OnceLock::new();
-            EMPTY.get_or_init(|| gix::index::State::new(gix::hash::Kind::Sha1))
+            EMPTY.get_or_init(|| gix::index::State::new(ObjectFormat::Sha1.to_gix()))
         }),
     )?;
 
     let index_tree_oid = {
-        let trees = commit::build_trees_from_index(live_index.as_ref())?;
+        let trees = commit::build_trees_from_index(live_index.as_ref(), repo.object_format())?;
         debug_assert!(!trees.is_empty());
         trees.last().expect("a root tree is always built").0
     };
@@ -320,7 +320,7 @@ pub fn push_with_hook(
                     let kind = file_kind_from_mode(entry.mode)?;
                     worktree_map.insert(
                         BString::from(path.as_bytes()),
-                        (kind, index_oid(&entry.id)?),
+                        (kind, index_oid(&entry.id, repo.object_format())?),
                     );
                 }
                 continue;
@@ -336,7 +336,7 @@ pub fn push_with_hook(
                 };
                 (kind, clean.convert_to_git(path.as_bytes(), &raw, index)?)
             };
-            let oid = hash_object(ObjectKind::Blob, &bytes);
+            let oid = hash_object_in(ObjectKind::Blob, &bytes, repo.object_format());
             worktree_map.insert(BString::from(path.as_bytes()), (kind, oid));
             if reader.read_physical(oid).is_err() {
                 new_blobs.insert(oid, bytes);
@@ -401,10 +401,13 @@ pub fn push_with_hook(
         extra_headers: Vec::new(),
         message: index_message,
     };
-    let index_oid = raw_commit_oid(&index_commit);
+    let index_oid = raw_commit_oid(&index_commit, repo.object_format());
 
     let mut generated: Vec<(GitOid, RawObject)> = Vec::new();
-    generated.extend(commit::build_trees_from_index(live_index.as_ref())?);
+    generated.extend(commit::build_trees_from_index(
+        live_index.as_ref(),
+        repo.object_format(),
+    )?);
     for (oid, bytes) in &new_blobs {
         generated.push((*oid, raw_blob(bytes)));
     }
@@ -413,14 +416,14 @@ pub fn push_with_hook(
     if options.include_untracked {
         let mut map = BTreeMap::new();
         for (path, kind, bytes) in &untracked {
-            let oid = hash_object(ObjectKind::Blob, bytes);
+            let oid = hash_object_in(ObjectKind::Blob, bytes, repo.object_format());
             map.insert(path.clone(), (*kind, oid));
             if reader.read_physical(oid).is_err() {
                 new_blobs.insert(oid, bytes.clone());
                 generated.push((oid, raw_blob(bytes)));
             }
         }
-        let (u_tree_oid, u_trees) = tree_from_map(&map, &BTreeMap::new())?;
+        let (u_tree_oid, u_trees) = tree_from_map(&map, &BTreeMap::new(), repo.object_format())?;
         generated.extend(u_trees);
         let mut message = BString::from(b"untracked files on ".to_vec());
         message.extend_from_slice(&base);
@@ -433,14 +436,15 @@ pub fn push_with_hook(
             extra_headers: Vec::new(),
             message,
         };
-        let oid = raw_commit_oid(&commit);
+        let oid = raw_commit_oid(&commit, repo.object_format());
         generated.push((oid, raw_commit(&commit)));
         untracked_commit = Some((oid, u_tree_oid));
     }
 
     // The worktree tree records the index's gitlinks (Git never reads a submodule's
     // checked-out commit while creating a stash).
-    let (w_tree_oid, w_trees) = tree_from_map(&worktree_map, &index_gitlinks)?;
+    let (w_tree_oid, w_trees) =
+        tree_from_map(&worktree_map, &index_gitlinks, repo.object_format())?;
     generated.extend(w_trees);
     let mut w_message = BString::new(Vec::new());
     if let Some(message) = &options.message {
@@ -470,7 +474,7 @@ pub fn push_with_hook(
         extra_headers: Vec::new(),
         message: w_message.clone(),
     };
-    let w_oid = raw_commit_oid(&w_commit);
+    let w_oid = raw_commit_oid(&w_commit, repo.object_format());
     generated.push((index_oid, raw_commit(&index_commit)));
     generated.push((w_oid, raw_commit(&w_commit)));
 
@@ -480,21 +484,22 @@ pub fn push_with_hook(
     let committer = committer_signature(repo, now)?;
     let old_stash = reflog::lookup_stash_oid(&live_view)?;
     let line = reflog::format_line(
-        old_stash.unwrap_or_else(reflog::zero_oid),
+        old_stash.unwrap_or_else(|| reflog::zero_oid_in(live_view.object_format)),
         w_oid,
         &committer,
         &w_message,
     )?;
-    let mut log_entries = reflog::parse_stash_log(
+    let mut log_entries = reflog::parse_stash_log_in(
         live_view
             .refs
             .iter()
             .find(|(name, _)| name.as_slice() == STASH_LOG)
             .map(|(_, bytes)| bytes.as_slice())
             .unwrap_or_default(),
+        live_view.object_format,
     )?;
     log_entries.push(StashLogEntry {
-        old: old_stash.unwrap_or_else(reflog::zero_oid),
+        old: old_stash.unwrap_or_else(|| reflog::zero_oid_in(live_view.object_format)),
         new: w_oid,
         raw: line,
     });
@@ -514,8 +519,12 @@ pub fn push_with_hook(
 
     // After a push Git resets only the index to HEAD (including its gitlinks and sparse
     // flags); the submodule and skipped worktree paths stay exactly as they were.
-    let target_index_bytes =
-        reset::build_index_bytes(&head_tree_map, &head_gitlinks, &skip_worktree)?;
+    let target_index_bytes = reset::build_index_bytes(
+        &head_tree_map,
+        &head_gitlinks,
+        &skip_worktree,
+        repo.object_format(),
+    )?;
     let target_index = decode_index(&target_index_bytes)?;
     let target_files = stashed_worktree_files(
         repo,
@@ -598,17 +607,15 @@ fn file_kind_from_mode(mode: Mode) -> Result<FileKind> {
     }
 }
 
-fn index_oid(id: &gix::hash::ObjectId) -> Result<GitOid> {
-    let bytes: [u8; 20] = id.as_slice().try_into().map_err(|_| {
-        Error::CorruptObject("index entry object id has unexpected length".to_owned())
-    })?;
-    Ok(GitOid::from_bytes(bytes))
+fn index_oid(id: &gix::hash::ObjectId, format: ObjectFormat) -> Result<GitOid> {
+    GitOid::from_raw(id.as_slice(), format)
 }
 
 /// Split an index into regular file entries, gitlinks, and skip-worktree paths.
 #[allow(clippy::type_complexity)]
 fn split_index(
     index: &gix::index::State,
+    format: ObjectFormat,
 ) -> Result<(
     BTreeMap<BString, (FileKind, GitOid)>,
     BTreeMap<BString, GitOid>,
@@ -623,11 +630,14 @@ fn split_index(
             skip_worktree.insert(path.clone());
         }
         if entry.mode == Mode::COMMIT {
-            gitlinks.insert(path, index_oid(&entry.id)?);
+            gitlinks.insert(path, index_oid(&entry.id, format)?);
         } else {
             files.insert(
                 path,
-                (file_kind_from_mode(entry.mode)?, index_oid(&entry.id)?),
+                (
+                    file_kind_from_mode(entry.mode)?,
+                    index_oid(&entry.id, format)?,
+                ),
             );
         }
     }
@@ -637,10 +647,11 @@ fn split_index(
 fn tree_from_map(
     map: &BTreeMap<BString, (FileKind, GitOid)>,
     gitlinks: &BTreeMap<BString, GitOid>,
+    format: ObjectFormat,
 ) -> Result<(GitOid, Vec<(GitOid, RawObject)>)> {
-    let bytes = reset::build_index_bytes(map, gitlinks, &BTreeSet::new())?;
+    let bytes = reset::build_index_bytes(map, gitlinks, &BTreeSet::new(), format)?;
     let index = decode_index(&bytes)?;
-    let trees = commit::build_trees_from_index(Some(&index))?;
+    let trees = commit::build_trees_from_index(Some(&index), format)?;
     let oid = trees.last().expect("a root tree is always built").0;
     Ok((oid, trees))
 }
@@ -648,8 +659,9 @@ fn tree_from_map(
 fn tree_oid_from_map(
     map: &BTreeMap<BString, (FileKind, GitOid)>,
     gitlinks: &BTreeMap<BString, GitOid>,
+    format: ObjectFormat,
 ) -> Result<GitOid> {
-    Ok(tree_from_map(map, gitlinks)?.0)
+    Ok(tree_from_map(map, gitlinks, format)?.0)
 }
 
 fn raw_blob(bytes: &[u8]) -> RawObject {
@@ -666,8 +678,8 @@ fn raw_commit(commit: &Commit) -> RawObject {
     }
 }
 
-fn raw_commit_oid(commit: &Commit) -> GitOid {
-    raw_commit(commit).id()
+fn raw_commit_oid(commit: &Commit, format: ObjectFormat) -> GitOid {
+    raw_commit(commit).id_in(format)
 }
 
 fn oid_line(oid: GitOid) -> BString {
@@ -768,7 +780,7 @@ fn build_target_view(
     index: Option<&gix::index::State>,
     files: Vec<FileRecord>,
 ) -> Result<ContentId> {
-    let roots = retention::roots(head.as_slice(), &refs, index)?;
+    let roots = retention::roots(head.as_slice(), &refs, index, objects.object_format())?;
     let retained =
         retention::retain_roots_with_objects(store, objects, roots, pending_objects, known_cas)?;
     let index_id = index_bytes
@@ -787,6 +799,7 @@ fn build_target_view(
         index: index_id,
         files,
         retained_objects: retained,
+        object_format: objects.object_format(),
     };
     store.put_view(&view)
 }
@@ -814,7 +827,7 @@ pub fn apply_with_hook(
     pop: bool,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<StashOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -828,13 +841,14 @@ pub fn apply_with_hook(
     let max_bytes = usize::try_from(policy.max_file_bytes)
         .unwrap_or(usize::MAX)
         .min(MAX_CAS_BYTES);
-    let entries = reflog::parse_stash_log(
+    let entries = reflog::parse_stash_log_in(
         live_view
             .refs
             .iter()
             .find(|(name, _)| name.as_slice() == STASH_LOG)
             .map(|(_, bytes)| bytes.as_slice())
             .unwrap_or_default(),
+        live_view.object_format,
     )?;
     let position = resolve_stash_spec(&entries, stash)?;
     let file_position = entries.len() - 1 - position;
@@ -846,10 +860,11 @@ pub fn apply_with_hook(
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let (current_map, current_gitlinks, skip_worktree) = live_index
         .as_ref()
-        .map(split_index)
+        .map(|index| split_index(index, repo.object_format()))
         .transpose()?
         .unwrap_or_default();
-    let current_tree_oid = tree_oid_from_map(&current_map, &current_gitlinks)?;
+    let current_tree_oid =
+        tree_oid_from_map(&current_map, &current_gitlinks, repo.object_format())?;
 
     let changed_paths: BTreeSet<BString> = {
         let mut base_map = BTreeMap::new();
@@ -896,7 +911,7 @@ pub fn apply_with_hook(
                             live_index.as_ref().unwrap_or_else(|| empty_index()),
                         )?
                     };
-                    hash_object(ObjectKind::Blob, &converted) == *oid
+                    hash_object_in(ObjectKind::Blob, &converted, repo.object_format()) == *oid
                 }
                 _ => false,
             };
@@ -919,7 +934,7 @@ pub fn apply_with_hook(
     // `git add` writes blobs but not the tree that the staged index denotes. The merge engine
     // reads its "ours" tree from the object database, so make the index trees visible in the
     // in-memory object store without writing them to `.git/objects`.
-    for (_, raw) in commit::build_trees_from_index(live_index.as_ref())? {
+    for (_, raw) in commit::build_trees_from_index(live_index.as_ref(), repo.object_format())? {
         if raw.kind == ObjectKind::Tree {
             merge_repo
                 .write_buf(gix::objs::Kind::Tree, &raw.data)
@@ -952,10 +967,14 @@ pub fn apply_with_hook(
     let merged_tree = editor
         .write()
         .map_err(|error| Error::Gix(error.to_string()))?;
-    let merged_tree_oid =
-        GitOid::from_bytes(merged_tree.as_bytes().try_into().map_err(|_| {
-            Error::CorruptObject("merged tree id has unexpected length".to_owned())
-        })?);
+    let merged_tree_oid = GitOid::from_raw(
+        merged_tree.as_bytes(),
+        if merged_tree.as_bytes().len() == 32 {
+            ObjectFormat::Sha256
+        } else {
+            ObjectFormat::Sha1
+        },
+    )?;
 
     let mut merged_map = BTreeMap::new();
     let mut merged_gitlinks = BTreeMap::new();
@@ -987,7 +1006,12 @@ pub fn apply_with_hook(
     for (path, oid) in &merged_gitlinks {
         index_gitlinks.entry(path.clone()).or_insert(*oid);
     }
-    let target_index_bytes = reset::build_index_bytes(&index_map, &index_gitlinks, &skip_worktree)?;
+    let target_index_bytes = reset::build_index_bytes(
+        &index_map,
+        &index_gitlinks,
+        &skip_worktree,
+        repo.object_format(),
+    )?;
     let target_index = decode_index(&target_index_bytes)?;
 
     let mut pending_worktree_files: Vec<FileRecord> = Vec::new();
@@ -1143,7 +1167,7 @@ pub fn drop_with_hook(
     stash: Option<&str>,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<StashOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -1154,13 +1178,14 @@ pub fn drop_with_hook(
     let _expected_head = store.head()?;
     let policy = store.policy()?;
     let (_, live_view) = repo.capture_live_view_readonly(policy)?;
-    let entries = reflog::parse_stash_log(
+    let entries = reflog::parse_stash_log_in(
         live_view
             .refs
             .iter()
             .find(|(name, _)| name.as_slice() == STASH_LOG)
             .map(|(_, bytes)| bytes.as_slice())
             .unwrap_or_default(),
+        live_view.object_format,
     )?;
     let position = resolve_stash_spec(&entries, stash)?;
     let (removed, _) = reflog::drop_stash_entry(&entries, position)?;
@@ -1208,13 +1233,14 @@ pub fn drop_with_hook(
 }
 
 fn drop_refs(live_view: &View, position: usize) -> Result<(Vec<(BString, BString)>, GitOid)> {
-    let entries = reflog::parse_stash_log(
+    let entries = reflog::parse_stash_log_in(
         live_view
             .refs
             .iter()
             .find(|(name, _)| name.as_slice() == STASH_LOG)
             .map(|(_, bytes)| bytes.as_slice())
             .unwrap_or_default(),
+        live_view.object_format,
     )?;
     let (removed, updated) = reflog::drop_stash_entry(&entries, position)?;
     let mut refs: Vec<(BString, BString)> = live_view
@@ -1236,11 +1262,11 @@ fn drop_refs(live_view: &View, position: usize) -> Result<(Vec<(BString, BString
 
 fn empty_index() -> &'static gix::index::State {
     static EMPTY: std::sync::OnceLock<gix::index::State> = std::sync::OnceLock::new();
-    EMPTY.get_or_init(|| gix::index::State::new(gix::hash::Kind::Sha1))
+    EMPTY.get_or_init(|| gix::index::State::new(ObjectFormat::Sha1.to_gix()))
 }
 
 fn gix_oid(oid: GitOid) -> gix::ObjectId {
-    gix::ObjectId::from_bytes_or_panic(&oid.as_bytes())
+    gix::ObjectId::from_bytes_or_panic(oid.as_slice())
 }
 
 fn flatten_gix_tree(
@@ -1259,7 +1285,7 @@ fn flatten_gix_tree(
             from_gix_kind(object.kind)
         )));
     }
-    let parsed = Tree::parse(&object.data)?;
+    let parsed = Tree::parse_in(&object.data, tree.format())?;
     for entry in parsed.entries {
         let name = entry.name.as_slice();
         if name.is_empty()
@@ -1329,7 +1355,7 @@ fn collect_pending_objects(
             gix::objs::Kind::Tag => ObjectKind::Tag,
         };
         if kind == ObjectKind::Tree {
-            for entry in Tree::parse(&object.data)?.entries {
+            for entry in Tree::parse_in(&object.data, tree.format())?.entries {
                 // A gitlink's commit lives in the submodule's object store and is never
                 // rehydrated into the superproject's.
                 if entry.mode != TreeMode::Gitlink {

@@ -12,7 +12,7 @@ use gix::ignore::search::Ignore;
 
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{CapturePolicy, ContentId, FileKind, MAX_CAS_BYTES, RecoveryStore, View};
-use crate::repository::{LocalRepository, decode_index, validate_index};
+use crate::repository::{LocalRepository, decode_index_in, validate_index};
 use crate::retention;
 use crate::store::ObjectStore;
 use crate::transaction::{self, Action, EntryState, Failpoint, MutationPlan, escape_path_bytes};
@@ -49,7 +49,7 @@ pub(crate) fn plan_with_command_and_reflog(
     command: BString,
     reflog_message: Option<&[u8]>,
 ) -> Result<MutationPlan> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
             "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
@@ -258,7 +258,10 @@ pub(crate) fn verify_target_view(
         .index
         .map(|id| store.read_content_bounded(id, MAX_CAS_BYTES))
         .transpose()?;
-    let decoded = index.as_deref().map(decode_index).transpose()?;
+    let decoded = index
+        .as_deref()
+        .map(|bytes| decode_index_in(bytes, view.object_format))
+        .transpose()?;
     if let Some(index_state) = &decoded {
         validate_index(index_state)?;
     }
@@ -316,7 +319,7 @@ pub(crate) fn decode_view_index_readonly(
             "Git index changed concurrently during restore planning".to_owned(),
         ));
     }
-    Ok(Some(decode_index(&bytes)?))
+    Ok(Some(decode_index_in(&bytes, view.object_format)?))
 }
 
 fn verify_target_files_eligible(
@@ -864,10 +867,10 @@ fn append_metadata_actions(
         if let (Some(message), Some(committer)) = (reflog_message, committer.as_ref()) {
             let old_oid = crate::refs::lookup_ref_in_view(live_view, name.as_slice())?
                 .resolved_oid
-                .unwrap_or_else(crate::reflog::zero_oid);
+                .unwrap_or_else(|| crate::reflog::zero_oid_in(live_view.object_format));
             let new_oid = crate::refs::lookup_ref_in_view(target_view, name.as_slice())?
                 .resolved_oid
-                .unwrap_or_else(crate::reflog::zero_oid);
+                .unwrap_or_else(|| crate::reflog::zero_oid_in(live_view.object_format));
             let log_actions = crate::reflog::ref_update_actions(
                 repo,
                 name.as_slice(),

@@ -397,7 +397,7 @@ pub fn push_with_hook(
     }
 
     if options.dry_run {
-        let store = RecoveryStore::open(repo.git_dir())?;
+        let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
         if store.has_pending()? {
             return Err(Error::UnsupportedRepository(
                 "a pending transaction exists; reconcile or inspect it with `recover` first"

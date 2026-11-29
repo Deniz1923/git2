@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::object::{Commit, GitOid, ObjectKind};
+use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind};
 use crate::paths::CheckedRoot;
 use crate::recovery::MAX_CAS_BYTES;
 use crate::repository::LocalRepository;
@@ -100,7 +100,7 @@ pub fn walk(repo: &LocalRepository, options: LogOptions) -> Result<Vec<LogEntry>
         )));
     }
     let meta = repo.meta_root()?;
-    let mut current = resolve_head_commit(&meta)?;
+    let mut current = resolve_head_commit(&meta, repo.object_format())?;
     if options.max_count == 0 {
         return Ok(Vec::new());
     }
@@ -132,13 +132,13 @@ pub fn walk(repo: &LocalRepository, options: LogOptions) -> Result<Vec<LogEntry>
     Ok(entries)
 }
 
-fn resolve_head_commit(meta: &CheckedRoot) -> Result<Option<GitOid>> {
+fn resolve_head_commit(meta: &CheckedRoot, format: ObjectFormat) -> Result<Option<GitOid>> {
     let raw_head = meta
         .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
         .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
     let trimmed = trim_newline(&raw_head);
     if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-        let (leaf_ref, oid) = resolve_ref_chain(meta, target_ref)?;
+        let (leaf_ref, oid) = resolve_ref_chain(meta, target_ref, format)?;
         let oid = oid.ok_or_else(|| {
             Error::UnsupportedRepository(format!(
                 "current branch {} does not have any commits yet",

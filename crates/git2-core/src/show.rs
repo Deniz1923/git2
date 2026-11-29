@@ -6,7 +6,7 @@
 
 use crate::diff::{self, EMPTY_TREE};
 use crate::log::format_git_date;
-use crate::object::{Commit, GitOid, ObjectKind, Tag, Tree};
+use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tag, Tree};
 use crate::paths::CheckedRoot;
 use crate::recovery::MAX_CAS_BYTES;
 use crate::refs;
@@ -53,7 +53,7 @@ pub fn show(repo: &LocalRepository, object: Option<&str>) -> Result<Vec<u8>> {
             refs::resolve_revision_oid(&meta, &mut reader, rev, false)?,
             rev,
         ),
-        None => (resolve_head(&meta)?, "HEAD"),
+        None => (resolve_head(&meta, repo.object_format())?, "HEAD"),
     };
     let mut current = oid;
     for _ in 0..MAX_TAG_DEPTH {
@@ -112,7 +112,7 @@ fn format_tree(
             raw.kind
         )));
     }
-    for entry in Tree::parse(&raw.data)?.entries {
+    for entry in Tree::parse_in(&raw.data, reader.format())?.entries {
         out.extend_from_slice(entry.name.as_slice());
         if entry.mode == crate::object::TreeMode::Directory {
             out.push(b'/');
@@ -139,7 +139,7 @@ fn blob_at_path(reader: &mut BoundedReader, tree: GitOid, path: &[u8]) -> Result
                 String::from_utf8_lossy(path)
             )));
         }
-        let entries = Tree::parse(&raw.data)?.entries;
+        let entries = Tree::parse_in(&raw.data, reader.format())?.entries;
         let entry = entries
             .iter()
             .find(|entry| entry.name.as_slice() == *component)
@@ -172,13 +172,13 @@ fn blob_at_path(reader: &mut BoundedReader, tree: GitOid, path: &[u8]) -> Result
     )))
 }
 
-fn resolve_head(meta: &CheckedRoot) -> Result<GitOid> {
+fn resolve_head(meta: &CheckedRoot, format: ObjectFormat) -> Result<GitOid> {
     let raw = meta
         .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
         .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
     let trimmed = trim_newline(&raw);
     if let Some(target) = trimmed.strip_prefix(b"ref: ") {
-        let (leaf, oid) = resolve_ref_chain(meta, target)?;
+        let (leaf, oid) = resolve_ref_chain(meta, target, format)?;
         return oid.ok_or_else(|| {
             Error::UnsupportedRepository(format!(
                 "current branch {} does not have any commits yet",

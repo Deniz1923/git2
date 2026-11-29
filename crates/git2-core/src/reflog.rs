@@ -18,7 +18,7 @@ use gix::date::Time;
 use rustix::fs::{Mode, OFlags, fsync, openat, renameat};
 
 use crate::commit;
-use crate::object::{Commit, GitOid};
+use crate::object::{Commit, GitOid, ObjectFormat};
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::refs;
 use crate::repository::LocalRepository;
@@ -96,7 +96,13 @@ pub fn subject(message: &[u8]) -> BString {
 /// The all-zero SHA-1 object ID used by Git for a created ref.
 #[must_use]
 pub fn zero_oid() -> GitOid {
-    GitOid::from_bytes([0; 20])
+    zero_oid_in(ObjectFormat::Sha1)
+}
+
+/// The all-zero object ID for `format`, used by Git when a ref is created.
+#[must_use]
+pub fn zero_oid_in(format: ObjectFormat) -> GitOid {
+    format.zero()
 }
 
 /// Resolve the committer identity used for a reflog line.
@@ -141,17 +147,19 @@ pub fn committer(repo: &LocalRepository) -> Result<crate::object::Signature> {
 pub fn head_oid(view: &crate::recovery::View) -> Result<GitOid> {
     let trimmed = trim_newline(view.head.as_slice());
     if trimmed.starts_with(b"ref: ") {
+        let zero = || zero_oid_in(view.object_format);
         let Some(leaf) = refs::view_head_target_ref(view)? else {
-            return Ok(zero_oid());
+            return Ok(zero());
         };
         return Ok(refs::lookup_ref_in_view(view, leaf.as_slice())?
             .resolved_oid
-            .unwrap_or_else(zero_oid));
+            .unwrap_or_else(zero));
     }
     if trimmed.is_empty() {
-        Ok(zero_oid())
+        Ok(zero_oid_in(view.object_format))
     } else {
-        Ok(GitOid::from_hex(trimmed).unwrap_or_else(|_| zero_oid()))
+        Ok(GitOid::from_hex_for(trimmed, view.object_format)
+            .unwrap_or_else(|_| zero_oid_in(view.object_format)))
     }
 }
 
@@ -464,7 +472,8 @@ impl StashLogEntry {
 
     fn with_old(self, old: GitOid) -> Self {
         let mut raw = self.raw.clone();
-        raw[..40].copy_from_slice(old.to_hex().as_bytes());
+        let len = self.new.format().hex_len();
+        raw[..len].copy_from_slice(old.to_hex().as_bytes());
         Self {
             old,
             new: self.new,
@@ -504,6 +513,25 @@ pub fn lookup_stash_oid(view: &crate::recovery::View) -> Result<Option<GitOid>> 
 ///
 /// Returns an error if a line is truncated, malformed, or contains forbidden bytes.
 pub fn parse_stash_log(bytes: &[u8]) -> Result<Vec<StashLogEntry>> {
+    parse_stash_log_in(bytes, ObjectFormat::Sha1)
+}
+
+/// Parse a stash reflog whose format is not otherwise known, accepting both hash lengths.
+///
+/// # Errors
+///
+/// Returns an error if neither format produces a valid log.
+pub fn parse_stash_log_auto(bytes: &[u8]) -> Result<Vec<StashLogEntry>> {
+    parse_stash_log_in(bytes, ObjectFormat::Sha1)
+        .or_else(|_| parse_stash_log_in(bytes, ObjectFormat::Sha256))
+}
+
+/// Parse a stash reflog using the repository's object format.
+///
+/// # Errors
+///
+/// Returns an error if a line is truncated, malformed, or uses a foreign object id length.
+pub fn parse_stash_log_in(bytes: &[u8], format: ObjectFormat) -> Result<Vec<StashLogEntry>> {
     let mut entries = Vec::new();
     let mut offset = 0;
     while offset < bytes.len() {
@@ -515,7 +543,7 @@ pub fn parse_stash_log(bytes: &[u8]) -> Result<Vec<StashLogEntry>> {
             })?;
         let end = offset + relative_end;
         let line = &bytes[offset..=end];
-        let (old, new) = parse_stash_line(&line[..line.len() - 1])?;
+        let (old, new) = parse_stash_line(&line[..line.len() - 1], format)?;
         entries.push(StashLogEntry {
             old,
             new,
@@ -526,7 +554,7 @@ pub fn parse_stash_log(bytes: &[u8]) -> Result<Vec<StashLogEntry>> {
     Ok(entries)
 }
 
-fn parse_stash_line(line: &[u8]) -> Result<(GitOid, GitOid)> {
+fn parse_stash_line(line: &[u8], format: ObjectFormat) -> Result<(GitOid, GitOid)> {
     if line.contains(&0) {
         return Err(Error::CorruptRecovery(
             "stash reflog line contains a NUL byte".to_owned(),
@@ -545,8 +573,8 @@ fn parse_stash_line(line: &[u8]) -> Result<(GitOid, GitOid)> {
     }
     let left = &line[..tab];
     let mut fields = left.splitn(3, |&byte| byte == b' ');
-    let old = parse_stash_oid(fields.next())?;
-    let new = parse_stash_oid(fields.next())?;
+    let old = parse_stash_oid(fields.next(), format)?;
+    let new = parse_stash_oid(fields.next(), format)?;
     let ident_and_time = fields.next().ok_or_else(|| {
         Error::CorruptRecovery("stash reflog line is missing identity and time".to_owned())
     })?;
@@ -586,11 +614,11 @@ fn last_space(bytes: &[u8], end: usize) -> Option<usize> {
     bytes[..end].iter().rposition(|&byte| byte == b' ')
 }
 
-fn parse_stash_oid(field: Option<&[u8]>) -> Result<GitOid> {
+fn parse_stash_oid(field: Option<&[u8]>, format: ObjectFormat) -> Result<GitOid> {
     let hex = field.ok_or_else(|| {
         Error::CorruptRecovery("stash reflog line is missing an object ID".to_owned())
     })?;
-    if hex.len() != 40
+    if hex.len() != format.hex_len()
         || !hex
             .iter()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
@@ -602,7 +630,7 @@ fn parse_stash_oid(field: Option<&[u8]>) -> Result<GitOid> {
     let text = std::str::from_utf8(hex).map_err(|_| {
         Error::CorruptRecovery("stash reflog object ID is not lowercase hex".to_owned())
     })?;
-    GitOid::from_hex(text.as_bytes())
+    GitOid::from_hex_for(text.as_bytes(), format)
         .map_err(|_| Error::CorruptRecovery("stash reflog object ID is malformed".to_owned()))
 }
 

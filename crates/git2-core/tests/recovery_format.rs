@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use git2_core::Error;
 use git2_core::object::GitOid;
+use git2_core::object::ObjectFormat;
 use git2_core::recovery::{
     CapturePolicy, ContentId, Operation, OperationKind, RecoveryStore, RetainedObject, View,
 };
@@ -28,6 +29,7 @@ fn sample_view() -> View {
         refs: Vec::new(),
         index: None,
         files: Vec::new(),
+        object_format: ObjectFormat::Sha1,
         retained_objects: Vec::new(),
     }
 }

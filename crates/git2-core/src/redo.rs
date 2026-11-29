@@ -31,7 +31,7 @@ pub struct RedoOutcome {
 /// is not a `git2:undo`, or the live state diverged from that undo's recorded
 /// `after` view.
 pub fn plan(repo: &LocalRepository) -> Result<MutationPlan> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
             "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
@@ -75,7 +75,7 @@ pub fn apply_with_hook(
     repo: &LocalRepository,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<RedoOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
             "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),

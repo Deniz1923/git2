@@ -33,7 +33,7 @@ pub struct UndoOutcome {
 /// not undoable (e.g. `adopt`, `checkpoint`, or an outside Git mutation), or the live
 /// state diverged semantically from that operation's recorded `after` view.
 pub fn plan(repo: &LocalRepository) -> Result<MutationPlan> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
             "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
@@ -77,7 +77,7 @@ pub fn apply_with_hook(
     repo: &LocalRepository,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<UndoOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
             "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
