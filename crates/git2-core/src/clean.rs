@@ -240,7 +240,7 @@ fn build_plan(
         Case::Sensitive
     };
     let profile = IgnoreProfile::for_live(
-        repo.git_dir(),
+        repo.common_dir(),
         repo.workdir(),
         &worktree,
         repo.global_excludes_file()?,

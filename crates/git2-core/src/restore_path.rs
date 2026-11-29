@@ -362,7 +362,7 @@ fn prepare(
             Case::Sensitive
         };
         let profile = IgnoreProfile::for_target(
-            repo.git_dir(),
+            repo.common_dir(),
             repo.workdir(),
             excludes,
             case,

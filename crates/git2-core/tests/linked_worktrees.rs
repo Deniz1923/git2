@@ -13,9 +13,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use bstr::BString;
+use git2_core::clean::{self, CleanOptions};
 use git2_core::recovery::{RecoveryStore, View};
 use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::reset::ResetMode;
+use git2_core::restore_path::{self, PathRestoreOptions};
 use git2_core::transaction::{self, Failpoint, RecoveryOutcome};
 use git2_core::{Error, branch, commit, redo, reset, restore, stage, switch, undo};
 
@@ -699,4 +701,245 @@ fn unborn_linked_worktree_is_supported() {
         view_refs(&repo, adopt.view_id).head,
         b"ref: refs/heads/fresh\n"
     );
+}
+
+/// Pack every ref so that tests below exercise `WritePackedRefs`, not just loose refs.
+fn pack_all_refs(fix: &Fixture) {
+    git(&fix.main, &["pack-refs", "--all"]);
+    assert!(!fix.main.join(".git/refs/heads/main").exists());
+    assert!(fix.main.join(".git/packed-refs").exists());
+}
+
+#[test]
+fn packed_branch_checked_out_in_main_worktree_cannot_be_deleted_from_linked() {
+    let fix = fixture();
+    pack_all_refs(&fix);
+    let repo = LocalRepository::discover(&fix.linked).unwrap();
+    adopt_linked(&fix);
+
+    // Ordinary Git refuses: `main` is checked out in the main worktree.
+    let oracle = git_allow_failure(&fix.linked, &["branch", "-D", "main"]);
+    assert!(
+        !oracle.status.success(),
+        "git must refuse to delete a branch checked out in another worktree"
+    );
+
+    let packed_before = fs::read(fix.main.join(".git/packed-refs")).unwrap();
+    let head_before = fs::read(fix.main.join(".git/HEAD")).unwrap();
+    let index_before = fs::read(fix.linked_git.join("index")).unwrap();
+
+    let err = branch::delete(&repo, "main", true).unwrap_err();
+    assert!(
+        err.to_string().contains("checked out in another worktree"),
+        "{err}"
+    );
+    let err = branch::rename(&repo, Some("main"), "moved").unwrap_err();
+    assert!(
+        err.to_string().contains("checked out in another worktree"),
+        "{err}"
+    );
+
+    assert_eq!(
+        fs::read(fix.main.join(".git/packed-refs")).unwrap(),
+        packed_before
+    );
+    assert_eq!(fs::read(fix.main.join(".git/HEAD")).unwrap(), head_before);
+    assert_eq!(
+        fs::read(fix.linked_git.join("index")).unwrap(),
+        index_before
+    );
+    assert_eq!(rev_parse(&fix.main, "refs/heads/main"), fix.base);
+    assert!(
+        !RecoveryStore::open(repo.git_dir())
+            .unwrap()
+            .has_pending()
+            .unwrap()
+    );
+    fsck(&fix.main);
+}
+
+#[test]
+fn restore_refuses_to_rewind_packed_branch_checked_out_in_main_worktree() {
+    let fix = fixture();
+    pack_all_refs(&fix);
+    let repo = LocalRepository::discover(&fix.linked).unwrap();
+    let adopt = adopt_linked(&fix);
+
+    // Advance `main` (checked out in the main worktree) with ordinary Git and repack so its
+    // only record is the shared packed-refs buffer.
+    fs::write(fix.main.join("second.txt"), b"second\n").unwrap();
+    git(&fix.main, &["add", "second.txt"]);
+    git(&fix.main, &["commit", "--quiet", "-m", "second"]);
+    git(&fix.main, &["pack-refs", "--all"]);
+    let tip = rev_parse(&fix.main, "HEAD");
+    assert_ne!(tip, fix.base);
+    let packed_before = fs::read(fix.main.join(".git/packed-refs")).unwrap();
+
+    // The read-only planner refuses before touching any state.
+    let err = restore::plan(&repo, adopt.view_id).unwrap_err();
+    assert!(
+        err.to_string().contains("checked out in another worktree"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read(fix.main.join(".git/packed-refs")).unwrap(),
+        packed_before
+    );
+    assert!(
+        !RecoveryStore::open(repo.git_dir())
+            .unwrap()
+            .has_pending()
+            .unwrap()
+    );
+
+    // Applying also refuses: the adopted view would rewind the shared branch.
+    let err = restore::apply(&repo, adopt.view_id).unwrap_err();
+    assert!(
+        err.to_string().contains("checked out in another worktree"),
+        "{err}"
+    );
+    assert_eq!(rev_parse(&fix.main, "refs/heads/main"), tip);
+    assert_eq!(
+        fs::read(fix.main.join(".git/packed-refs")).unwrap(),
+        packed_before
+    );
+    fsck(&fix.main);
+    fsck(&fix.linked);
+}
+
+#[test]
+fn linked_worktree_restore_honors_shared_info_exclude() {
+    let fix = fixture();
+    // `.git/info/exclude` lives in the common dir and is shared by both worktrees.
+    fs::write(fix.main.join(".git/info/exclude"), b"secret.txt\n").unwrap();
+    let repo = LocalRepository::discover(&fix.linked).unwrap();
+    let adopt = adopt_linked(&fix);
+
+    fs::write(fix.linked.join("secret.txt"), b"secret\n").unwrap();
+    let status = git(
+        &fix.linked,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    );
+    assert!(
+        !String::from_utf8_lossy(&status).contains("secret.txt"),
+        "ordinary Git ignores the file: {}",
+        String::from_utf8_lossy(&status)
+    );
+
+    // A no-op restore must leave the ignored file out of recovery scope and untouched.
+    let plan = restore::plan(&repo, adopt.view_id).unwrap();
+    assert!(plan.changes.is_empty(), "{:?}", plan.changes);
+    restore::apply(&repo, adopt.view_id).unwrap();
+    assert_eq!(
+        fs::read(fix.linked.join("secret.txt")).unwrap(),
+        b"secret\n"
+    );
+    assert!(porcelain_z(&fix.linked).is_empty());
+    fsck(&fix.linked);
+}
+
+#[test]
+fn linked_worktree_clean_honors_shared_info_exclude() {
+    let fix = fixture();
+    fs::write(fix.main.join(".git/info/exclude"), b"cache/\n").unwrap();
+    let repo = LocalRepository::discover(&fix.linked).unwrap();
+    adopt_linked(&fix);
+
+    fs::create_dir(fix.linked.join("cache")).unwrap();
+    let options = CleanOptions {
+        dry_run: true,
+        force: false,
+        dirs: true,
+        paths: Vec::new(),
+    };
+    let plan = clean::plan(&repo, &fix.linked, &options).unwrap();
+    assert!(
+        !plan
+            .entries
+            .iter()
+            .any(|entry| entry.path.as_slice() == b"cache"),
+        "git2 clean targeted the ignored directory: {:?}",
+        plan.entries
+    );
+    let oracle = git(&fix.linked, &["clean", "-nd"]);
+    assert!(
+        !String::from_utf8_lossy(&oracle).contains("cache"),
+        "ordinary Git must not clean an ignored directory: {}",
+        String::from_utf8_lossy(&oracle)
+    );
+
+    clean::apply(
+        &repo,
+        &fix.linked,
+        &CleanOptions {
+            dry_run: false,
+            force: true,
+            dirs: true,
+            paths: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert!(fix.linked.join("cache").is_dir());
+    fsck(&fix.linked);
+}
+
+#[test]
+fn linked_worktree_add_refuses_file_ignored_by_shared_info_exclude() {
+    let fix = fixture();
+    fs::write(fix.main.join(".git/info/exclude"), b"secret.txt\n").unwrap();
+    let repo = LocalRepository::discover(&fix.linked).unwrap();
+    adopt_linked(&fix);
+
+    fs::write(fix.linked.join("secret.txt"), b"secret\n").unwrap();
+    let oracle = git_allow_failure(&fix.linked, &["add", "secret.txt"]);
+    assert!(
+        !oracle.status.success(),
+        "ordinary Git refuses the ignored file"
+    );
+
+    let err = stage::apply(&repo, &fix.linked, false, &[OsString::from("secret.txt")]).unwrap_err();
+    assert!(err.to_string().contains("ignored"), "{err}");
+    assert!(!String::from_utf8_lossy(&ls_files_z(&fix.linked)).contains("secret.txt"));
+    fsck(&fix.linked);
+}
+
+#[test]
+fn path_restore_staged_honors_shared_info_exclude_in_linked_worktree() {
+    let fix = fixture();
+    fs::write(fix.main.join(".git/info/exclude"), b"secret.txt\n").unwrap();
+
+    // Ordinary Git must be used to track an otherwise-ignored file (`git add -f`).
+    fs::write(fix.linked.join("secret.txt"), b"secret\n").unwrap();
+    git(&fix.linked, &["add", "-f", "secret.txt"]);
+    git(&fix.linked, &["commit", "--quiet", "-m", "secret"]);
+    let repo = LocalRepository::discover(&fix.linked).unwrap();
+    adopt_linked(&fix);
+
+    // Unstage `secret.txt` from the base tree. The on-disk copy becomes ignored via the
+    // shared exclude, so it must remain on disk but leave recovery scope.
+    let outcome = restore_path::apply(
+        &repo,
+        &fix.linked,
+        &PathRestoreOptions {
+            staged: true,
+            worktree: false,
+            source: Some("HEAD~1".to_owned()),
+        },
+        &[OsString::from("secret.txt")],
+    )
+    .unwrap();
+    let after = view_refs(&repo, outcome.after_view);
+    assert!(
+        after
+            .files
+            .iter()
+            .all(|file| file.path.as_slice() != b"secret.txt"),
+        "an ignored file must not be captured in the target view"
+    );
+    assert_eq!(
+        fs::read(fix.linked.join("secret.txt")).unwrap(),
+        b"secret\n"
+    );
+    assert!(!String::from_utf8_lossy(&ls_files_z(&fix.linked)).contains("secret.txt"));
+    fsck(&fix.linked);
 }

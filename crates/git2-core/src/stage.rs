@@ -184,7 +184,7 @@ fn scan_stage_targets(
         Case::Sensitive
     };
     let ignore_profile = IgnoreProfile::for_live(
-        repo.git_dir(),
+        repo.common_dir(),
         repo.workdir(),
         &worktree,
         excludes_file,

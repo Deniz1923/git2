@@ -116,7 +116,7 @@ pub(crate) fn plan_prepared(
         Case::Sensitive
     };
     let target_profile = IgnoreProfile::for_target(
-        repo.git_dir(),
+        repo.common_dir(),
         repo.workdir(),
         excludes_file.clone(),
         case,
@@ -133,7 +133,7 @@ pub(crate) fn plan_prepared(
 
     let worktree = CheckedRoot::open(repo.workdir())?;
     let current_profile = IgnoreProfile::for_live(
-        repo.git_dir(),
+        repo.common_dir(),
         repo.workdir(),
         &worktree,
         excludes_file,

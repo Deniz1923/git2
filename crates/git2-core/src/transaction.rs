@@ -1937,12 +1937,12 @@ pub(crate) fn ensure_no_other_worktree_branch(
     repo: &LocalRepository,
     actions: &[Action],
 ) -> Result<()> {
-    let mut targets: Vec<&BString> = Vec::new();
+    let mut targets: Vec<BString> = Vec::new();
     for action in actions {
         match action {
             Action::WriteRef { name, .. } | Action::RemoveRef { name, .. } => {
                 if name.starts_with(b"refs/heads/") {
-                    targets.push(name);
+                    targets.push(name.clone());
                 }
             }
             Action::WriteHead { target, .. } => {
@@ -1950,23 +1950,28 @@ pub(crate) fn ensure_no_other_worktree_branch(
                 if let Some(branch) = trimmed.strip_prefix(b"ref: ")
                     && branch.starts_with(b"refs/heads/")
                 {
-                    targets.push(target);
+                    targets.push(BString::from(branch.to_vec()));
                 }
+            }
+            Action::WritePackedRefs {
+                expected_before,
+                target,
+            } => {
+                // A packed-only branch can be deleted, renamed, or rewound without any
+                // WriteRef/RemoveRef action, so diff the packed buffers as well.
+                targets.extend(crate::refs::packed_refs_changed_heads(
+                    expected_before.as_deref().map(std::vec::Vec::as_slice),
+                    target.as_deref().map(std::vec::Vec::as_slice),
+                )?);
             }
             _ => {}
         }
     }
-    for target in targets {
-        // WriteHead targets are `ref: refs/heads/...` rather than a bare ref name.
-        let name = target
-            .as_slice()
-            .strip_prefix(b"ref: ")
-            .unwrap_or(target.as_slice());
-        let name = crate::reset::trim_newline(name);
-        if repo.branch_checked_out_elsewhere(name)? {
+    for name in &targets {
+        if repo.branch_checked_out_elsewhere(name.as_slice())? {
             return Err(Error::UnsupportedRepository(format!(
                 "branch {} is checked out in another worktree",
-                escape_path_bytes(name)
+                escape_path_bytes(name.as_slice())
             )));
         }
     }
