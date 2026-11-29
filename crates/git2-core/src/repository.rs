@@ -520,6 +520,26 @@ impl LocalRepository {
         })
     }
 
+    /// Append a `git2:hooks` operation for post-success hook mutations, if any.
+    ///
+    /// Post-commit and post-checkout hooks run after their triggering transaction has
+    /// completed and released the recovery lock. Re-acquiring the lock here and recording the
+    /// resulting live view keeps those mutations undoable: `git2 undo` can remove the hook
+    /// changes before undoing the commit or switch that triggered them. A hook that did not
+    /// change the view appends no operation, so a silent hook does not add undo noise.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a pending transaction exists, the current state cannot be captured
+    /// and persisted safely, or the immutable recovery records cannot be written.
+    pub(crate) fn record_post_hook_view_locked(
+        &self,
+        store: &RecoveryStore,
+        lock: &RecoveryLock,
+    ) -> Result<ExternalImport> {
+        self.record_view_locked(store, lock, OperationKind::Git2(BString::from("hooks")))
+    }
+
     pub(crate) fn capture_and_persist_view_with_known(
         &self,
         store: &RecoveryStore,

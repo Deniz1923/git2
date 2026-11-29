@@ -1,11 +1,19 @@
-//! Opt-in client hook execution with durable pre-hook snapshots.
+//! Opt-in client hook execution with durable pre-hook and post-hook snapshots.
 //!
 //! Hooks are disabled by default. A repository can opt in with `git2.runHooks = true` or a
 //! caller can pass [`HookOptions::run_hooks`]; `--no-verify` skips commit hooks entirely, like
-//! Git. Before any hook runs, the current repository state is recorded as an immutable
-//! `git2:pre-hook` operation, and after hooks finish the resulting state is recorded as
+//! Git. Before any commit hook runs, the current repository state is recorded as an immutable
+//! `git2:pre-hook` operation, and after commit hooks finish the resulting state is recorded as
 //! `git2:hooks`. Both operations are durable views, so hook file/index mutations stay
 //! recoverable with `git2 undo` or `git2 restore --view`.
+//!
+//! Post-success hooks (`post-commit` for `commit`/`commit --amend` and `post-checkout` for
+//! `switch`) run after the triggering transaction has committed and released the recovery
+//! lock. Once a post hook has actually run, `run_post_hook` re-acquires that lock and records
+//! its mutations as another `git2:hooks` operation, but only when the live view changed. This
+//! keeps a hook that rewrites the worktree or index from becoming an unjournaled outside
+//! change that would block `git2 undo`; the hook changes are removed first, then the commit or
+//! switch itself can be undone.
 
 use std::ffi::OsString;
 use std::fs;
@@ -272,11 +280,19 @@ pub(crate) fn run_commit_hooks(
     Ok(Some(message))
 }
 
-/// Run a post-success hook, returning a warning string when it fails.
+/// Run a post-success hook, snapshotting any mutations it makes.
+///
+/// The triggering transaction has already committed and dropped the recovery lock before this
+/// function is called. When a hook actually ran, the lock is re-acquired and the resulting live
+/// view is recorded as a `git2:hooks` operation (only when it changed), so a hook that rewrites
+/// tracked files or creates untracked files stays undoable. A failing post hook is snapshotted
+/// too, because it may still have mutated the worktree before exiting non-zero.
 ///
 /// # Errors
 ///
-/// Returns an error if the hook cannot be started; a non-zero exit is reported as a warning.
+/// Returns an error if the hook cannot be started, the recovery lock cannot be re-acquired, or
+/// the post-hook view cannot be captured and persisted. A non-zero hook exit is reported as a
+/// warning rather than an error.
 pub(crate) fn run_post_hook(
     repo: &LocalRepository,
     name: &str,
@@ -286,6 +302,10 @@ pub(crate) fn run_post_hook(
     let Some(status) = invoke(repo, name, args, commit_environment)? else {
         return Ok(None);
     };
+    let store = RecoveryStore::open(repo.git_dir())?;
+    let lock = store.try_lock()?;
+    repo.record_post_hook_view_locked(&store, &lock)?;
+    drop(lock);
     if status.success() {
         Ok(None)
     } else {

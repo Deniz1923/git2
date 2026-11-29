@@ -15,6 +15,7 @@ use git2_core::hooks::HookOptions;
 use git2_core::oplog::{self, OplogOptions};
 use git2_core::recovery::RecoveryStore;
 use git2_core::repository::{AdoptOptions, LocalRepository};
+use git2_core::restore;
 use git2_core::signing::SignRequest;
 use git2_core::stage;
 use git2_core::switch::{self, SwitchTarget};
@@ -528,6 +529,232 @@ fn amend_runs_hooks_and_a_failing_pre_commit_keeps_the_snapshot() {
     undo::apply(&repository).unwrap();
     assert_eq!(head_oid(dir.path()), amended.commit_oid.to_hex());
     assert_eq!(fs::read(dir.path().join("f.txt")).unwrap(), b"v3\n");
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn post_commit_hook_mutations_are_journaled_and_undo_restores_them() {
+    let dir = init_adopted_repo();
+    fs::write(dir.path().join("a.txt"), b"v0\n").unwrap();
+    git(dir.path(), &["add", "a.txt"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "seed"]);
+    let seed = head_oid(dir.path());
+    let repository = repo(dir.path());
+
+    default_hook(
+        dir.path(),
+        "post-commit",
+        "#!/bin/sh\nprintf 'hook-touched\\n' > a.txt\nprintf 'hook-created\\n' > 'hook-created.txt'\nprintf 'odd\\n' > '-spaced name.txt'\n",
+    );
+    fs::write(dir.path().join("a.txt"), b"v1\n").unwrap();
+    stage::apply(&repository, dir.path(), true, &[]).unwrap();
+    let staged_index = git(dir.path(), &["ls-files", "--stage", "-z"]).stdout;
+    let outcome =
+        commit::apply_with_options(&repository, "hooked commit", commit_options()).unwrap();
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    assert_eq!(
+        fs::read(dir.path().join("a.txt")).unwrap(),
+        b"hook-touched\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("hook-created.txt")).unwrap(),
+        b"hook-created\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("-spaced name.txt")).unwrap(),
+        b"odd\n"
+    );
+
+    // The post-hook mutations are a durable git2:hooks operation rather than an unjournaled
+    // outside change, so undo no longer refuses and removes them first.
+    let kinds = operation_kinds(dir.path());
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| kind.as_str() == "git2:hooks")
+            .count(),
+        1,
+        "{kinds:?}"
+    );
+    undo::apply(&repository).unwrap();
+    assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"v1\n");
+    assert!(!dir.path().join("hook-created.txt").exists());
+    assert!(!dir.path().join("-spaced name.txt").exists());
+    assert_eq!(head_oid(dir.path()), outcome.commit_oid.to_hex());
+    assert_eq!(
+        git(dir.path(), &["ls-files", "--stage", "-z"]).stdout,
+        staged_index
+    );
+
+    // Undo of the undo re-applies the hook snapshot, the documented undo/redo semantics.
+    undo::apply(&repository).unwrap();
+    assert_eq!(
+        fs::read(dir.path().join("a.txt")).unwrap(),
+        b"hook-touched\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("hook-created.txt")).unwrap(),
+        b"hook-created\n"
+    );
+
+    // The whole hooked commit can also be rolled back to its byte-exact pre-commit view.
+    let store = RecoveryStore::open(dir.path().join(".git")).unwrap();
+    let entries = oplog::read(&store, &OplogOptions::default()).unwrap();
+    let commit_before = entries
+        .iter()
+        .find(|entry| entry.kind == "git2:commit")
+        .expect("commit operation is recorded")
+        .operation
+        .before;
+    restore::apply(&repository, commit_before).unwrap();
+    assert_eq!(head_oid(dir.path()), seed);
+    assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"v1\n");
+    assert!(!dir.path().join("hook-created.txt").exists());
+    assert!(!dir.path().join("-spaced name.txt").exists());
+    assert_eq!(
+        git(dir.path(), &["ls-files", "--stage", "-z"]).stdout,
+        staged_index
+    );
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn silent_post_commit_hook_appends_no_hook_operation() {
+    let dir = init_adopted_repo();
+    fs::write(dir.path().join("f.txt"), b"v1\n").unwrap();
+    let repository = repo(dir.path());
+    stage::apply(&repository, dir.path(), true, &[]).unwrap();
+    default_hook(dir.path(), "post-commit", "#!/bin/sh\nexit 0\n");
+
+    commit::apply_with_options(&repository, "silent hook", commit_options()).unwrap();
+    let kinds = operation_kinds(dir.path());
+    assert!(
+        !kinds.iter().any(|kind| kind == "git2:hooks"),
+        "a hook that changed nothing must not add undo noise: {kinds:?}"
+    );
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn failing_post_commit_hook_still_snapshots_its_mutations() {
+    let dir = init_adopted_repo();
+    fs::write(dir.path().join("f.txt"), b"v1\n").unwrap();
+    let repository = repo(dir.path());
+    stage::apply(&repository, dir.path(), true, &[]).unwrap();
+    default_hook(
+        dir.path(),
+        "post-commit",
+        "#!/bin/sh\nprintf 'changed by failing hook\\n' > f.txt\nexit 3\n",
+    );
+
+    let outcome =
+        commit::apply_with_options(&repository, "failing post", commit_options()).unwrap();
+    assert!(outcome.warnings.iter().any(|w| w.contains("post-commit")));
+    assert_eq!(
+        fs::read(dir.path().join("f.txt")).unwrap(),
+        b"changed by failing hook\n"
+    );
+    let kinds = operation_kinds(dir.path());
+    assert!(kinds.iter().any(|kind| kind == "git2:hooks"), "{kinds:?}");
+
+    undo::apply(&repository).unwrap();
+    assert_eq!(fs::read(dir.path().join("f.txt")).unwrap(), b"v1\n");
+    assert_eq!(head_oid(dir.path()), outcome.commit_oid.to_hex());
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn amend_post_commit_hook_mutations_are_journaled_and_undoable() {
+    let dir = init_adopted_repo();
+    fs::write(dir.path().join("f.txt"), b"v1\n").unwrap();
+    let repository = repo(dir.path());
+    stage::apply(&repository, dir.path(), true, &[]).unwrap();
+    commit::apply(&repository, "root").unwrap();
+
+    fs::write(dir.path().join("f.txt"), b"v2\n").unwrap();
+    stage::apply(&repository, dir.path(), true, &[]).unwrap();
+    default_hook(
+        dir.path(),
+        "post-commit",
+        "#!/bin/sh\nprintf 'amend-hook\\n' > f.txt\nprintf 'amend-created\\n' > amend-created.txt\n",
+    );
+    let root = head_oid(dir.path());
+    let amended =
+        amend::apply_with_options(&repository, AmendMessage::NoEdit, commit_options()).unwrap();
+    assert_ne!(amended.commit_oid.to_hex(), root);
+    assert_eq!(fs::read(dir.path().join("f.txt")).unwrap(), b"amend-hook\n");
+    let kinds = operation_kinds(dir.path());
+    assert!(kinds.iter().any(|kind| kind == "git2:hooks"), "{kinds:?}");
+
+    undo::apply(&repository).unwrap();
+    assert_eq!(fs::read(dir.path().join("f.txt")).unwrap(), b"v2\n");
+    assert!(!dir.path().join("amend-created.txt").exists());
+    assert_eq!(head_oid(dir.path()), amended.commit_oid.to_hex());
+
+    undo::apply(&repository).unwrap();
+    assert_eq!(fs::read(dir.path().join("f.txt")).unwrap(), b"amend-hook\n");
+    assert_eq!(
+        fs::read(dir.path().join("amend-created.txt")).unwrap(),
+        b"amend-created\n"
+    );
+    assert_eq!(head_oid(dir.path()), amended.commit_oid.to_hex());
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn post_checkout_hook_mutations_are_journaled_and_undoable() {
+    let dir = init_adopted_repo();
+    fs::write(dir.path().join("f.txt"), b"first\n").unwrap();
+    git(dir.path(), &["add", "f.txt"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "first commit"]);
+    git(dir.path(), &["branch", "base"]);
+    fs::write(dir.path().join("f.txt"), b"second\n").unwrap();
+    git(dir.path(), &["add", "f.txt"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "second commit"]);
+    default_hook(
+        dir.path(),
+        "post-checkout",
+        "#!/bin/sh\nprintf 'checkout-hook\\n' > f.txt\nprintf 'checkout-created\\n' > checkout-created.txt\n",
+    );
+    let repository = repo(dir.path());
+
+    let outcome = switch::apply_with_options(
+        &repository,
+        &SwitchTarget::Branch("base".to_owned()),
+        options(),
+    )
+    .unwrap();
+    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+    assert_eq!(
+        fs::read(dir.path().join("f.txt")).unwrap(),
+        b"checkout-hook\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("checkout-created.txt")).unwrap(),
+        b"checkout-created\n"
+    );
+    let kinds = operation_kinds(dir.path());
+    assert!(kinds.iter().any(|kind| kind == "git2:hooks"), "{kinds:?}");
+
+    undo::apply(&repository).unwrap();
+    assert_eq!(fs::read(dir.path().join("f.txt")).unwrap(), b"first\n");
+    assert!(!dir.path().join("checkout-created.txt").exists());
+    assert_eq!(
+        head_oid(dir.path()),
+        String::from_utf8(git(dir.path(), &["rev-parse", "base"]).stdout)
+            .unwrap()
+            .trim()
+    );
+
+    undo::apply(&repository).unwrap();
+    assert_eq!(
+        fs::read(dir.path().join("f.txt")).unwrap(),
+        b"checkout-hook\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("checkout-created.txt")).unwrap(),
+        b"checkout-created\n"
+    );
     git(dir.path(), &["fsck", "--full", "--strict"]);
 }
 
