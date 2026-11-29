@@ -298,6 +298,12 @@ Tests exist to prove Git interoperability and recovery safety using ordinary `gi
 - **Test refusal before mutation:** verify unsupported states return errors with zero disk/sidecar writes.
 - **No ignored placeholders:** do not check in `#[ignore]`, `todo!()`, or `unimplemented!()` tests.
 
+Environment-dependent tests:
+
+- `signing.rs::openpgp_signs_with_agent_when_available` needs a `gpg-agent` that can start (it talks over a Unix socket). Where key generation fails, such as in a seccomp sandbox, it prints `skipping: gpg-agent unavailable` and returns, so a green run there has not exercised real OpenPGP signing. SSH signing tests always run.
+- `scan_concurrency.rs::concurrent_ordinary_git_never_yields_a_torn_view` races real `git add`/`git commit` against `checkpoint` for about 3 s. It is timing-dependent by design; a failure under heavy load is a real race to investigate, not noise to retry away.
+- The 512 MiB streaming test in `streaming_cli.rs` writes under `CARGO_TARGET_TMPDIR` (on disk, not `/tmp`) and needs about 1.5 GiB of free space.
+
 ### CI workflow
 
 `.github/workflows/ci.yml` runs on every push to `main` and pull request on `ubuntu-latest`:
