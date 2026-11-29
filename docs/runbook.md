@@ -5,24 +5,25 @@
 
 ## 1. What `git2` protects (and what it refuses)
 
-`git2` only manages local, single-worktree, non-bare SHA-1 Git repositories on Linux whose Git metadata lives directly in the worktree's own `.git/` directory.
+`git2` manages non-bare SHA-1 and SHA-256 Git repositories on Linux. Linked worktrees and `git init --separate-git-dir` layouts are supported: each worktree keeps its own sidecar at `<git_dir>/git2/` (`.git/worktrees/<id>/git2/` for a linked one) while shared refs and objects resolve through the common dir. **`git worktree remove` deletes that worktree's sidecar** — archive it first if its local operation history is still needed.
 
 Before any mutation, `git2` validates supported repository invariants and **refuses before touching Git state or creating pending records** when it sees:
 
-- linked worktrees, separate `GIT_DIR` / `core.worktree`, bare repositories, shallow clones, partial/promisor clones, reftable refs, or alternate object stores;
-- SHA-256 object format;
-- submodules / gitlinks in index or retained trees, split indexes, sparse indexes (`SKIP_WORKTREE` / `core.sparseCheckout`), resolve-undo (`REUC`) index extensions, unresolved merge conflicts, or in-progress `MERGE_HEAD` / `rebase-*` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `BISECT_LOG` / `sequencer`;
+- bare repositories, symlinked or unrecognized `.git` entries, shallow clones, partial/promisor clones, reftable refs, alternate object stores, or mixed-hash repositories (`extensions.compatObjectFormat`);
+- split indexes, sparse indexes (`index.sparse=true` / `sdir` entries), resolve-undo (`REUC`) index extensions, unresolved merge conflicts, or in-progress `MERGE_HEAD` / `rebase-*` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `BISECT_LOG` / `sequencer`;
+- a branch checked out in another worktree that the planned mutation would move or delete;
+- nested or uninitialized submodules under the worktree; index/tree gitlinks themselves are supported as opaque pinned pointers, and sparse checkouts with a regular index work in cone and non-cone mode;
 - active external `filter=` clean/smudge/process drivers (`git2 add`, `git2 reset --hard`) or non-UTF-8 `working-tree-encoding`;
 - active executable commit hooks **unless** you opt in with `git2.runHooks = true` / `--run-hooks`, or pass `--no-verify` to skip them; unsupported signing formats (`gpg.format=x509`, literal SSH `key::` keys), a non-UTF-8 `i18n.commitEncoding`, or `INTENT_TO_ADD` (`git add -N`) index entries during `git2 commit` / annotated `git2 tag -a`;
 - pre-existing foreign `.git/*.lock` files (`index.lock`, `HEAD.lock`, `packed-refs.lock`, or target ref `.lock`);
 - nested repositories, special files, and over-limit files during `git2 clean` (refused wholesale rather than skipped);
 - legacy format `1` or format `2` `.git/git2/` recovery stores (which are left untouched on disk), and any non-empty `pending/` during `git2 gc`.
 
-Ignored files, Git config files, reflogs, file ownership/ACLs/timestamps, and empty directories are outside the v0.1 recovery guarantee. Native ref mutations now **write** Git reflogs; those lines are append-only and are not captured in views.
+Ignored files, Git config files, reflogs, file ownership/ACLs/timestamps, and empty directories are outside the recovery guarantee; ignored directories, including populated ones, are never removed by restore, undo, reset, switch, or clean. Native ref mutations **write** Git reflogs; those lines are append-only and are not captured in views. The one exception is `.git/logs/refs/stash`, captured verbatim in views so stash drops are undoable.
 
 ## 2. Recovering from an interrupted `git2` command
 
-Every native mutating `git2` command (`restore` (view and path forms), `clean -f`, `reset`, `undo`, `redo`, `add`, `commit`, `commit --amend`, `branch`, `switch`, `tag`) writes an immutable plan and pending state into `.git/git2/pending/` **before** touching Git's index, refs, `HEAD`, or working tree. Delegated network and history mutations (`fetch`, `pull`, `push`, `remote remove`/`rename`, `merge`, `rebase`, `cherry-pick`, `revert`) write `.git/git2/pending/delegated`. Opt-in hooks add `git2:pre-hook` / `git2:hooks` snapshots so hook-only mutations remain undoable.
+Every native mutating `git2` command (`restore` (view and path forms), `clean -f`, `stash push`/`apply`/`pop`/`drop`, `reset`, `undo`, `redo`, `add`, `commit`, `commit --amend`, `branch`, `switch`, `tag`) writes an immutable plan and pending state into `.git/git2/pending/` **before** touching Git's index, refs, `HEAD`, or working tree. Delegated network and history mutations (`fetch`, `pull`, `push`, `remote remove`/`rename`, `merge`, `rebase`, `cherry-pick`, `revert`) write `.git/git2/pending/delegated`. Opt-in hooks add `git2:pre-hook` / `git2:hooks` snapshots so hook-only mutations remain undoable.
 
 If a process crashes or is killed mid-command, other `git2` commands stop and instruct you to inspect `.git/git2/pending/`:
 
@@ -69,8 +70,27 @@ If `git2 pull --merge` or `git2 pull --rebase` hits a merge/rebase conflict, `.g
 These commands delegate the conflict-prone step to installed Git. A conflict prints the unmerged paths (raw bytes) on standard error with the next steps and **exits 1**; this is an expected intermediate state, not data loss. `git2 recover --status` shows `phase: delegated` and `conflict state: present`.
 
 - **Resolve and record one undoable operation:** resolve conflicts in Git (`git add <path>`, then finish the operation), then run `git2 <kind> --continue`. Multiple `--continue` calls are normal for a multi-commit rebase or cherry-pick range; the original pending record stays active until Git finishes, and the single appended operation keeps the original pre-command `before_view`.
-- **Discard everything:** run `git2 <kind> --abort` (restores the exact pre-command view byte-for-byte without calling `git ... --abort`), or `git2 recover --rollback` if the process died. `git2 recover` after manual resolution strips an optional `REUC` index extension and finalizes one operation.
+- **Discard everything:** run `git2 <kind> --abort` (restores the exact pre-command view byte-for-byte without calling `git ... --abort`), or `git2 recover --rollback` if the process died. If you staged a conflict resolution with `git add`, the `REUC` index extension is normalized back to the captured raw index *before* any in-progress file is removed, so the abort cannot get stuck. `REBASE_HEAD`, `MERGE_AUTOSTASH`, `SQUASH_MSG`, `MERGE_RR`, and rebase directories are cleaned; rerere data under `rr-cache/` is preserved; pre-existing `ORIG_HEAD` / `FETCH_HEAD` bytes are restored and Git-created ones removed. `git2 recover` after manual resolution strips an optional `REUC` index extension and finalizes one operation.
 - Verify afterwards with `git fsck --full --strict` and `git2 oplog`.
+
+### Stash recovery
+
+`git2 stash push`, `apply`, `pop`, and `drop` are journaled as `git2:stash-*` operations. The stash list in `.git/logs/refs/stash` is captured verbatim in the pre-operation view and restored byte-for-byte by `git2 undo`, including after a drop (the dropped commit is retained as a root and survives `git reflog expire --expire=now --all` plus `git gc --prune=now`).
+
+- To undo a drop or pop: `git2 undo --dry-run`, then `git2 undo`. The stash entry, `refs/stash`, and the reflog text return exactly as captured.
+- If a stash command was interrupted: `git2 recover --status`, then `git2 recover` to finish or `git2 recover --rollback` to restore the pre-command view. Push and drop have dedicated failpoint coverage; a replayed reflog append is not duplicated and a short torn line is repaired.
+- A malformed stash reflog (incomplete line, missing message tab, malformed OID/identity/timestamp/timezone, multi-line message, or NUL byte) is refused before any mutation. Repair it with ordinary Git first, then retry.
+- `stash apply` refuses before mutation when a local change would be overwritten, a three-way merge would conflict, or an untracked file from the stash's `U` parent would be overwritten. Resolve or stash those changes and retry.
+- In linked worktrees the stash list and `refs/stash` are shared through the common dir. A concurrent ordinary Git edit to the stash reflog is detected as view divergence and refused rather than merged.
+
+### Concurrency and foreign-lock errors
+
+Captures use the rebuildable `.git/git2/statcache` and compare HEAD, refs, index, and file metadata before and after the scan, retrying up to three times. Messages you may see:
+
+- `repository changed during capture; retry` — repository state kept changing during the scan or diverged before `Applying`. Re-run when the other writer is idle; under sustained writes a command may refuse rather than succeed.
+- `unknown Git lock <path> is present; wait for the other Git process to finish` — an ordinary Git `index.lock`, `HEAD.lock`, `packed-refs.lock`, or ref `.lock` existed at capture start. Wait for that process; do not delete an unattributed lock.
+- `eligible file "<path>" changed while being captured` — a file changed size, inode, or mtime mid-stream; nothing torn was recorded.
+- Corrupt or unknown-version stat caches are silently ignored and rebuilt; `git2.statCache=false` disables cache reads if you want every file re-hashed.
 
 ### Remote `git2 push` notice
 
@@ -143,6 +163,6 @@ If ordinary `git` left a stale `.git/index.lock` or ref `.lock`, or edited files
 ## 5. Working with opt-in hooks and signing
 
 - Client hooks are off by default. An active `pre-commit`, `prepare-commit-msg`, `commit-msg`, or `post-commit` hook is refused with an opt-in hint. To run them, set `git2.runHooks = true` or pass `--run-hooks` to `git2 commit` / `git2 commit --amend` / `git2 switch`. `--no-verify` skips all commit hooks without an opt-in.
-- With hooks enabled, commit writes `.git/COMMIT_EDITMSG`, snapshots the pre-hook state as a `git2:pre-hook` operation, runs the hooks, re-reads the message and index, and appends `git2:hooks`. A failing `pre-commit`/`prepare-commit-msg`/`commit-msg` leaves no commit but leaves hook mutations undoable with `git2 undo`. `post-commit` and `post-checkout` failures only print `warning: \`<hook>\` hook failed with exit status <n>` on standard error; the commit/switch still succeeds. Hooks stream their own output and have no timeout, so a hanging hook will block the command.
+- With hooks enabled, commit writes `.git/COMMIT_EDITMSG`, snapshots the pre-hook state as a `git2:pre-hook` operation, runs the hooks, re-reads the message and index, and appends `git2:hooks`. A failing `pre-commit`/`prepare-commit-msg`/`commit-msg` leaves no commit but leaves hook mutations undoable with `git2 undo`. `post-commit` and `post-checkout` failures only print `warning: \`<hook>\` hook failed with exit status <n>` on standard error; the commit/switch still succeeds. A state-changing `post-commit` or `post-checkout` hook is snapshotted as another `git2:hooks` operation after the transaction completes, so the first `git2 undo` removes the hook's edits before undoing the commit/switch; a silent hook appends nothing. Use `git2 restore --view <id>` to jump directly to an earlier snapshot. Hooks stream their own output and have no timeout, so a hanging hook will block the command.
 - Signing is governed by `commit.gpgSign`, `tag.gpgSign`, `tag.forceSignAnnotated`, and `gpg.format`. Use `commit -S[<keyid>]` / `--gpg-sign[=<keyid>]` or `--no-gpg-sign`, and `tag -s` / `tag -u <keyid>` (signed tags require `-m`). OpenPGP uses `gpg.program` (default `gpg`) and SSH uses `gpg.ssh.program` (default `ssh-keygen`) with `user.signingKey` naming a private-key file. `gpg.format=x509`, literal `key::` keys, and `gpg.ssh.defaultKeyCommand` are refused. A failed signer changes nothing because signing happens before the journal starts; verify results with `git verify-commit` / `git verify-tag`.
 - `commit --amend` drops an old `gpgsig` / `gpgsig-sha256` header and adds a fresh signature only when signing is requested.

@@ -14,7 +14,9 @@ Errors are written to standard error and return a non-zero exit status. Successf
 
 The supported repository commands are available on Unix builds. Linux is the tested target. Local commands need no installed `git` binary at runtime; delegated history/network commands do. Opt-in signing programs (`gpg`, `ssh-keygen`) and opt-in client hooks are the only other external programs local commands may run.
 
-Native ref mutations write Git reflog entries under `core.logAllRefUpdates = true` (default: `HEAD`, `refs/heads/*`, `refs/remotes/*`, `refs/notes/*`), `always` (all refs, including tags), or `false` (only append to logs that already exist). Reflog identity comes from `GIT_COMMITTER_*` then `user.*`; non-commit mutations use a deterministic `git2 <git2@localhost>` fallback when no identity is configured. Reflogs are append-only history: `undo`, `redo`, and `restore --view` append `git2: undo <12-hex>`, `git2: redo <12-hex>`, or `git2: restore <12-hex-view-id>` lines rather than rewinding earlier ones. Reflogs are not part of recovery views.
+Non-bare SHA-1 and SHA-256 repositories are supported, including linked worktrees, `.git` files (`gitdir:` / `commondir`), `git init --separate-git-dir`, sparse checkouts with a regular index, and submodule gitlinks. Sparse indexes, partial/promisor clones, and mixed-hash repositories (`extensions.compatObjectFormat`) are refused before any write. In a linked worktree the private sidecar lives at `<git_dir>/git2/` (`.git/worktrees/<id>/git2/`), shared refs/objects come from the common dir, and any mutation that would move or delete a branch checked out in another worktree is refused. `git worktree remove` deletes that worktree's sidecar; archive it first if needed.
+
+Native ref mutations write Git reflog entries under `core.logAllRefUpdates = true` (default: `HEAD`, `refs/heads/*`, `refs/remotes/*`, `refs/notes/*`), `always` (all refs, including tags), or `false` (only append to logs that already exist). Reflog identity comes from `GIT_COMMITTER_*` then `user.*`; non-commit mutations use a deterministic `git2 <git2@localhost>` fallback when no identity is configured. Reflogs are append-only history: `undo`, `redo`, and `restore --view` append `git2: undo <12-hex>`, `git2: redo <12-hex>`, or `git2: restore <12-hex-view-id>` lines rather than rewinding earlier ones. Reflog appends are replay-aware: reconciliation skips a line that was already fully written, completes a partial line that prefixes the planned line, and truncates any other unterminated tail back to the last newline before appending. Reflogs are otherwise not part of recovery views; the single exception is `.git/logs/refs/stash`, captured verbatim in views for `git2 stash` recovery.
 
 ## `git2 adopt`
 
@@ -22,7 +24,7 @@ Native ref mutations write Git reflog entries under `core.logAllRefUpdates = tru
 git2 adopt [--max-file-mib <MiB>]
 ```
 
-Creates the first private recovery baseline in `.git/git2/`.
+Creates the first private recovery baseline in the current worktree's Git directory: `.git/git2/` for the main worktree, `.git/worktrees/<id>/git2/` for a linked worktree, or the external Git directory for `git init --separate-git-dir`. Shared branches, tags, and `packed-refs` come from the common directory; `HEAD`, `index`, `refs/worktree/*`, `refs/bisect/*`, and `refs/rewritten/*` come from the worktree Git directory. Each worktree has an independent operation log, lock, and pending journal, and recovery data is never a Git ref.
 
 Captured state:
 
@@ -45,6 +47,8 @@ Format 1 and format 2 sidecars are refused, not upgraded or removed. To start a 
 
 Captured baseline and checkpoint views can be previewed and applied with `git2 restore --view <id> [--dry-run]`. Eligible regular files are streamed through an incremental SHA-256 hasher and zlib encoder into create-only CAS temporaries before publication. Files above the persisted limit are refused before any sidecar bytes are written; a file that changes size, inode, or modification time during capture is refused rather than stored as torn content.
 
+Adoption accepts both SHA-1 and SHA-256 object formats (full Git IDs print as 40 or 64 lowercase hex digits). It also accepts sparse checkouts with a regular index: skip-worktree entries stay absent from the worktree and their flags are restored verbatim. Gitlink (`160000`) entries are opaque pinned pointers: `.gitmodules` is ordinary content, but submodule worktrees are never read or copied. The incremental scanner uses the owner-private, rebuildable `.git/git2/statcache`; see [checkpoint](#git2-checkpoint) and the [recovery format](recovery-format.md#stat-cache).
+
 ## `git2 checkpoint`
 
 ```text
@@ -63,10 +67,12 @@ Behavior:
 - If nothing changed, it returns the same view ID as the current view and appends no operation.
 - It requires an adopted repository and refuses before creating a sidecar in an unadopted one.
 - git2 does not monitor ordinary Git in the background. A checkpoint is an explicit snapshot taken when the command runs; outside edits are otherwise imported by `status` or `oplog` as `external-git` operations.
+- The scan is stat-cached: unchanged regular/executable files are matched by size, mtime, ctime, device, inode, and mode and are not re-read; cached content IDs are reused only while still present in the CAS and not racily clean (mtime must be strictly older than the cache write time at whole-second granularity). Corrupt or unknown-version caches are ignored and rebuilt. `git2.statCache = false` disables reading the cache while a fresh cache is still maintained.
+- Every capture also takes cheap before/after fingerprints of HEAD, refs, index, and captured file stat, retrying up to three times; a capture that keeps changing refuses with `repository changed during capture; retry`. A foreign `index.lock`, `HEAD.lock`, `packed-refs.lock`, or loose-ref `.lock` at capture start refuses with `unknown Git lock <path> is present; wait for the other Git process to finish` before any view is recorded.
 
 Like adoption and automatic imports, a checkpoint also retains the current Git object closure in the private sidecar: OIDs from the physical loose and packed refs (including values shadowed by a newer loose ref and peeled OIDs in `packed-refs`), the object named by HEAD (or an unborn branch with no object), concrete stage-zero index blobs, and valid cache-tree entries. It follows tag, commit, and tree edges to retain their referenced objects. Retention only reads Git objects and writes canonical bytes into the private CAS; it does not create or change public refs or Git objects.
 
-Scope and limits: checkpoint refuses indexes with resolve-undo (REUC) records and historical trees containing gitlink entries. Each retained object payload is bounded to 128 MiB, the map to 1,000,000 distinct Git objects, packed delta chains to depth 64 with a 128 MiB aggregate instruction budget, and the whole view to 64 MiB. A required object that is missing or over a limit refuses the checkpoint before a new view is exposed.
+Scope and limits: checkpoint refuses indexes with resolve-undo (REUC) records; gitlink entries in indexes and retained trees are pinned but never followed or retained as objects. Each retained object payload is bounded to 128 MiB, the map to 1,000,000 distinct Git objects, packed delta chains to depth 64 with a 128 MiB aggregate instruction budget, and the whole view to 64 MiB. A required object that is missing or over a limit refuses the checkpoint before a new view is exposed. `.git/logs/refs/stash` is captured verbatim as a named view ref record, and every new OID in that reflog is retained as a Git-object root.
 
 Earlier format 1 and format 2 stores are refused untouched; format 3 keeps the version 2 view/operation layout and stores CAS entries zlib-compressed on disk. Saved views can be restored later with `git2 restore --view <id>`, which rehydrates missing objects from the private CAS and runs through the 4-phase pending-transaction journal.
 
@@ -102,7 +108,7 @@ Options:
 
 With `-M`, porcelain v1 renders a rename as `R  <source> -> <destination>`; with `-z` it renders `R  <destination>\0<source>\0`, and combined states such as `RM` are preserved. Non-`-z` output applies Git's full C-style quoting to **every** path field (spaces, tabs, newlines, control bytes, `"`, `\`, and bytes ≥ 0x80 become octal escapes) instead of writing raw bytes. Without `-M`, rewrite tracking is explicitly disabled: delete/add pairs are shown even when `status.renames` or `diff.renames` is set in config. Only HEAD→index rewrites are detected; index→worktree and intent-to-add renames are not, and no copy detection is exposed.
 
-On an adopted repository, `status` first imports a changed current state as one `external-git` recovery operation, retaining the current Git object closure in the sidecar. On an unadopted supported repository, it only calculates status. External imports use the same bounded streaming capture as checkpoints.
+On an adopted repository, `status` first imports a changed current state as one `external-git` recovery operation, retaining the current Git object closure in the sidecar. On an unadopted supported repository, it only calculates status. External imports use the same stat-cached, multi-phase-consistent capture as checkpoints and refuse before recording anything if an ordinary Git lock is present. Submodule states match `git status --porcelain=v1` defaults (including ` M sub`, `M  sub`, and `diff.ignoreSubmodules` / per-submodule `ignore`), and skip-worktree entries are ignored as Git ignores them.
 
 ## `git2 diff`
 
@@ -116,7 +122,7 @@ Arguments before `--` are disambiguated as Git does: a value that resolves as a 
 
 Output matches Git's unified format byte-for-byte: `diff --git a/<p> b/<p>`, mode changes, `index <7hex>..<7hex>[ <mode>]`, `---`/`+++`, three context lines, `\ No newline at end of file`, binary notices (NUL in the first 8000 bytes), and C-quoted paths with default `core.quotePath=true`. `--stat` emits Git's 80-column non-tty diffstat with insertion/deletion counts and byte sizes for binary files. It writes no files, opens no recovery store, and runs no installed `git`.
 
-Refusals include more than two commits, `--staged` with two commits, ambiguous object-ID prefixes, unsupported revision syntax, conflicted/split indexes, and pathspecs escaping the worktree.
+Refusals include more than two commits, `--staged` with two commits, ambiguous object-ID prefixes, unsupported revision syntax, conflicted/split indexes, and pathspecs escaping the worktree. Gitlink changes render byte-identically to Git as mode `160000` with `-Subproject commit <old>` / `+Subproject commit <new>` lines, without reading the submodule's object store; worktree-side dirty submodule decoration is not emitted.
 
 ## `git2 show`
 
@@ -149,7 +155,9 @@ Whole-view behavior:
 
 - refuses before writes if a pending transaction exists, any required target view/CAS payload/retained Git object is missing or corrupt, a pre-existing foreign Git `.lock` exists for a touched metadata path, an ignored child blocks directory replacement, or an ignore-rule change creates an ambiguous or unverified entry transition;
 - allows non-destructive path reclassification (such as a captured entry becoming ignored in the target, or an on-disk ignored file already matching a target tracked file byte-for-byte and mode-for-mode) without unnecessary worktree writes, while refusing differing obstructing ignored files;
-- on apply, imports outside changes if needed, runs through the 4-phase pending-transaction journal, rehydrates missing Git objects into `.git/objects/` before publishing refs or index, swaps files/directories and D/F loose refs safely, leaves ignored files untouched, and appends one `git2:restore --view <id>` operation.
+- on apply, imports outside changes if needed, runs through the 4-phase pending-transaction journal, rehydrates missing Git objects into `.git/objects/` before publishing refs or index, swaps files/directories and D/F loose refs safely, leaves ignored files untouched, and appends one `git2:restore --view <id>` operation;
+- directories ignored in both the live and target profiles are out of scope: empty and populated ignored directories are never reported, rewritten, or removed, so a no-op restore stays a no-op instead of failing with a directory-not-empty error;
+- in linked worktrees every ref/reflog/index target resolves through the common-vs-per-worktree rule, so a restore cannot rewind another worktree's `HEAD` or index.
 
 Path-form behavior:
 
@@ -173,6 +181,8 @@ Modes:
 - `--status`: read-only inspection of any active pending transaction (`tx_id`, phase, command, before/target views, progress, and deterministic operation ID), leaving sidecar state untouched;
 - `--rollback`: rolls back an un-selected (`Prepared`, `Applying`, or `Finalizing`) transaction to its durable `before` view by verifying the pre-state (`Prepared`) or reversing applied actions in reverse order up to `next_action`, refusing after recovery `HEAD` has already moved;
 - default (no flags): idempotently reconciles any interrupted transaction—aborting cleanly if `Prepared`, resuming and finalizing if `Applying`/`Finalizing`, or cleaning pending state without duplicating history if recovery `HEAD` already selected the deterministic operation ID. Foreign Git locks, live divergence, or sidecar corruption are refused untouched.
+
+A delegated rollback (including `--abort` on history conflicts) first normalizes an undecodable, split/sparse, unmerged, or `REUC`-carrying index back to the exact raw index bytes of the durable `before` view, then removes transient conflict state (`MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`, `AUTO_MERGE`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `REBASE_HEAD`, `MERGE_AUTOSTASH`, `SQUASH_MSG`, `MERGE_RR`, and `rebase-merge/`, `rebase-apply/`, `sequencer/`). Rerere data under `rr-cache/` is never deleted. Pre-existing `ORIG_HEAD` / `FETCH_HEAD` bytes are restored and Git-created ones are removed; records written before those bytes were captured leave them untouched. Reflog appends at the pending cursor are replay-aware and torn tails are repaired. In a linked worktree, `recover` walks `.git` files and `commondir` to find that worktree's sidecar; other worktrees are untouched.
 
 ## `git2 oplog`
 
@@ -207,13 +217,14 @@ Kinds currently include:
 - `git2:reset --<mode> <rev>`, emitted by `git2 reset`;
 - `git2:add ...`, emitted by `git2 add`;
 - `git2:clean`, emitted when `clean -f` removes files;
+- `git2:stash-push`, `git2:stash-apply`, `git2:stash-pop`, and `git2:stash-drop`, emitted by the corresponding `git2 stash` mutations (a no-op push or a read-only `stash` command appends nothing);
 - `git2:commit`, emitted by `git2 commit`; `git2:commit --amend` for amends;
 - `git2:branch ...`, `git2:switch ...`, `git2:tag ...`, emitted by branch, switch, and tag mutations (all undoable via `git2 undo`);
 - `git2:merge ...`, `git2:rebase ...`, `git2:cherry-pick ...`, `git2:revert ...`, emitted by delegated history commands;
 - `git2:fetch ...`, `git2:pull ...`, `git2:remote remove|rename ...` (undoable via `git2 undo`), with any embedded URL credentials (`scheme://user:pass@host`) redacted as `***`;
 - `git2:push ...`, emitted when local tracking refs move during `git2 push` (explicitly refused by `git2 undo`);
 - `git2:undo` and `git2:redo`;
-- `git2:pre-hook` / `git2:hooks` snapshots taken when opt-in hooks run;
+- `git2:pre-hook` / `git2:hooks` snapshots taken when opt-in hooks run, including snapshots of state-changing `post-commit` and `post-checkout` hooks;
 - other `git2:<command>` values in the format, reserved for future mutating commands.
 
 An unchanged `checkpoint` does not append a new operation, so repeated identical saves leave `oplog` unchanged. Default output is not yet declared a stable porcelain format; `--porcelain` formats exist only for `storage` and `gc`.
@@ -231,7 +242,8 @@ Behavior:
 - treats every `<path>` argument literally relative to the current directory (use `--` for leading `-` names; brackets, `*`, newlines, and non-UTF-8 bytes match verbatim with no pathspec globs);
 - stages new, modified, and deleted entries (including directory trees and directory deletions), or pass `-A` / `--all` across the repository;
 - applies built-in `.gitattributes` / `core.autocrlf` / `core.eol` text-to-Git conversions via `gix`, preserves executable bits and raw symlink targets without filtering;
-- refuses active external `filter=` clean/process drivers, non-UTF-8 `working-tree-encoding`, ignored explicit targets (no `--force` in v0.1), nested `.git` directories, special entries, and pre-existing foreign `.git/index.lock` files without touching Git state.
+- refuses active external `filter=` clean/process drivers, non-UTF-8 `working-tree-encoding`, ignored explicit targets (no `--force` in v0.1), nested `.git` directories, special entries, and pre-existing foreign `.git/index.lock` files without touching Git state;
+- a literal path naming a populated submodule stages its current `HEAD` as a gitlink (`160000`), like `git add <sub>`; `--all` stages gitlink bumps and never stages deletions for skip-worktree files, and paths outside the sparse-checkout cone are refused.
 
 ## `git2 clean`
 
@@ -241,9 +253,28 @@ git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]
 
 Requires an adopted repository and removes present non-ignored untracked worktree entries. Without `-f` (and with `-n` even together with `-f`) it is a read-only preview printing `Would remove <path>` / `Would remove <dir>/` and writes nothing; with `-f` it prints `Removing <path>` / `Removing <dir>/` and appends one undoable `git2:clean` operation after capturing every removed file in the pre-operation view.
 
-Paths are literal and relative to the current directory (use `--` for leading `-`). Without `-d`, files inside wholly-untracked directories are left alone; with `-d` those directories are removed recursively and reported as one line. Ignored files are never removed and `-x`/`-X` are rejected. Output uses Git's default quoted, CWD-relative paths with no summary line. `git2 undo` restores removed file bytes, executable bits, and symlinks; empty untracked directories removed by `-d` are not recreated.
+Paths are literal and relative to the current directory (use `--` for leading `-`). Without `-d`, files inside wholly-untracked directories are left alone; with `-d` those directories are removed recursively and reported as one line. Ignored files are never removed and `-x`/`-X` are rejected. Empty, populated, explicitly named, nested, and non-UTF-8-named ignored directories are never reported or removed, matching `git clean -fd`; where an untracked parent also contains ignored entries, only its non-ignored files are removed individually. Submodule directories are opaque and never scanned. Output uses Git's default quoted, CWD-relative paths with no summary line. `git2 undo` restores removed file bytes, executable bits, and symlinks; empty untracked directories removed by `-d` are not recreated.
 
 Refusals before any mutation include unadopted repositories, pending transactions, foreign locks, nested Git repositories, special files, eligible files above the capture limit, and an attempt to remove the current working directory with `-d`.
+
+## `git2 stash`
+
+```text
+git2 stash [push [-u|--include-untracked] [-m <msg>]] | list | show [-p] [<stash>] | apply [<stash>] | pop [<stash>] | drop [<stash>]
+```
+
+Saves staged, unstaged, and (with `-u`) non-ignored untracked changes as Git-compatible stash commits (`I`, optional `U`, and `W` parents), updates `refs/stash` and its reflog, and resets the index/worktree to `HEAD`. `-m <msg>` produces the `On <branch>: <msg>` worktree-commit message instead of `WIP on <branch>`; `-u` and `-m` also work on bare `git2 stash` (the default push). All mutations run in one undoable journaled transaction (`git2:stash-push`, `git2:stash-apply`, `git2:stash-pop`, `git2:stash-drop`), and `git2 undo` restores refs, index, worktree, and the stash list byte-for-byte.
+
+- `git2 stash` / `git2 stash push [-u] [-m <msg>]`: prints `Saved working directory and index state <message>`. With no local changes it prints `No local changes to save`, appends nothing, and exits 0. A detached `HEAD` uses `(no branch)`.
+- `git2 stash list`: prints `stash@{N}: <message>` newest first, reading `.git/logs/refs/stash` directly. A malformed reflog is refused.
+- `git2 stash show [-p] [<stash>]`: prints the diffstat of `stash^1..stash`, or the unified patch with `-p`. `<stash>` accepts `stash@{N}`, `refs/stash@{N}`, or `N`, and defaults to `stash@{0}`.
+- `git2 stash apply [<stash>]`: three-way applies with base `stash^1`, ours the current index, and theirs the stash worktree tree using `gix` tree merging. New files are staged, modifications stay unstaged, and files from an untracked parent are restored. It does not change the ref or reflog and records `git2:stash-apply`; success is silent.
+- `git2 stash pop [<stash>]`: applies and drops in one transaction (`git2:stash-pop`), printing `Dropped refs/stash@{N} (<oid>)`.
+- `git2 stash drop [<stash>]`: removes the selected reflog entry with `git reflog delete --rewrite --updateref` semantics (rewriting the next entry's old OID, updating or deleting `refs/stash`, deleting the log when empty). It prints `Dropped refs/stash@{N} (<oid>)`, records `git2:stash-drop`, and `git2 undo` restores the exact prior log.
+
+Refusals before any mutation include an unborn `HEAD` (`You do not have the initial commit yet`), unknown or out-of-range stashes (`stash@{N} is not a stash reference`), malformed stash reflogs (incomplete line, missing message tab, malformed OID/identity/timestamp/timezone, multi-line message, or NUL byte), a pending transaction, local changes that would be overwritten (`Your local changes to the following files would be overwritten by merge:`), a three-way conflict (`stash apply would conflict; resolve the changes manually before applying`), an untracked collision (`untracked file <path> would be overwritten by stash apply`), NUL in `-m`, and unsupported stash commit topology. Complex rename/tree-level merges are refused rather than guessed. Native Git can apply git2 stashes and vice versa.
+
+Submodule and sparse behavior: I and W trees carry gitlinks exactly as Git does (the W tree uses the index gitlink, never the submodule's checked-out commit); gitlink-only changes are a no-op. Skip-worktree entries keep their blobs and flags and skipped paths are never written to the worktree. In linked worktrees, `stash list`/`show` read the stash log from the common dir and `refs/stash` there is shared. Concurrent ordinary Git edits to `.git/logs/refs/stash` during a stash mutation are detected as view divergence and refused. SHA-256 repositories use 64-hex OIDs throughout.
 
 ## `git2 commit`
 
@@ -270,7 +301,7 @@ Hooks (opt-in):
 
 - By default active commit hooks are refused. Opt in with `git2.runHooks = true` or `--run-hooks`; `--no-verify` skips all commit hooks without an opt-in.
 - With opt-in, git2 writes `.git/COMMIT_EDITMSG`, snapshots pre-hook state as a durable `git2:pre-hook` operation, runs `pre-commit`, `prepare-commit-msg <file> message`, and `commit-msg <file>`, re-reads the message and staged index, then performs the journaled commit and appends `git2:hooks`.
-- A failing `pre-commit`, `prepare-commit-msg`, or `commit-msg` aborts without committing and leaves hook mutations recoverable via `git2 undo` or `git2 restore --view`. `post-commit` runs after success and only warns on failure (`warning: \`<hook>\` hook failed with exit status <n>` on standard error).
+- A failing `pre-commit`, `prepare-commit-msg`, or `commit-msg` aborts without committing and leaves hook mutations recoverable via `git2 undo` or `git2 restore --view`. `post-commit` runs after success and only warns on failure (`warning: \`<hook>\` hook failed with exit status <n>` on standard error). If an active `post-commit` hook changes the index or worktree, the recovery lock is re-acquired and the resulting state is captured as a durable `git2:hooks` operation (also when the hook fails after mutating); a silent hook appends nothing, so `git2 undo` first removes the hook changes before undoing the commit. The amend path snapshots post-commit hook mutations the same way.
 - Hooks resolve from `core.hooksPath` or `.git/hooks/`, run only when executable, and receive Git's hook environment with stdout/stderr streamed through.
 
 `commit --amend`:
@@ -328,7 +359,8 @@ Behavior:
 - refuses cleanly without touching `HEAD`, `.git/index`, or files if any staged modification, unstaged edit, mode change, untracked file, ignored file, or D/F shape collision would be overwritten;
 - handles executables, symlinks, non-UTF-8 paths, file↔directory swaps, `.gitignore` transitions, and built-in EOL conversions, recording `git2:switch ...` operations reversible via `git2 undo`;
 - appends `checkout: moving from <old> to <new>` to `logs/HEAD`; `-c` also writes `branch: Created from <start-point as typed>` and `-C` writes `branch: Reset to <start-point as typed>`. A no-op switch appends nothing.
-- with `git2.runHooks = true` or `--run-hooks`, a successful switch runs `post-checkout <old-oid> <new-oid> 1` from the worktree root; failure produces a stderr warning and does not undo the switch. `reset`, `add`, and other local commands run no hooks.
+- with `git2.runHooks = true` or `--run-hooks`, a successful switch runs `post-checkout <old-oid> <new-oid> 1` from the worktree root; failure produces a stderr warning and does not undo the switch. State-changing `post-checkout` hooks are snapshotted as a `git2:hooks` operation so their edits are undoable. `reset`, `add`, and other local commands run no hooks.
+- in sparse checkouts, gitlink entries are updated in the index only; skip-worktree files are never materialized and their flags survive. Switching to a gitlink whose submodule is not checked out is refused rather than creating or populating that directory.
 
 ## `git2 tag`
 
@@ -361,13 +393,13 @@ Modes:
 
 - `--soft`: moves only `HEAD` or its target branch ref; leaves the index and working tree untouched;
 - `--mixed` (default): moves `HEAD` or its branch and rebuilds `.git/index` from the target commit tree; leaves the working tree untouched;
-- `--hard`: moves `HEAD` or its branch, rebuilds `.git/index`, and resets tracked working tree paths (overwriting colliding non-ignored untracked files cleanly so `undo` can recover them, preserving unrelated non-ignored untracked and ignored paths, and refusing ignored obstructions or nested repositories before mutation).
+- `--hard`: moves `HEAD` or its branch, rebuilds `.git/index`, and resets tracked working tree paths (overwriting colliding non-ignored untracked files cleanly so `undo` can recover them, preserving unrelated non-ignored untracked and ignored paths, and refusing ignored obstructions or nested repositories before mutation). Empty and populated ignored directories are left untouched; gitlink entries are rebuilt in the index only and skip-worktree files are never materialized. A fresh reset always appends its own reflog line even when a previous reset in the same second produced a byte-identical line; a reset interrupted and reconciled with `git2 recover` completes the append idempotently, repairing a short torn fragment without duplicating a fully written line.
 
 Target revisions:
 
 - defaults to `HEAD` when `<commit>` is omitted;
-- accepts `HEAD`, full 40-character SHA-1 commit IDs, unique abbreviated IDs of at least four hex digits (loose and packed; ambiguous prefixes are refused), local branch names (`refs/heads/<name>`), tag names (`refs/tags/<name>`, peeling annotated tags to commits and refusing ambiguous branch+tag names), and optional `<target>~N` suffixes up to `10,000` first-parent steps;
-- refuses unborn targets, `^` / `@{...}` / `..` syntax, non-commit objects, and trees containing submodule gitlinks before mutating state.
+- accepts `HEAD`, full 40-hex SHA-1 or 64-hex SHA-256 commit IDs, unique abbreviated IDs of at least four hex digits (loose and packed; ambiguous prefixes are refused), local branch names (`refs/heads/<name>`), tag names (`refs/tags/<name>`, peeling annotated tags to commits and refusing ambiguous branch+tag names), and optional `<target>~N` suffixes up to `10,000` first-parent steps;
+- refuses unborn targets, `^` / `@{...}` / `..` syntax, and non-commit objects before mutating state; trees containing gitlinks are fine — their index entries are updated without touching submodule worktrees.
 
 ## `git2 undo`
 
@@ -375,7 +407,7 @@ Target revisions:
 git2 undo [--dry-run]
 ```
 
-Non-destructively undoes the latest eligible completed `git2` mutation (`reset`, `restore`, path restore, `add`, `commit`, `commit --amend`, `clean`, branch/switch/tag mutations, delegated history operations, hook snapshots, `undo`, and `redo`) by restoring its durable `before` view through the 4-phase pending journal and appending one `git2:undo` operation. Running `git2 undo` again undoes that undo, keeping the full history intact; `git2 redo` is the explicit counterpart.
+Non-destructively undoes the latest eligible completed `git2` mutation (`reset`, `restore`, path restore, `add`, `commit`, `commit --amend`, `clean`, all `stash` mutations, branch/switch/tag mutations, delegated history operations, hook snapshots, `undo`, and `redo`) by restoring its durable `before` view through the 4-phase pending journal and appending one `git2:undo` operation. Running `git2 undo` again undoes that undo, keeping the full history intact; `git2 redo` is the explicit counterpart. Because a post-commit/post-checkout hook snapshot is its own operation, the first `undo` after such a hook removes the hook's changes; use `git2 restore --view <id>` to jump directly to an earlier snapshot such as the pre-commit view. Undo never removes ignored directories, and in linked worktrees it cannot rewind another worktree's branch, `HEAD`, or index.
 
 Options:
 
@@ -429,7 +461,7 @@ git2 debug hash-object <path>
 git2 debug hash-object --stdin
 ```
 
-Hashes bytes as a Git blob and prints the full 40-character SHA-1 ID. This command is read-only: no repository is required and no object is written. `--stdin` conflicts with a path. Only blob hashing is exposed.
+Hashes bytes as a Git blob and prints the full object ID (40 hex for SHA-1 repositories, 64 hex for SHA-256). This command is read-only: no repository is required and no object is written. `--stdin` conflicts with a path. Only blob hashing is exposed.
 
 ## `git2 debug cat-object`
 
@@ -444,7 +476,7 @@ Options:
 
 - `-t`, `--type-only`: print `blob`, `tree`, `commit`, or `tag` instead of payload bytes.
 
-Only full 40-character object IDs are accepted.
+Only full object IDs are accepted (40 hex for SHA-1, 64 hex for SHA-256).
 
 ## Delegated history commands (require installed `git`)
 
@@ -456,7 +488,7 @@ These commands validate preconditions locally, import external changes, write `p
 Resolve them with `git add <path>`, then run `git2 <kind> --continue`; or run `git2 <kind> --abort` to restore view <64-hex>
 ```
 
-Resolve with `git add` and run `--continue`, or discard with `--abort`. `--continue` reuses the original pending record so the finished operation keeps the original `before_view`; `--abort` restores that view byte-for-byte (including dirty untracked files) without calling the matching `git ... --abort`. `git2 recover --status` shows `phase: delegated` and `conflict state: present`; `git2 recover` finalizes a Git-resolved conflict as one operation and `git2 recover --rollback` restores the pre-command view.
+Resolve with `git add` and run `--continue`, or discard with `--abort`. `--continue` reuses the original pending record so the finished operation keeps the original `before_view`; `--abort` restores that view byte-for-byte (including dirty untracked files) without calling the matching `git ... --abort`. Aborting after a staged conflict resolution (`git add`, which creates a `REUC` extension) is supported: the index is normalized to the captured raw bytes before any in-progress file is removed, so the abort cannot get stuck. Rerere data under `rr-cache/` is preserved, `REBASE_HEAD` and other transient markers are removed, and pre-existing `ORIG_HEAD` / `FETCH_HEAD` bytes are restored. `git2 recover --status` shows `phase: delegated` and `conflict state: present`; `git2 recover` finalizes a Git-resolved conflict as one operation and `git2 recover --rollback` restores the pre-command view with the same safeguards.
 
 All four require an adopted repository with no active git2 pending record and no foreign in-progress Git merge/rebase/cherry-pick/revert/sequencer state. Empty, NUL-containing, leading-dash, `ext::`, and private `refs/git2/` / `.git/git2` arguments are refused before mutation. Missing `git` on `PATH` is an explicit error.
 
@@ -503,7 +535,7 @@ Reverts commits in the same delegated transaction. Conflicts offer `git add` / `
 
 ## Remote & network commands (delegated to `git`)
 
-All remote/network commands invoke installed `git` using strict argument vectors (`-c protocol.ext.allow=never` and `--` argument barriers), never a shell, while rejecting `-`-prefixed values, `ext::` URLs, and `refs/git2/` refspecs. Unlike local commands, these commands require `git` on `PATH`.
+All remote/network commands invoke installed `git` using strict argument vectors (`-c protocol.ext.allow=never` and `--` argument barriers), never a shell, while rejecting `-`-prefixed values, `ext::` URLs, and `refs/git2/` refspecs. Unlike local commands, these commands require `git` on `PATH`. They work from linked worktrees too: Git runs with the linked worktree as its working directory, shared tracking refs and objects land in the common dir, and recovery metadata stays in that worktree's private sidecar.
 
 ### `git2 remote`
 

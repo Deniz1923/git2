@@ -3,7 +3,7 @@
 Last reconciled with `main`: 2026-11-29.
 
 > [!WARNING]
-> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11, 12, 14, 15, 17, and 19** are complete; Milestone 13 (`clean` shipped, `stash` not merged) and Milestone 16 (streaming CAS shipped, stat cache and concurrent-Git checks not merged) are in progress, and Milestone 18 is planned but not merged. The experimental warning stays in place until every **v1.0** gate passes.
+> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–19** (`v0.2`–`v0.4`) are complete. Milestones **20–22** remain Future/Planned. The experimental warning stays in place until every **v1.0** gate passes.
 
 ## How to read this roadmap
 
@@ -75,17 +75,18 @@ Make `git2` practical as a daily local Git CLI without falling back to ordinary 
 
 ### Milestone 13 — Stashing & Worktree Hygiene
 
-**Status: In progress** — `clean` is Done; `stash` is not yet merged and must not be treated as available.
+**Status: Done**
 
 - **Commands:**
-  - `git2 stash [push [-u] [-m <msg>] | list | show | apply | pop | drop [<stash>]]` (planned, not merged)
-  - `git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]` (Done)
+  - `git2 stash [push [-u|--include-untracked] [-m <msg>]] | list | show [-p] [<stash>] | apply [<stash>] | pop [<stash>] | drop [<stash>]`
+  - `git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]`
 - **Deliverables:**
   - Default-dry-run / explicit-`-f` `git2 clean` that snapshots present non-ignored untracked files into `.git/git2/` *before* removing them, turning accidental cleans into one-command `git2 undo` recoveries (ignored files remain untouched; `-x`/`-X` are not supported). **Delivered.**
-  - Compatible stash commits and `refs/stash` management (or clean interoperability with Git's `refs/stash` model) inside pending transactions. **Not merged.**
+  - Compatible stash commits (`I`, optional `U`, `W`) and `refs/stash` management inside pending transactions, with the stash reflog captured verbatim as a view ref entry and every new stash OID retained as a root. `list`/`show`, three-way `apply`, `pop`, and Git-compatible `drop` rewrite. **Delivered.**
+  - Submodule gitlinks, sparse-checkout skip-worktree entries, and linked worktrees share the common stash reflog. **Delivered.**
 - **Exit criteria:**
   - Cleaned non-ignored untracked files are demonstrably recovered byte-for-byte via `git2 undo`; interrupted `clean` transactions reconcile cleanly with `git2 recover`. **Met.**
-  - Dropped stashes are recovered byte-for-byte via `git2 undo`; interrupted `stash` transactions reconcile cleanly with `git2 recover`. **Pending.**
+  - Dropped stashes are recovered byte-for-byte via `git2 undo`; interrupted `stash` transactions reconcile cleanly with `git2 recover`. **Met** (7 push and 4 drop failpoints, plus native Git interoperability in both directions).
 
 ---
 
@@ -125,15 +126,15 @@ Turn the raw v0.1 format-3 recovery log into a fast, low-overhead, ergonomically
 
 ### Milestone 16 — Streaming Scale & Concurrency Hardening
 
-**Status: In progress** — streaming CAS / bounded-memory capture and restore are Done; stat caching and concurrent-Git consistency checks are not merged.
+**Status: Done**
 
 - **Deliverables:**
   - Streaming zlib compression/decompression and incremental SHA-256 hashing for `cas/` reads and writes so capture and restore do not buffer full multi-hundred-MiB blobs in RAM. **Delivered** (streamed writes use zlib level 1; the on-disk format and `ContentId` are unchanged).
-  - Stat-cached incremental worktree scanning (skipping re-hashing unchanged files while re-verifying bytes on hash/size mismatch or config opt-in). **Not merged.**
-  - Multi-phase consistency checks comparing captured `HEAD`, refs, index, and file metadata before and after capture/plan preparation, refusing or cleanly retrying when concurrent ordinary `git` activity races an active `git2` command. **Not merged.**
+  - Stat-cached incremental worktree scanning in `.git/git2/statcache`, with whole-second racy-clean protection, CAS digest verification, corrupt-cache rebuild, and a `git2.statCache` opt-out. **Delivered.**
+  - Multi-phase consistency checks comparing captured `HEAD`, refs, index, and file metadata before and after capture/plan preparation, with bounded retry (3 attempts), foreign-lock refusals, and a full live-view recheck immediately before `Applying`. **Delivered.**
 - **Exit criteria:**
   - Memory usage stays bounded when capturing/restoring files near the `policy` limit (e.g., 512 MiB+). **Met** (512 MiB test, < 128 MiB RSS; Git-object retention during capture still buffers objects up to 128 MiB).
-  - Stress tests running concurrent ordinary `git` commands alongside `git2` never silently capture torn or partial state. **Pending.**
+  - Stress tests running concurrent ordinary `git` commands alongside `git2` never silently capture torn or partial state. **Met** (3 s concurrency stress, warm-cache and coarse-timestamp suites, foreign-lock and failpoint matrices; sustained writers may force a safe retry refusal).
 
 ---
 
@@ -156,14 +157,14 @@ Expand `git2` beyond single-worktree SHA-1 repositories and introduce native/rec
 
 ### Milestone 18 — Expanded Repository Support
 
-**Status: Planned** (not merged)
+**Status: Done**
 
 - **Deliverables:**
-  - **Linked worktrees:** common-dir discovery, `.git` file support, shared-ref locking vs per-worktree `HEAD`/index/worktree recovery scoping.
-  - **SHA-256 object format (`extensions.objectFormat = sha256`):** parameterize `GitOid` over SHA-1 (20B) and SHA-256 (32B), commit/tree parsing, loose/packed stores, and view retention maps (versioned recovery-format bump if required).
-  - **Submodules & sparse/partial clones:** explicit submodule/gitlink state policy (capture pinned gitlink + nested status or coordinated nested sidecars) and safe sparse-checkout / promisor refusal-vs-opt-in boundaries.
+  - **Linked worktrees and `.git` files:** common-dir discovery, per-worktree sidecars at `<git_dir>/git2/`, common-vs-per-worktree ref routing, and a refusal before writing when a branch is checked out elsewhere. `git worktree remove` deletes that worktree's sidecar. **Delivered.**
+  - **SHA-256 object format (`extensions.objectFormat = sha256`):** format-carrying `GitOid` (20B SHA-1 / 32B SHA-256), commit/tree parsing, loose/packed stores, 64-hex output, and versioned v3 view / v2 pending, plan, and delegated records. Mixed-hash repositories (`extensions.compatObjectFormat`) remain refused. **Delivered.**
+  - **Submodules & sparse checkouts:** gitlinks are opaque pinned pointers with no retained submodule objects; sparse checkouts with a regular index work in cone and non-cone modes with skip-worktree flags preserved. Sparse indexes and partial/promisor clones remain explicitly refused. **Delivered.**
 - **Exit criteria:**
-  - Each newly unlocked repository capability ships with its own restore round-trip, crash-recovery, and privacy proofs—never merely relaxing a discovery refusal.
+  - Each newly unlocked repository capability ships with its own restore round-trip, crash-recovery, and privacy proofs—never merely relaxing a discovery refusal. **Met** (14 linked-worktree, 12 submodule/sparse, and 11 SHA-256 core tests plus CLI, failpoint, and `git fsck --full --strict` coverage).
 
 ### Milestone 19 — Hooks, Signing & Reflog Integration
 

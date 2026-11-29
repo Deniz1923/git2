@@ -5,13 +5,13 @@
 The project uses ordinary Git repositories as its interchange format. It adds a private, clone-local operation history under `.git/git2/` and is being developed as a learning-first, portfolio-grade implementation of Git’s local mechanics.
 
 > [!WARNING]
-> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11, 12, 14, 15, 17 and 19 (`v0.3` in progress); Milestone 13 (`clean` shipped, `stash` not merged), Milestone 16 (streaming CAS shipped, stat cache and concurrent-Git checks not merged), and Milestone 18 remain incomplete. Always evaluate in disposable clones and keep external backups.
+> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11–19 (`v0.2`–`v0.4` are complete); Milestones 20–22 remain Planned or Future. Always evaluate in disposable clones and keep external backups.
 
 ## Current status
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Git object interoperability | Implemented | Byte-safe SHA-1 IDs, loose reads/writes, packed reads, commits, trees, and annotated tags |
+| Git object interoperability | Implemented | Byte-safe SHA-1 and SHA-256 IDs (40/64 hex), loose reads/writes, packed reads, commits, trees, and annotated tags |
 | Repository adoption | Implemented | Captures HEAD, refs, index, tracked files, and non-ignored untracked files |
 | Object retention and checkpoints | Implemented | Adoption, automatic imports, and `checkpoint` retain the current Git object closure privately |
 | Recovery storage | Implemented | Immutable SHA-256 zlib-compressed CAS (format 3), views, operations, integrity checks, and advisory lock |
@@ -25,10 +25,11 @@ The project uses ordinary Git repositories as its interchange format. It adds a 
 | Release readiness & CI | Implemented | Mirror-push privacy test, `PATH=""` smoke test, `scripts/demo.sh`, `scripts/package-release.sh`, [runbook](docs/runbook.md), and [verification baseline](docs/development.md#verification-baseline) |
 | Networking & remotes | Implemented | `clone`, `fetch`, `pull` (`--ff-only` default + conflict-recoverable `--merge`/`--rebase`), `push`, and `remote` via strict `git` argv delegation (local commands keep zero `git` runtime dependency) |
 | Inspection: diff, show & path restore | Implemented | Read-only `diff`/`show` with abbreviated object IDs; path-scoped `restore [--staged] [--worktree] [-s <rev>] [--dry-run] -- <paths>`; `commit --amend [-m \| --no-edit]` |
-| Worktree hygiene | In progress | `clean [-n] [-f] [-d] [--] [<path>...]` (Done); `stash` not yet merged |
+| Worktree hygiene | Implemented | `clean [-n] [-f] [-d] [--] [<path>...]`; `stash [push [-u] [-m <msg>]] \| list \| show [-p] \| apply \| pop \| drop [<stash>]` with an undoable stash reflog |
 | Recovery ergonomics | Implemented | `redo [--dry-run]`, 8–64 hex recovery ID prefixes for `restore --view`, `oplog [-n] [--oneline] [--kind] [--since]` with change summaries, actionable divergence refusals, `status -M`, and full C-style path quoting |
 | Storage management | Implemented | `storage [--porcelain]`, `gc [--dry-run] [--keep-last N \| --keep-days D] [--porcelain]`, and the additive `.git/git2/horizon` record with horizon-aware `oplog`/`undo`/`redo` |
-| Streaming capture | In progress | Bounded-memory CAS capture/restore (512 MiB test passes); stat cache and concurrent-Git consistency checks not yet merged |
+| Streaming capture & concurrency | Implemented | Bounded-memory CAS capture/restore (512 MiB test passes), `.git/git2/statcache` incremental scans, and multi-phase consistency checks with bounded retry and foreign-lock refusals |
+| Expanded repository support | Implemented | Linked worktrees and `.git` files (per-worktree sidecars), sparse checkouts with a regular index, opaque submodule gitlinks, and SHA-256 object format |
 | Delegated history commands | Implemented | `merge`, `rebase`, `cherry-pick`, `revert` with `--continue`/`--abort` over `pending/delegated`; conflict stops exit 1 |
 | Reflogs, signing & hooks | Implemented | Git reflog writes under `core.logAllRefUpdates`; GPG/SSH signing (`-S`, `tag -s/-u`, `gpg.format`); opt-in hooks (`git2.runHooks`, `--run-hooks`, `--no-verify`) with pre-hook snapshots |
 
@@ -43,17 +44,19 @@ Git already has reflogs and recoverable objects, but recovery is fragmented acro
 3. Record the before/after transition in an immutable local operation log.
 4. Let the user restore an earlier view without rewriting or deleting that history.
 
-The current build implements all of `v0.1` plus Milestones 11, 12, 14, 15, 17 and 19: private format-3 storage, external-change import, the 4-phase pending-transaction journal, verified `restore --view`, `recover`, `reset`, `undo`/`redo`, `add`, `commit`/`commit --amend`, bounded `log`, `branch`, `switch`, `tag`, `diff`, `show`, path-scoped `restore`, `clean`, `storage`, `gc`, `oplog` filters, delegated `merge`/`rebase`/`cherry-pick`/`revert`, plus delegated `remote`, `clone`, `fetch`, `pull`, and `push`. Git reflog writes, GPG/SSH signing, and opt-in client hooks are integrated with native mutations. `stash` (M13), the stat-cache/concurrent-Git hardening in M16, and repository-format expansion (M18) are not merged.
+The current build implements all of `v0.1` plus Milestones 11–19: private format-3 storage, external-change import, the 4-phase pending-transaction journal, verified `restore --view`, `recover`, `reset`, `undo`/`redo`, `add`, `commit`/`commit --amend`, bounded `log`, `branch`, `switch`, `tag`, `diff`, `show`, path-scoped `restore`, `clean`, `stash`, `storage`, `gc`, `oplog` filters, delegated `merge`/`rebase`/`cherry-pick`/`revert`, plus delegated `remote`, `clone`, `fetch`, `pull`, and `push`. Git reflog writes, GPG/SSH signing, and opt-in client hooks are integrated with native mutations. M16 adds the stat cache and concurrent-Git consistency checks; M18 adds linked worktrees, submodule gitlinks/sparse checkouts, and SHA-256 repositories. Milestones 20–22 are not started.
 
 ## Supported environment
 
-The active target is an ordinary, non-bare, single-worktree SHA-1 repository on Linux. git2 refuses known states it cannot restore safely for native mutations, including linked worktrees, sparse indexes, partial clones, submodules, unresolved conflicts, and in-progress merge/rebase-like operations left by ordinary Git. Delegated `merge`/`rebase`/`cherry-pick`/`revert` manage their own `pending/delegated` conflict state instead.
+Linux is the tested target. git2 supports non-bare SHA-1 and SHA-256 repositories, linked worktrees and `git init --separate-git-dir` layouts, sparse checkouts with a regular (non-sparse) index, and submodule gitlinks treated as opaque pinned pointers. It still refuses bare repositories, symlinked or unrecognized `.git` entries, sparse indexes, partial clones, mixed-hash repositories (`extensions.compatObjectFormat`), nested/uninitialized submodules, unresolved conflicts, and in-progress merge/rebase-like operations left by ordinary Git. Delegated `merge`/`rebase`/`cherry-pick`/`revert` manage their own `pending/delegated` conflict state instead. A mutation refuses before writing if it would move a branch checked out in another worktree.
 
-Ignored files and repository-local Git configuration are outside the recovery guarantee. Native reflogs are written by ref mutations but are not captured in recovery views. The default eligible regular-file limit is 100 MiB; `adopt --max-file-mib` accepts up to 1024 MiB and persists the choice for future imports. New sidecars use format 3 with owner-private permissions and zlib-compressed CAS records. Format 1 and format 2 stores are refused and left unchanged; see [recovery format](docs/recovery-format.md) before starting a new store.
+Each worktree keeps its own sidecar at `<git_dir>/git2/` — `.git/git2/` for the main worktree and `.git/worktrees/<id>/git2/` for a linked one — while refs and objects resolve through the common dir. **`git worktree remove` deletes that worktree's sidecar**, so archive it first if its local history is still needed.
+
+Ignored files and repository-local Git configuration are outside the recovery guarantee, though ignored directories are never removed by restore, undo, reset, switch, or clean. Native reflogs are written by ref mutations and are not captured in recovery views, except that `.git/logs/refs/stash` is captured verbatim as a named view ref entry for stash recovery. The default eligible regular-file limit is 100 MiB; `adopt --max-file-mib` accepts up to 1024 MiB and persists the choice for future imports. New sidecars use format 3 with owner-private permissions and zlib-compressed CAS records. Format 1 and format 2 stores are refused and left unchanged; see [recovery format](docs/recovery-format.md) before starting a new store.
 
 Eligible regular-file capture and restore are streamed through incremental SHA-256/zlib with bounded memory; retention of Git object payloads during capture still materializes individual objects up to 128 MiB. Recovery data is never pruned automatically: `git2 storage` reports the footprint and `git2 gc` prunes only with an explicit policy, recording an oldest-kept-operation horizon that `oplog` and `undo` honor.
 
-Object retention has its own bounds (128 MiB per Git object payload, 1,000,000 distinct retained objects, pack delta depth 64, and the whole-view limit) and refuses indexes with resolve-undo (REUC) entries and historical gitlink trees. Read the [compatibility matrix](docs/compatibility.md) before experimenting.
+Object retention has its own bounds (128 MiB per Git object payload, 1,000,000 distinct retained objects, pack delta depth 64, and the whole-view limit) and refuses indexes with resolve-undo (REUC) entries; index and tree gitlinks are captured as opaque pointers and retain no submodule objects. Read the [compatibility matrix](docs/compatibility.md) before experimenting.
 
 ## Build
 
@@ -116,6 +119,7 @@ git2 adopt [--max-file-mib <MiB>]
 git2 checkpoint
 git2 add [--all] [--] [<path>...]
 git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]
+git2 stash [push [-u|--include-untracked] [-m <msg>]] | list | show [-p] [<stash>] | apply [<stash>] | pop [<stash>] | drop [<stash>]
 git2 commit [-m <message> | --amend [-m <message> | --no-edit]] [-S[<keyid>]] [--no-gpg-sign] [--run-hooks] [--no-verify]
 git2 log [-n|--max-count <n>]
 git2 branch [-v] | <name> [<start-point>] | -d|-D <name> | -m [<old>] <new>
@@ -143,7 +147,7 @@ git2 fetch [--all] [-p|--prune] [-t|--tags] [--] [<remote>] [<refspec>...]
 git2 pull [--ff-only | --merge | --rebase] [-p|--prune] [--] [<remote>] [<refspec>...]
 git2 push [-u|--set-upstream] [--tags] [-d|--delete] [--force-with-lease | -f|--force] [-n|--dry-run] [--] [<remote>] [<refspec>...]
 git2 debug hash-object [--stdin | <path>]
-git2 debug cat-object [-t|--type-only] <full-sha1>
+git2 debug cat-object [-t|--type-only] <full-oid>
 ```
 
 The debug commands expose the object layer for interoperability work; they are read-only and are not the intended long-term user interface. See the [CLI reference](docs/cli.md) for exact behavior.

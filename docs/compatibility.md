@@ -16,21 +16,25 @@ The repository and status modules intentionally use Unix byte-path and permissio
 
 | Repository feature | Current behavior | Rationale / future gate |
 | --- | --- | --- |
-| SHA-1 objects | Supported | Current Git object implementation |
-| SHA-256 objects | Refused | Object ID and tree encoding work required |
+| SHA-1 objects | Supported | Current Git object implementation; format-3 recovery record layouts unchanged |
+| SHA-256 objects | Supported (`git init --object-format=sha256`) | 32-byte/64-hex IDs; versioned v3 view and v2 pending/plan/delegated records |
+| Mixed-hash repository (`extensions.compatObjectFormat`) | Refused before any write | Compatibility object format cannot be represented by one view format |
 | Non-bare main worktree | Supported | v0.1 target |
 | Bare repository | Refused | No worktree recovery semantics |
+| Symlinked `.git` entry | Refused | Cannot be resolved safely with descriptor-relative no-follow opens |
 | Single worktree | Supported | v0.1 target |
-| Linked worktrees | Refused | Shared refs/common-dir transaction design required |
-| Separate Git directory or metadata outside `.git` | Refused | Git metadata must live in the worktree's own real `.git` directory |
+| Linked worktrees | Supported | Per-worktree sidecar at `<git_dir>/git2/`; shared refs/objects from the common dir; a branch checked out in another worktree is never moved |
+| Separate Git directory or metadata outside `.git` | Supported | `gitdir:` files and `git init --separate-git-dir` resolve the worktree git dir and common dir |
 | Alternate object databases | Refused | Borrowed objects cannot be vouched for locally |
 | Shallow clones | Refused | `shallow` file detected; borrowed history breaks complete capture |
 | Reftable reference storage | Refused | Only file-backed loose and packed refs are captured |
 | Split index | Refused at discovery and again at capture | The raw top-level index is not self-contained; the `link` extension is refused |
-| Sparse index/checkout | Refused at discovery and again at capture | Sparse markers, `SKIP_WORKTREE` flags, or `core.sparseCheckout` config detected |
-| Partial/promisor clone | Refused when promisor packs, `remote.*.promisor`, or `extensions.partialClone` config are detected | Missing objects violate complete local capture assumptions |
-| Submodules/gitlinks | Refused at repository level | Nested repository state not captured |
-| Gitlinks in historical trees reached by retention | Refused at capture | Reachability traversal refuses submodule-linked trees |
+| Sparse checkout with a regular index | Supported (cone and non-cone) | Skip-worktree entries stay absent and keep their flags; `.gitmodules`-style tracked content is ordinary |
+| Sparse index (`index.sparse=true`, `sdir` entries) | Refused | `sparse indexes are not supported; use \`git sparse-checkout set --no-sparse-index\`` |
+| Partial/promisor clone | Refused when promisor packs, `remote.*.promisor`, or `extensions.partialClone` are detected | Retention requires every reachable object to be present locally |
+| Submodules/gitlinks | Supported as opaque pinned pointers | Index/tree `160000` entries retain no submodule objects; submodule worktrees are never read, created, or deleted |
+| Gitlinks in historical trees reached by retention | Supported | Traversal records the pointer but never follows the submodule commit |
+| Nested/uninitialized submodules under the worktree | Refused at capture | Not a capturable file tree |
 | Index with resolve-undo (REUC) records | Refused at capture | Retention does not model resolve-undo entries |
 | Nested repository under the worktree | Refused at capture | Not a capturable file tree, including bare nested repositories |
 | Unresolved index conflicts | Refused | Multi-stage index restoration not implemented |
@@ -41,11 +45,13 @@ The repository and status modules intentionally use Unix byte-path and permissio
 
 Detection is conservative but not yet exhaustive. Unknown extensions or concurrent changes may still surface as lower-level errors. Expanding support requires restore and failure tests, not merely removing a refusal.
 
+Linked worktrees keep independent sidecars, locks, pending journals, and operation logs; shared branches, tags, and objects are resolved through the common directory. `git worktree remove` deletes that worktree's sidecar — archive `.git/worktrees/<id>/git2/` first if its local views are still needed. A planned ref/HEAD change that would move or delete a branch checked out in another worktree is refused before mutation (`unsupported repository: branch <name> is checked out in another worktree`). Hook paths resolve in the common dir; per-worktree refs and in-progress Git state stay in the worktree git dir.
+
 ## Object compatibility
 
 | Object behavior | Status |
 | --- | --- |
-| Full 40-hex SHA-1 parsing | Implemented |
+| Full 40-hex SHA-1 / 64-hex SHA-256 parsing | Implemented; format is explicit at every repository entry point |
 | Canonical blob hashing | Implemented and compared with Git |
 | Loose object zlib read/write | Implemented with hash verification and atomic write |
 | Packed object read | Implemented through `gix`, tested after `git gc` |
@@ -68,11 +74,13 @@ Detection is conservative but not yet exhaustive. Unknown extensions or concurre
 | Present tracked executable files | Yes, with the on-disk mode even when the index disagrees | Yes (`restore --view`) |
 | Present tracked symlinks | Yes, as the raw target without dereference | Yes (`restore --view`) |
 | Non-ignored untracked files | Yes, through a checked walk that never applies filters | Yes (`restore --view`) |
-| Git object closure reachable from saved refs/HEAD/index | Yes, on adoption, automatic imports, and explicit checkpoints, in the private CAS | Yes (verified and rehydrated before publishing refs/index) |
+| Git object closure reachable from saved refs/HEAD/index | Yes, on adoption, automatic imports, and explicit checkpoints, in the private CAS; gitlink pointers retain no objects | Yes (verified and rehydrated before publishing refs/index) |
+| `.git/logs/refs/stash` | Yes, captured verbatim as a named view ref record; every new OID becomes a retention root | Yes, restored as a metadata file through the staged-inode lock discipline; excluded from generic reflog append/remove |
+| Skip-worktree flags and gitlink index entries | Yes, in the raw index | Yes, restored verbatim; submodule worktrees are never touched |
 | Ignored files | No | No (preserved untouched; obstructing ignored children refuse restore) |
 | Deleted tracked path absence | Represented by omission plus captured index | Yes (extra eligible files removed by `restore --view`) |
 | Empty directories | No | No (pruned on file removal unless holding kept ignored entries) |
-| Git config/hooks/reflogs | No (reflog lines are written by native ref mutations but not captured in views) | No (`undo`/`redo` append new reflog lines rather than rewinding) |
+| Git config/hooks/reflogs | No, except `.git/logs/refs/stash` (native ref mutations write reflog lines but do not capture them in views) | No (`undo`/`redo` append new reflog lines rather than rewinding); stash log is restored byte-for-byte |
 | File ownership/ACL/xattrs/timestamps | No | No |
 
 Captured file kinds follow the worktree, never the index: a staged executable whose
@@ -123,7 +131,7 @@ entries stay outside it too.
 
 ## Concurrency limitations
 
-An advisory lock excludes a second cooperating git2 writer. Ordinary Git does not use this lock. There is no background monitor. The stat-cached incremental worktree scan and the multi-phase consistency/retry protocol for concurrent ordinary-Git activity planned in Milestone 16 are **not merged**; a file that changes size, inode, or mtime during streaming capture is refused, but same-size edits with restored mtimes are not detected a second time.
+An advisory lock excludes a second cooperating git2 writer. Ordinary Git does not use this lock, and there is no background monitor. Captures now use an incremental worktree scan backed by the owner-private, rebuildable `.git/git2/statcache`: unchanged regular/executable files are matched by `(size, mtime sec/ns, ctime sec/ns, dev, ino, mode)` and their content IDs are reused only when the CAS entry still exists and the mtime whole-second value is strictly older than the cache write time. Corrupt or unknown-version caches are ignored and rebuilt; `git2.statCache = false` disables reads while a fresh cache is maintained. Before and after each scan git2 fingerprints HEAD, loose/packed refs, index stat, and per-file stat, retrying up to three times before refusing with `repository changed during capture; retry`. A foreign `index.lock` / `HEAD.lock` / `packed-refs.lock` / ref `.lock` at capture start refuses before recording a view. Mutations re-verify every touched path and re-capture the whole live view immediately before entering `Applying`. Symlinks are always re-read; a writer privileged enough to change content while preserving every stat field (including ctime) can still defeat reuse, though CAS digest checks protect all reads from corrupt payloads. Under sustained concurrent writes, `checkpoint` may refuse after three retries rather than succeed.
 
 ## Known deviations from Git
 
@@ -132,11 +140,17 @@ Collected here so they are not mistaken for bugs. All are deliberate safe subset
 - **No editor support:** `commit` requires `-m` (or `--no-edit` with `--amend`); signed annotated tags require `-m`.
 - **Diff/show:** merge commits show header/message only, with no combined diff; no rename/copy detection, color, pager, or external diff/textconv drivers; binary means NUL in the first 8000 bytes (`*.bin -diff` attributes are not honored); `--stat` always uses width 80 and ignores `COLUMNS`; randomized patch placement is validated with `git apply --check` rather than byte equality.
 - **Status:** only HEAD→index renames are detected, no copy detection; without `-M` config-driven `status.renames`/`diff.renames` do not enable renames; index→worktree and intent-to-add rename cases are not reproduced (Git shows ` D` + `??` for ordinary worktree renames). Non-rename plain paths are quoted with Git's C-style rules as of M14.
-- **Clean:** nested repositories, special files, and oversized eligible files are refused wholesale rather than skipped; empty untracked directories removed by `-d` are not recreated by `undo`; `core.quotePath=false` is not honored; running from a wholly untracked CWD with `-d` is refused; `-x`/`-X` are unknown flags (ignored files are never removed).
+- **Clean:** nested repositories, special files, and oversized eligible files are refused wholesale rather than skipped; empty untracked directories removed by `-d` are not recreated by `undo`; `core.quotePath=false` is not honored; running from a wholly untracked CWD with `-d` is refused; `-x`/`-X` are unknown flags (ignored files are never removed). Empty and populated ignored directories, explicitly named ignored directories, and untracked parents containing ignored entries are kept, matching `git clean -fd`.
+- **Stash:** no `--index` on `apply`/`pop`; `<stash>` is limited to `stash@{N}`, `refs/stash@{N}`, or `N`; complex rename/tree-level merges are refused rather than resolved; `-u` covers non-ignored untracked files only. Gitlink-only changes are a no-op, like Git. Dropping a stash rewrites the following reflog entry the way `git reflog delete --rewrite --updateref` does.
+- **Stat cache / concurrency:** the cache stores regular/executable files only and compares full stat including ctime and mode, so chmod/touch forces a re-hash; same-second files are always re-hashed on coarse filesystems. Re-verification before `Applying` adds one extra warm-cache scan. Truncating a torn reflog tail is a bounded destructive repair of the trailing unterminated fragment; an ordinary Git append in that narrow window could be lost. Foreign-lock refusal is scoped to capture-only flows; mutations with a durable pending plan keep the journal's staged-inode lock attribution so `recover --rollback` still works.
+- **Submodules & sparse checkout:** gitlinks are opaque pinned `160000` pointers; worktree-side dirty submodule decoration (`-dirty`) is not emulated, and switching away from a commit with a gitlink while its populated directory remains is refused with the nested-repository message. Restoring a view pins the gitlink commit but does not check out the submodule. Skip-worktree paths must stay absent; sparse-cone membership uses gix pattern matching and exotic non-cone patterns are refused rather than guessed; `git2 add` has no `--sparse`.
+- **Linked worktrees:** `core.worktree` overrides are accepted only when Git resolves them consistently with discovery; symlinked `.git` entries are refused. Hooks resolve in the common dir but hook execution from a linked worktree is not separately exercised. `git worktree remove` deletes the worktree's sidecar.
+- **SHA-256:** full IDs print as 64 hex and abbreviations stay at 7 characters; `extensions.compatObjectFormat` is refused. `Commit::parse` / `Tag::parse` still infer ID width from hex length in a few internal paths, though every repository-driven entry point uses the explicit object format.
+- **Delegated rollback:** legacy `pending/delegated` records written before pseudo-ref bytes were captured cannot restore `ORIG_HEAD` / `FETCH_HEAD` and deliberately leave them as Git left them; `rr-cache/` is always preserved.
 - **Path restore:** worktree-only restores refresh raw index stat cache data (dropping extensions) for rewritten paths, though staged entries/modes/OIDs are unchanged and `undo` restores exact index bytes; untracked files colliding with a source-driven file↔directory swap are refused; `--dry-run` computes an in-memory target view instead of persisting a preview.
 - **Commit amend:** Git's default `i18n.commitEncoding` transcodes a non-UTF-8 message and drops `encoding` on `--no-edit`; git2 preserves the raw bytes and header instead. Plain `git gc` repacks refs into `packed-refs` (imported as `external-git`), which blocks `undo` by existing design.
 - **Recoveries:** abbreviated recovery IDs require 8–64 hex characters; full IDs are not checked for existence at parse time; `--oneline` emits four fields but kinds containing spaces occupy extra whitespace tokens; summaries compare raw index IDs so a stat-only refresh can show `index changed` even when `undo` ignores it; `-n 0` prints nothing.
-- **Reflogs:** no-op `git2 switch <current-branch>` appends no `checkout: moving from x to x`; non-commit mutations use a fallback identity `git2 <git2@localhost>`; partial-line replay uses an 81-byte prefix heuristic; reflogs are append-only and never rewound.
+- **Reflogs:** no-op `git2 switch <current-branch>` appends no `checkout: moving from x to x`; non-commit mutations use a fallback identity `git2 <git2@localhost>`; reconciliation completes any unterminated fragment that prefixes the planned line and truncates other torn tails back to the last newline (no fixed prefix-length heuristic); reflogs are append-only and never rewound. `.git/logs/refs/stash` is captured verbatim as a named view ref entry, and undo/redo exclude it (and `refs/stash`) from generic reflog append/remove logic so the list is restored byte-for-byte.
 - **Signing:** `gpg.format=x509`, literal SSH `key::` keys, and `gpg.ssh.defaultKeyCommand` are refused; OpenPGP signing requires a working `gpg` signer that reports `SIG_CREATED`; signer output is buffered in memory.
 - **Hooks:** `--no-verify` skips all commit hooks; no hook timeout (a hook can block the command); `core.hooksPath` relative paths resolve against the worktree root; post-hook snapshots (`git2:pre-hook`, `git2:hooks`) are undoable.
 - **Delegated history:** conflicts exit 1; commit ranges skip the preflight `rev-parse ^{commit}` check and are validated by Git; revision arguments must be UTF-8 (conflicting file paths are captured as raw bytes).
@@ -145,10 +159,10 @@ Collected here so they are not mistaken for bugs. All are deliberate safe subset
 ## Known alpha risks
 
 - Retention saves only the Git object closure available at capture time, and ordinary Git can still prune objects that were never captured.
-- This is not a streaming *backup* tool: Git object payloads are still buffered during capture, and no stat-cache/concurrent-Git consistency protocol is merged.
-- There is no editor flow, and `stash` (M13) plus expanded repository formats (M18) are not merged.
-- git2 does not monitor ordinary Git in the background. Outside changes are imported only when `status`, `oplog`, `checkpoint`, `restore`, `reset`, `undo`, `redo`, `add`, `commit`, `clean`, `branch`, `switch`, `tag`, delegated history commands, `fetch`, `pull`, `push`, or mutating `remote` (`remove`/`rename`) runs, and a checkpoint is a capture rather than a backup.
-- Ordinary Git can race capture despite the git2 advisory lock.
+- This is not a streaming *backup* tool: Git object payloads are still buffered during capture. Incremental scans and bounded-retry consistency checks reduce exposure to concurrent writes but do not replace a backup.
+- There is no editor flow; `stash` and the expanded repository formats (linked worktrees, gitlinks/sparse, SHA-256) are implemented with the safe-subset limitations listed above.
+- git2 does not monitor ordinary Git in the background. Outside changes are imported only when `status`, `oplog`, `checkpoint`, `restore`, `reset`, `undo`, `redo`, `add`, `commit`, `clean`, `stash`, `branch`, `switch`, `tag`, delegated history commands, `fetch`, `pull`, `push`, or mutating `remote` (`remove`/`rename`) runs, and a checkpoint is a capture rather than a backup.
+- Ordinary Git can race capture despite the git2 advisory lock; the stat cache and multi-phase fingerprints detect drift and retry up to three times, but a sustained writer makes the command refuse rather than succeed.
 - Recovery-store sync errors are reported and process crash failpoints are tested across every transaction phase, though hardware power-loss testing is not yet implemented.
 - Object-not-found classification in packed fallback relies partly on dependency error text and needs a typed error path.
 

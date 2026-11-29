@@ -32,6 +32,12 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D024 | Sign commits and tags with external `gpg` / `ssh-keygen` programs | Accepted |
 | D025 | Opt-in client hooks with durable pre-hook snapshots | Accepted |
 | D026 | Stream CAS capture and restore with bounded memory | Accepted |
+| D027 | Capture the stash reflog verbatim as a view ref entry | Accepted |
+| D028 | Give each linked worktree its own recovery sidecar | Accepted |
+| D029 | Treat gitlinks as opaque pointers and support sparse checkouts with a regular index | Accepted |
+| D030 | Version recovery records by Git object format for SHA-256 repositories | Accepted |
+| D031 | Rebuildable stat cache with bounded-retry consistency checks | Accepted |
+| D032 | Amendment to D007: expanded repository support | Accepted |
 
 ## D001 — ordinary Git remains the repository format
 
@@ -239,13 +245,60 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Decision:** Stream eligible regular-file capture, CAS reads/verification, worktree restore writes, and Git loose-object rehydration in fixed 64 KiB chunks through incremental SHA-256/SHA-1 and zlib, publishing via create-only temporaries and hash verification before rename. Streamed CAS writes use zlib level 1 while legacy writes used level 6; the on-disk format, SHA-256-over-uncompressed-bytes `ContentId`, and dedup semantics are unchanged. Classify a file by `(dev, ino, size, mtime)` before and after streaming and refuse torn captures. Rehydration and restore publish only after verification, so a corrupt CAS cannot leave a partial file.
 
-**Consequences:** A 512 MiB file can be adopted, restored, and undone with resident memory under 128 MiB (asserted in CI). Retention of Git object payloads during capture still buffers individual objects up to 128 MiB, and same-size edits with restored mtimes are not detected a second time; the stat cache and concurrent-Git consistency protocol remain open M16 work.
+**Consequences:** A 512 MiB file can be adopted, restored, and undone with resident memory under 128 MiB (asserted in CI). Retention of Git object payloads during capture still buffers individual objects up to 128 MiB, and same-size edits with restored mtimes are not detected a second time; the stat cache and concurrent-Git consistency protocol were open M16 work at the time of this decision and are delivered by D031.
+
+## D027 — capture the stash reflog verbatim as a view ref entry
+
+**Context:** `git stash` state lives in `refs/stash` plus `.git/logs/refs/stash`; each reflog line names a stash commit, and `git stash drop` rewrites the following line. Generic reflog append/remove during undo/redo would corrupt that list, and retention that ignores reflog OIDs would let dropped stash commits be pruned.
+
+**Decision:** Capture `.git/logs/refs/stash` byte-for-byte as one extra view ref record named `logs/refs/stash`, sorted with other refs, refusing malformed lines at capture time. Write it through the same staged-inode/CAS discipline as refs (lock `.git/logs/refs/stash.lock`). Treat every new OID (the second field) as a retention root, and exclude `refs/stash` and `logs/refs/stash` from generic reflog append/remove so undo and redo restore the list exactly. `drop` uses Git's `--rewrite --updateref` semantics; complex rename/tree-level merges are refused before mutation.
+
+**Consequences:** Dropped stashes survive `git reflog expire`/`git gc` and are restored byte-for-byte by undo. Stash reflogs are format-aware for SHA-1 and SHA-256. The stash list is shared through the common dir in linked worktrees, and concurrent ordinary Git edits to it are detected as view divergence and refused.
+
+## D028 — per-worktree recovery sidecars
+
+**Context:** Linked worktrees and `git init --separate-git-dir` split Git metadata into a worktree git dir and a common dir. A single global sidecar would mix independent `HEAD`/index histories and could let one worktree's restore rewind another worktree's checked-out branch.
+
+**Decision:** Place the sidecar in the worktree's Git directory (`.git/git2/`, `.git/worktrees/<id>/git2/`, or the external Git dir), discover it through `.git` `gitdir:` files and `commondir`, and route shared refs/objects/hooks to the common dir while keeping `HEAD`, the index, per-worktree refs, and in-progress state local. Refuse any write that would move or delete a branch checked out in another worktree. Recovery record layouts are unchanged.
+
+**Consequences:** Each worktree has an independent operation log and pending journal. `git worktree remove` deletes that worktree's sidecar, so it must be archived first if its views are still needed. Recovery metadata remains a private, non-ref namespace (D003).
+
+## D029 — gitlinks as opaque pointers, sparse checkouts with a regular index
+
+**Context:** Submodule worktrees live in separate repositories, and sparse checkouts deliberately omit tracked files from the worktree via skip-worktree bits. Capturing them as ordinary files or following gitlinks during retention would break the complete-local-view guarantee.
+
+**Decision:** Capture gitlink (`160000`) index and tree entries as opaque pinned pointers that retain no submodule objects. Never create, read, copy, or delete submodule worktrees; stage a populated submodule's `HEAD` as a gitlink and render diffs as Git's `Subproject commit` pseudo-file. Support sparse checkouts with a regular (non-sparse) index in cone and non-cone modes, preserving skip-worktree flags and never materializing skipped paths. Continue to refuse sparse indexes, partial/promisor clones, and nested/uninitialized submodules.
+
+**Consequences:** Restore pins a gitlink commit without checking out the submodule, matching Git without `--recurse-submodules`. Retention and GC do not require the submodule object store. Worktree-side dirty submodule decoration is not emulated, and paths outside the sparse cone are refused for `add`.
+
+## D030 — version recovery records by Git object format
+
+**Context:** A SHA-256 repository uses 32-byte Git OIDs, while format 3 view and pending records hard-code 20-byte retained OIDs and `RehydrateObject` IDs. Reinterpreting those bytes would break existing SHA-1 stores silently.
+
+**Decision:** Keep SHA-1 records byte-for-byte unchanged (view `\x02`, pending/plan `\x01`, delegated `\x01`/`\x02`, operation `\x01`). For SHA-256, bump the record headers to view `\x03`, pending/plan `\x02`, and delegated `\x03`, each followed by an explicit format byte `0x02`, and widen retained-object and `RehydrateObject` Git OIDs to 32 bytes. Readers accept old versions, reject unknown versions or incompatible format bytes, and refuse a record whose format disagrees with the repository. Reject `extensions.compatObjectFormat` before any write.
+
+**Consequences:** No migration of existing stores; mixed-hash repositories stay unsupported. Full IDs print as 64 hex and abbreviations remain 7 characters. GC/reachability semantics are unchanged because the format is decoded before following any root.
+
+## D031 — rebuildable stat cache with bounded-retry consistency checks
+
+**Context:** Re-hashing every worktree file on each capture is expensive, and ordinary Git can race a capture despite git2's advisory lock. A stale or torn view would silently violate the recovery guarantee.
+
+**Decision:** Maintain an owner-private, versioned `.git/git2/statcache` of stat identity plus CAS content ID, reused only when all stat fields match, the CAS entry still exists, and the file's whole-second mtime is strictly older than the cache write time (coarse-timestamp racy-clean protection). Treat the cache as derived data that is never a view or reachability root and is safe to delete or rebuild; `git2.statCache = false` disables reads. Take cheap before/after fingerprints of HEAD, refs, index, and file stats, retrying up to three times, refuse on foreign Git locks at capture start, and re-capture the whole live view immediately before entering `Applying`. Mutations with a durable pending plan keep the journal's staged-inode lock attribution so rollback still works.
+
+**Consequences:** Warm captures skip file reads; chmod/touch and same-second files force a re-hash. A sustained concurrent writer causes an explicit `repository changed during capture; retry` refusal rather than a torn view. The cache cannot hide corrupt payloads because every reuse is still CAS-digest-verified, but a privileged writer that preserves all stat fields remains a known limitation (D026's open M16 item is resolved here).
+
+## D032 — amendment to D007: expanded repository support
+
+**Context:** D007 fixed the initial v0.1 compatibility target (Linux, SHA-1, single worktree) with an explicit refusal policy. Subsequent milestones unlocked linked worktrees, `.git` files and separate Git dirs, sparse checkouts with a regular index, opaque submodule gitlinks, and SHA-256 repositories without changing the underlying refusal-before-degradation principle.
+
+**Decision:** This entry amends D007 rather than rewriting it. The narrow target remains the foundation and its rule — broaden support only with restore/failure/privacy proofs, never by simply deleting a refusal — still holds. The supported set now includes the layouts delivered by D028, D029, and D030. Sparse indexes, partial/promisor clones, mixed-hash repositories, bare repositories, symlinked `.git` entries, and nested/uninitialized submodules remain refused.
+
+**Consequences:** D007's historical statement is preserved as the v0.1 decision record; this entry is the current compatibility target. The compatibility matrix and CLI reference describe the supported layouts and the remaining refusals.
 
 ## Open decisions
 
-Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), and D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence). Remaining decisions for upcoming milestones (`v0.3–v1.0`):
+Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), and D032 (current compatibility target). Remaining decisions for upcoming milestones:
 
-- consistency/retry policy for concurrent ordinary `git` activity during capture and mutation, including the stat-cached incremental worktree scan (`v0.3` M16; streaming CAS shipped in D026);
 - power-loss filesystem durability testing harness under strict sidecar sync rules (`v1.0` M22);
 - macOS (APFS case-insensitivity/Unicode normalization) and Windows (NTFS handles/ACLs/symlinks) recovery semantics (`v0.5` M20);
 - whether `v1.0` retains `git` subprocess delegation for wire transport or adopts native protocol libraries (`v1.0` M22).
