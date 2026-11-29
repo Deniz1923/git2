@@ -2692,6 +2692,12 @@ fn gc_failpoint_hook() -> impl FnMut(gc::CollectionFailpoint) -> git2_core::Resu
     }
 }
 
+// Release builds never honor GIT2_TEST_FAILPOINT.
+#[cfg(all(unix, not(debug_assertions)))]
+fn test_failpoint_hook() -> impl FnMut(git2_core::transaction::Failpoint) -> git2_core::Result<()> {
+    |_| Ok(())
+}
+
 #[cfg(all(unix, debug_assertions))]
 fn test_failpoint_hook() -> impl FnMut(Failpoint) -> git2_core::Result<()> {
     let spec = std::env::var("GIT2_TEST_FAILPOINT").ok();
