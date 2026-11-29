@@ -922,6 +922,568 @@ fn stash_in_sparse_checkout_keeps_skipped_paths_absent() {
     fsck(&core_dir);
 }
 
+// ---------------------------------------------------------------------------
+// W-tree fidelity regressions (review findings)
+// ---------------------------------------------------------------------------
+
+fn git_try(dir: &Path, args: &[&str]) -> Output {
+    run_git(dir, args)
+}
+
+/// Byte-safe digest of every worktree entry outside `.git`: `R` regular, `X`
+/// executable, `L` symlink, plus the exact bytes (or symlink target).
+fn worktree_digest(dir: &Path) -> BTreeMap<Vec<u8>, (u8, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<Vec<u8>, (u8, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.as_bytes() == b".git" && entry.file_type().unwrap().is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .as_os_str()
+                .as_bytes()
+                .to_vec();
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                walk(root, &path, out);
+            } else if file_type.is_symlink() {
+                out.insert(
+                    relative,
+                    (
+                        b'L',
+                        fs::read_link(&path)
+                            .unwrap()
+                            .as_os_str()
+                            .as_bytes()
+                            .to_vec(),
+                    ),
+                );
+            } else {
+                let mode = fs::metadata(&path).unwrap().permissions().mode();
+                let kind = if mode & 0o111 != 0 { b'X' } else { b'R' };
+                out.insert(relative, (kind, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+fn stash_tree(dir: &Path, revision: &str) -> Vec<u8> {
+    git(dir, &["cat-file", "-p", &format!("{revision}^{{tree}}")])
+}
+
+fn stash_tree_recursive(dir: &Path, revision: &str) -> String {
+    git_text(dir, &["ls-tree", "-r", revision])
+}
+
+fn has_untracked_parent(dir: &Path) -> bool {
+    git_try(dir, &["rev-parse", "--verify", "-q", "refs/stash^3"])
+        .status
+        .success()
+}
+
+/// Push both sides while pinning Git's identity to git2's bytes, then compare
+/// W/I/U trees and the durable post-push state.
+fn compare_push(repo_dir: &Path, git_dir: &Path, options: &StashOptions) {
+    stash::push(&repo(repo_dir), options).unwrap().unwrap();
+    let commit = cat_commit(repo_dir, "refs/stash");
+    let (_, _, author_date) = identity_from_commit(&commit, "author");
+    let (_, _, committer_date) = identity_from_commit(&commit, "committer");
+    let mut args = vec!["stash", "push"];
+    if options.include_untracked {
+        args.push("-u");
+    }
+    if let Some(message) = &options.message {
+        args.extend_from_slice(&["-m", message]);
+    }
+    git_pinned_ok(git_dir, &args, &author_date, &committer_date);
+
+    for revision in ["refs/stash", "refs/stash^2"] {
+        assert_eq!(
+            stash_tree(git_dir, revision),
+            stash_tree(repo_dir, revision),
+            "{revision} tree differs"
+        );
+        assert_eq!(
+            stash_tree_recursive(git_dir, revision),
+            stash_tree_recursive(repo_dir, revision),
+            "{revision} recursive tree differs"
+        );
+    }
+    assert_eq!(
+        has_untracked_parent(git_dir),
+        has_untracked_parent(repo_dir),
+        "U parent presence differs"
+    );
+    if has_untracked_parent(git_dir) {
+        assert_eq!(
+            stash_tree(git_dir, "refs/stash^3"),
+            stash_tree(repo_dir, "refs/stash^3"),
+            "U tree differs"
+        );
+        assert_eq!(
+            stash_tree_recursive(git_dir, "refs/stash^3"),
+            stash_tree_recursive(repo_dir, "refs/stash^3"),
+            "U recursive tree differs"
+        );
+    }
+    assert_eq!(status_z(git_dir), status_z(repo_dir), "post-push status");
+    assert_eq!(ls_files_z(git_dir), ls_files_z(repo_dir), "post-push index");
+    assert_eq!(
+        worktree_digest(git_dir),
+        worktree_digest(repo_dir),
+        "post-push worktree"
+    );
+}
+
+/// Apply both stashes and compare the resulting durable state byte for byte.
+/// Some Git states cannot be applied (for example a `-u` stash whose untracked
+/// entry collides with a HEAD path); in that case both must refuse and leave
+/// the same durable state behind.
+fn compare_apply(git_dir: &Path, repo_dir: &Path, name: &str) {
+    let git_result = git_try(git_dir, &["stash", "apply"]);
+    let core_result = stash::apply(&repo(repo_dir), None, false);
+    assert_eq!(
+        git_result.status.success(),
+        core_result.is_ok(),
+        "{name}: apply outcome differs: git={:?} core={:?}",
+        String::from_utf8_lossy(&git_result.stderr),
+        core_result.as_ref().err()
+    );
+    assert_eq!(
+        status_z(git_dir),
+        status_z(repo_dir),
+        "{name}: post-apply status"
+    );
+    assert_eq!(
+        ls_files_z(git_dir),
+        ls_files_z(repo_dir),
+        "{name}: post-apply index"
+    );
+    assert_eq!(
+        worktree_digest(git_dir),
+        worktree_digest(repo_dir),
+        "{name}: post-apply worktree"
+    );
+    assert_eq!(
+        stash_log(git_dir),
+        stash_log(repo_dir),
+        "{name}: stash reflog"
+    );
+    fsck(repo_dir);
+}
+
+#[test]
+fn staged_add_deleted_from_worktree_is_kept_in_w_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let git_dir = temp.path().join("git");
+    let core_dir = temp.path().join("core");
+    for dir in [&git_dir, &core_dir] {
+        init_repo(dir);
+        adopt(dir);
+        fs::write(dir.join("new.txt"), b"staged content\n").unwrap();
+        git(dir, &["add", "new.txt"]);
+        fs::remove_file(dir.join("new.txt")).unwrap();
+    }
+    assert_eq!(status_z(&git_dir), status_z(&core_dir));
+    let staged_oid = git_text(&core_dir, &["rev-parse", ":new.txt"]);
+    let options = StashOptions::default();
+    compare_push(&core_dir, &git_dir, &options);
+
+    // Git stores the staged blob in W even though the file is gone from the worktree.
+    let w = stash_tree_recursive(&core_dir, "refs/stash");
+    assert!(
+        w.contains(&staged_oid),
+        "W tree lost the staged blob for new.txt: {w}"
+    );
+    compare_apply(&git_dir, &core_dir, "AD");
+    assert_eq!(
+        fs::read(core_dir.join("new.txt")).unwrap(),
+        b"staged content\n"
+    );
+}
+
+#[test]
+fn head_tracked_file_removed_from_index_is_kept_in_w_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let git_dir = temp.path().join("git");
+    let core_dir = temp.path().join("core");
+    for dir in [&git_dir, &core_dir] {
+        init_repo(dir);
+        adopt(dir);
+        git(dir, &["rm", "--cached", "--quiet", "a.txt"]);
+    }
+    assert_eq!(status_z(&git_dir), b"D  a.txt\0?? a.txt\0");
+    let options = StashOptions::default();
+    compare_push(&core_dir, &git_dir, &options);
+
+    let w = stash_tree_recursive(&core_dir, "refs/stash");
+    let base_oid = git_text(&core_dir, &["rev-parse", "HEAD:a.txt"]);
+    assert!(
+        w.contains(&base_oid),
+        "W tree lost the HEAD-tracked worktree file: {w}"
+    );
+    compare_apply(&git_dir, &core_dir, "D-with-worktree-file");
+    assert_eq!(fs::read(core_dir.join("a.txt")).unwrap(), b"base\n");
+    assert!(status_z(&core_dir).is_empty());
+}
+
+#[test]
+fn autocrlf_leaves_untouched_worktree_bytes_verbatim() {
+    let temp = tempfile::tempdir().unwrap();
+    let git_dir = temp.path().join("git");
+    let core_dir = temp.path().join("core");
+    for dir in [&git_dir, &core_dir] {
+        init_repo(dir);
+        git(dir, &["config", "core.autocrlf", "true"]);
+        adopt(dir);
+        fs::write(dir.join("untracked.txt"), b"untracked\n").unwrap();
+    }
+    let options = StashOptions {
+        include_untracked: true,
+        ..StashOptions::default()
+    };
+    compare_push(&core_dir, &git_dir, &options);
+    // `a.txt` is clean relative to HEAD; neither Git nor git2 may resmudge it.
+    assert_eq!(fs::read(core_dir.join("a.txt")).unwrap(), b"base\n");
+    assert_eq!(fs::read(git_dir.join("a.txt")).unwrap(), b"base\n");
+    compare_apply(&git_dir, &core_dir, "autocrlf");
+}
+
+/// Cases where Git can build a stash; the W tree must match for every
+/// index/worktree state combination, not just the two reported bugs.
+struct WTreeCase {
+    name: &'static str,
+    setup: fn(&Path),
+    include_untracked: bool,
+    /// Git itself cannot apply a `-u` stash whose untracked entry collides with
+    /// a HEAD-tracked path; git2 must refuse it before mutating anything.
+    apply_succeeds: bool,
+}
+
+#[allow(clippy::too_many_lines)]
+fn w_tree_cases() -> Vec<WTreeCase> {
+    vec![
+        WTreeCase {
+            name: "AD",
+            setup: |dir| {
+                fs::write(dir.join("new.txt"), b"staged content\n").unwrap();
+                git(dir, &["add", "new.txt"]);
+                fs::remove_file(dir.join("new.txt")).unwrap();
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "D-with-worktree-file",
+            setup: |dir| {
+                git(dir, &["rm", "--cached", "--quiet", "a.txt"]);
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "MD",
+            setup: |dir| {
+                fs::write(dir.join("a.txt"), b"staged\n").unwrap();
+                git(dir, &["add", "a.txt"]);
+                fs::write(dir.join("a.txt"), b"worktree\n").unwrap();
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "AM",
+            setup: |dir| {
+                fs::write(dir.join("new.txt"), b"staged\n").unwrap();
+                git(dir, &["add", "new.txt"]);
+                fs::write(dir.join("new.txt"), b"worktree\n").unwrap();
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "RM",
+            setup: |dir| {
+                git(dir, &["mv", "a.txt", "renamed.txt"]);
+                fs::write(dir.join("renamed.txt"), b"worktree\n").unwrap();
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "type-change-regular-to-symlink",
+            setup: |dir| {
+                fs::remove_file(dir.join("a.txt")).unwrap();
+                symlink("target.txt", dir.join("a.txt")).unwrap();
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "type-change-staged-both-ways",
+            setup: |dir| {
+                fs::remove_file(dir.join("a.txt")).unwrap();
+                symlink("target.txt", dir.join("a.txt")).unwrap();
+                git(dir, &["add", "a.txt"]);
+                fs::remove_file(dir.join("a.txt")).unwrap();
+                fs::write(dir.join("a.txt"), b"now regular\n").unwrap();
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "exec-bit-unstaged",
+            setup: |dir| {
+                let mut permissions = fs::metadata(dir.join("a.txt")).unwrap().permissions();
+                permissions.set_mode(0o755);
+                fs::set_permissions(dir.join("a.txt"), permissions).unwrap();
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "exec-bit-staged",
+            setup: |dir| {
+                let mut permissions = fs::metadata(dir.join("a.txt")).unwrap().permissions();
+                permissions.set_mode(0o755);
+                fs::set_permissions(dir.join("a.txt"), permissions).unwrap();
+                git(dir, &["add", "a.txt"]);
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "symlink-target-change",
+            setup: |dir| {
+                fs::remove_file(dir.join("a.txt")).unwrap();
+                symlink("new-target", dir.join("a.txt")).unwrap();
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "AD-byte-unsafe-name",
+            setup: |dir| {
+                for name in [
+                    b"\xff\xfe-leading.txt".as_slice(),
+                    b"tab\tname.txt",
+                    b"new\nline.txt",
+                    b"space name.txt",
+                ] {
+                    fs::write(dir.join(OsStr::from_bytes(name)), b"staged\n").unwrap();
+                }
+                git(dir, &["add", "--all"]);
+                for name in [
+                    b"\xff\xfe-leading.txt".as_slice(),
+                    b"tab\tname.txt",
+                    b"new\nline.txt",
+                    b"space name.txt",
+                ] {
+                    fs::remove_file(dir.join(OsStr::from_bytes(name))).unwrap();
+                }
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "unstaged-delete",
+            setup: |dir| {
+                fs::remove_file(dir.join("a.txt")).unwrap();
+            },
+            include_untracked: false,
+            apply_succeeds: true,
+        },
+        WTreeCase {
+            name: "staged-delete-with-untracked-leftover",
+            setup: |dir| {
+                git(dir, &["rm", "--cached", "--quiet", "a.txt"]);
+                fs::write(dir.join("a.txt"), b"leftover\n").unwrap();
+            },
+            include_untracked: true,
+            apply_succeeds: false,
+        },
+    ]
+}
+
+#[test]
+fn w_tree_matches_git_across_index_worktree_states() {
+    for case in w_tree_cases() {
+        let temp = tempfile::tempdir().unwrap();
+        let git_dir = temp.path().join("git");
+        let core_dir = temp.path().join("core");
+        for dir in [&git_dir, &core_dir] {
+            init_repo(dir);
+            fs::write(dir.join("target.txt"), b"target\n").unwrap();
+            git(dir, &["add", "target.txt"]);
+            git(dir, &["commit", "--quiet", "-m", "target"]);
+            adopt(dir);
+            (case.setup)(dir);
+        }
+        assert_eq!(
+            status_z(&git_dir),
+            status_z(&core_dir),
+            "{}: initial status",
+            case.name
+        );
+        assert_eq!(
+            worktree_digest(&git_dir),
+            worktree_digest(&core_dir),
+            "{}: initial worktree",
+            case.name
+        );
+
+        let options = StashOptions {
+            include_untracked: case.include_untracked,
+            ..StashOptions::default()
+        };
+        compare_push(&core_dir, &git_dir, &options);
+        if case.apply_succeeds {
+            compare_apply(&git_dir, &core_dir, case.name);
+        } else {
+            let status_before = status_z(&core_dir);
+            let worktree_before = worktree_digest(&core_dir);
+            let index_before = ls_files_z(&core_dir);
+            let log_before = stash_log(&core_dir);
+            assert!(
+                !git_try(&git_dir, &["stash", "apply"]).status.success(),
+                "{}: Git should refuse this apply",
+                case.name
+            );
+            let error = stash::apply(&repo(&core_dir), None, false).unwrap_err();
+            assert!(error.to_string().contains("overwritten"), "{error}");
+            assert_eq!(status_z(&core_dir), status_before);
+            assert_eq!(worktree_digest(&core_dir), worktree_before);
+            assert_eq!(ls_files_z(&core_dir), index_before);
+            assert_eq!(stash_log(&core_dir), log_before);
+        }
+    }
+}
+
+#[test]
+fn failpoint_push_then_undo_restores_missing_worktree_entry_state() {
+    let targets = [
+        Failpoint::AfterPrepare,
+        Failpoint::BeforeFinalize,
+        Failpoint::AfterHeadSelection,
+        Failpoint::BeforePendingCleanup,
+    ];
+    for target in targets {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("repo");
+        init_repo(&dir);
+        adopt(&dir);
+        fs::write(dir.join("new.txt"), b"staged content\n").unwrap();
+        git(&dir, &["add", "new.txt"]);
+        fs::remove_file(dir.join("new.txt")).unwrap();
+        let before = (
+            status_z(&dir),
+            ls_files_z(&dir),
+            worktree_digest(&dir),
+            stash_log(&dir),
+        );
+
+        let error = stash::push_with_hook(&repo(&dir), &StashOptions::default(), |fp| {
+            if fp == target {
+                Err(Error::Io(std::io::Error::other("injected failpoint")))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(error.is_err(), "failpoint {target:?} did not fire");
+        let recovery = RecoveryRepository::open(&dir).unwrap();
+        let outcome = transaction::recover(&recovery).unwrap();
+        assert!(!recovery.store().has_pending().unwrap(), "{target:?}");
+        if matches!(outcome, transaction::RecoveryOutcome::Finalized { .. }) {
+            undo::apply(&repo(&dir)).unwrap();
+        }
+        assert_eq!(status_z(&dir), before.0, "failpoint {target:?}");
+        assert_eq!(ls_files_z(&dir), before.1, "failpoint {target:?}");
+        assert_eq!(worktree_digest(&dir), before.2, "failpoint {target:?}");
+        assert_eq!(stash_log(&dir), before.3, "failpoint {target:?}");
+    }
+}
+
+#[test]
+fn failpoint_apply_then_undo_restores_staged_add_byte_for_byte() {
+    let targets = [
+        Failpoint::AfterPrepare,
+        Failpoint::BeforeFinalize,
+        Failpoint::BeforePendingCleanup,
+    ];
+    for target in targets {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("repo");
+        init_repo(&dir);
+        adopt(&dir);
+        fs::write(dir.join("new.txt"), b"staged content\n").unwrap();
+        git(&dir, &["add", "new.txt"]);
+        fs::remove_file(dir.join("new.txt")).unwrap();
+        stash::push(&repo(&dir), &StashOptions::default())
+            .unwrap()
+            .unwrap();
+        let before = (
+            status_z(&dir),
+            ls_files_z(&dir),
+            worktree_digest(&dir),
+            stash_log(&dir),
+        );
+
+        let error = stash::apply_with_hook(&repo(&dir), None, false, |fp| {
+            if fp == target {
+                Err(Error::Io(std::io::Error::other("injected failpoint")))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(error.is_err(), "failpoint {target:?} did not fire");
+        let recovery = RecoveryRepository::open(&dir).unwrap();
+        let outcome = transaction::recover(&recovery).unwrap();
+        assert!(!recovery.store().has_pending().unwrap(), "{target:?}");
+        if matches!(outcome, transaction::RecoveryOutcome::Finalized { .. }) {
+            undo::apply(&repo(&dir)).unwrap();
+        }
+        assert_eq!(status_z(&dir), before.0, "failpoint {target:?}");
+        assert_eq!(ls_files_z(&dir), before.1, "failpoint {target:?}");
+        assert_eq!(worktree_digest(&dir), before.2, "failpoint {target:?}");
+        assert_eq!(stash_log(&dir), before.3, "failpoint {target:?}");
+    }
+}
+
+#[test]
+fn intent_to_add_is_refused_before_mutation_like_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let git_dir = temp.path().join("git");
+    let core_dir = temp.path().join("core");
+    for dir in [&git_dir, &core_dir] {
+        init_repo(dir);
+        adopt(dir);
+        fs::write(dir.join("ita.txt"), b"intent to add\n").unwrap();
+        git(dir, &["add", "-N", "ita.txt"]);
+    }
+    let status_before = status_z(&core_dir);
+    let worktree_before = worktree_digest(&core_dir);
+    let index_before = ls_files_z(&core_dir);
+
+    let git_out = git_try(&git_dir, &["stash", "push"]);
+    assert!(
+        !git_out.status.success(),
+        "Git should refuse an intent-to-add stash"
+    );
+    let error = stash::push(&repo(&core_dir), &StashOptions::default()).unwrap_err();
+    assert!(error.to_string().contains("intent-to-add"), "{error}");
+    assert_eq!(status_z(&core_dir), status_before);
+    assert_eq!(worktree_digest(&core_dir), worktree_before);
+    assert_eq!(ls_files_z(&core_dir), index_before);
+    assert!(stash_log(&core_dir).is_empty());
+}
+
 #[test]
 fn stash_push_and_pop_in_linked_worktree_share_common_refs() {
     let temp = tempfile::tempdir().unwrap();

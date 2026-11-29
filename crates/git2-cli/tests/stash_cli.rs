@@ -161,6 +161,42 @@ fn stash_revisions_and_refusals() {
 }
 
 #[test]
+fn push_keeps_staged_add_deleted_from_worktree_and_undo_restores_it() {
+    let dir = init_adopted();
+    let staged_oid = {
+        fs::write(dir.path().join("new.txt"), b"staged content\n").unwrap();
+        git(dir.path(), &["add", "new.txt"]);
+        git(dir.path(), &["rev-parse", ":new.txt"])
+    };
+    fs::remove_file(dir.path().join("new.txt")).unwrap();
+    let before_status = git_bytes_status(dir.path());
+    let before_a = fs::read(dir.path().join("a.txt")).unwrap();
+
+    ok(&git2(dir.path(), &["stash", "push"], None));
+    let w_tree = git(dir.path(), &["ls-tree", "-r", "refs/stash"]);
+    assert!(
+        w_tree.contains(staged_oid.trim()),
+        "W tree dropped the staged blob: {w_tree}"
+    );
+    assert!(!dir.path().join("new.txt").exists());
+
+    // Undo of the push restores the pre-operation state byte for byte.
+    ok(&git2(dir.path(), &["undo"], None));
+    assert_eq!(git_bytes_status(dir.path()), before_status);
+    assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), before_a);
+    assert!(!dir.path().join("new.txt").exists());
+    assert_eq!(ok(&git2(dir.path(), &["stash", "list"], None)), "");
+
+    // The staged content is still recoverable from the stash after a fresh push.
+    ok(&git2(dir.path(), &["stash", "push"], None));
+    ok(&git2(dir.path(), &["stash", "apply"], None));
+    assert_eq!(
+        fs::read(dir.path().join("new.txt")).unwrap(),
+        b"staged content\n"
+    );
+}
+
+#[test]
 fn child_abort_during_push_recovers_and_undoes() {
     let dir = init_adopted();
     fs::write(dir.path().join("a.txt"), b"crash change\n").unwrap();
