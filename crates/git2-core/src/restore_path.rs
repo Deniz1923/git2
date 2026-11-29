@@ -230,6 +230,22 @@ fn prepare(
         }
     }
 
+    for path in &matched {
+        if base_index
+            .entry_by_path(path.as_bstr())
+            .is_some_and(|entry| {
+                entry
+                    .flags
+                    .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+            })
+        {
+            return Err(Error::UnsupportedRepository(format!(
+                "path {} is marked skip-worktree; git2 restore does not support skip-worktree paths",
+                escape_path_bytes(path.as_slice())
+            )));
+        }
+    }
+
     for entry in base_index.entries() {
         let path = BString::from(entry.path(&base_index).as_bytes());
         if matched.contains(&path) {
@@ -257,7 +273,11 @@ fn prepare(
         if let Some((kind, oid)) = source_tree.get(path) {
             written_paths.insert(path.clone());
             if staged {
-                new_index.insert(path.clone(), new_index_info(*kind, *oid));
+                // Git keeps index flags (for example ASSUME_VALID) when replacing the entry.
+                let flags = new_index
+                    .get(path)
+                    .map_or_else(Flags::empty, |info| info.flags);
+                new_index.insert(path.clone(), new_index_info(*kind, *oid, flags));
             } else if let Some(info) = new_index.get_mut(path) {
                 // Worktree-only restore keeps staged content and modes but, like Git, refreshes
                 // stat data for files it rewrites so `git status` does not report false edits.
@@ -521,7 +541,7 @@ fn extract_index_map(index: &gix::index::State) -> Result<BTreeMap<BString, Inde
     Ok(map)
 }
 
-fn new_index_info(kind: FileKind, oid: GitOid) -> IndexInfo {
+fn new_index_info(kind: FileKind, oid: GitOid, flags: Flags) -> IndexInfo {
     let mode = match kind {
         FileKind::Regular => Mode::FILE,
         FileKind::Executable => Mode::FILE_EXECUTABLE,
@@ -529,7 +549,7 @@ fn new_index_info(kind: FileKind, oid: GitOid) -> IndexInfo {
     };
     IndexInfo {
         stat: Stat::default(),
-        flags: Flags::empty(),
+        flags,
         mode,
         oid,
     }

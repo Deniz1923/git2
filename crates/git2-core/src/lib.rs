@@ -56,6 +56,8 @@ pub mod show;
 #[cfg(unix)]
 pub mod signing;
 #[cfg(unix)]
+pub(crate) mod sparse;
+#[cfg(unix)]
 pub mod stage;
 #[cfg(unix)]
 pub mod stash;

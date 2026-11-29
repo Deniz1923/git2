@@ -289,6 +289,180 @@ fn cli_sparse_status_add_refusal_commit_reset_undo() {
     git(dir.path(), &["fsck", "--full", "--strict"]);
 }
 
+fn gitlink_replacement_fixture(kind: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let (dir, sub) = submodule_fixture();
+    let superproject = sub.parent().unwrap().to_path_buf();
+    git(&superproject, &["branch", "base"]);
+    fs::remove_dir_all(&sub).unwrap();
+    git(&superproject, &["rm", "--cached", "--quiet", "sub"]);
+    if kind == "file" {
+        fs::write(superproject.join("sub"), b"now a file\n").unwrap();
+    } else {
+        fs::create_dir(superproject.join("sub")).unwrap();
+        fs::write(
+            superproject.join("sub/inside.txt"),
+            b"superproject version\n",
+        )
+        .unwrap();
+    }
+    git(&superproject, &["add", "sub"]);
+    git(
+        &superproject,
+        &["commit", "--quiet", "-m", "gitlink becomes target"],
+    );
+    git(&superproject, &["checkout", "--quiet", "base"]);
+    if superproject.join("sub").is_file() {
+        fs::remove_file(superproject.join("sub")).unwrap();
+    } else if superproject.join("sub").is_dir() && !superproject.join("sub/.git").exists() {
+        fs::remove_dir_all(superproject.join("sub")).unwrap();
+    }
+    git(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--quiet",
+            "sub",
+        ],
+    );
+    assert!(superproject.join("sub/.git").exists());
+    (dir, superproject)
+}
+
+#[test]
+fn cli_reset_hard_gitlink_to_file_refuses_without_sticking_pending() {
+    let (_dir, superproject) = gitlink_replacement_fixture("file");
+    ok(&superproject, &["adopt"]);
+    let before = flags_or_stage(&superproject);
+    for mode in ["--hard", "--mixed"] {
+        let error = stderr(&superproject, &["reset", mode, "main"]);
+        assert!(error.contains("file/directory conflict"), "{mode}: {error}");
+        assert_eq!(flags_or_stage(&superproject), before, "{mode}");
+        assert_eq!(
+            fs::read(superproject.join("sub/inside.txt")).unwrap(),
+            b"first\n"
+        );
+        assert!(superproject.join("sub/.git").exists());
+    }
+    let status = ok(&superproject, &["recover", "--status"]);
+    assert!(
+        String::from_utf8_lossy(&status).contains("no pending transaction"),
+        "{:?}",
+        String::from_utf8_lossy(&status)
+    );
+    ok(&superproject, &["recover"]);
+    git(&superproject, &["fsck", "--full", "--strict"]);
+}
+
+fn flags_or_stage(directory: &Path) -> Vec<u8> {
+    git(directory, &["ls-files", "--stage", "-z"])
+}
+
+fn sparse_new_path_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    fs::create_dir(dir.path().join("kept")).unwrap();
+    fs::create_dir(dir.path().join("pruned")).unwrap();
+    fs::write(dir.path().join("kept/file.txt"), b"kept\n").unwrap();
+    fs::write(dir.path().join("pruned/file.txt"), b"pruned\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "--quiet", "-m", "files"]);
+    git(dir.path(), &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(dir.path().join("pruned/new.txt"), b"new outside cone\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "--quiet", "-m", "add outside cone"]);
+    git(dir.path(), &["checkout", "--quiet", "main"]);
+    git(
+        dir.path(),
+        &[
+            "sparse-checkout",
+            "set",
+            "--cone",
+            "--no-sparse-index",
+            "kept",
+        ],
+    );
+    dir
+}
+
+#[test]
+fn cli_restore_refuses_skip_worktree_paths() {
+    let dir = sparse_fixture();
+    ok(dir.path(), &["adopt"]);
+    let before = flags(dir.path());
+    for args in [
+        vec!["restore", "--staged", "pruned/file.txt"],
+        vec!["restore", "--worktree", "pruned/file.txt"],
+        vec!["restore", "--staged", "--worktree", "pruned/file.txt"],
+    ] {
+        let error = stderr(dir.path(), &args);
+        assert!(error.contains("skip-worktree"), "{args:?}: {error}");
+        assert_eq!(flags(dir.path()), before, "{args:?}");
+        assert!(!dir.path().join("pruned/file.txt").exists(), "{args:?}");
+    }
+    let status = ok(dir.path(), &["recover", "--status"]);
+    assert!(String::from_utf8_lossy(&status).contains("no pending transaction"));
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn cli_switch_and_reset_keep_new_outside_cone_path_absent() {
+    let dir = sparse_new_path_fixture();
+    ok(dir.path(), &["adopt"]);
+    let main_oid = String::from_utf8(git(dir.path(), &["rev-parse", "main"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let topic_oid = String::from_utf8(git(dir.path(), &["rev-parse", "topic"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    ok(dir.path(), &["switch", "topic"]);
+    let flags_after = String::from_utf8(flags(dir.path())).unwrap();
+    assert!(
+        flags_after
+            .lines()
+            .any(|line| line.starts_with("S pruned/new.txt")),
+        "{flags_after}"
+    );
+    assert!(!dir.path().join("pruned/new.txt").exists());
+    assert_eq!(
+        ok(dir.path(), &["status", "-z"]),
+        git(dir.path(), &["status", "--porcelain=v1", "-z"])
+    );
+
+    ok(dir.path(), &["reset", "--hard", &main_oid]);
+    ok(dir.path(), &["reset", "--hard", &topic_oid]);
+    let flags_after = String::from_utf8(flags(dir.path())).unwrap();
+    assert!(
+        flags_after
+            .lines()
+            .any(|line| line.starts_with("S pruned/new.txt")),
+        "hard reset: {flags_after}"
+    );
+    assert!(!dir.path().join("pruned/new.txt").exists());
+
+    ok(dir.path(), &["reset", "--mixed", &main_oid]);
+    ok(dir.path(), &["reset", "--mixed", &topic_oid]);
+    let flags_after = String::from_utf8(flags(dir.path())).unwrap();
+    assert!(
+        flags_after
+            .lines()
+            .any(|line| line.starts_with("S pruned/new.txt")),
+        "mixed reset: {flags_after}"
+    );
+    assert!(!dir.path().join("pruned/new.txt").exists());
+    assert_eq!(
+        ok(dir.path(), &["status", "-z"]),
+        git(dir.path(), &["status", "--porcelain=v1", "-z"])
+    );
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
 #[test]
 fn cli_sparse_index_and_partial_clone_refusals_are_explicit() {
     let dir = tempfile::tempdir().unwrap();

@@ -19,7 +19,7 @@ use crate::restore::{
     IgnoreProfile, MAX_SYMLINK_TARGET_BYTES, ancestor_dir_set, check_nested_git_dir,
     component_count, decode_view_index_readonly, ensure_no_foreign_locks, file_map,
     has_ancestor_in, is_gitignore_path, join_rel, mark_ancestors, mark_kept_dir,
-    push_dir_lifecycle_actions, split_refs, tracked_set,
+    push_dir_lifecycle_actions, refuse_gitlink_file_transition, split_refs, tracked_set,
 };
 use crate::retention::{self, MAX_OBJECT_BYTES};
 use crate::stage::RepoFilter;
@@ -396,21 +396,14 @@ fn prepare_reset_state(
             }
         }
     }
-    let skip_worktree: BTreeSet<BString> = live_index.map_or_else(BTreeSet::new, |index| {
-        index
-            .entries()
-            .iter()
-            .filter(|entry| {
-                entry
-                    .flags
-                    .contains(gix::index::entry::Flags::SKIP_WORKTREE)
-            })
-            .map(|entry| BString::from(entry.path(index).to_vec()))
-            .collect()
-    });
+    let skip_worktree =
+        crate::sparse::effective_skip_paths(repo, live_index, tree_entries.keys().cloned())?;
     let new_index_bytes = build_index_bytes(&tree_entries, &gitlinks, &skip_worktree)?;
     let new_index = decode_index(&new_index_bytes)?;
     validate_index(&new_index)?;
+    // A populated submodule directory is opaque; replace it with a file only after this
+    // up-front refusal so no pending record or CAS bytes can be written for a failing plan.
+    refuse_gitlink_file_transition(live_index, Some(&new_index), "reset")?;
     let new_index_id = ContentId::for_bytes(&new_index_bytes);
 
     let mut actions = Vec::new();
