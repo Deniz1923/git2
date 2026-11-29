@@ -77,12 +77,11 @@ impl StatCache {
         if entry.stat != *stat {
             return None;
         }
-        let file_time = i128::from(stat.mtime_sec) * 1_000_000_000 + i128::from(stat.mtime_nsec);
-        let write_time =
-            i128::from(self.written_at_sec) * 1_000_000_000 + i128::from(self.written_at_nsec);
-        // Git-style racy-clean protection: a file whose mtime is not strictly older than the
-        // cache's write time may have changed in the same timestamp tick and must be re-hashed.
-        if file_time >= write_time {
+        // Git-style racy-clean protection for coarse filesystems: compare whole seconds, not
+        // nanoseconds. On a 1 s/2 s timestamp filesystem a same-size edit just after the cache
+        // was written keeps an mtime in the same second; comparing nanoseconds would call it
+        // clean and record stale content, so only a strictly older second can be reused.
+        if stat.mtime_sec >= self.written_at_sec {
             return None;
         }
         Some(entry.content)
@@ -286,6 +285,27 @@ mod tests {
         );
         let decoded = StatCache::decode(&cache.encode()).unwrap();
         assert_eq!(decoded.lookup(b"racy", &stat), None);
+    }
+
+    #[test]
+    fn same_second_mtime_on_coarse_filesystem_is_racily_clean() {
+        let mut cache = StatCache::new();
+        // The cache was written late in second 100 with nanosecond precision.
+        cache.written_at_sec = 100;
+        cache.written_at_nsec = 900_000_000;
+        let id = ContentId::for_bytes(b"content");
+        // A filesystem with 1 s granularity reports mtime_nsec = 0 for a same-size edit made
+        // after the cache write; the nanosecond comparison used to call this clean.
+        let mut coarse = sample_stat();
+        coarse.mtime_nsec = 0;
+        let mut older = coarse;
+        older.mtime_sec = 99;
+        cache.insert(&BString::from(b"coarse".to_vec()), coarse, id);
+        cache.insert(&BString::from(b"older".to_vec()), older, id);
+        let decoded = StatCache::decode(&cache.encode()).unwrap();
+
+        assert_eq!(decoded.lookup(b"coarse", &coarse), None);
+        assert_eq!(decoded.lookup(b"older", &older), Some(id));
     }
 
     #[test]

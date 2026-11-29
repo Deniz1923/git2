@@ -30,8 +30,6 @@ use crate::{Error, Result};
 const MAX_REFLOG_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum bytes in one generated reflog line.
 const MAX_REFLOG_LINE_BYTES: usize = 64 * 1024;
-/// A partial line must contain at least both object IDs and their separator to be completed.
-const MIN_PARTIAL_LINE_PREFIX: usize = 81;
 
 /// Number of operation/View ID hex characters included in `git2:` reflog messages.
 pub const REFLOG_ID_HEX_LEN: usize = 12;
@@ -698,9 +696,13 @@ fn ref_name_from_log_path(path: &[u8]) -> Result<&[u8]> {
 
 /// Append one line to a reflog, optionally moving an existing log first.
 ///
-/// Replay is idempotent: a log that already ends with the exact line is left untouched, and a
-/// partially written line is completed rather than duplicated. Both the log file and its
-/// parent directory are synced.
+/// A fresh mutation always appends its own line, even when an earlier operation produced a
+/// byte-identical line (two quick resets with the same identity and timestamp are legitimate
+/// distinct entries). Only `replay` — re-executing an action whose pending record was left at
+/// that action by a crash — skips a line that is already present. Independently of replay, a
+/// torn tail without a trailing newline is repaired: a fragment that prefixes `line` is
+/// completed, and any other fragment is truncated back to the last newline so the new entry
+/// stays parseable by ordinary Git. Both the log file and its parent directory are synced.
 ///
 /// # Errors
 ///
@@ -710,6 +712,7 @@ pub(crate) fn apply_append(
     path: &[u8],
     line: &[u8],
     move_from: Option<&[u8]>,
+    replay: bool,
 ) -> Result<()> {
     // Git keeps the old reflog file in place when a D/F rename would need to turn its path
     // into a directory (for example `topic` -> `topic/sub`), and appends there instead.
@@ -724,10 +727,13 @@ pub(crate) fn apply_append(
     let existing = root
         .read_file_raw(target, MAX_REFLOG_BYTES)?
         .unwrap_or_default();
-    if existing.ends_with(line) {
+    let (suffix, truncate_to) = append_suffix(&existing, line, replay)?;
+    if suffix.is_empty() {
         return Ok(());
     }
-    let suffix = partial_suffix(&existing, line).unwrap_or(line);
+    if let Some(length) = truncate_to {
+        truncate_log(root, target, length)?;
+    }
     let (parent, leaf) = root.open_parent_dir(target, true)?;
     let fd = openat(
         parent.as_fd(),
@@ -738,6 +744,65 @@ pub(crate) fn apply_append(
     .map_err(std::io::Error::from)?;
     let mut file = File::from(fd);
     file.write_all(suffix)?;
+    file.sync_all()?;
+    drop(file);
+    fsync(parent.as_fd()).map_err(std::io::Error::from)?;
+    Ok(())
+}
+
+/// Work out what remains to append and whether a torn tail must be dropped.
+///
+/// The returned tuple is `(bytes to append, optional truncation length)`. An empty suffix means
+/// the line is already present (only possible on replay). A truncation length removes an
+/// unrelated partial line before the append so the new entry is parseable by ordinary Git.
+fn append_suffix<'a>(
+    existing: &[u8],
+    line: &'a [u8],
+    replay: bool,
+) -> Result<(&'a [u8], Option<u64>)> {
+    if existing.is_empty() {
+        return Ok((line, None));
+    }
+    if existing.ends_with(b"\n") {
+        // The log ends cleanly: only a replay may treat an identical final line as its own.
+        if replay && existing.ends_with(line) {
+            return Ok((&[], None));
+        }
+        return Ok((line, None));
+    }
+    let tail_start = existing
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |position| position + 1);
+    let length = u64::try_from(tail_start).map_err(|_| {
+        Error::CorruptRecovery("reflog length exceeds the addressable size".to_owned())
+    })?;
+    if replay && existing[..tail_start].ends_with(line) {
+        // A completed copy followed by a torn fragment: drop the fragment, do not duplicate.
+        return Ok((&[], Some(length)));
+    }
+    let tail = &existing[tail_start..];
+    if line.starts_with(tail) {
+        // A crash can leave any prefix of the line, not just the two object IDs; complete it.
+        return Ok((&line[tail.len()..], None));
+    }
+    // The fragment is not a prefix of this line: start on a fresh line instead of producing a
+    // single unparseable line that `git reflog` would silently ignore.
+    Ok((line, Some(length)))
+}
+
+/// Truncate a reflog to `length` bytes, syncing the file and its parent directory.
+fn truncate_log(root: &CheckedRoot, path: &[u8], length: u64) -> Result<()> {
+    let (parent, leaf) = root.open_parent_dir(path, false)?;
+    let fd = openat(
+        parent.as_fd(),
+        OsStr::from_bytes(&leaf),
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(std::io::Error::from)?;
+    let file = File::from(fd);
+    file.set_len(length)?;
     file.sync_all()?;
     drop(file);
     fsync(parent.as_fd()).map_err(std::io::Error::from)?;
@@ -768,14 +833,6 @@ fn move_log(root: &CheckedRoot, source: &[u8], destination: &[u8]) -> Result<()>
     fsync(source_parent.as_fd()).map_err(std::io::Error::from)?;
     fsync(destination_parent.as_fd()).map_err(std::io::Error::from)?;
     Ok(())
-}
-
-fn partial_suffix<'a>(existing: &[u8], line: &'a [u8]) -> Option<&'a [u8]> {
-    let max = line.len().saturating_sub(1).min(existing.len());
-    (MIN_PARTIAL_LINE_PREFIX..=max)
-        .rev()
-        .find(|&length| existing.ends_with(&line[..length]) && !line[..length].ends_with(b"\n"))
-        .map(|length| &line[length..])
 }
 
 /// Remove a reflog file idempotently.
