@@ -15,6 +15,7 @@ use git2_core::reset::{self, ResetMode};
 use git2_core::stage;
 use git2_core::switch::{self, SwitchTarget};
 use git2_core::tag;
+use git2_core::transaction::{self, RecoveryRepository};
 use git2_core::undo;
 
 fn git(directory: &Path, arguments: &[&str]) -> Output {
@@ -66,6 +67,49 @@ fn init_adopted_repo() -> tempfile::TempDir {
     let repo = LocalRepository::discover(dir.path()).unwrap();
     repo.adopt(AdoptOptions::default()).unwrap();
     dir
+}
+
+#[test]
+fn switch_keeps_populated_and_empty_ignored_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    fs::write(dir.path().join("base.txt"), b"base\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), b"ignored/\nempty-ignored/\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "--quiet", "-m", "initial"]);
+    git(dir.path(), &["branch", "other"]);
+    fs::write(dir.path().join("base.txt"), b"main change\n").unwrap();
+    git(dir.path(), &["add", "base.txt"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "main change"]);
+
+    fs::create_dir_all(dir.path().join("ignored/inner")).unwrap();
+    fs::write(dir.path().join("ignored/secret.txt"), b"precious\n").unwrap();
+    fs::create_dir(dir.path().join("empty-ignored")).unwrap();
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    switch::apply(&repo, &SwitchTarget::Branch("other".to_owned())).unwrap();
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"base\n");
+    assert_eq!(
+        fs::read(dir.path().join("ignored/secret.txt")).unwrap(),
+        b"precious\n"
+    );
+    assert!(dir.path().join("ignored/inner").is_dir());
+    assert!(dir.path().join("empty-ignored").is_dir());
+    let recovery = RecoveryRepository::open(dir.path()).unwrap();
+    assert!(transaction::pending(&recovery).unwrap().is_none());
+
+    undo::apply(&repo).unwrap();
+    assert_eq!(
+        fs::read(dir.path().join("base.txt")).unwrap(),
+        b"main change\n"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("ignored/secret.txt")).unwrap(),
+        b"precious\n"
+    );
+    assert!(dir.path().join("empty-ignored").is_dir());
+    git(dir.path(), &["fsck", "--full", "--strict"]);
 }
 
 #[test]

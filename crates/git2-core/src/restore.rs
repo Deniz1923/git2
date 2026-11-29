@@ -591,7 +591,11 @@ fn inspect_worktree(
                     if must_descend {
                         queue.push_back(rel);
                     } else {
-                        mark_ancestors(rel.as_slice(), &mut scan.dirs_with_kept_entries);
+                        // The directory and everything below it is ignored in both profiles.
+                        // It is out of view scope, so it must survive untouched: mark the
+                        // directory itself, not just its ancestors, as kept or the directory
+                        // lifecycle planner would emit `RemoveEmptyDir` for it.
+                        mark_kept_dir(rel.as_slice(), &mut scan.dirs_with_kept_entries);
                     }
                 }
                 PathEntryKind::Other => {
@@ -981,6 +985,16 @@ pub(crate) fn mark_ancestors(path: &[u8], out: &mut BTreeSet<BString>) {
             break;
         }
     }
+}
+
+/// Mark a directory that must be preserved by an operation, including all of its ancestors.
+///
+/// Unlike [`mark_ancestors`] (used for kept *files*), this includes `path` itself so the
+/// directory-lifecycle planner will not schedule `RemoveEmptyDir` for an out-of-scope ignored
+/// directory that was never captured in either view.
+pub(crate) fn mark_kept_dir(path: &[u8], out: &mut BTreeSet<BString>) {
+    out.insert(BString::from(path));
+    mark_ancestors(path, out);
 }
 
 pub(crate) fn has_ancestor_in(path: &[u8], set: &BTreeSet<&[u8]>) -> bool {

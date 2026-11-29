@@ -13,8 +13,11 @@ use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::restore;
 use git2_core::restore_path::{self, PathRestoreOptions, PathRestoreOutcome};
 use git2_core::store::ObjectStore;
-use git2_core::transaction::{self, Failpoint, escape_path_bytes, format_change_line};
+use git2_core::transaction::{
+    self, Failpoint, RecoveryRepository, escape_path_bytes, format_change_line,
+};
 use git2_core::undo;
+use git2_core::{commit, stage};
 
 fn git_cmd(path: &Path, args: &[&str]) -> Output {
     Command::new("git")
@@ -255,6 +258,126 @@ fn uses_both_ignore_profiles_when_gitignore_changes() {
         fs::read(dir.path().join("target-only.tmp")).unwrap(),
         b"kept across ignore rule change\n"
     );
+}
+
+/// A committed `.gitignore` with one populated and one empty ignored directory. Neither is part
+/// of any recovery view, so every worktree planner must leave both untouched.
+fn init_ignored_dirs_repo(root: &Path) {
+    git(
+        root,
+        &["init", "--quiet", "-b", "main", "--object-format=sha1"],
+    );
+    fs::write(root.join("base.txt"), b"base\n").unwrap();
+    fs::write(root.join(".gitignore"), b"ignored/\nempty-ignored/\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-q", "-m", "initial"]);
+    fs::create_dir_all(root.join("ignored/inner")).unwrap();
+    fs::write(root.join("ignored/secret.txt"), b"precious\n").unwrap();
+    fs::create_dir(root.join("empty-ignored")).unwrap();
+}
+
+fn assert_ignored_dirs_intact(root: &Path) {
+    assert_eq!(
+        fs::read(root.join("ignored/secret.txt")).unwrap(),
+        b"precious\n"
+    );
+    assert!(root.join("ignored/inner").is_dir());
+    assert!(root.join("empty-ignored").is_dir());
+}
+
+#[test]
+fn restore_to_same_view_keeps_populated_and_empty_ignored_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    init_ignored_dirs_repo(dir.path());
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    let adoption = repo.adopt(AdoptOptions::default()).unwrap();
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+    let current = store.current_view().unwrap();
+
+    let plan = restore::plan(&repo, current).unwrap();
+    assert!(
+        plan.changes().is_empty(),
+        "a no-op restore must not plan work: {:?}",
+        plan.changes()
+    );
+
+    restore::apply(&repo, current).unwrap();
+    assert_ignored_dirs_intact(dir.path());
+    let recovery = RecoveryRepository::open(dir.path()).unwrap();
+    assert!(
+        transaction::pending(&recovery).unwrap().is_none(),
+        "restore left a wedged pending transaction"
+    );
+    assert_eq!(
+        store.read_operation(store.head().unwrap()).unwrap().parent,
+        Some(adoption.operation_id)
+    );
+}
+
+#[test]
+fn undo_after_commit_keeps_populated_and_empty_ignored_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    init_ignored_dirs_repo(dir.path());
+    let head_before = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    fs::write(dir.path().join("base.txt"), b"changed\n").unwrap();
+    stage::apply(&repo, dir.path(), true, &[]).unwrap();
+    commit::apply(&repo, "second").unwrap();
+    assert_ne!(git(dir.path(), &["rev-parse", "HEAD"]).trim(), head_before);
+
+    undo::apply(&repo).unwrap();
+    // The pre-commit view already contains the staged "changed" content.
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"changed\n");
+    assert_eq!(
+        git(dir.path(), &["rev-parse", "HEAD"]).trim(),
+        head_before,
+        "undo must restore the pre-commit HEAD"
+    );
+    assert_ignored_dirs_intact(dir.path());
+    let recovery = RecoveryRepository::open(dir.path()).unwrap();
+    assert!(transaction::pending(&recovery).unwrap().is_none());
+}
+
+#[test]
+fn restore_with_ignored_dirs_recovers_across_failpoints() {
+    for failpoint in [
+        Failpoint::AfterPrepare,
+        Failpoint::BeforeAction(0),
+        Failpoint::AfterAction(0),
+        Failpoint::BeforeFinalize,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        init_ignored_dirs_repo(dir.path());
+        let repo = LocalRepository::discover(dir.path()).unwrap();
+        let adoption = repo.adopt(AdoptOptions::default()).unwrap();
+        fs::write(dir.path().join("base.txt"), b"dirty\n").unwrap();
+
+        let err = restore::apply_with_hook(&repo, adoption.view_id, |seen| {
+            if seen == failpoint {
+                Err(Error::Io(std::io::Error::other("injected failure")))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("injected failure"),
+            "failpoint {failpoint:?}: {err}"
+        );
+
+        let recovery = RecoveryRepository::open(dir.path()).unwrap();
+        if transaction::pending(&recovery).unwrap().is_some() {
+            transaction::recover(&recovery).unwrap();
+        }
+        assert!(
+            transaction::pending(&recovery).unwrap().is_none(),
+            "failpoint {failpoint:?} left a wedged transaction"
+        );
+        assert_ignored_dirs_intact(dir.path());
+        git(dir.path(), &["fsck", "--full", "--strict"]);
+    }
 }
 
 #[test]

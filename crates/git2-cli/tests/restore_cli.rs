@@ -34,6 +34,15 @@ fn git(directory: &Path, arguments: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn stdout(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
 fn init_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     git(
@@ -284,6 +293,48 @@ fn cli_restore_executable_from_source_matches_git_mode() {
             .mode()
             & 0o111,
         0
+    );
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn cli_restore_view_noop_keeps_ignored_directories() {
+    let dir = init_repo();
+    fs::write(dir.path().join(".gitignore"), b"ignored/\nempty-ignored/\n").unwrap();
+    git(dir.path(), &["add", ".gitignore"]);
+    git(dir.path(), &["commit", "-q", "-m", "ignore dirs"]);
+    fs::create_dir_all(dir.path().join("ignored/inner")).unwrap();
+    fs::write(dir.path().join("ignored/secret"), b"precious\n").unwrap();
+    fs::create_dir(dir.path().join("empty-ignored")).unwrap();
+
+    let checkpoint = stdout(&git2(dir.path(), &["checkpoint"], None));
+    let view = checkpoint.split_whitespace().last().unwrap().to_owned();
+    assert!(
+        view.len() == 64 && view.bytes().all(|b| b.is_ascii_hexdigit()),
+        "unexpected checkpoint output: {checkpoint}"
+    );
+    assert_eq!(
+        stdout(&git2(
+            dir.path(),
+            &["restore", "--view", &view, "--dry-run"],
+            None
+        )),
+        "no changes\n"
+    );
+    let applied = stdout(&git2(dir.path(), &["restore", "--view", &view], None));
+    assert!(
+        applied.starts_with("restored view ") && applied.contains(" as operation "),
+        "unexpected restore output: {applied}"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("ignored/secret")).unwrap(),
+        b"precious\n"
+    );
+    assert!(dir.path().join("ignored/inner").is_dir());
+    assert!(dir.path().join("empty-ignored").is_dir());
+    assert!(
+        !dir.path().join(".git/git2/pending/active").exists(),
+        "restore left a pending transaction"
     );
     git(dir.path(), &["fsck", "--full", "--strict"]);
 }

@@ -12,13 +12,14 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use bstr::{BString, ByteSlice};
+use gix::ignore::glob::pattern::Case;
 
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::recovery::{ContentId, RecoveryStore, View};
 use crate::repository::LocalRepository;
 use crate::restore::{
-    component_count, decode_view_index_readonly, file_map, gitlink_set, join_rel, mark_ancestors,
-    tracked_set,
+    IgnoreProfile, component_count, decode_view_index_readonly, file_map, gitlink_set, join_rel,
+    mark_ancestors, tracked_set,
 };
 use crate::stage::resolve_literal_args;
 use crate::transaction::{self, Action, Failpoint, MutationPlan};
@@ -230,8 +231,26 @@ fn build_plan(
     let worktree = CheckedRoot::open(repo.workdir())?;
     let scan = scan_worktree(&worktree, &gitlinks)?;
     let scope = resolve_scope(repo, cwd, options, &scan)?;
-    let classes = classify_dirs(&tracked, &gitlinks, &live_files, &scan);
-    let dir_targets = collect_dir_targets(&classes, &scope, &cwd_relative(repo, cwd)?)?;
+    // Git never cleans ignored directories, including empty ones and ones named explicitly
+    // as pathspecs. The live view deliberately omits ignored paths, so classify directory
+    // targets with the *on-disk* ignore profile rather than only the captured file set.
+    let case = if repo.ignore_case() {
+        Case::Fold
+    } else {
+        Case::Sensitive
+    };
+    let profile = IgnoreProfile::for_live(
+        repo.git_dir(),
+        repo.workdir(),
+        &worktree,
+        repo.global_excludes_file()?,
+        case,
+        live_index.as_ref(),
+        live_index.as_ref(),
+        store.policy()?,
+    )?;
+    let classes = classify_dirs(&tracked, &gitlinks, &live_files, &scan, &profile);
+    let dir_targets = collect_dir_targets(&classes, &scope, &cwd_relative(repo, cwd)?, &profile)?;
     let removed_files =
         collect_removed_files(&live_files, &tracked, &scope, &dir_targets, &classes);
     let entries = build_entries(&removed_files, &dir_targets);
@@ -280,6 +299,7 @@ fn classify_dirs<'a>(
     gitlinks: &BTreeSet<BString>,
     live_files: &'a BTreeMap<BString, transaction::EntryState>,
     scan: &'a WorktreeScan,
+    profile: &IgnoreProfile,
 ) -> DirectoryClasses<'a> {
     let mut dirs_with_tracked = BTreeSet::new();
     for path in tracked {
@@ -301,6 +321,13 @@ fn classify_dirs<'a>(
     {
         mark_ancestors(path, &mut with_kept);
     }
+    // An ignored directory (even an empty one) keeps its ancestors from being removed as a
+    // whole untracked directory: Git then cleans only the non-ignored files inside them.
+    for dir in &scan.existing_dirs {
+        if profile.is_ignored(dir.as_slice(), true) {
+            mark_ancestors(dir.as_slice(), &mut with_kept);
+        }
+    }
     let removable = wholly
         .iter()
         .copied()
@@ -313,12 +340,16 @@ fn collect_dir_targets(
     classes: &DirectoryClasses<'_>,
     scope: &CleanScope,
     cwd_rel: &BString,
+    profile: &IgnoreProfile,
 ) -> Result<Vec<BString>> {
     let mut targets = Vec::new();
     if !scope.recursive {
         return Ok(targets);
     }
     for dir in &classes.removable {
+        if profile.is_ignored(dir, true) {
+            continue;
+        }
         let parent = dir.rfind_byte(b'/').map(|slash| &dir[..slash]);
         if parent.is_some_and(|parent| classes.removable.contains(parent)) {
             continue;
