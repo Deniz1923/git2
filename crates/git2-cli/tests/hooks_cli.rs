@@ -160,6 +160,59 @@ fn cli_post_commit_failure_warns_on_stderr_without_failing() {
 }
 
 #[test]
+fn cli_post_commit_hook_mutations_are_journaled_and_undoable() {
+    let dir = init_adopted();
+    fs::write(dir.path().join("a.txt"), b"v0\n").unwrap();
+    assert!(git2(dir.path(), &["add", "a.txt"]).status.success());
+    assert!(git2(dir.path(), &["commit", "-m", "seed"]).status.success());
+    write_hook(
+        dir.path(),
+        "post-commit",
+        "#!/bin/sh\nprintf 'hook-touched\\n' > a.txt\nprintf 'hook-created\\n' > hook-created.txt\n",
+    );
+
+    fs::write(dir.path().join("a.txt"), b"v1\n").unwrap();
+    assert!(git2(dir.path(), &["add", "a.txt"]).status.success());
+    let committed = git2(
+        dir.path(),
+        &["commit", "--run-hooks", "-m", "hooked commit"],
+    );
+    assert!(
+        committed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&committed.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.path().join("a.txt")).unwrap(),
+        b"hook-touched\n"
+    );
+    assert!(dir.path().join("hook-created.txt").exists());
+
+    let oplog = git2(dir.path(), &["oplog", "--kind", "hooks"]);
+    assert!(oplog.status.success());
+    let log = String::from_utf8_lossy(&oplog.stdout);
+    assert!(log.contains("git2:hooks"), "{log}");
+
+    // Before the fix undo refused with `external-git`; now the hook changes are a durable
+    // operation that undo removes first.
+    let undone = git2(dir.path(), &["undo"]);
+    assert!(
+        undone.status.success(),
+        "undo refused: {}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    let status = git(dir.path(), &["status", "--porcelain=v1", "-z"]).stdout;
+    assert!(
+        !status
+            .windows(b"hook-created.txt".len())
+            .any(|w| w == b"hook-created.txt"),
+        "hook-created.txt was not removed by undo"
+    );
+    assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"v1\n");
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
 fn cli_switch_run_hooks_logs_git_compatible_post_checkout_arguments() {
     let dir = init_adopted();
     fs::write(dir.path().join("f.txt"), b"first\n").unwrap();
