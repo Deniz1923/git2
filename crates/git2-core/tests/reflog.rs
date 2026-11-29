@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -539,6 +540,133 @@ fn reflog_line_preserves_byte_subject_and_validation() {
         reflog::subject(b"first line\nsecond\n").as_slice(),
         b"first line"
     );
+}
+
+#[test]
+fn repeated_identical_reset_lines_are_appended_like_git() {
+    let dir = init_repo(true);
+    fs::write(dir.path().join("a.txt"), b"a\n").unwrap();
+    git(dir.path(), &["add", "a.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "seed"]);
+    let repo = adopt(dir.path());
+    let log_path = dir.path().join(".git/logs/HEAD");
+    let baseline = fs::read(&log_path).unwrap();
+
+    // Two quick resets resolve the same committer identity. Retry until two consecutive
+    // appended lines are byte-identical (a second boundary can separate the first pair); every
+    // reset must append its own line, exactly as ordinary Git does.
+    let mut previous = Vec::new();
+    let mut appended = 0;
+    let mut saw_identical_pair = false;
+    for _ in 0..10 {
+        let before = fs::read(&log_path).unwrap();
+        reset::apply(&repo, ResetMode::Soft, "HEAD").unwrap();
+        let after = fs::read(&log_path).unwrap();
+        let added = after[before.len()..].to_vec();
+        assert!(!added.is_empty(), "reset did not append a reflog line");
+        appended += 1;
+        if added == previous {
+            saw_identical_pair = true;
+            break;
+        }
+        previous = added;
+    }
+    assert!(
+        saw_identical_pair,
+        "could not obtain two byte-identical reset reflog lines"
+    );
+    let after = fs::read(&log_path).unwrap();
+    assert!(after.starts_with(&baseline));
+    assert_eq!(count_lines(&after) - count_lines(&baseline), appended);
+    git(dir.path(), &["reflog", "show"]);
+}
+
+#[test]
+fn replay_repairs_short_torn_reflog_fragments() {
+    // A crash during a reflog append can leave fewer than 81 bytes on disk. A replay must
+    // complete a fragment that is a prefix of the line, and must start a fresh line for any
+    // other fragment, instead of gluing the new line onto an unparseable tail.
+    let oracle = init_repo(true);
+    fs::write(oracle.path().join("a.txt"), b"a\n").unwrap();
+    git(oracle.path(), &["add", "a.txt"]);
+    git(oracle.path(), &["commit", "-q", "-m", "seed"]);
+    for _ in 0..2 {
+        git(oracle.path(), &["reset", "--soft", "HEAD"]);
+    }
+    let git_lines = count_lines(&fs::read(oracle.path().join(".git/logs/HEAD")).unwrap());
+
+    for fragment_kind in ["zeros", "hex-prefix"] {
+        let dir = init_repo(true);
+        fs::write(dir.path().join("a.txt"), b"a\n").unwrap();
+        git(dir.path(), &["add", "a.txt"]);
+        git(dir.path(), &["commit", "-q", "-m", "seed"]);
+        let repo = adopt(dir.path());
+        let head_path = dir.path().join(".git/logs/HEAD");
+        let branch_path = dir.path().join(".git/logs/refs/heads/main");
+        let head_before = fs::read(&head_path).unwrap();
+        let branch_before = fs::read(&branch_path).unwrap();
+        fs::write(dir.path().join("b.txt"), b"b\n").unwrap();
+        stage_all(dir.path(), &repo);
+
+        // Crash before the first action: the pending plan still contains the reflog appends.
+        let failed = commit::apply_with_options_with_hook(
+            &repo,
+            "crash commit",
+            CommitOptions::default(),
+            |fp| {
+                if fp == Failpoint::BeforeAction(0) {
+                    Err(Error::Io(std::io::Error::other("injected")))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(failed.is_err());
+
+        let seed_oid = String::from_utf8(git(dir.path(), &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .as_bytes()
+            .to_vec();
+        let fragment: Vec<u8> = match fragment_kind {
+            "zeros" => vec![b'0'; 39],
+            // A strict prefix of the line that the pending action will append.
+            _ => seed_oid[..20].to_vec(),
+        };
+        for path in [&head_path, &branch_path] {
+            let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+            file.write_all(&fragment).unwrap();
+        }
+
+        transaction::recover(&RecoveryRepository::open(dir.path()).unwrap()).unwrap();
+
+        for (before, path) in [(&head_before, &head_path), (&branch_before, &branch_path)] {
+            let after = fs::read(path).unwrap();
+            assert!(after.starts_with(before), "{fragment_kind}: {path:?}");
+            assert_eq!(
+                count_lines(&after) - count_lines(before),
+                1,
+                "{fragment_kind}: {path:?}: {}",
+                String::from_utf8_lossy(&after[before.len()..])
+            );
+            let added = &after[before.len()..];
+            assert!(
+                added.starts_with(&seed_oid),
+                "{fragment_kind}: {path:?}: added={}",
+                String::from_utf8_lossy(added)
+            );
+            assert!(added.ends_with(b"\tcommit: crash commit\n"));
+        }
+        let output = git(dir.path(), &["reflog", "show"]);
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("commit: crash commit"),
+            "{fragment_kind}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        git(dir.path(), &["fsck", "--full", "--strict"]);
+    }
+    // The control proves each reflog receives exactly one entry per reset in ordinary Git.
+    assert_eq!(git_lines, 3);
 }
 
 fn count_lines(bytes: &[u8]) -> usize {

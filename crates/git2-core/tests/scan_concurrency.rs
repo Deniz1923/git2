@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use git2_core::Error;
 use git2_core::paths::{capture_read_count, reset_capture_read_count};
@@ -86,11 +86,39 @@ fn populate(directory: &Path, files: usize) {
             "populate",
         ],
     );
+    backdate_mtimes(directory);
 }
 
 fn set_mtime(path: &Path, time: std::time::SystemTime) {
     let file = File::options().write(true).open(path).unwrap();
     file.set_times(FileTimes::new().set_modified(time)).unwrap();
+}
+
+/// A cache written now must conservatively treat files created in the same whole second as
+/// racily clean. Fixtures that want a warm cache backdate their files so they are strictly
+/// older than the cache write time; their assertions about which reads happen stay unchanged.
+fn backdate_file(path: &Path) {
+    set_mtime(
+        path,
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    );
+}
+
+fn backdate_mtimes(directory: &Path) {
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(&current).unwrap() {
+            let path = entry.unwrap().path();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            if metadata.file_type().is_dir() {
+                if path.file_name() != Some(OsStr::new(".git")) {
+                    pending.push(path);
+                }
+            } else if metadata.file_type().is_file() {
+                backdate_file(&path);
+            }
+        }
+    }
 }
 
 #[test]
@@ -122,6 +150,9 @@ fn changed_size_or_mtime_rehashes_only_the_changed_file() {
     assert_eq!(repo.checkpoint().unwrap().view_id, adopted.view_id);
 
     fs::write(&path, b"payload 000 changed\n").unwrap();
+    // The size change still forces a re-hash; backdating keeps the rebuilt cache warm for the
+    // second assertion below instead of marking the freshly written file racily clean.
+    backdate_file(&path);
     reset_capture_read_count();
     let changed = repo.checkpoint().unwrap();
     // `EnsureContent` hashes the file once and streams it into CAS once when its id is new.
@@ -240,6 +271,7 @@ fn stat_cache_preserves_byte_unsafe_paths_symlinks_and_modes() {
             "byte unsafe",
         ],
     );
+    backdate_mtimes(directory.path());
 
     let repo = LocalRepository::discover(directory.path()).unwrap();
     let adopted = repo.adopt(AdoptOptions::default()).unwrap();

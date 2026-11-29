@@ -247,6 +247,32 @@ fn cli_reflog_failpoint_recover_does_not_duplicate_lines() {
 }
 
 #[test]
+fn cli_repeated_identical_reset_lines_match_git() {
+    let oracle = init_repo();
+    let native = init_repo();
+    git2(native.path(), &["adopt"]);
+    let baseline = log_snapshot(native.path())[Path::new("HEAD")].clone();
+
+    // Both repos use the pinned identity and date, so every reset produces byte-identical
+    // lines. Ordinary Git appends both; git2 must not mistake the second for a crash replay.
+    for _ in 0..2 {
+        git(oracle.path(), &["reset", "--soft", "HEAD"]);
+        git2(native.path(), &["reset", "--soft", "HEAD"]);
+    }
+
+    let oracle_log = &log_snapshot(oracle.path())[Path::new("HEAD")];
+    let native_log = &log_snapshot(native.path())[Path::new("HEAD")];
+    assert_eq!(
+        oracle_log, native_log,
+        "repeated reset reflog differs from Git"
+    );
+    assert_eq!(line_count(native_log) - line_count(&baseline), 2);
+    assert!(native_log.starts_with(&baseline));
+    git(native.path(), &["reflog", "show"]);
+    git(native.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
 fn cli_reflog_rejects_malformed_committer_identity_before_mutation() {
     let dir = init_repo();
     git2(dir.path(), &["adopt"]);

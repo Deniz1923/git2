@@ -1600,7 +1600,7 @@ pub(crate) fn run_locked_with_hook(
     }
 
     let mut context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, tx_id)?;
-    apply_actions(&mut context, &mut record, &plan.actions, &mut hook)?;
+    apply_actions(&mut context, &mut record, &plan.actions, &mut hook, false)?;
 
     record.phase = PendingPhase::Finalizing;
     record.lock_owner = None;
@@ -1695,7 +1695,7 @@ pub fn recover_with_hook(
     }
 
     let mut noop = |_| Ok(());
-    apply_actions(&mut context, &mut record, &actions, &mut noop)?;
+    apply_actions(&mut context, &mut record, &actions, &mut noop, true)?;
 
     record.phase = PendingPhase::Finalizing;
     record.lock_owner = None;
@@ -2028,6 +2028,7 @@ fn apply_actions(
     record: &mut PendingRecord,
     actions: &[Action],
     hook: &mut impl FnMut(Failpoint) -> Result<()>,
+    resuming: bool,
 ) -> Result<()> {
     let pending_dir = ctx.store.pending_dir()?;
     let start = if record
@@ -2051,7 +2052,10 @@ fn apply_actions(
             record.lock_owner = None;
             pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
             hook(Failpoint::BeforeAction(idx))?;
-            apply_unlocked_action(ctx, idx, action)?;
+            // Only the action the pending cursor still points at can have been attempted
+            // before the crash. Later actions are fresh even during recovery, so a reflog
+            // append must not skip a byte-identical line left by an earlier operation.
+            apply_unlocked_action(ctx, idx, action, resuming && idx == start)?;
         }
         record.phase = PendingPhase::Applying;
         record.next_action = idx + 1;
@@ -2303,7 +2307,12 @@ fn prune_empty_ref_ancestors(git_meta: &CheckedRoot, ref_path: &[u8]) -> Result<
     Ok(())
 }
 
-fn apply_unlocked_action(ctx: &mut TxContext<'_>, idx: usize, action: &Action) -> Result<()> {
+fn apply_unlocked_action(
+    ctx: &mut TxContext<'_>,
+    idx: usize,
+    action: &Action,
+    replay: bool,
+) -> Result<()> {
     match action {
         Action::RehydrateObject { oid, content } => {
             let store = ctx.store;
@@ -2373,6 +2382,7 @@ fn apply_unlocked_action(ctx: &mut TxContext<'_>, idx: usize, action: &Action) -
             path.as_slice(),
             line.as_slice(),
             move_from.as_ref().map(|from| from.as_slice()),
+            replay,
         ),
         Action::RemoveReflog { path } => {
             crate::reflog::apply_remove(&ctx.git_meta, path.as_slice())
@@ -2788,7 +2798,7 @@ fn rollback_delegated(
     for (idx, action) in plan.actions.iter().enumerate() {
         match metadata_spec(store, action)? {
             Some(spec) => rollback_locked_metadata(&context, idx, &spec)?,
-            None => apply_unlocked_action(&mut context, idx, action)?,
+            None => apply_unlocked_action(&mut context, idx, action, false)?,
         }
     }
     cleanup_worktree_temps(&context, &plan.actions)?;
