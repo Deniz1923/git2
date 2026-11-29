@@ -653,6 +653,12 @@ fn openpgp_signs_with_agent_when_available() {
         .output()
         .expect("gpg must be installed for the OpenPGP test");
     if !generated.status.success() {
+        // CI must prove real OpenPGP signing; only local sandboxes may skip.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "gpg key generation failed on CI: {}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
         println!("skipping: gpg-agent unavailable");
         return;
     }

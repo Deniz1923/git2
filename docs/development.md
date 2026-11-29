@@ -300,7 +300,7 @@ Tests exist to prove Git interoperability and recovery safety using ordinary `gi
 
 Environment-dependent tests:
 
-- `signing.rs::openpgp_signs_with_agent_when_available` needs a `gpg-agent` that can start (it talks over a Unix socket). Where key generation fails, such as in a seccomp sandbox, it prints `skipping: gpg-agent unavailable` and returns, so a green run there has not exercised real OpenPGP signing. SSH signing tests always run.
+- `signing.rs::openpgp_signs_with_agent_when_available` needs a `gpg-agent` that can start (it talks over a Unix socket). Where key generation fails, such as in a seccomp sandbox, it prints `skipping: gpg-agent unavailable` and returns, so a green run there has not exercised real OpenPGP signing. When the `CI` environment variable is set (GitHub Actions sets it), skipping is a test failure instead, so CI always proves real OpenPGP signing. SSH signing tests always run.
 - `scan_concurrency.rs::concurrent_ordinary_git_never_yields_a_torn_view` races real `git add`/`git commit` against `checkpoint` for about 3 s. It is timing-dependent by design; a failure under heavy load is a real race to investigate, not noise to retry away.
 - The 512 MiB streaming test in `streaming_cli.rs` writes under `CARGO_TARGET_TMPDIR` (on disk, not `/tmp`) and needs about 1.5 GiB of free space.
 
