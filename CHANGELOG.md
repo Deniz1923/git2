@@ -30,12 +30,22 @@ All notable project changes are recorded here. The project has not made a suppor
 - Milestone 11 (`branch`, `switch`, `tag`): annotated `Tag` object codec (`parse`/`serialize`) in `git2-core::object`, shared ref/peeling/ancestry plumbing (`refs.rs`, upgrading `reset` to peel tags), transactional `git2 branch [-v | <name> | -d/-D | -m]`, `git2 switch [-c|-C|--detach]` (2-tree checkout with dirty-worktree overwrite protection, D/F swaps, `.gitignore`/EOL support), `git2 tag [-l | <name> | -a -m | -d]`, full `git2 undo`/redo + crash recovery + offline `PATH=""` tests.
 - Consolidated architecture, CLI, compatibility, recovery-format, multi-release (`v0.1`–`v1.0`) roadmap, development/testing, contribution, and security documentation.
 - Milestone 12: read-only `git2 diff [--staged|--cached] [--stat] [<commit> [<commit>]] [--] [<path>...]` and `git2 show [<object>]`, unique abbreviated Git object IDs (≥4 hex, loose and packed) in the shared revision resolver, path-scoped `git2 restore [--staged] [--worktree] [-s <rev>] [--dry-run] -- <paths>`, and `git2 commit --amend [-m <message> | --no-edit]`.
-- Milestone 13: `git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]` with preview-by-default, captured removals, and `git2 undo` recovery. (`stash` remains unimplemented.)
+- Milestone 13: `git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]` with preview-by-default, captured removals, and `git2 undo` recovery.
 - Milestone 14: `git2 redo [--dry-run]`, 8–64 hex recovery ID prefixes for `restore --view`, `git2 oplog [-n] [--oneline] [--kind] [--since]` with before/after change summaries, actionable undo/redo divergence refusals with explicit `git2 restore --view` hints, `git2 status -M/--find-renames[=<n>]` staged-rename detection, and full Git C-style path quoting in non-`-z` status.
 - Milestone 15: `git2 storage [--porcelain]` and `git2 gc [--dry-run] [--keep-last N | --keep-days D] [--porcelain]`, plus the additive `.git/git2/horizon` record with horizon-aware `oplog`, `undo`, and `redo`.
-- Milestone 16: streaming CAS capture/restore/rehydration with bounded memory (512 MiB test stays under 128 MiB RSS); dev profile optimizes `sha2`, `sha1`, `miniz_oxide`, `adler2`, and `crc32fast`. Stat caching and concurrent-Git consistency checks are not merged.
+- Milestone 16: streaming CAS capture/restore/rehydration with bounded memory (512 MiB test stays under 128 MiB RSS); dev profile optimizes `sha2`, `sha1`, `miniz_oxide`, `adler2`, and `crc32fast`.
 - Milestone 17: delegated `git2 merge`, `rebase`, `cherry-pick`, and `revert` with `--continue`/`--abort` over `pending/delegated`; conflict stops exit 1 with raw conflict paths and next steps.
 - Milestone 19: Git reflog writes under `core.logAllRefUpdates` (pending-plan tags 12 `AppendReflog` and 13 `RemoveReflog`), GPG/SSH signing (`commit -S/--gpg-sign/--no-gpg-sign`, `tag -s/-u`, `gpg.format`), and opt-in client hooks (`git2.runHooks`, `--run-hooks`, `--no-verify`) with `git2:pre-hook`/`git2:hooks` snapshots.
+- Milestone 13 completion: `git2 stash [push [-u] [-m <msg>]] | list | show [-p] | apply | pop | drop [<stash>]` with Git-byte-identical stash commits, three-way apply, Git-compatible drop rewrites, and a verbatim `.git/logs/refs/stash` view ref entry whose new OIDs are retention roots; submodules, sparse checkouts, and linked worktrees are covered. All stash mutations are undoable.
+- Milestone 16 completion: owner-private `.git/git2/statcache` incremental scanning with whole-second racy-clean protection, CAS-digest verification, corrupt-cache rebuild, and `git2.statCache` opt-out; multi-phase HEAD/ref/index/file fingerprints, three bounded retries, foreign-lock refusals, and live-view re-verification before `Applying`.
+- Milestone 18: linked worktrees and `.git` files with per-worktree sidecars at `<git_dir>/git2/`, common-vs-per-worktree ref routing, and a checked-out-elsewhere refusal; submodule gitlinks and sparse checkouts with a regular index (opaque pinned pointers, skip-worktree flags preserved; sparse index and partial clones still refused); SHA-256 object-format repositories with 64-hex IDs, v3 views and v2 pending/plan/delegated records carrying 32-byte object IDs, and an explicit mixed-hash refusal.
+
+### Fixed
+
+- Delegated rollback now normalizes an `REUC`-carrying, unmerged, split/sparse, or undecodable index back to the durable raw `before` index *before* removing Git state, so `merge`/`rebase`/`cherry-pick`/`revert --abort` after `git add` cannot get stuck; `REBASE_HEAD`, `MERGE_AUTOSTASH`, `SQUASH_MSG`, `MERGE_RR`, and rebase directories are cleaned, `rr-cache/` is preserved, and pre-command `ORIG_HEAD`/`FETCH_HEAD` bytes are restored (new pseudo-ref section in `pending/delegated` v2/v3).
+- Ignored directories are never removed by restore, undo, reset, switch, or clean, including empty, populated, explicitly named, nested, and non-UTF-8-named ignored directories; `clean -fd` now matches Git and untracked parents containing ignored entries keep their ignored contents.
+- Opt-in `post-commit` and `post-checkout` hooks that change the worktree or index are snapshotted as durable `git2:hooks` operations (including on non-zero hook exit), so `undo` no longer refuses with an `external-git` divergence; silent hooks append no history.
+- Reflog appends are replay-aware: a fresh reset records its own line even when the previous line is byte-identical, reconciliation does not duplicate a completed line, and short torn tails are completed or truncated without the old 81-byte prefix heuristic. Stat-cache racy-clean checks now compare whole seconds so coarse timestamps cannot record stale content.
 
 ### Changed
 
@@ -44,10 +54,10 @@ All notable project changes are recorded here. The project has not made a suppor
 - Pinned the workspace to Rust 1.98.0.
 - Reduced the original speculative multi-crate scaffold to one core and one CLI crate.
 - Replaced placeholder commands and ignored tests with implemented vertical slices.
-- Narrowed the declared target to Linux, SHA-1, non-bare, single-worktree repositories.
-- Refuse shallow, split-index, alternate-object, reftable, separate metadata, and other unsupported repository layouts before recording recovery data.
-- Format 1 and format 2 sidecars are refused and left untouched; there is no automatic migration.
-- Native ref mutations now append Git-compatible reflog entries instead of leaving reflogs unchanged; reflogs remain append-only and outside recovery views.
+- Declared the tested target as Linux; supported repositories now include SHA-1 and SHA-256, linked worktrees, separate Git dirs, regular-index sparse checkouts, and opaque gitlinks.
+- Refuse bare repositories, shallow, split-index, sparse-index, partial/promisor, mixed-hash, alternate-object, reftable, symlinked-`.git`, and other unsupported layouts before recording recovery data.
+- Format 1 and format 2 sidecars are refused and left untouched; there is no automatic migration. SHA-256 stores use versioned record headers in the same format-3 sidecar.
+- Native ref mutations now append Git-compatible reflog entries instead of leaving reflogs unchanged; reflogs remain append-only and outside recovery views, except that the stash reflog is captured verbatim for undo.
 - Commit/amend signing and annotated-tag signing are supported instead of refused; amending drops stale signatures and adds a new one only when requested.
 - Active commit hooks are opt-in (`git2.runHooks` / `--run-hooks`) instead of always refused; `--no-verify` skips them.
 - `git2 status` non-`-z` output now uses full Git C-style quoting for every path field; without `-M`, rename detection is explicitly disabled even if config enables it.
@@ -62,6 +72,6 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Known limitations
 
-- `stash` (M13), the stat cache and concurrent-Git consistency checks (M16), and expanded repository formats (M18) are not merged; `git2 gc` prunes only explicitly with a horizon.
+- `stash` apply/pop have no `--index`, stash specs are limited to `stash@{N}`/`N`, and complex rename/tree-level stash merges are refused; sparse indexes, partial clones, and mixed-hash repositories remain unsupported; `git2 gc` prunes only explicitly with a horizon.
 - Merge commits in `show` have no combined diff; `status` has no copy detection; `clean` refuses nested repositories; signed tags and amended commits require `-m`/`--no-edit` (no editor). See the full deviation list in [compatibility](docs/compatibility.md).
 - Still experimental and not recommended for important repositories (`publish = false`, awaiting separate authorization before any public tag/release).

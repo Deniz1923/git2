@@ -29,6 +29,7 @@ git --version
 │   │   │   ├── branch.rs
 │   │   │   ├── clean.rs
 │   │   │   ├── commit.rs
+│   │   │   ├── consistency.rs
 │   │   │   ├── diff.rs
 │   │   │   ├── gc.rs
 │   │   │   ├── history.rs
@@ -52,6 +53,8 @@ git --version
 │   │   │   ├── show.rs
 │   │   │   ├── signing.rs
 │   │   │   ├── stage.rs
+│   │   │   ├── stash.rs
+│   │   │   ├── statcache.rs
 │   │   │   ├── status.rs
 │   │   │   ├── store.rs
 │   │   │   ├── store/packed.rs
@@ -60,6 +63,12 @@ git --version
 │   │   │   ├── transaction.rs
 │   │   │   └── undo.rs
 │   │   └── tests/
+│   │       ├── linked_worktrees.rs
+│   │       ├── scan_concurrency.rs
+│   │       ├── sha256.rs
+│   │       ├── stash.rs
+│   │       ├── submodules_sparse.rs
+│   │       └── ... (see "Active integration test suites" below)
 │   └── git2-cli/
 │       ├── src/main.rs
 │       └── tests/
@@ -75,28 +84,31 @@ Module responsibilities:
 - `branch`: native `branch` listing, creation, merge-guarded/force deletion, and D/F-safe renaming over the pending journal;
 - `clean`: dry-run/force planning, refusals, Git-format lines, and journaled removal of non-ignored untracked files;
 - `commit`: native `commit -m` tree/commit/ref construction over the 4-phase journal, with signing and hook options;
+- `consistency`: foreign-lock refusal, cheap pre/post fingerprints, bounded-retry helpers, and pre-`Applying` worktree re-verification;
 - `diff`: read-only tree/index/worktree unified diff and `--stat` rendering, plus Git-style revision/path disambiguation;
 - `gc`: storage reporting, reachability scan, horizon selection, verified deletion planning, and crash-safe collection;
 - `history`: delegated `merge` / `rebase` / `cherry-pick` / `revert`, conflict reporting, and continue/abort;
 - `hooks`: opt-in hook resolution, strict-argv execution with Git's hook environment, and pre/post-hook snapshots;
 - `log`: bounded first-parent history traversal from `HEAD`;
 - `network`: `clone`, `fetch`, `pull`, and `push` via strict `git` argv delegation, credential redaction, and `pending/delegated` transactions;
-- `object`: byte-safe Git object model and codecs (blob, tree, commit, and annotated tag);
+- `object`: byte-safe Git object model and codecs (blob, tree, commit, annotated tag) with format-aware OIDs/hashing for SHA-1 and SHA-256;
 - `oplog`: read-only history queries, filters, `--since` parsing, and before/after change summaries;
-- `paths`: descriptor-relative, no-follow worktree & metadata path operations, including streaming capture primitives;
+- `paths`: descriptor-relative, no-follow worktree & metadata path operations, streaming capture primitives, and scope-aware resolution to the worktree git dir or common dir;
 - `reflog`: `core.logAllRefUpdates` policy, Git-compatible line/identity construction, and pending-plan action execution;
 - `recovery` / `recovery::disk`: owner-private SHA-256 zlib CAS store, binary records, streaming CAS I/O, ID-prefix resolution, and the horizon pointer;
 - `redo`: explicit redo planner/applier over the latest undone view;
 - `refs`: shared reference validation, D/F conflict checks, packed-ref deletion, tag peeling, and revision/abbreviated-OID resolution;
 - `remote`: `remote` management (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`) over strict argv delegation;
-- `repository`: discovery, refusal policy, streaming capture, and external import;
+- `repository`: discovery (`.git` files, `commondir`, separate Git dirs), SHA-256/compatibility validation, refusal policy, stat-cached streaming capture, and external import;
 - `restore`: verified `restore --view` planning and execution (streaming CAS verification);
 - `restore_path`: path-scoped index/worktree restore planning and application;
 - `retention`: reachable Git object closure verification and retention;
 - `show`: read-only commit/tag/tree/blob inspection and first-parent patches;
 - `signing`: `gpg.format` signer resolution, strict-argv `gpg`/`ssh-keygen` invocation, and signature embedding;
 - `stage`: native `add` literal staging with built-in EOL conversion;
-- `status`: merged HEAD/index/worktree status model with optional rename detection and C-style quoting;
+- `stash`: `stash push`/`list`/`show`/`apply`/`pop`/`drop`, Git-compatible stash commits, three-way apply, stash reflog parsing/rewrite, and journaled execution;
+- `statcache`: versioned, bounded, digest-checked rebuildable stat-cache codec and lookup/refresh logic for incremental scans;
+- `status`: merged HEAD/index/worktree status model with optional rename detection, C-style quoting, and format-aware submodule status;
 - `store` / `store::packed`: loose object I/O, bounded packed-object reads, and incremental loose-object rehydration;
 - `switch`: native 2-tree `switch` (`-c` / `-C` / `--detach`) with dirty-worktree overwrite protection and `post-checkout`;
 - `tag`: native lightweight and annotated `tag` listing, creation (optionally signed), and deletion;
@@ -267,10 +279,16 @@ Tests exist to prove Git interoperability and recovery safety using ordinary `gi
   - `clean.rs`: Git-format dry runs, forced removal parity, nested/oversized refusals, failpoints, and undo.
   - `streaming.rs`: bounded CAS round trips, dedup across compression levels, torn/corrupt capture refusals, and pruned-object rehydration.
   - `reflog.rs`, `signing.rs`, `hooks.rs`: differential reflog lines/policy, SSH/OpenPGP signature parity, and opt-in hook snapshots/failures.
+  - `stash.rs`: Git-byte-identical stash commits/reflogs, three-way apply, drop/pop rewrites, malformed-log and conflict refusals, undo, submodule/sparse/linked-worktree behavior, and failpoints.
+  - `scan_concurrency.rs`: warm-cache reads, racy-clean/coarse-timestamp re-hashing, corrupt-cache rebuild, config opt-out, byte-unsafe paths, foreign-lock refusals, touched-path rechecks, and concurrent ordinary-Git stress.
+  - `linked_worktrees.rs`: `.git`-file/common-dir discovery, per-worktree sidecars, shared-ref routing, checked-out-elsewhere refusals, separate Git dirs, and crash matrices.
+  - `submodules_sparse.rs`: gitlink adoption/status/add/commit/diff/switch/reset/clean/undo, sparse cone/non-cone policy, retention survival, and failpoints.
+  - `sha256.rs`: 32-byte OIDs, twin-repo differential parity, golden v3 view fixtures and corruption refusals, compat-format refusal, and retained-object rehydration.
 - **CLI (`crates/git2-cli/tests/`):**
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
   - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.
-  - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `diff`, `show`, `clean`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
+  - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, and SHA-256 64-hex output with failpoint recovery.
+  - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `diff`, `show`, `clean`, `stash`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
 
 ### Testing rules
 
