@@ -578,6 +578,8 @@ fn prepare_two_tree_checkout(
     let worktree = CheckedRoot::open(repo.workdir())?;
     let mut clean_filter = RepoFilter::new_clean(repo, base_index)?;
 
+    let skip_worktree =
+        crate::sparse::effective_skip_paths(repo, Some(base_index), target_tree.keys().cloned())?;
     let two_tree = plan_two_tree_paths(
         &worktree,
         &mut clean_filter,
@@ -585,6 +587,7 @@ fn prepare_two_tree_checkout(
         source_tree,
         target_tree,
         &current_index_map,
+        &skip_worktree,
         policy,
     )?;
 
@@ -735,7 +738,7 @@ fn extract_index_map(
     Ok(map)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn plan_two_tree_paths(
     worktree: &CheckedRoot,
     clean_filter: &mut RepoFilter<'_>,
@@ -743,6 +746,7 @@ fn plan_two_tree_paths(
     source_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
     target_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
     current_index: &BTreeMap<BString, IndexEntryInfo>,
+    skip_worktree: &BTreeSet<BString>,
     policy: CapturePolicy,
 ) -> Result<TwoTreePlan> {
     let mut all_paths: BTreeSet<&BString> = BTreeSet::new();
@@ -922,6 +926,19 @@ fn plan_two_tree_paths(
                         "untracked file {} would be overwritten by switch",
                         escape_path_bytes(path.as_slice())
                     )));
+                }
+                if skip_worktree.contains(path) {
+                    // A path newly added outside the sparse cone stays absent and keeps the
+                    // skip-worktree flag, exactly as Git's two-tree checkout does.
+                    new_index_entries.insert(
+                        path.clone(),
+                        new_index_entry(
+                            new_entry.0,
+                            new_entry.1,
+                            Flags::EXTENDED | Flags::SKIP_WORKTREE,
+                        ),
+                    );
+                    continue;
                 }
                 new_index_entries.insert(
                     path.clone(),

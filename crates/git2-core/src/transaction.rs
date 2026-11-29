@@ -1876,7 +1876,24 @@ pub fn recover_with_hook(
     }
 
     let mut noop = |_| Ok(());
-    apply_actions(&mut context, &mut record, &actions, &mut noop, true)?;
+    if let Err(error) = apply_actions(&mut context, &mut record, &actions, &mut noop, true) {
+        // When the very first action cannot be applied and no view state has changed, the
+        // transaction never took effect. Abort cleanly instead of replaying the same failing
+        // action on every recovery attempt.
+        if record.next_action == 0 {
+            if let Some(owner) = &record.lock_owner {
+                release_owned_lock(&context, owner)?;
+            }
+            let live_repo = LocalRepository::discover(repo.workdir())?;
+            if live_repo.compute_live_view_readonly(policy)? == record.before_view {
+                cleanup_pending_state(&context, &actions)?;
+                return Ok(RecoveryOutcome::Aborted {
+                    before_view: record.before_view,
+                });
+            }
+        }
+        return Err(error);
+    }
 
     record.phase = PendingPhase::Finalizing;
     record.lock_owner = None;
@@ -1960,6 +1977,9 @@ pub fn rollback(repo: &RecoveryRepository) -> Result<RecoveryOutcome> {
     if !actions.is_empty() {
         let last = record.next_action.min(actions.len() - 1);
         for (idx, action) in actions.iter().enumerate().take(last + 1).rev() {
+            if !action_completed(&context, &record, idx, action)? {
+                continue;
+            }
             rollback_action(&context, idx, action)?;
         }
     }
@@ -2577,6 +2597,66 @@ fn apply_unlocked_action(
         | Action::RemoveRef { .. }
         | Action::WritePackedRefs { .. }
         | Action::WriteHead { .. } => unreachable!("handled by locked metadata path"),
+    }
+}
+
+/// Decide whether the action at the pending cursor had already taken effect when the
+/// transaction was interrupted. Actions before the cursor are recorded as complete; the
+/// cursor action itself may have committed just before the follow-up cursor write failed.
+fn action_completed(
+    ctx: &TxContext<'_>,
+    record: &PendingRecord,
+    idx: usize,
+    action: &Action,
+) -> Result<bool> {
+    if idx < record.next_action {
+        return Ok(true);
+    }
+    if idx > record.next_action {
+        return Ok(false);
+    }
+    match action {
+        Action::WriteWorktreeEntry { path, target, .. } => {
+            match read_entry_state(&ctx.worktree, path.as_slice(), ctx.policy.max_file_bytes) {
+                Ok(actual) => Ok(actual == Some(*target)),
+                // A directory or special file can never be the target regular file, so an
+                // in-flight write to it did not complete and must not be replayed backwards.
+                Err(Error::UnsupportedRepository(_)) => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+        Action::RemoveWorktreeEntry { path, .. } => {
+            Ok(
+                read_entry_state(&ctx.worktree, path.as_slice(), ctx.policy.max_file_bytes)?
+                    .is_none(),
+            )
+        }
+        Action::EnsureDir { path } => {
+            Ok(ctx.worktree.entry_kind(path.as_slice())? == Some(PathEntryKind::Directory))
+        }
+        Action::RemoveEmptyDir { path } => Ok(ctx.worktree.entry_kind(path.as_slice())?.is_none()),
+        Action::RehydrateObject { .. }
+        | Action::AppendReflog { .. }
+        | Action::RemoveReflog { .. } => Ok(false),
+        _ => {
+            let spec = metadata_spec(ctx.store, action)?.expect("metadata variant");
+            if record
+                .lock_owner
+                .as_ref()
+                .is_some_and(|owner| owner.action_index == idx)
+                && ctx
+                    .git_meta
+                    .stat_regular_dev_ino(spec.lock_rel_path.as_slice())?
+                    .is_some()
+            {
+                // The staged lock was published but the metadata was not renamed into place.
+                return Ok(false);
+            }
+            let actual = ctx
+                .git_meta
+                .read_file_raw(spec.rel_path.as_slice(), MAX_CAS_BYTES as u64)?;
+            Ok(actual.as_deref() == spec.target.as_deref())
+        }
     }
 }
 

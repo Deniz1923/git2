@@ -21,6 +21,8 @@ use git2_core::diff::{self, DiffOptions};
 use git2_core::object::{RawObject, Tree, TreeEntry, TreeMode};
 use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::reset::{self, ResetMode};
+use git2_core::restore;
+use git2_core::restore_path::{self, PathRestoreOptions};
 use git2_core::stage;
 use git2_core::store::ObjectStore;
 use git2_core::switch::{self, SwitchTarget};
@@ -475,6 +477,16 @@ fn skip_worktree_flags(directory: &Path) -> Vec<(String, bool)> {
         .collect()
 }
 
+fn flag(directory: &Path, path: &str) -> bool {
+    skip_worktree_flags(directory)
+        .into_iter()
+        .find(|(candidate, _)| candidate == path)
+        .map_or_else(
+            || panic!("no index entry for {path}"),
+            |(_, skipped)| skipped,
+        )
+}
+
 #[test]
 fn sparse_checkout_adopt_status_add_commit_switch_reset_undo() {
     let dir = sparse_fixture();
@@ -760,4 +772,339 @@ fn gitlink_diff_renders_non_utf8_paths_byte_safely() {
         output.windows(b"\\377".len()).any(|w| w == b"\\377"),
         "path must be C-quoted: {output:?}"
     );
+}
+
+/// Replace the gitlink at `sub` with a regular file or a directory in `main`, while keeping
+/// `base` populated with the original submodule checkout.
+fn gitlink_replacement_fixture(kind: &str) -> tempfile::TempDir {
+    let (dir, sub) = submodule_fixture();
+    let superproject = sub.parent().unwrap().to_path_buf();
+    git(&superproject, &["branch", "base"]);
+    fs::remove_dir_all(&sub).unwrap();
+    git(&superproject, &["rm", "--cached", "--quiet", "sub"]);
+    if kind == "file" {
+        fs::write(superproject.join("sub"), b"now a file\n").unwrap();
+    } else {
+        fs::create_dir(superproject.join("sub")).unwrap();
+        fs::write(
+            superproject.join("sub/inside.txt"),
+            b"superproject version\n",
+        )
+        .unwrap();
+    }
+    git(&superproject, &["add", "sub"]);
+    git(
+        &superproject,
+        &["commit", "--quiet", "-m", "gitlink becomes target"],
+    );
+    git(&superproject, &["checkout", "--quiet", "base"]);
+    if superproject.join("sub").is_file() {
+        fs::remove_file(superproject.join("sub")).unwrap();
+    } else if superproject.join("sub").is_dir() && !superproject.join("sub/.git").exists() {
+        fs::remove_dir_all(superproject.join("sub")).unwrap();
+    }
+    git(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--quiet",
+            "sub",
+        ],
+    );
+    assert!(superproject.join("sub/.git").exists());
+    dir
+}
+
+#[test]
+fn reset_refuses_gitlink_to_file_before_any_mutation() {
+    let git_dir = gitlink_replacement_fixture("file");
+    let superproject = git_dir.path().join("super");
+    // Ordinary Git handles the transition; git2 must instead refuse it up front because a
+    // populated submodule directory is opaque and cannot be replaced as a captured file.
+    let plain = Command::new("git")
+        .args(["reset", "--hard", "main"])
+        .current_dir(&superproject)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "Git should handle the transition");
+
+    let dir = gitlink_replacement_fixture("file");
+    let superproject = dir.path().join("super");
+    let repo = LocalRepository::discover(&superproject).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    let index_before = ls_files_z(&superproject);
+    let status_before = status_z(&superproject);
+
+    for mode in [ResetMode::Hard, ResetMode::Mixed] {
+        let error = reset::apply(
+            &LocalRepository::discover(&superproject).unwrap(),
+            mode,
+            "main",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("file/directory conflict"),
+            "{mode:?}: {error}"
+        );
+        assert_eq!(ls_files_z(&superproject), index_before, "{mode:?}");
+        assert_eq!(status_z(&superproject), status_before, "{mode:?}");
+        assert_eq!(
+            fs::read(superproject.join("sub/inside.txt")).unwrap(),
+            b"first\n",
+            "{mode:?}"
+        );
+        assert!(superproject.join("sub/.git").exists(), "{mode:?}");
+    }
+
+    let store = git2_core::recovery::RecoveryStore::open(repo.git_dir()).unwrap();
+    assert!(
+        !store.has_pending().unwrap(),
+        "a refusal left pending state"
+    );
+    let recovery = transaction::RecoveryRepository::open(&superproject).unwrap();
+    assert!(transaction::recover(&recovery).is_ok());
+    assert!(!store.has_pending().unwrap());
+    fsck(&superproject);
+}
+
+#[test]
+fn restore_view_refuses_gitlink_to_file_before_any_mutation() {
+    let (_dir, sub) = submodule_fixture();
+    let superproject = sub.parent().unwrap().to_path_buf();
+    git(&superproject, &["branch", "base"]);
+    fs::remove_dir_all(&sub).unwrap();
+    git(&superproject, &["rm", "--cached", "--quiet", "sub"]);
+    fs::write(superproject.join("sub"), b"now a file\n").unwrap();
+    git(&superproject, &["add", "sub"]);
+    git(
+        &superproject,
+        &["commit", "--quiet", "-m", "file over gitlink"],
+    );
+
+    // The baseline view records `sub` as a regular file.
+    let repo = LocalRepository::discover(&superproject).unwrap();
+    let baseline = repo.adopt(AdoptOptions::default()).unwrap();
+    git(&superproject, &["checkout", "--quiet", "base"]);
+    git(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--quiet",
+            "sub",
+        ],
+    );
+    assert!(superproject.join("sub/.git").exists());
+    let index_before = ls_files_z(&superproject);
+
+    let error = restore::apply(
+        &LocalRepository::discover(&superproject).unwrap(),
+        baseline.view_id,
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("file/directory conflict"),
+        "{error}"
+    );
+    assert_eq!(ls_files_z(&superproject), index_before);
+    assert_eq!(
+        fs::read(superproject.join("sub/inside.txt")).unwrap(),
+        b"first\n"
+    );
+    let store = git2_core::recovery::RecoveryStore::open(repo.git_dir()).unwrap();
+    assert!(!store.has_pending().unwrap());
+    fsck(&superproject);
+}
+
+/// `topic` adds `pruned/new.txt` outside the cone while the worktree is fully populated;
+/// returning to `main` enables cone `kept` before adoption.
+fn sparse_new_path_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    fs::create_dir(dir.path().join("kept")).unwrap();
+    fs::create_dir(dir.path().join("pruned")).unwrap();
+    fs::write(dir.path().join("kept/file.txt"), b"kept\n").unwrap();
+    fs::write(dir.path().join("pruned/file.txt"), b"pruned\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "--quiet", "-m", "files"]);
+    git(dir.path(), &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(dir.path().join("pruned/new.txt"), b"new outside cone\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "--quiet", "-m", "add outside cone"]);
+    git(dir.path(), &["checkout", "--quiet", "main"]);
+    git(
+        dir.path(),
+        &[
+            "sparse-checkout",
+            "set",
+            "--cone",
+            "--no-sparse-index",
+            "kept",
+        ],
+    );
+    dir
+}
+
+#[test]
+fn restore_path_refuses_skip_worktree_paths_without_mutation() {
+    let dir = sparse_fixture();
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    let index_before = ls_files_z(dir.path());
+    let flags_before = skip_worktree_flags(dir.path());
+
+    // Git refuses every form of restore on a path outside the cone.
+    for args in [
+        vec!["restore", "--worktree", "pruned/file.txt"],
+        vec!["restore", "--staged", "pruned/file.txt"],
+        vec!["restore", "--staged", "--worktree", "pruned/file.txt"],
+    ] {
+        let status = Command::new("git")
+            .args(&args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            !status.status.success(),
+            "git {args:?} unexpectedly succeeded"
+        );
+    }
+
+    for options in [
+        PathRestoreOptions {
+            staged: false,
+            worktree: true,
+            source: None,
+        },
+        PathRestoreOptions {
+            staged: true,
+            worktree: false,
+            source: None,
+        },
+        PathRestoreOptions {
+            staged: true,
+            worktree: true,
+            source: None,
+        },
+    ] {
+        let error = restore_path::apply(
+            &LocalRepository::discover(dir.path()).unwrap(),
+            dir.path(),
+            &options,
+            &[std::ffi::OsString::from("pruned/file.txt")],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("skip-worktree"),
+            "{options:?}: {error}"
+        );
+        assert_eq!(ls_files_z(dir.path()), index_before, "{options:?}");
+        assert_eq!(skip_worktree_flags(dir.path()), flags_before, "{options:?}");
+        assert!(!dir.path().join("pruned/file.txt").exists(), "{options:?}");
+    }
+    let store = git2_core::recovery::RecoveryStore::open(repo.git_dir()).unwrap();
+    assert!(!store.has_pending().unwrap());
+    fsck(dir.path());
+}
+
+#[test]
+fn path_restore_preserves_existing_index_flags() {
+    let dir = sparse_fixture();
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    git(
+        dir.path(),
+        &["update-index", "--assume-unchanged", "kept/file.txt"],
+    );
+    let flags_before = skip_worktree_flags(dir.path());
+    assert_eq!(flags_before[0], ("kept/file.txt".to_owned(), false));
+
+    fs::write(dir.path().join("kept/file.txt"), b"edited\n").unwrap();
+    restore_path::apply(
+        &LocalRepository::discover(dir.path()).unwrap(),
+        dir.path(),
+        &PathRestoreOptions {
+            staged: true,
+            worktree: true,
+            source: None,
+        },
+        &[std::ffi::OsString::from("kept/file.txt")],
+    )
+    .unwrap();
+    let output = String::from_utf8(git_stdout(dir.path(), &["ls-files", "-v"])).unwrap();
+    let line = output
+        .lines()
+        .find(|line| line.ends_with("kept/file.txt"))
+        .unwrap();
+    assert_eq!(
+        line.as_bytes()[0],
+        b'h',
+        "ASSUME_VALID must survive a staged restore: {output:?}"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("kept/file.txt")).unwrap(),
+        b"kept\n"
+    );
+    fsck(dir.path());
+}
+
+#[test]
+fn switch_and_reset_mark_new_outside_cone_path_skip_worktree() {
+    let dir = sparse_new_path_fixture();
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    let flags_before = skip_worktree_flags(dir.path());
+    assert!(flag(dir.path(), "pruned/file.txt"));
+    assert!(!dir.path().join("pruned/new.txt").exists());
+
+    let main_oid = rev_parse(dir.path(), "main");
+    let topic_oid = rev_parse(dir.path(), "topic");
+    switch::apply(
+        &LocalRepository::discover(dir.path()).unwrap(),
+        &SwitchTarget::Branch("topic".to_owned()),
+    )
+    .unwrap();
+    assert!(
+        flag(dir.path(), "pruned/new.txt"),
+        "Git marks a newly added outside-cone path SKIP_WORKTREE"
+    );
+    assert!(!dir.path().join("pruned/new.txt").exists());
+    assert_eq!(git2_status(dir.path()), status_z(dir.path()));
+    fsck(dir.path());
+
+    reset::apply(&repo, ResetMode::Hard, &main_oid).unwrap();
+    assert!(flag(dir.path(), "pruned/file.txt"));
+    assert!(!dir.path().join("pruned/new.txt").exists());
+    reset::apply(&repo, ResetMode::Hard, &topic_oid).unwrap();
+    assert!(flag(dir.path(), "pruned/new.txt"));
+    assert!(!dir.path().join("pruned/new.txt").exists());
+
+    reset::apply(&repo, ResetMode::Mixed, &main_oid).unwrap();
+    assert!(flag(dir.path(), "pruned/file.txt"));
+    assert!(!dir.path().join("pruned/new.txt").exists());
+    reset::apply(&repo, ResetMode::Mixed, &topic_oid).unwrap();
+    assert!(
+        flag(dir.path(), "pruned/new.txt"),
+        "mixed reset must keep the skip-worktree flag"
+    );
+    assert!(!dir.path().join("pruned/new.txt").exists());
+    assert_eq!(git2_status(dir.path()), status_z(dir.path()));
+
+    // Undo restores the exact pre-operation index flags and worktree shape.
+    undo::apply(&LocalRepository::discover(dir.path()).unwrap()).unwrap();
+    assert_eq!(skip_worktree_flags(dir.path()), flags_before);
+    assert!(!dir.path().join("pruned/new.txt").exists());
+    assert_eq!(git2_status(dir.path()), status_z(dir.path()));
+    fsck(dir.path());
 }

@@ -692,6 +692,83 @@ fn stale_plan_and_lock_contention_refuse_without_partial_mutation() {
 }
 
 #[test]
+fn first_action_failure_leaves_a_recoverable_pending_record() {
+    let dir = init_repo();
+    // Ignore the blocking directory so the synthetic plan's before view stays current.
+    fs::write(dir.path().join(".gitignore"), b"blocker/\n").unwrap();
+    git(dir.path(), &["add", ".gitignore"]);
+    git(dir.path(), &["commit", "-q", "-m", "ignore blocker"]);
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    let adoption = repo.adopt(AdoptOptions::default()).unwrap();
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+
+    // A directory at the target file path deterministically fails action 0, both when the
+    // transaction first applies it and when recovery tries to replay it.
+    fs::create_dir(dir.path().join("blocker")).unwrap();
+    fs::write(dir.path().join("blocker/keep.txt"), b"keep\n").unwrap();
+    let content = store.put_content(b"will not be written\n").unwrap();
+    let actions = vec![Action::WriteWorktreeEntry {
+        path: BString::from(b"blocker".to_vec()),
+        expected_before: None,
+        target: EntryState {
+            kind: FileKind::Regular,
+            content,
+        },
+    }];
+    let plan = MutationPlan {
+        expected_head: adoption.operation_id,
+        before_view: adoption.view_id,
+        target_view: adoption.view_id,
+        command: BString::from("synthetic-first-action-fails"),
+        changes: MutationPlan::changes_for_actions(&actions),
+        actions,
+    };
+
+    let error = run(&repo, &plan).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be captured as files"),
+        "{error}"
+    );
+    let recovery = RecoveryRepository::open(dir.path()).unwrap();
+    let summary = pending(&recovery).unwrap().unwrap();
+    assert_eq!(summary.phase, PendingPhase::Applying);
+    assert_eq!(summary.next_action, 0);
+
+    // `recover --rollback` must not re-run the action that never completed.
+    assert!(matches!(
+        rollback(&recovery),
+        Ok(RecoveryOutcome::RolledBack { .. })
+    ));
+    assert!(!store.has_pending().unwrap());
+    assert_eq!(
+        fs::read(dir.path().join("blocker/keep.txt")).unwrap(),
+        b"keep\n"
+    );
+    assert_eq!(store.head().unwrap(), adoption.operation_id);
+
+    // Plain `recover` must abort cleanly rather than replay the failing action forever.
+    let error = run(&repo, &plan).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be captured as files"),
+        "{error}"
+    );
+    let recovery = RecoveryRepository::open(dir.path()).unwrap();
+    let outcome = recover(&recovery).unwrap();
+    assert!(
+        matches!(outcome, RecoveryOutcome::Aborted { .. }),
+        "{outcome:?}"
+    );
+    assert!(!store.has_pending().unwrap());
+    assert_eq!(
+        fs::read(dir.path().join("blocker/keep.txt")).unwrap(),
+        b"keep\n"
+    );
+    assert_eq!(store.head().unwrap(), adoption.operation_id);
+    assert_eq!(recover(&recovery).unwrap(), RecoveryOutcome::Clean);
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
 fn owned_lock_recovers_after_link_before_cursor() {
     let dir = init_repo();
     let fix = setup_multi_fixture(dir.path());

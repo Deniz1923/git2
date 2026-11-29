@@ -108,6 +108,7 @@ pub(crate) fn plan_prepared(
 
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
+    refuse_gitlink_file_transition(live_index.as_ref(), target_index, "restore")?;
 
     let excludes_file = repo.global_excludes_file()?;
     let case = if repo.ignore_case() {
@@ -356,6 +357,63 @@ pub(crate) fn gitlink_set(index: Option<&gix::index::State>) -> BTreeSet<BString
             .map(|entry| BString::from(entry.path(index).to_vec()))
             .collect()
     })
+}
+
+fn at_or_under(path: &[u8], directory: &[u8]) -> bool {
+    path == directory
+        || path
+            .strip_prefix(directory)
+            .is_some_and(|rest| rest.first() == Some(&b'/'))
+}
+
+/// Refuse a gitlink ↔ regular-file transition before any worktree action is planned.
+///
+/// A populated submodule directory is opaque: git2 never captures, descends into, replaces,
+/// or removes its contents. Turning that directory into a file (or filtering a file into a
+/// gitlink directory) cannot be expressed by the checked action vocabulary, so every caller
+/// of the restore planner must refuse it up front instead of failing during `Applying`.
+///
+/// # Errors
+///
+/// Returns an error naming the conflicting path when a file on either side is at or below a
+/// gitlink on the other side.
+pub(crate) fn refuse_gitlink_file_transition(
+    live_index: Option<&gix::index::State>,
+    target_index: Option<&gix::index::State>,
+    operation: &str,
+) -> Result<()> {
+    let live_gitlinks = gitlink_set(live_index);
+    let target_gitlinks = gitlink_set(target_index);
+    let mut live_files = tracked_set(live_index);
+    live_files.retain(|path| !live_gitlinks.contains(path));
+    let mut target_files = tracked_set(target_index);
+    target_files.retain(|path| !target_gitlinks.contains(path));
+
+    for path in &target_files {
+        if let Some(gitlink) = live_gitlinks
+            .iter()
+            .find(|gitlink| at_or_under(path.as_slice(), gitlink.as_slice()))
+        {
+            return Err(Error::UnsupportedRepository(format!(
+                "file/directory conflict at {} blocks {operation}: submodule worktree {} must stay opaque",
+                escape_path_bytes(path.as_slice()),
+                escape_path_bytes(gitlink.as_slice())
+            )));
+        }
+    }
+    for path in &live_files {
+        if let Some(gitlink) = target_gitlinks
+            .iter()
+            .find(|gitlink| at_or_under(path.as_slice(), gitlink.as_slice()))
+        {
+            return Err(Error::UnsupportedRepository(format!(
+                "file/directory conflict at {} blocks {operation}: submodule worktree {} must stay opaque",
+                escape_path_bytes(path.as_slice()),
+                escape_path_bytes(gitlink.as_slice())
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl IgnoreProfile {
