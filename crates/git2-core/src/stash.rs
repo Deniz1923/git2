@@ -299,47 +299,67 @@ pub fn push_with_hook(
         trees.last().expect("a root tree is always built").0
     };
 
-    let mut worktree_map = BTreeMap::new();
+    // Git's `stash_working_tree` writes the index tree into a temporary index and then
+    // stages the worktree version of exactly the paths reported by `git diff-index HEAD`.
+    // W therefore starts as the index tree (so a staged add whose worktree file is gone
+    // keeps its staged blob) and only worktree modifications of paths Git can see are
+    // overlaid. A HEAD-tracked path removed from the index (`D ` + `??`) is such a path:
+    // Git stages the file that is still on disk into W even though it is now untracked.
+    let mut worktree_map = index_map.clone();
     let mut new_blobs: BTreeMap<GitOid, Vec<u8>> = BTreeMap::new();
     if let Some(index) = &live_index {
-        for entry in index.entries() {
-            let path = entry.path(index);
-            if entry.mode == Mode::COMMIT {
-                // Git stamps the index gitlink into both I and W trees; the submodule
-                // worktree is opaque and its checked-out commit is never consulted.
-                continue;
+        let mut effective_entry = |path: &BString| -> Result<Option<(FileKind, GitOid)>> {
+            let Some(index_entry) = index_map.get(path) else {
+                // `diff-index` only sees index-tracked paths; a worktree file that is
+                // no longer in the index has no effective entry of its own.
+                return Ok(None);
+            };
+            if skip_worktree.contains(path) {
+                // Sparse entries stay absent on disk; their index blob is still W.
+                return Ok(Some(*index_entry));
             }
-            let Some(file) = live_view
-                .files
-                .iter()
-                .find(|file| file.path == path.as_bstr())
-            else {
-                if entry.flags.contains(Flags::SKIP_WORKTREE) {
-                    // A skipped sparse path has no worktree file, but its index blob still
-                    // belongs in the stashed worktree tree and must not be materialized.
-                    let kind = file_kind_from_mode(entry.mode)?;
-                    worktree_map.insert(
-                        BString::from(path.as_bytes()),
-                        (kind, index_oid(&entry.id, repo.object_format())?),
-                    );
-                }
-                continue;
+            let Some(file) = live_view.files.iter().find(|file| file.path == *path) else {
+                return Ok(None);
             };
             let raw = store.read_content_bounded(file.content, max_bytes)?;
-            let (kind, bytes) = if file.kind == FileKind::Symlink {
-                (FileKind::Symlink, raw)
-            } else {
-                let kind = match file.kind {
-                    FileKind::Regular => FileKind::Regular,
-                    FileKind::Executable => FileKind::Executable,
-                    FileKind::Symlink => unreachable!(),
-                };
-                (kind, clean.convert_to_git(path.as_bytes(), &raw, index)?)
-            };
+            let (kind, bytes) = worktree_entry(file.kind, path, &raw, &mut clean, index)?;
             let oid = hash_object_in(ObjectKind::Blob, &bytes, repo.object_format());
-            worktree_map.insert(BString::from(path.as_bytes()), (kind, oid));
-            if reader.read_physical(oid).is_err() {
-                new_blobs.insert(oid, bytes);
+            Ok(Some(if (kind, oid) == *index_entry {
+                *index_entry
+            } else {
+                (kind, oid)
+            }))
+        };
+
+        let candidates: BTreeSet<BString> = head_tree_map
+            .keys()
+            .chain(index_map.keys())
+            .cloned()
+            .collect();
+        let mut changed = BTreeSet::new();
+        for path in &candidates {
+            if head_tree_map.get(path) != effective_entry(path)?.as_ref() {
+                changed.insert(path.clone());
+            }
+        }
+        for path in &changed {
+            if skip_worktree.contains(path) {
+                // Absent on disk by design: W keeps the index blob (already in the map).
+                continue;
+            }
+            match live_view.files.iter().find(|file| file.path == *path) {
+                Some(file) => {
+                    let raw = store.read_content_bounded(file.content, max_bytes)?;
+                    let (kind, bytes) = worktree_entry(file.kind, path, &raw, &mut clean, index)?;
+                    let oid = hash_object_in(ObjectKind::Blob, &bytes, repo.object_format());
+                    worktree_map.insert(path.clone(), (kind, oid));
+                    if reader.read_physical(oid).is_err() {
+                        new_blobs.insert(oid, bytes);
+                    }
+                }
+                None => {
+                    worktree_map.remove(path);
+                }
             }
         }
     }
@@ -526,11 +546,22 @@ pub fn push_with_hook(
         repo.object_format(),
     )?;
     let target_index = decode_index(&target_index_bytes)?;
+    // Paths whose W entry equals the HEAD entry are clean. Git's post-push reset
+    // leaves their bytes alone, so keep the captured bytes verbatim instead of
+    // re-smudging the HEAD blob (which would rewrite untouched CRLF/LF files
+    // under core.autocrlf).
+    let mut unchanged_paths = BTreeSet::new();
+    for (path, entry) in &worktree_map {
+        if head_tree_map.get(path) == Some(entry) {
+            unchanged_paths.insert(path.clone());
+        }
+    }
     let target_files = stashed_worktree_files(
         repo,
         &store,
         &live_view,
         &head_tree_map,
+        &unchanged_paths,
         &untracked
             .iter()
             .map(|(path, _, _)| path.as_slice())
@@ -593,6 +624,25 @@ fn trees_equal(
     head: &BTreeMap<BString, (FileKind, GitOid)>,
 ) -> bool {
     map == head
+}
+
+/// Clean a live worktree file the way Git does when staging it into W: symlink
+/// targets are stored verbatim, other files pass through the repository's clean
+/// filter (CRLF conversion, attributes), while the kind comes from the filesystem.
+fn worktree_entry(
+    file_kind: FileKind,
+    path: &BString,
+    raw: &[u8],
+    clean: &mut RepoFilter<'_>,
+    index: &gix::index::State,
+) -> Result<(FileKind, Vec<u8>)> {
+    if file_kind == FileKind::Symlink {
+        return Ok((FileKind::Symlink, raw.to_vec()));
+    }
+    Ok((
+        file_kind,
+        clean.convert_to_git(path.as_slice(), raw, index)?,
+    ))
 }
 
 /// File kind of a regular index entry. Gitlinks are handled separately.
@@ -714,6 +764,7 @@ fn stashed_worktree_files(
     store: &RecoveryStore,
     live_view: &View,
     target_map: &BTreeMap<BString, (FileKind, GitOid)>,
+    unchanged_paths: &BTreeSet<BString>,
     removed_untracked: &BTreeSet<&[u8]>,
     live_tracked: &BTreeSet<BString>,
     skip_worktree: &BTreeSet<BString>,
@@ -730,15 +781,20 @@ fn stashed_worktree_files(
             continue;
         }
         if let Some((kind, oid)) = target_map.get(&file.path) {
-            let object = reader.read(*oid)?;
-            let bytes =
-                smudge.convert_to_worktree(file.path.as_slice(), &object.data, max_bytes)?;
-            let content = retention::persist_cas_with_known(store, &bytes, &BTreeSet::new())?;
-            files.push(FileRecord {
-                path: file.path.clone(),
-                kind: *kind,
-                content,
-            });
+            if unchanged_paths.contains(&file.path) {
+                // Clean relative to HEAD: Git leaves these exact worktree bytes in place.
+                files.push(file.clone());
+            } else {
+                let object = reader.read(*oid)?;
+                let bytes =
+                    smudge.convert_to_worktree(file.path.as_slice(), &object.data, max_bytes)?;
+                let content = retention::persist_cas_with_known(store, &bytes, &BTreeSet::new())?;
+                files.push(FileRecord {
+                    path: file.path.clone(),
+                    kind: *kind,
+                    content,
+                });
+            }
             seen.insert(file.path.clone());
         }
         // Only live untracked paths that are not being stashed keep their exact bytes.
