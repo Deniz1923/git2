@@ -76,6 +76,9 @@ fn fsck(directory: &Path) {
 
 fn init_repo(directory: &Path) {
     git(directory, &["init", "--quiet", "-b", "main"]);
+    // In-process git2 commits read identity from repo config, not the env.
+    git(directory, &["config", "user.name", "Test User"]);
+    git(directory, &["config", "user.email", "test@example.invalid"]);
     fs::write(directory.join("root.txt"), b"root\n").unwrap();
     git(directory, &["add", "root.txt"]);
     git(directory, &["commit", "--quiet", "-m", "base"]);
@@ -87,6 +90,9 @@ fn submodule_fixture() -> (tempfile::TempDir, PathBuf) {
     let source = dir.path().join("source");
     fs::create_dir(&source).unwrap();
     git(&source, &["init", "--quiet", "-b", "main"]);
+    // In-process git2 commits read identity from repo config, not the env.
+    git(&source, &["config", "user.name", "Test User"]);
+    git(&source, &["config", "user.email", "test@example.invalid"]);
     fs::write(source.join("inside.txt"), b"first\n").unwrap();
     git(&source, &["add", "inside.txt"]);
     git(&source, &["commit", "--quiet", "-m", "first"]);
@@ -94,6 +100,12 @@ fn submodule_fixture() -> (tempfile::TempDir, PathBuf) {
     let superproject = dir.path().join("super");
     fs::create_dir(&superproject).unwrap();
     git(&superproject, &["init", "--quiet", "-b", "main"]);
+    // In-process git2 commits read identity from repo config, not the env.
+    git(&superproject, &["config", "user.name", "Test User"]);
+    git(
+        &superproject,
+        &["config", "user.email", "test@example.invalid"],
+    );
     fs::write(superproject.join("root.txt"), b"root\n").unwrap();
     git(&superproject, &["add", "root.txt"]);
     git(&superproject, &["commit", "--quiet", "-m", "base"]);

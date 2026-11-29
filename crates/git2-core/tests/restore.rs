@@ -63,6 +63,12 @@ fn init_repo() -> tempfile::TempDir {
         dir.path(),
         &["init", "--quiet", "-b", "main", "--object-format=sha1"],
     );
+    // In-process git2 commits read identity from repo config, not the env.
+    git(dir.path(), &["config", "user.name", "Test User"]);
+    git(
+        dir.path(),
+        &["config", "user.email", "test@example.invalid"],
+    );
     fs::write(dir.path().join("base.txt"), b"base\n").unwrap();
     git(dir.path(), &["add", "base.txt"]);
     git(dir.path(), &["commit", "-q", "-m", "initial"]);
@@ -267,6 +273,9 @@ fn init_ignored_dirs_repo(root: &Path) {
         root,
         &["init", "--quiet", "-b", "main", "--object-format=sha1"],
     );
+    // In-process git2 commits read identity from repo config, not the env.
+    git(root, &["config", "user.name", "Test User"]);
+    git(root, &["config", "user.email", "test@example.invalid"]);
     fs::write(root.join("base.txt"), b"base\n").unwrap();
     fs::write(root.join(".gitignore"), b"ignored/\nempty-ignored/\n").unwrap();
     git(root, &["add", "."]);
@@ -727,6 +736,9 @@ fn init_twin() -> (tempfile::TempDir, tempfile::TempDir) {
             dir,
             &["init", "--quiet", "-b", "main", "--object-format=sha1"],
         );
+        // In-process git2 commits read identity from repo config, not the env.
+        git(dir, &["config", "user.name", "Test User"]);
+        git(dir, &["config", "user.email", "test@example.invalid"]);
         fs::create_dir_all(dir.join("dir/sub")).unwrap();
         fs::write(dir.join("base.txt"), b"base\n").unwrap();
         fs::write(dir.join("dir/a.txt"), b"a\n").unwrap();

@@ -46,6 +46,12 @@ fn repository() -> tempfile::TempDir {
         directory.path(),
         &["init", "--quiet", "-b", "main", "--object-format=sha1"],
     );
+    // In-process git2 commits read identity from repo config, not the env.
+    git(directory.path(), &["config", "user.name", "Test User"]);
+    git(
+        directory.path(),
+        &["config", "user.email", "test@example.invalid"],
+    );
     directory
 }
 

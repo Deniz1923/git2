@@ -101,6 +101,9 @@ fn fixture() -> Fixture {
     let main_dir = tempfile::tempdir().unwrap();
     let main = main_dir.path().to_path_buf();
     git(&main, &["init", "--quiet", "-b", "main"]);
+    // In-process git2 commits read identity from repo config, not the env.
+    git(&main, &["config", "user.name", "Test User"]);
+    git(&main, &["config", "user.email", "test@example.invalid"]);
     fs::write(main.join("base.txt"), b"base\n").unwrap();
     git(&main, &["add", "base.txt"]);
     git(&main, &["commit", "--quiet", "-m", "base"]);
@@ -596,6 +599,9 @@ fn separate_git_dir_supports_full_mutation_flow() {
             work.to_str().unwrap(),
         ],
     );
+    // In-process git2 commits read identity from repo config, not the env.
+    git(&work, &["config", "user.name", "Test User"]);
+    git(&work, &["config", "user.email", "test@example.invalid"]);
     fs::write(work.join("a.txt"), b"a\n").unwrap();
     git(&work, &["add", "a.txt"]);
     git(&work, &["commit", "--quiet", "-m", "base"]);
@@ -680,6 +686,9 @@ fn unborn_linked_worktree_is_supported() {
     let main_dir = tempfile::tempdir().unwrap();
     let main = main_dir.path().to_path_buf();
     git(&main, &["init", "--quiet", "-b", "main"]);
+    // In-process git2 commits read identity from repo config, not the env.
+    git(&main, &["config", "user.name", "Test User"]);
+    git(&main, &["config", "user.email", "test@example.invalid"]);
     let linked_parent = tempfile::tempdir().unwrap();
     let linked = linked_parent.path().join("linked");
     let result = git_allow_failure(
