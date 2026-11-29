@@ -27,7 +27,11 @@ pub(crate) fn retry_error() -> Error {
 /// Report whether an error came from a file drifting while it was being read.
 pub(crate) fn is_race_error(error: &Error) -> bool {
     match error {
-        Error::Io(cause) => cause.kind() == std::io::ErrorKind::UnexpectedEof,
+        // A file or ref lock that ordinary Git renames away between listing and opening.
+        Error::Io(cause) => matches!(
+            cause.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::NotFound
+        ),
         Error::Gix(message) => {
             message.contains("index checksum mismatch")
                 || message.contains("index is shorter than its checksum")
