@@ -269,6 +269,61 @@ fn cli_conflict_reports_raw_byte_paths_and_continue_or_abort() {
 }
 
 #[test]
+fn cli_abort_after_staging_a_resolution_restores_pre_operation_state() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "staged-abort-cli");
+
+    git(&work, &["checkout", "--quiet", "-b", "side"]);
+    fs::write(work.join("base.txt"), b"theirs\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "theirs"]);
+    git(&work, &["checkout", "--quiet", "main"]);
+    fs::write(work.join("base.txt"), b"ours\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "ours"]);
+
+    let orig = b"dddddddddddddddddddddddddddddddddddddddd\n".to_vec();
+    let fetch = b"fetch sentinel\n".to_vec();
+    fs::write(work.join(".git/ORIG_HEAD"), &orig).unwrap();
+    fs::write(work.join(".git/FETCH_HEAD"), &fetch).unwrap();
+    let before_head = stdout(&work, &["rev-parse", "HEAD"]);
+
+    assert_conflict_stop(&git2(&work, &["merge", "side"], &[]), "merge");
+    fs::write(work.join("base.txt"), b"resolved\n").unwrap();
+    git(&work, &["add", "base.txt"]);
+    let aborted = git2(&work, &["merge", "--abort"], &[]);
+    assert!(
+        aborted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aborted.stderr)
+    );
+    let output = String::from_utf8(aborted.stdout).unwrap();
+    assert!(
+        output.starts_with("aborted merge; restored pre-operation view "),
+        "{output}"
+    );
+    assert_eq!(fs::read(work.join(".git/ORIG_HEAD")).unwrap(), orig);
+    assert_eq!(fs::read(work.join(".git/FETCH_HEAD")).unwrap(), fetch);
+    assert!(!work.join(".git/git2/pending/delegated").exists());
+    assert!(!work.join(".git/MERGE_HEAD").exists());
+    assert_eq!(fs::read(work.join("base.txt")).unwrap(), b"ours\n");
+    assert_eq!(stdout(&work, &["rev-parse", "HEAD"]), before_head);
+    git(&work, &["fsck", "--full", "--strict"]);
+
+    // A rebase conflict leaves REBASE_HEAD; --abort must remove it as Git's own abort does.
+    assert_conflict_stop(&git2(&work, &["rebase", "side"], &[]), "rebase");
+    assert!(work.join(".git/REBASE_HEAD").exists());
+    let aborted = git2(&work, &["rebase", "--abort"], &[]);
+    assert!(
+        aborted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aborted.stderr)
+    );
+    assert!(!work.join(".git/REBASE_HEAD").exists());
+    assert_eq!(fs::read(work.join("base.txt")).unwrap(), b"ours\n");
+    assert_eq!(fs::read(work.join(".git/ORIG_HEAD")).unwrap(), orig);
+    git(&work, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
 fn cli_argument_and_lifecycle_refusals_are_explicit() {
     let root = tempfile::tempdir().unwrap();
     let work = setup(root.path(), "args");

@@ -324,6 +324,208 @@ fn merge_conflict_abort_restores_dirty_view_and_continue_undo_round_trips() {
 }
 
 #[test]
+fn abort_after_staged_conflict_resolution_restores_the_exact_before_view() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "staged-abort");
+    adopt(&work);
+
+    git(&work, &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(work.join("base.txt"), b"theirs\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "theirs"]);
+    git(&work, &["checkout", "--quiet", "main"]);
+    fs::write(work.join("base.txt"), b"ours\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "ours"]);
+
+    let before = snapshot(&work);
+    let before_index = fs::read(work.join(".git/index")).unwrap();
+    let stopped = history::merge(
+        &repo(&work),
+        &MergeOptions {
+            commit: "topic".to_owned(),
+            ..MergeOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stopped.status, HistoryStatus::Stopped);
+
+    // A staged resolution leaves stage-zero entries plus a REUC extension. Recovery must
+    // normalize that index before removing any Git in-progress marker.
+    fs::write(work.join("base.txt"), b"resolved\n").unwrap();
+    git(&work, &["add", "base.txt"]);
+    assert!(
+        fs::read(work.join(".git/index"))
+            .unwrap()
+            .windows(4)
+            .any(|window| window == b"REUC")
+    );
+
+    let aborted = history::abort(&recovery(&work), HistoryKind::Merge).unwrap();
+    assert_eq!(aborted.status, HistoryStatus::Aborted);
+    assert_eq!(aborted.before_view, stopped.before_view);
+    assert_eq!(snapshot(&work), before);
+    assert_eq!(fs::read(work.join(".git/index")).unwrap(), before_index);
+    assert!(!has_pending(&work));
+    assert!(!work.join(".git/MERGE_HEAD").exists());
+    assert_stage_zero_index(&work);
+    git(&work, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn abort_restores_preexisting_pseudo_refs_and_removes_new_ones() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "pseudo-refs");
+    adopt(&work);
+
+    git(&work, &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(work.join("base.txt"), b"theirs\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "theirs"]);
+    git(&work, &["checkout", "--quiet", "main"]);
+    fs::write(work.join("base.txt"), b"ours\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "ours"]);
+
+    // ORIG_HEAD must remain a valid object name for Git to start the merge, but its bytes
+    // still differ from the value Git will write for the operation.
+    let orig = b"dddddddddddddddddddddddddddddddddddddddd\n".to_vec();
+    let fetch = b"fetch\xff\nsentinel\n".to_vec();
+    fs::write(work.join(".git/ORIG_HEAD"), &orig).unwrap();
+    fs::write(work.join(".git/FETCH_HEAD"), &fetch).unwrap();
+    let before = snapshot(&work);
+
+    assert_eq!(
+        history::merge(
+            &repo(&work),
+            &MergeOptions {
+                commit: "topic".to_owned(),
+                ..MergeOptions::default()
+            },
+        )
+        .unwrap()
+        .status,
+        HistoryStatus::Stopped
+    );
+    assert_ne!(fs::read(work.join(".git/ORIG_HEAD")).unwrap(), orig);
+
+    history::abort(&recovery(&work), HistoryKind::Merge).unwrap();
+    assert_eq!(fs::read(work.join(".git/ORIG_HEAD")).unwrap(), orig);
+    assert_eq!(fs::read(work.join(".git/FETCH_HEAD")).unwrap(), fetch);
+    assert_eq!(snapshot(&work), before);
+    assert!(!has_pending(&work));
+    git(&work, &["fsck", "--full", "--strict"]);
+
+    // With no pseudo refs before the command, rollback removes the ones Git created.
+    let clean = setup(root.path(), "pseudo-refs-absent");
+    adopt(&clean);
+    git(&clean, &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(clean.join("base.txt"), b"theirs\n").unwrap();
+    git(&clean, &["commit", "--quiet", "-am", "theirs"]);
+    git(&clean, &["checkout", "--quiet", "main"]);
+    fs::write(clean.join("base.txt"), b"ours\n").unwrap();
+    git(&clean, &["commit", "--quiet", "-am", "ours"]);
+    let before = snapshot(&clean);
+    assert_eq!(
+        history::rebase(
+            &repo(&clean),
+            &RebaseOptions {
+                upstream: "topic".to_owned(),
+                ..RebaseOptions::default()
+            },
+        )
+        .unwrap()
+        .status,
+        HistoryStatus::Stopped
+    );
+    assert!(clean.join(".git/ORIG_HEAD").exists());
+
+    history::abort(&recovery(&clean), HistoryKind::Rebase).unwrap();
+    assert!(!clean.join(".git/ORIG_HEAD").exists());
+    assert!(!clean.join(".git/FETCH_HEAD").exists());
+    assert_eq!(snapshot(&clean), before);
+    assert!(!has_pending(&clean));
+    git(&clean, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn abort_removes_transient_conflict_state_but_preserves_rr_cache() {
+    fn markers(work: &Path) -> BTreeMap<String, bool> {
+        [
+            "REBASE_HEAD",
+            "AUTO_MERGE",
+            "MERGE_MSG",
+            "MERGE_RR",
+            "SQUASH_MSG",
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+        ]
+        .iter()
+        .map(|name| (name.to_string(), work.join(".git").join(name).exists()))
+        .collect()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "markers-git2");
+    adopt(&work);
+    let git_only = setup(root.path(), "markers-git");
+    git(&work, &["config", "rerere.enabled", "true"]);
+    git(&git_only, &["config", "rerere.enabled", "true"]);
+    git(&git_only, &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(git_only.join("base.txt"), b"theirs\n").unwrap();
+    git(&git_only, &["commit", "--quiet", "-am", "theirs"]);
+    git(&git_only, &["checkout", "--quiet", "main"]);
+    fs::write(git_only.join("base.txt"), b"ours\n").unwrap();
+    git(&git_only, &["commit", "--quiet", "-am", "ours"]);
+
+    git(&work, &["checkout", "--quiet", "-b", "topic"]);
+    fs::write(work.join("base.txt"), b"theirs\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "theirs"]);
+    git(&work, &["checkout", "--quiet", "main"]);
+    fs::write(work.join("base.txt"), b"ours\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "ours"]);
+
+    let before = snapshot(&work);
+    assert_eq!(
+        history::rebase(
+            &repo(&work),
+            &RebaseOptions {
+                upstream: "topic".to_owned(),
+                ..RebaseOptions::default()
+            },
+        )
+        .unwrap()
+        .status,
+        HistoryStatus::Stopped
+    );
+    assert!(!git_raw(&git_only, &["rebase", "topic"]).status.success());
+    assert!(work.join(".git/REBASE_HEAD").exists());
+
+    // Git's own `rebase --abort` removes MERGE_RR and SQUASH_MSG as well as the rebase state.
+    for repo_dir in [&work, &git_only] {
+        assert!(repo_dir.join(".git/MERGE_RR").exists());
+        fs::write(repo_dir.join(".git/SQUASH_MSG"), b"squash message\n").unwrap();
+        fs::create_dir_all(repo_dir.join(".git/rr-cache/user-data")).unwrap();
+        fs::write(
+            repo_dir.join(".git/rr-cache/user-data/preimage"),
+            b"keep this user data\n",
+        )
+        .unwrap();
+    }
+    fs::write(work.join(".git/MERGE_AUTOSTASH"), b"stale autostash\n").unwrap();
+    git(&git_only, &["rebase", "--abort"]);
+    let expected = markers(&git_only);
+
+    history::abort(&recovery(&work), HistoryKind::Rebase).unwrap();
+    assert_eq!(markers(&work), expected);
+    assert!(!work.join(".git/MERGE_AUTOSTASH").exists());
+    assert_eq!(
+        fs::read(work.join(".git/rr-cache/user-data/preimage")).unwrap(),
+        b"keep this user data\n"
+    );
+    assert_eq!(snapshot(&work), before);
+    assert!(!has_pending(&work));
+    git(&work, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
 fn recover_finalizes_git_resolved_conflict_as_one_undoable_merge() {
     let root = tempfile::tempdir().unwrap();
     let work = setup(root.path(), "recover");

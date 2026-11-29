@@ -39,6 +39,7 @@ use crate::{Error, Result};
 const PLAN_MAGIC: &[u8] = b"git2-plan\0\x01";
 const PENDING_MAGIC: &[u8] = b"git2-pending\0\x01";
 const DELEGATED_MAGIC: &[u8] = b"git2-delegated\0\x01";
+const DELEGATED_MAGIC_V2: &[u8] = b"git2-delegated\0\x02";
 const ACTIVE_RECORD: &str = "active";
 const DELEGATED_RECORD: &str = "delegated";
 const PLAN_RECORD: &str = "plan";
@@ -459,6 +460,13 @@ struct LockOwner {
     stage_name: BString,
 }
 
+/// Exact pre-command bytes of Git pseudo-refs that recovery views do not capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PseudoRefs {
+    orig_head: Option<BString>,
+    fetch_head: Option<BString>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DelegatedRecord {
     tx_id: ContentId,
@@ -467,29 +475,52 @@ struct DelegatedRecord {
     timestamp_seconds: i64,
     command: BString,
     allow_conflict_rollback: bool,
+    /// `None` in a legacy v1 record, whose pseudo-ref state is unknown and must be left alone.
+    pseudo_refs: Option<PseudoRefs>,
 }
 
 impl DelegatedRecord {
     fn encode(&self) -> Result<Vec<u8>> {
-        let total = DELEGATED_MAGIC.len()
+        let mut total = DELEGATED_MAGIC_V2.len()
             + DIGEST_LEN * 3
             + size_of::<i64>()
             + size_of::<u64>()
             + checked_field(self.command.len(), "delegated command")?
+            + 1
             + 1;
+        if let Some(refs) = &self.pseudo_refs {
+            for (bytes, noun) in [
+                (refs.orig_head.as_ref(), "delegated ORIG_HEAD"),
+                (refs.fetch_head.as_ref(), "delegated FETCH_HEAD"),
+            ] {
+                total = add_sizes(total, 1)?;
+                if let Some(bytes) = bytes {
+                    total = add_sizes(total, size_of::<u64>())?;
+                    total = add_sizes(total, checked_field(bytes.len(), noun)?)?;
+                }
+            }
+        }
         if total > MAX_OPERATION_BYTES {
             return Err(Error::CorruptRecovery(format!(
                 "delegated pending record is {total} bytes, above the {MAX_OPERATION_BYTES} byte limit"
             )));
         }
         let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(DELEGATED_MAGIC);
+        out.extend_from_slice(DELEGATED_MAGIC_V2);
         out.extend_from_slice(self.tx_id.as_bytes());
         out.extend_from_slice(self.parent.as_bytes());
         out.extend_from_slice(self.before_view.as_bytes());
         out.extend_from_slice(&self.timestamp_seconds.to_le_bytes());
         write_bytes(&mut out, self.command.as_ref());
         out.push(u8::from(self.allow_conflict_rollback));
+        match &self.pseudo_refs {
+            None => out.push(0),
+            Some(refs) => {
+                out.push(1);
+                encode_opt_bytes(&mut out, refs.orig_head.as_ref());
+                encode_opt_bytes(&mut out, refs.fetch_head.as_ref());
+            }
+        }
         debug_assert_eq!(out.len(), total);
         Ok(out)
     }
@@ -502,11 +533,15 @@ impl DelegatedRecord {
             )));
         }
         let mut input = bytes;
-        take_exact(&mut input, DELEGATED_MAGIC.len())
-            .filter(|magic| *magic == DELEGATED_MAGIC)
-            .ok_or_else(|| {
-                Error::CorruptRecovery("invalid delegated pending record header".to_owned())
-            })?;
+        let magic = take_exact(&mut input, DELEGATED_MAGIC.len()).ok_or_else(|| {
+            Error::CorruptRecovery("invalid delegated pending record header".to_owned())
+        })?;
+        if magic != DELEGATED_MAGIC && magic != DELEGATED_MAGIC_V2 {
+            return Err(Error::CorruptRecovery(
+                "invalid delegated pending record header".to_owned(),
+            ));
+        }
+        let legacy = magic == DELEGATED_MAGIC;
         let tx_id = read_content_id(&mut input, "delegated transaction id")?;
         let parent = read_content_id(&mut input, "delegated parent operation")?;
         let before_view = read_content_id(&mut input, "delegated before view")?;
@@ -522,6 +557,22 @@ impl DelegatedRecord {
                 )));
             }
         };
+        let pseudo_refs = if legacy {
+            None
+        } else {
+            match take_byte(&mut input)? {
+                0 => None,
+                1 => Some(PseudoRefs {
+                    orig_head: decode_opt_bytes(&mut input, "delegated ORIG_HEAD")?,
+                    fetch_head: decode_opt_bytes(&mut input, "delegated FETCH_HEAD")?,
+                }),
+                marker => {
+                    return Err(Error::CorruptRecovery(format!(
+                        "invalid delegated pseudo-ref marker {marker}"
+                    )));
+                }
+            }
+        };
         if !input.is_empty() {
             return Err(Error::CorruptRecovery(
                 "trailing bytes after delegated pending record".to_owned(),
@@ -534,6 +585,7 @@ impl DelegatedRecord {
             timestamp_seconds,
             command,
             allow_conflict_rollback,
+            pseudo_refs,
         })
     }
 }
@@ -1236,6 +1288,21 @@ pub(crate) struct DelegatedOutcome {
     pub(crate) after_view: ContentId,
 }
 
+/// Capture the exact bytes of Git pseudo-refs that are absent from recovery views.
+///
+/// Both files are optional; a present-but-unsafe entry is refused before the pending record
+/// exists, so no Git state has been touched when this fails.
+fn capture_pseudo_refs(git_meta: &CheckedRoot) -> Result<PseudoRefs> {
+    Ok(PseudoRefs {
+        orig_head: git_meta
+            .read_file_raw(b"ORIG_HEAD", MAX_CAS_BYTES as u64)?
+            .map(BString::from),
+        fetch_head: git_meta
+            .read_file_raw(b"FETCH_HEAD", MAX_CAS_BYTES as u64)?
+            .map(BString::from),
+    })
+}
+
 /// Run a delegated external Git mutation (such as `fetch`, `pull`, `push`, or `remote remove`)
 /// inside a durable `pending/delegated` record so interruption or conflicts stay recoverable.
 pub(crate) fn run_delegated_with_hook(
@@ -1258,6 +1325,7 @@ pub(crate) fn run_delegated_with_hook(
     let before_view = store.current_view()?;
     let before = store.read_view(before_view)?;
     let known_cas = known_cas_for_view(&before);
+    let pseudo_refs = Some(capture_pseudo_refs(&repo.meta_root()?)?);
     let timestamp_seconds = current_timestamp_seconds();
 
     let mut tx_input = Vec::new();
@@ -1276,6 +1344,7 @@ pub(crate) fn run_delegated_with_hook(
         timestamp_seconds,
         command,
         allow_conflict_rollback,
+        pseudo_refs,
     };
     hook(Failpoint::BeforePendingWrite)?;
     pending_dir.write_pointer(DELEGATED_RECORD, &record.encode()?)?;
@@ -2631,16 +2700,22 @@ fn divergence_error(path: &[u8]) -> Error {
     ))
 }
 
-const TRANSIENT_GIT_FILES: [&[u8]; 9] = [
+// Files removed by `git merge --abort` / `git rebase --abort` (verified against Git 2.56).
+// ORIG_HEAD and FETCH_HEAD are deliberately absent: their pre-command bytes are restored from
+// the delegated record instead. Nothing below `rr-cache/` is ever removed: rerere preimages are
+// user data that ordinary Git keeps across an abort.
+const TRANSIENT_GIT_FILES: [&[u8]; 11] = [
     b"MERGE_HEAD",
     b"MERGE_MSG",
     b"MERGE_MODE",
     b"AUTO_MERGE",
-    b"ORIG_HEAD",
-    b"FETCH_HEAD",
     b"CHERRY_PICK_HEAD",
     b"REVERT_HEAD",
     b"BISECT_LOG",
+    b"REBASE_HEAD",
+    b"MERGE_AUTOSTASH",
+    b"SQUASH_MSG",
+    b"MERGE_RR",
 ];
 
 const CONFLICT_GIT_FILES: [&[u8]; 3] = [b"MERGE_HEAD", b"CHERRY_PICK_HEAD", b"REVERT_HEAD"];
@@ -2771,8 +2846,15 @@ fn rollback_delegated(
     ensure_no_git_lock_files(&repo.layout())?;
 
     let git_meta = repo.meta_root()?;
+    // Every check that can reject the rollback runs before Git state is touched. In particular a
+    // REUC extension left by `git add` after a conflict must be normalized back to the captured
+    // index *before* MERGE_HEAD/rebase state disappears, otherwise a refusal here would strand
+    // the repo with a pending record and no way to finish the operation in Git.
+    if index_needs_restore(&git_meta)? {
+        restore_index_from_view(&git_meta, store, &before_view, record.tx_id)?;
+    }
     clean_git_in_progress_state(&git_meta)?;
-    restore_invalid_index_if_needed(&git_meta, store, &before_view, record.tx_id)?;
+    restore_pseudo_refs(&git_meta, &record)?;
 
     let live_repo = LocalRepository::discover(repo.workdir())?;
     let plan = crate::restore::plan_with_store(
@@ -2877,21 +2959,25 @@ fn remove_checked_dir_recursive(root: &CheckedRoot, dir_rel: &[u8]) -> Result<()
     root.remove_empty_dir(dir_rel)
 }
 
-fn restore_invalid_index_if_needed(
+/// Return true when the live index cannot be captured: it is undecodable, has unsupported
+/// semantics, or still carries a resolve-undo (REUC) extension from a staged conflict resolution.
+fn index_needs_restore(git_meta: &CheckedRoot) -> Result<bool> {
+    let Some(bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
+        return Ok(false);
+    };
+    let Ok(index) = decode_index(&bytes) else {
+        return Ok(true);
+    };
+    Ok(validate_index(&index).is_err() || index.resolve_undo().is_some())
+}
+
+/// Replace an uncapturable index with the exact raw index bytes from the durable before view.
+fn restore_index_from_view(
     git_meta: &CheckedRoot,
     store: &RecoveryStore,
     before_view: &crate::recovery::View,
     tx_id: ContentId,
 ) -> Result<()> {
-    let index_invalid = match git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? {
-        Some(bytes) => decode_index(&bytes)
-            .and_then(|state| validate_index(&state))
-            .is_err(),
-        None => false,
-    };
-    if !index_invalid {
-        return Ok(());
-    }
     match before_view.index {
         Some(index_id) => {
             let bytes = store.read_content_bounded(index_id, MAX_CAS_BYTES)?;
@@ -2900,6 +2986,40 @@ fn restore_invalid_index_if_needed(
         }
         None => {
             git_meta.remove_entry(b"index")?;
+        }
+    }
+    Ok(())
+}
+
+/// Restore the pseudo-refs that Git may have overwritten or created during the delegated command.
+///
+/// A legacy record has no captured bytes, so its pseudo-refs are left untouched: guessing an
+/// absent state there could delete a file that existed before the command.
+fn restore_pseudo_refs(git_meta: &CheckedRoot, record: &DelegatedRecord) -> Result<()> {
+    let Some(refs) = &record.pseudo_refs else {
+        return Ok(());
+    };
+    for (path, expected, idx) in [
+        (b"ORIG_HEAD".as_slice(), &refs.orig_head, usize::MAX - 1),
+        (b"FETCH_HEAD".as_slice(), &refs.fetch_head, usize::MAX - 2),
+    ] {
+        match expected {
+            Some(bytes) => {
+                if git_meta
+                    .read_file_raw(path, MAX_CAS_BYTES as u64)?
+                    .as_deref()
+                    == Some(bytes.as_slice())
+                {
+                    continue;
+                }
+                let temp = worktree_temp_name(record.tx_id, idx);
+                git_meta.write_entry_atomic(path, FileKind::Regular, bytes.as_slice(), &temp)?;
+            }
+            None => {
+                if git_meta.entry_kind(path)?.is_some() {
+                    git_meta.remove_entry(path)?;
+                }
+            }
         }
     }
     Ok(())
@@ -3056,17 +3176,39 @@ mod tests {
             timestamp_seconds: 12345,
             command: BString::from("pull --merge origin"),
             allow_conflict_rollback: true,
+            pseudo_refs: Some(PseudoRefs {
+                orig_head: Some(BString::from(b"old\xff-orig\n".to_vec())),
+                fetch_head: None,
+            }),
         };
         let encoded_delegated = delegated.encode().unwrap();
         assert_eq!(
             DelegatedRecord::decode(&encoded_delegated).unwrap(),
             delegated
         );
+        assert!(encoded_delegated.starts_with(DELEGATED_MAGIC_V2));
         for end in 0..encoded_delegated.len() {
             assert!(DelegatedRecord::decode(&encoded_delegated[..end]).is_err());
         }
         let mut trailing_delegated = encoded_delegated;
         trailing_delegated.push(0);
         assert!(DelegatedRecord::decode(&trailing_delegated).is_err());
+    }
+
+    #[test]
+    fn legacy_delegated_record_without_pseudo_refs_still_decodes() {
+        let mut bytes = DELEGATED_MAGIC.to_vec();
+        bytes.extend_from_slice(ContentId::for_bytes(b"tx").as_bytes());
+        bytes.extend_from_slice(ContentId::for_bytes(b"parent").as_bytes());
+        bytes.extend_from_slice(ContentId::for_bytes(b"before").as_bytes());
+        bytes.extend_from_slice(&7_i64.to_le_bytes());
+        write_bytes(&mut bytes, b"merge topic");
+        bytes.push(1);
+        let decoded = DelegatedRecord::decode(&bytes).unwrap();
+        assert_eq!(decoded.command, BString::from("merge topic"));
+        assert_eq!(decoded.pseudo_refs, None);
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(DelegatedRecord::decode(&trailing).is_err());
     }
 }
