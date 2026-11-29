@@ -41,7 +41,7 @@ pub struct TagOutcome {
 /// Returns an error if tag refs or `packed-refs` cannot be read or decoded.
 pub fn list(repo: &LocalRepository) -> Result<Vec<TagEntry>> {
     let meta = repo.meta_root()?;
-    let map = refs::read_refs_with_prefix(&meta, b"refs/tags/")?;
+    let map = refs::read_refs_with_prefix(&meta, b"refs/tags/", repo.object_format())?;
     Ok(map
         .into_iter()
         .map(|(name, oid)| TagEntry { name, oid })
@@ -72,7 +72,7 @@ pub fn create_lightweight_with_hook(
 ) -> Result<TagOutcome> {
     let full_ref = refs::validate_short_ref_name("tag", name, "refs/tags/")?;
 
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -110,7 +110,7 @@ pub fn create_lightweight_with_hook(
     let mut actions = reflog::append_action_for_ref(
         repo,
         full_ref.as_slice(),
-        reflog::zero_oid(),
+        reflog::zero_oid_in(repo.object_format()),
         target_oid,
         message.as_slice(),
         &reflog::committer(repo)?,
@@ -216,7 +216,7 @@ pub fn create_annotated_with_sign_and_hook(
     let full_ref = refs::validate_short_ref_name("tag", name, "refs/tags/")?;
     let normalized_message = commit::normalize_message(message)?;
 
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -277,7 +277,7 @@ pub fn create_annotated_with_sign_and_hook(
         kind: ObjectKind::Tag,
         data: tag.serialize(),
     };
-    let tag_oid = tag_raw.id();
+    let tag_oid = tag_raw.id_in(repo.object_format());
 
     let known_cas = known_cas_for_view(&live_view);
     let (pending_objects, mut actions) =
@@ -291,7 +291,7 @@ pub fn create_annotated_with_sign_and_hook(
     actions.extend(reflog::append_action_for_ref(
         repo,
         full_ref.as_slice(),
-        reflog::zero_oid(),
+        reflog::zero_oid_in(repo.object_format()),
         tag_oid,
         message.as_slice(),
         &tagger,
@@ -353,7 +353,7 @@ pub fn delete_with_hook(
 ) -> Result<TagOutcome> {
     let full_ref = refs::validate_short_ref_name("tag", name, "refs/tags/")?;
 
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(

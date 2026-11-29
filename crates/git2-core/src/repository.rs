@@ -12,6 +12,7 @@ use bstr::{BStr, BString, ByteSlice};
 use sha1::{Digest, Sha1};
 
 use crate::consistency::{self, EntryFingerprint};
+use crate::object::ObjectFormat;
 use crate::paths::{CheckedRoot, EntryCapture, PathEntryKind};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_FIELD_BYTES, Operation,
@@ -146,6 +147,7 @@ pub struct LocalRepository {
     git_dir: PathBuf,
     common_dir: PathBuf,
     workdir: PathBuf,
+    format: ObjectFormat,
 }
 
 impl LocalRepository {
@@ -163,9 +165,15 @@ impl LocalRepository {
     // A flat checklist of refusals; splitting it would only scatter the policy.
     #[allow(clippy::too_many_lines)]
     fn validate(inner: gix::Repository) -> Result<Self> {
-        if inner.object_hash() != gix::hash::Kind::Sha1 {
+        let format = ObjectFormat::from_gix(inner.object_hash())?;
+        if inner
+            .config_snapshot()
+            .string("extensions.compatobjectformat")
+            .is_some()
+        {
             return Err(Error::UnsupportedRepository(
-                "only SHA-1 repositories are supported".to_owned(),
+                "extensions.compatObjectFormat (mixed-hash repositories) is not supported"
+                    .to_owned(),
             ));
         }
         let workdir = inner.workdir().ok_or_else(|| {
@@ -264,7 +272,7 @@ impl LocalRepository {
         let layout = GitLayout::new(git_dir.clone(), common_dir.clone());
         let metadata = layout.meta_root()?;
         if let Some(index_bytes) = read_metadata(&metadata, b"index", MAX_CAS_BYTES)? {
-            let index = decode_index(&index_bytes)?;
+            let index = decode_index_in(&index_bytes, format)?;
             validate_index(&index)?;
         }
 
@@ -273,9 +281,15 @@ impl LocalRepository {
             git_dir,
             common_dir,
             workdir,
+            format,
         })
     }
 
+    /// Return this repository's Git object format.
+    #[must_use]
+    pub fn object_format(&self) -> ObjectFormat {
+        self.format
+    }
     /// Return the Git metadata directory.
     #[must_use]
     pub fn git_dir(&self) -> &Path {
@@ -363,7 +377,9 @@ impl LocalRepository {
         if RecoveryStore::exists(&self.git_dir)? {
             // Surface failures such as legacy format or unsafe permissions, rather
             // than asking the user to start over without knowing what exists.
-            RecoveryStore::open(&self.git_dir)?.head()?;
+            RecoveryStore::open(&self.git_dir)?
+                .with_format(self.format)
+                .head()?;
             return Err(Error::UnsupportedRepository(
                 "this repository already has a git2 recovery store".to_owned(),
             ));
@@ -402,7 +418,7 @@ impl LocalRepository {
     /// Returns an error if the repository has not been adopted, another writer holds the recovery
     /// lock, or the new state cannot be captured and persisted safely.
     pub fn import_external_changes(&self) -> Result<ExternalImport> {
-        let store = RecoveryStore::open(&self.git_dir)?;
+        let store = RecoveryStore::open(&self.git_dir)?.with_format(self.format);
         let lock = store.try_lock()?;
         self.record_view_locked(&store, &lock, OperationKind::ExternalGit)
     }
@@ -427,7 +443,7 @@ impl LocalRepository {
                 "run `git2 adopt` before saving a checkpoint".to_owned(),
             ));
         }
-        let store = RecoveryStore::open(&self.git_dir)?;
+        let store = RecoveryStore::open(&self.git_dir)?.with_format(self.format);
         let lock = store.try_lock()?;
         self.record_view_locked(
             &store,
@@ -709,7 +725,7 @@ impl LocalRepository {
         // Validate the same semantics that discovery checked, so the raw bytes about to
         // be persisted can only carry modeled index states even if Git changed them
         // after discovery.
-        let roots = retention::roots(&head, &refs, index.as_ref())?;
+        let roots = retention::roots(&head, &refs, index.as_ref(), self.format)?;
 
         let mut tracked_paths = BTreeSet::<Vec<u8>>::new();
         if let Some(index) = &index {
@@ -740,6 +756,7 @@ impl LocalRepository {
             roots,
             stat_cache,
             entry_fingerprints,
+            format: self.format,
         })
     }
 
@@ -989,6 +1006,8 @@ struct ViewDraft {
     stat_cache: Option<StatCache>,
     /// Post-capture change fingerprints for every included worktree path.
     entry_fingerprints: Vec<(BString, EntryFingerprint)>,
+    /// Git object format of the captured repository.
+    format: ObjectFormat,
 }
 
 /// How regular-file content is handled while building a view draft.
@@ -1080,6 +1099,7 @@ fn build_candidate_view(
         index,
         files,
         retained_objects,
+        object_format: draft.format,
     };
     (view, file_count, content_bytes)
 }
@@ -1114,6 +1134,7 @@ fn draft_to_view(
         index,
         files,
         retained_objects,
+        object_format: draft.format,
     };
     Ok((view, file_count, content_bytes))
 }
@@ -1178,7 +1199,7 @@ fn capture_refs(layout: &GitLayout) -> Result<Vec<(BString, BString)>> {
     // Capture it verbatim as one extra ref record with a reserved non-`refs/` name. Like every
     // `logs/refs/*` file it is shared state in the common dir.
     if let Some(log) = read_metadata(&common, b"logs/refs/stash", MAX_FIELD_BYTES)? {
-        crate::reflog::parse_stash_log(&log)?;
+        crate::reflog::parse_stash_log_auto(&log)?;
         collected.insert(
             BString::from(b"logs/refs/stash".to_vec()),
             BString::from(log),
@@ -1270,8 +1291,32 @@ fn gitdir_from_file(path: &Path, workdir: &Path) -> Result<PathBuf> {
 ///
 /// Returns an error if the index bytes are shorter than a checksum, fail checksum
 /// verification, or cannot be decoded.
+/// Decode an index using the repository format's checksum algorithm.
 pub(crate) fn decode_index(bytes: &[u8]) -> Result<gix::index::State> {
-    let checksum_bytes = gix::hash::Kind::Sha1.len_in_bytes();
+    let format = if bytes.len() >= 32 {
+        let sha1_tail = &bytes[bytes.len() - 20..];
+        let sha256_tail = &bytes[bytes.len() - 32..];
+        if sha1_tail.iter().all(|b| *b == 0) && !sha256_tail.iter().all(|b| *b == 0) {
+            ObjectFormat::Sha1
+        } else if sha1_tail.iter().all(|b| *b == 0) {
+            ObjectFormat::Sha256
+        } else if sha1_tail == hash_object_bytes(&bytes[..bytes.len() - 20], ObjectFormat::Sha1) {
+            ObjectFormat::Sha1
+        } else if sha256_tail == hash_object_bytes(&bytes[..bytes.len() - 32], ObjectFormat::Sha256)
+        {
+            ObjectFormat::Sha256
+        } else {
+            ObjectFormat::Sha1
+        }
+    } else {
+        ObjectFormat::Sha1
+    };
+    decode_index_in(bytes, format)
+}
+
+/// Decode an index with an explicitly known repository object format.
+pub(crate) fn decode_index_in(bytes: &[u8], format: ObjectFormat) -> Result<gix::index::State> {
+    let checksum_bytes = format.raw_len();
     if bytes.len() < checksum_bytes {
         return Err(Error::Gix(
             "the index is shorter than its checksum".to_owned(),
@@ -1279,8 +1324,8 @@ pub(crate) fn decode_index(bytes: &[u8]) -> Result<gix::index::State> {
     }
     let (data, expected) = bytes.split_at(bytes.len() - checksum_bytes);
     if !expected.iter().all(|byte| *byte == 0) {
-        let digest = Sha1::digest(data);
-        if digest.as_slice() != expected {
+        let digest = hash_object_bytes(data, format);
+        if digest != expected {
             return Err(Error::Gix("index checksum mismatch".to_owned()));
         }
     }
@@ -1293,11 +1338,18 @@ pub(crate) fn decode_index(bytes: &[u8]) -> Result<gix::index::State> {
     let (index, _) = gix::index::State::from_bytes(
         bytes,
         SystemTime::UNIX_EPOCH.into(),
-        gix::hash::Kind::Sha1,
+        format.to_gix(),
         options,
     )
     .map_err(|error| Error::Gix(error.to_string()))?;
     Ok(index)
+}
+
+fn hash_object_bytes(data: &[u8], format: ObjectFormat) -> Vec<u8> {
+    match format {
+        ObjectFormat::Sha1 => Sha1::digest(data).to_vec(),
+        ObjectFormat::Sha256 => sha2::Sha256::digest(data).to_vec(),
+    }
 }
 
 /// Refuse index semantics that recovery cannot restore faithfully.

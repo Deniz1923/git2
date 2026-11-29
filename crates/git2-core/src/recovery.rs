@@ -20,7 +20,7 @@ use bstr::BString;
 use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
 use sha2::{Digest as _, Sha256};
 
-use crate::object::GitOid;
+use crate::object::{GitOid, ObjectFormat};
 use crate::statcache::{MAX_STAT_CACHE_BYTES, StatCache};
 use crate::{Error, Result};
 
@@ -32,8 +32,10 @@ use self::disk::Directory;
 const FORMAT: &[u8] = b"3\n";
 /// The operation record header, unchanged from format 1.
 const OPERATION_MAGIC: &[u8] = b"git2-operation\0\x01";
-/// The view record header introduced with format 2.
+/// The view record header introduced with format 2 (SHA-1 repositories).
 const VIEW_MAGIC: &[u8] = b"git2-view\0\x02";
+/// The versioned view header for SHA-256 repositories: a format byte follows.
+const VIEW_MAGIC_V3: &[u8] = b"git2-view\0\x03";
 /// The versioned capture-policy record header.
 const POLICY_MAGIC: &[u8] = b"git2-policy\0\x01";
 /// Optional additive pointer to the oldest operation retained by `git2 gc`.
@@ -49,7 +51,7 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 pub const MIN_PREFIX_HEX_LEN: usize = 8;
 /// Length used when abbreviating IDs for human-readable output.
 pub const SHORT_PREFIX_HEX_LEN: usize = 12;
-const OID_LEN: usize = 20;
+const SHA1_OID_LEN: usize = 20;
 /// Safety cap on any declared record count.
 const MAX_RECORDS: usize = 10_000_000;
 /// Largest single byte field inside a view record.
@@ -69,7 +71,7 @@ const REFERENCE_ENTRY_BYTES: usize = size_of::<u64>() * 2;
 /// Smallest possible encoded file entry: empty path, kind byte, digest.
 const FILE_ENTRY_BYTES: usize = size_of::<u64>() + 1 + DIGEST_LEN;
 /// One encoded retained-object map entry: raw object id plus raw content id.
-const RETAINED_OBJECT_BYTES: usize = OID_LEN + DIGEST_LEN;
+const RETAINED_OBJECT_BYTES: usize = SHA1_OID_LEN + DIGEST_LEN;
 
 /// A SHA-256 identifier for bytes held by the recovery store.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -332,10 +334,36 @@ pub struct View {
     pub files: Vec<FileRecord>,
     /// The reserved v2 object map, strictly sorted by Git object id.
     pub retained_objects: Vec<RetainedObject>,
+    /// Git object format this view was captured from; selects the record version and oid width.
+    pub object_format: ObjectFormat,
+}
+
+/// Read a view header and return its object format and remaining body bytes.
+///
+/// Format 2 records are SHA-1 only and carry no format byte. Format 3 records carry an explicit
+/// object-format byte so a SHA-1 record can never be reinterpreted as a SHA-256 view (or vice
+/// versa). Unknown versions are refused.
+fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, &[u8])> {
+    let mut input = bytes;
+    let magic = take_exact(&mut input, 11)
+        .ok_or_else(|| Error::CorruptRecovery("view header is truncated".to_owned()))?;
+    if magic == VIEW_MAGIC {
+        return Ok((ObjectFormat::Sha1, input));
+    }
+    if magic != VIEW_MAGIC_V3 {
+        return Err(Error::CorruptRecovery("invalid view header".to_owned()));
+    }
+    let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
+    if format != ObjectFormat::Sha256 {
+        return Err(Error::CorruptRecovery(format!(
+            "view header declares {format} with an incompatible record version"
+        )));
+    }
+    Ok((format, input))
 }
 
 impl View {
-    /// Encode this view in the stable v2 binary format.
+    /// Encode this view in its versioned binary format.
     ///
     /// The exact encoded size is preflighted with checked arithmetic before any
     /// allocation, so a view beyond the record, field, or map-ordering bounds is
@@ -348,7 +376,13 @@ impl View {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let size = self.encoded_size()?;
         let mut output = Vec::with_capacity(size);
-        output.extend_from_slice(VIEW_MAGIC);
+        match self.object_format {
+            ObjectFormat::Sha1 => output.extend_from_slice(VIEW_MAGIC),
+            ObjectFormat::Sha256 => {
+                output.extend_from_slice(VIEW_MAGIC_V3);
+                output.push(self.object_format.code());
+            }
+        }
         write_bytes(&mut output, self.head.as_ref());
         write_count(&mut output, self.refs.len());
         for (name, value) in &self.refs {
@@ -370,7 +404,7 @@ impl View {
         }
         write_count(&mut output, self.retained_objects.len());
         for retained in &self.retained_objects {
-            output.extend_from_slice(&retained.oid.as_bytes());
+            output.extend_from_slice(retained.oid.as_slice());
             output.extend_from_slice(&retained.content.0);
         }
         debug_assert_eq!(output.len(), size);
@@ -393,12 +427,28 @@ impl View {
                 bytes.len()
             )));
         }
-        let mut input = bytes;
-        take_exact(&mut input, VIEW_MAGIC.len())
-            .filter(|magic| *magic == VIEW_MAGIC)
-            .ok_or_else(|| Error::CorruptRecovery("invalid view header".to_owned()))?;
-        let head = read_bytes(&mut input)?;
-        let reference_count = read_count(&mut input)?;
+        let (format, mut input) = read_view_header(bytes)?;
+        Self::decode_body(&mut input, format)
+    }
+
+    /// Decode a view and refuse a record whose object format differs from `expected`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptRecovery`] for malformed records or a cross-format mismatch.
+    pub fn decode_for(bytes: &[u8], expected: ObjectFormat) -> Result<Self> {
+        let (format, _) = read_view_header(bytes)?;
+        if format != expected {
+            return Err(Error::CorruptRecovery(format!(
+                "view uses the {format} object format but the repository uses {expected}"
+            )));
+        }
+        Self::decode(bytes)
+    }
+
+    fn decode_body(input: &mut &[u8], format: ObjectFormat) -> Result<Self> {
+        let head = read_bytes(input)?;
+        let reference_count = read_count(input)?;
         check_count(
             reference_count,
             REFERENCE_ENTRY_BYTES,
@@ -407,48 +457,52 @@ impl View {
         )?;
         let mut refs = Vec::with_capacity(reference_count);
         for _ in 0..reference_count {
-            refs.push((read_bytes(&mut input)?, read_bytes(&mut input)?));
+            refs.push((read_bytes(input)?, read_bytes(input)?));
         }
-        let index = match take_byte(&mut input)? {
+        let index = match take_byte(input)? {
             0 => None,
-            1 => Some(read_content_id(&mut input, "index digest")?),
+            1 => Some(read_content_id(input, "index digest")?),
             marker => {
                 return Err(Error::CorruptRecovery(format!(
                     "invalid index marker {marker}"
                 )));
             }
         };
-        let file_count = read_count(&mut input)?;
+        let file_count = read_count(input)?;
         check_count(file_count, FILE_ENTRY_BYTES, input.len(), "file")?;
         let mut files = Vec::with_capacity(file_count);
         for _ in 0..file_count {
-            let path = read_bytes(&mut input)?;
-            let kind = FileKind::from_code(take_byte(&mut input)?)?;
-            let content = read_content_id(&mut input, "file digest")?;
+            let path = read_bytes(input)?;
+            let kind = FileKind::from_code(take_byte(input)?)?;
+            let content = read_content_id(input, "file digest")?;
             files.push(FileRecord {
                 path,
                 kind,
                 content,
             });
         }
-        let retained_count = read_count(&mut input)?;
+        let retained_count = read_count(input)?;
         check_count(
             retained_count,
-            RETAINED_OBJECT_BYTES,
+            RETAINED_OBJECT_BYTES + (format.raw_len() - SHA1_OID_LEN),
             input.len(),
             "retained object",
         )?;
         let mut retained_objects = Vec::with_capacity(retained_count);
         let mut previous: Option<GitOid> = None;
         for _ in 0..retained_count {
-            let oid = GitOid::from_bytes(read_fixed::<OID_LEN>(&mut input, "retained object id")?);
+            let retained_len = format.raw_len();
+            let oid = GitOid::from_raw(
+                read_fixed_bytes(input, retained_len, "retained object id")?,
+                format,
+            )?;
             if previous.is_some_and(|value| value >= oid) {
                 return Err(Error::CorruptRecovery(
                     "the retained-object map must strictly increase by object id".to_owned(),
                 ));
             }
             previous = Some(oid);
-            let content = read_content_id(&mut input, "retained content")?;
+            let content = read_content_id(input, "retained content")?;
             retained_objects.push(RetainedObject { oid, content });
         }
         if !input.is_empty() {
@@ -460,6 +514,7 @@ impl View {
             index,
             files,
             retained_objects,
+            object_format: format,
         })
     }
 
@@ -472,14 +527,38 @@ impl View {
                 ));
             }
         }
-        check_view_size(
+        check_view_size_for(
             self.head.len(),
             &self.refs,
             self.index.is_some(),
             self.files.iter().map(|file| file.path.len()),
             self.retained_objects.len(),
+            self.object_format,
         )
     }
+}
+
+/// Check view bounds with an explicit Git object format.
+pub(crate) fn check_view_size_for(
+    head_len: usize,
+    refs: &[(BString, BString)],
+    has_index: bool,
+    path_lengths: impl Iterator<Item = usize>,
+    retained_count: usize,
+    format: ObjectFormat,
+) -> Result<usize> {
+    let retained_bytes = SHA1_OID_LEN + DIGEST_LEN + (format.raw_len() - SHA1_OID_LEN);
+    // SHA-256 views use the v3 header, which carries one extra object-format byte.
+    let header_len = VIEW_MAGIC.len() + usize::from(format == ObjectFormat::Sha256);
+    check_view_size_impl(
+        head_len,
+        refs,
+        has_index,
+        path_lengths,
+        retained_count,
+        retained_bytes,
+        header_len,
+    )
 }
 
 /// Check view bounds even before content IDs have been computed.
@@ -490,7 +569,27 @@ pub(crate) fn check_view_size(
     path_lengths: impl Iterator<Item = usize>,
     retained_count: usize,
 ) -> Result<usize> {
-    let mut total = VIEW_MAGIC.len() + 4 * size_of::<u64>() + 1;
+    check_view_size_impl(
+        head_len,
+        refs,
+        has_index,
+        path_lengths,
+        retained_count,
+        RETAINED_OBJECT_BYTES,
+        VIEW_MAGIC.len(),
+    )
+}
+
+fn check_view_size_impl(
+    head_len: usize,
+    refs: &[(BString, BString)],
+    has_index: bool,
+    path_lengths: impl Iterator<Item = usize>,
+    retained_count: usize,
+    retained_bytes: usize,
+    header_len: usize,
+) -> Result<usize> {
+    let mut total = header_len + 4 * size_of::<u64>() + 1;
     if has_index {
         total += DIGEST_LEN;
     }
@@ -506,13 +605,9 @@ pub(crate) fn check_view_size(
     }
     total = add_sizes(
         total,
-        retained_count
-            .checked_mul(RETAINED_OBJECT_BYTES)
-            .ok_or_else(|| {
-                Error::CorruptRecovery(
-                    "the retained-object map exceeds the encodable size".to_owned(),
-                )
-            })?,
+        retained_count.checked_mul(retained_bytes).ok_or_else(|| {
+            Error::CorruptRecovery("the retained-object map exceeds the encodable size".to_owned())
+        })?,
     )?;
     if total > MAX_VIEW_BYTES {
         return Err(Error::CorruptRecovery(format!(
@@ -697,6 +792,8 @@ impl Default for CapturePolicy {
 pub struct RecoveryStore {
     root: PathBuf,
     directory: Directory,
+    /// When known, the owning repository's object format; views of another format are refused.
+    expected_format: Option<ObjectFormat>,
 }
 
 /// An exclusive advisory lock for one recovery database.
@@ -745,6 +842,7 @@ impl RecoveryStore {
         Ok(Self {
             root: git_dir.as_ref().join("git2"),
             directory,
+            expected_format: None,
         })
     }
 
@@ -801,6 +899,7 @@ impl RecoveryStore {
         let store = Self {
             root: git_dir.as_ref().join("git2"),
             directory,
+            expected_format: None,
         };
         store.policy()?;
         Ok(store)
@@ -954,7 +1053,10 @@ impl RecoveryStore {
             .fanout_directory("views", id, false)?
             .read(&record_name(id), MAX_VIEW_BYTES)?;
         verify_id(id, &bytes, "view")?;
-        View::decode(&bytes)
+        match self.expected_format {
+            Some(format) => View::decode_for(&bytes, format),
+            None => View::decode(&bytes),
+        }
     }
 
     /// Persist an immutable operation and return its identifier.
@@ -1005,6 +1107,13 @@ impl RecoveryStore {
         let mut value = id.to_hex().into_bytes();
         value.push(b'\n');
         self.directory.write_pointer("HEAD", &value)
+    }
+
+    /// Bind this store to a repository object format so cross-format records are refused.
+    #[must_use]
+    pub fn with_format(mut self, format: ObjectFormat) -> Self {
+        self.expected_format = Some(format);
+        self
     }
 
     /// Read the currently selected operation identifier.
@@ -1739,6 +1848,14 @@ pub(crate) fn read_content_id(input: &mut &[u8], noun: &str) -> Result<ContentId
     Ok(ContentId(read_fixed::<DIGEST_LEN>(input, noun)?))
 }
 
+pub(crate) fn read_fixed_bytes<'a>(
+    input: &mut &'a [u8],
+    length: usize,
+    noun: &str,
+) -> Result<&'a [u8]> {
+    take_required(input, length, noun)
+}
+
 pub(crate) fn read_fixed<const N: usize>(input: &mut &[u8], noun: &str) -> Result<[u8; N]> {
     let mut bytes = [0_u8; N];
     bytes.copy_from_slice(take_required(input, N, noun)?);
@@ -1781,6 +1898,7 @@ mod tests {
                 content,
             }],
             retained_objects: Vec::new(),
+            object_format: ObjectFormat::Sha1,
         }
     }
 
@@ -1857,11 +1975,11 @@ mod tests {
         let mut view = sample_view(ContentId::for_bytes(b"content"));
         view.retained_objects = vec![
             RetainedObject {
-                oid: GitOid::from_bytes([0x11; OID_LEN]),
+                oid: GitOid::from_bytes([0x11; SHA1_OID_LEN]),
                 content: ContentId::for_bytes(b"first"),
             },
             RetainedObject {
-                oid: GitOid::from_bytes([0x22; OID_LEN]),
+                oid: GitOid::from_bytes([0x22; SHA1_OID_LEN]),
                 content: ContentId::for_bytes(b"second"),
             },
         ];

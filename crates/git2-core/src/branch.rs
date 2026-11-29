@@ -56,21 +56,22 @@ pub fn list(repo: &LocalRepository) -> Result<BranchList> {
         .read_file_raw(b"HEAD", crate::recovery::MAX_CAS_BYTES as u64)?
         .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
     let trimmed_head = trim_newline(&raw_head);
-    let (current_branch, detached_head) =
-        if let Some(target_ref) = trimmed_head.strip_prefix(b"ref: ") {
-            let (leaf, _) = crate::reset::resolve_ref_chain(&meta, target_ref)?;
-            let branch = leaf
-                .as_slice()
-                .strip_prefix(b"refs/heads/")
-                .map(BString::from);
-            (branch, None)
-        } else {
-            let oid = GitOid::from_hex(trimmed_head)?;
-            let subject = refs::commit_subject(&mut reader, oid)?;
-            (None, Some((oid, subject)))
-        };
+    let (current_branch, detached_head) = if let Some(target_ref) =
+        trimmed_head.strip_prefix(b"ref: ")
+    {
+        let (leaf, _) = crate::reset::resolve_ref_chain(&meta, target_ref, repo.object_format())?;
+        let branch = leaf
+            .as_slice()
+            .strip_prefix(b"refs/heads/")
+            .map(BString::from);
+        (branch, None)
+    } else {
+        let oid = GitOid::from_hex(trimmed_head)?;
+        let subject = refs::commit_subject(&mut reader, oid)?;
+        (None, Some((oid, subject)))
+    };
 
-    let raw_branches = refs::read_refs_with_prefix(&meta, b"refs/heads/")?;
+    let raw_branches = refs::read_refs_with_prefix(&meta, b"refs/heads/", repo.object_format())?;
     let mut branches = Vec::with_capacity(raw_branches.len());
     for (name, oid) in raw_branches {
         let is_current = current_branch.as_ref() == Some(&name);
@@ -113,7 +114,7 @@ pub fn create_with_hook(
 ) -> Result<BranchOutcome> {
     let full_ref = refs::validate_short_ref_name("branch", name, "refs/heads/")?;
 
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -164,7 +165,7 @@ pub fn create_with_hook(
     let mut actions = reflog::append_action_for_ref(
         repo,
         full_ref.as_slice(),
-        reflog::zero_oid(),
+        reflog::zero_oid_in(repo.object_format()),
         target_commit,
         reflog_message.as_slice(),
         &reflog::committer(repo)?,
@@ -231,7 +232,7 @@ pub fn delete_with_hook(
 ) -> Result<BranchOutcome> {
     let full_ref = refs::validate_short_ref_name("branch", name, "refs/heads/")?;
 
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -331,7 +332,7 @@ pub fn rename_with_hook(
     new_name: &str,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<BranchOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(

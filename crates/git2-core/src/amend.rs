@@ -13,7 +13,9 @@ use crate::commit::{
     persist_commit_view, persist_pending_objects, resolve_signature,
 };
 use crate::hooks;
-use crate::object::{Commit, GitOid, ObjectKind, RawObject, Signature, hash_object};
+use crate::object::{
+    Commit, GitOid, ObjectFormat, ObjectKind, RawObject, Signature, hash_object_in,
+};
 use crate::paths::CheckedRoot;
 use crate::recovery::{RecoveryStore, View};
 use crate::reflog;
@@ -76,7 +78,7 @@ pub fn apply_with_options_with_hook(
     options: CommitOptions<'_>,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<CommitOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -201,7 +203,7 @@ fn read_head_message(repo: &LocalRepository, live_view: &View) -> Result<BString
     let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let head_oid = resolve_head_commit(&meta, live_view.head.as_slice())?;
+    let head_oid = resolve_head_commit(&meta, live_view.head.as_slice(), live_view.object_format)?;
     let object = reader.read(head_oid)?;
     if object.kind != ObjectKind::Commit {
         return Err(Error::CorruptObject(format!(
@@ -230,7 +232,7 @@ fn build_amended_commit(
     message: AmendMessage<'_>,
     choice: &SigningChoice,
 ) -> Result<AmendedCommit> {
-    let head_oid = resolve_head_commit(meta, live_view.head.as_slice())?;
+    let head_oid = resolve_head_commit(meta, live_view.head.as_slice(), live_view.object_format)?;
     let head_object = reader.read(head_oid)?;
     if head_object.kind != ObjectKind::Commit {
         return Err(Error::CorruptObject(format!(
@@ -252,9 +254,9 @@ fn build_amended_commit(
             }
             Commit::parse(&parent_object.data)?.tree
         }
-        None => hash_object(ObjectKind::Tree, b""),
+        None => hash_object_in(ObjectKind::Tree, b"", repo.object_format()),
     };
-    let mut generated = build_trees_from_index(live_index)?;
+    let mut generated = build_trees_from_index(live_index, repo.object_format())?;
     let root_tree_oid = generated.last().expect("root tree is always produced").0;
     ensure_amend_not_empty(baseline_tree, root_tree_oid)?;
 
@@ -300,7 +302,7 @@ fn build_amended_commit(
             &message_bytes,
         ),
     };
-    let commit_oid = commit_raw.id();
+    let commit_oid = commit_raw.id_in(repo.object_format());
     generated.push((commit_oid, commit_raw));
     Ok(AmendedCommit {
         commit_oid,
@@ -310,10 +312,14 @@ fn build_amended_commit(
     })
 }
 
-fn resolve_head_commit(meta: &CheckedRoot, raw_head: &[u8]) -> Result<GitOid> {
+fn resolve_head_commit(
+    meta: &CheckedRoot,
+    raw_head: &[u8],
+    format: ObjectFormat,
+) -> Result<GitOid> {
     let trimmed = trim_newline(raw_head);
     if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = resolve_ref_chain(meta, target_ref)?;
+        let (_, oid) = resolve_ref_chain(meta, target_ref, format)?;
         oid.ok_or_else(|| Error::UnsupportedRepository("nothing to amend (unborn HEAD)".to_owned()))
     } else {
         GitOid::from_hex(trimmed)

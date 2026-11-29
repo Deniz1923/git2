@@ -17,16 +17,15 @@ use std::path::{Path, PathBuf};
 use bstr::{BString, ByteSlice};
 use rustix::fs::{AtFlags, fsync, renameat, unlinkat};
 use rustix::io::Errno;
-use sha1::{Digest as _, Sha1};
 
 use crate::consistency;
-use crate::object::GitOid;
+use crate::object::{GitOid, ObjectFormat, ObjectHasher};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{
     CapturePolicy, ContentId, DIGEST_LEN, FileKind, MAX_CAS_BYTES, MAX_OPERATION_BYTES,
     MAX_VIEW_BYTES, Operation, OperationKind, RecoveryLock, RecoveryStore, add_sizes, check_count,
-    checked_field, read_bytes, read_content_id, read_count, read_fixed, read_u64, take_byte,
-    take_exact, write_bytes, write_count,
+    checked_field, read_bytes, read_content_id, read_count, read_fixed, read_fixed_bytes, read_u64,
+    take_byte, take_exact, write_bytes, write_count,
 };
 use crate::repository::{
     GitLayout, LocalRepository, current_timestamp_seconds, decode_index, known_cas_for_view,
@@ -37,12 +36,15 @@ use crate::store::{BoundedReader, ObjectStore};
 use crate::{Error, Result};
 
 const PLAN_MAGIC: &[u8] = b"git2-plan\0\x01";
+/// Versioned plan header for SHA-256 repositories; an object-format byte follows.
+const PLAN_MAGIC_V2: &[u8] = b"git2-plan\0\x02";
 const PENDING_MAGIC: &[u8] = b"git2-pending\0\x01";
+const PENDING_MAGIC_V2: &[u8] = b"git2-pending\0\x02";
 const DELEGATED_MAGIC: &[u8] = b"git2-delegated\0\x01";
+const DELEGATED_MAGIC_V2: &[u8] = b"git2-delegated\0\x02";
 const ACTIVE_RECORD: &str = "active";
 const DELEGATED_RECORD: &str = "delegated";
 const PLAN_RECORD: &str = "plan";
-const OID_LEN: usize = 20;
 
 /// A validated sidecar and repository anchor that does not require a valid index or complete worktree.
 #[derive(Debug, Clone)]
@@ -87,6 +89,16 @@ impl RecoveryRepository {
     #[must_use]
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
+    }
+
+    /// Return the object format recorded by the selected recovery view.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selected operation or its view is unavailable or corrupt.
+    pub fn object_format(&self) -> Result<ObjectFormat> {
+        let operation = self.store.read_operation(self.store.head()?)?;
+        Ok(self.store.read_view(operation.after)?.object_format)
     }
 
     /// Return the shared Git common directory (`$GIT_COMMON_DIR`).
@@ -459,6 +471,34 @@ struct LockOwner {
     stage_name: BString,
 }
 
+fn write_record_header(out: &mut Vec<u8>, v1: &[u8], v2: &[u8], format: ObjectFormat) {
+    if format == ObjectFormat::Sha1 {
+        out.extend_from_slice(v1);
+    } else {
+        out.extend_from_slice(v2);
+        out.push(format.code());
+    }
+}
+
+fn read_record_header(input: &mut &[u8], v1: &[u8], v2: &[u8], noun: &str) -> Result<ObjectFormat> {
+    let header_len = v1.len();
+    let header = take_exact(input, header_len)
+        .ok_or_else(|| Error::CorruptRecovery(format!("{noun} header is truncated")))?;
+    if header == v1 {
+        return Ok(ObjectFormat::Sha1);
+    }
+    if header != v2 {
+        return Err(Error::CorruptRecovery(format!("invalid {noun} header")));
+    }
+    let format = ObjectFormat::from_code(take_byte(input)?)?;
+    if format != ObjectFormat::Sha256 {
+        return Err(Error::CorruptRecovery(format!(
+            "{noun} declares {format} with an incompatible record version"
+        )));
+    }
+    Ok(format)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DelegatedRecord {
     tx_id: ContentId,
@@ -467,12 +507,14 @@ struct DelegatedRecord {
     timestamp_seconds: i64,
     command: BString,
     allow_conflict_rollback: bool,
+    object_format: ObjectFormat,
 }
 
 impl DelegatedRecord {
     fn encode(&self) -> Result<Vec<u8>> {
         let total = DELEGATED_MAGIC.len()
             + DIGEST_LEN * 3
+            + usize::from(self.object_format == ObjectFormat::Sha256)
             + size_of::<i64>()
             + size_of::<u64>()
             + checked_field(self.command.len(), "delegated command")?
@@ -483,7 +525,12 @@ impl DelegatedRecord {
             )));
         }
         let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(DELEGATED_MAGIC);
+        write_record_header(
+            &mut out,
+            DELEGATED_MAGIC,
+            DELEGATED_MAGIC_V2,
+            self.object_format,
+        );
         out.extend_from_slice(self.tx_id.as_bytes());
         out.extend_from_slice(self.parent.as_bytes());
         out.extend_from_slice(self.before_view.as_bytes());
@@ -502,11 +549,12 @@ impl DelegatedRecord {
             )));
         }
         let mut input = bytes;
-        take_exact(&mut input, DELEGATED_MAGIC.len())
-            .filter(|magic| *magic == DELEGATED_MAGIC)
-            .ok_or_else(|| {
-                Error::CorruptRecovery("invalid delegated pending record header".to_owned())
-            })?;
+        let object_format = read_record_header(
+            &mut input,
+            DELEGATED_MAGIC,
+            DELEGATED_MAGIC_V2,
+            "delegated pending record",
+        )?;
         let tx_id = read_content_id(&mut input, "delegated transaction id")?;
         let parent = read_content_id(&mut input, "delegated parent operation")?;
         let before_view = read_content_id(&mut input, "delegated before view")?;
@@ -534,6 +582,7 @@ impl DelegatedRecord {
             timestamp_seconds,
             command,
             allow_conflict_rollback,
+            object_format,
         })
     }
 }
@@ -550,6 +599,7 @@ struct PendingRecord {
     phase: PendingPhase,
     next_action: usize,
     lock_owner: Option<LockOwner>,
+    object_format: ObjectFormat,
 }
 
 impl PendingRecord {
@@ -570,6 +620,7 @@ impl PendingRecord {
     fn encode(&self) -> Result<Vec<u8>> {
         let mut total = PENDING_MAGIC.len()
             + DIGEST_LEN * 5
+            + usize::from(self.object_format == ObjectFormat::Sha256)
             + size_of::<i64>()
             + size_of::<u64>()
             + checked_field(self.command.len(), "pending command")?
@@ -592,7 +643,12 @@ impl PendingRecord {
             )));
         }
         let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(PENDING_MAGIC);
+        write_record_header(
+            &mut out,
+            PENDING_MAGIC,
+            PENDING_MAGIC_V2,
+            self.object_format,
+        );
         out.extend_from_slice(self.tx_id.as_bytes());
         out.extend_from_slice(self.parent.as_bytes());
         out.extend_from_slice(self.before_view.as_bytes());
@@ -625,9 +681,12 @@ impl PendingRecord {
             )));
         }
         let mut input = bytes;
-        take_exact(&mut input, PENDING_MAGIC.len())
-            .filter(|magic| *magic == PENDING_MAGIC)
-            .ok_or_else(|| Error::CorruptRecovery("invalid pending record header".to_owned()))?;
+        let object_format = read_record_header(
+            &mut input,
+            PENDING_MAGIC,
+            PENDING_MAGIC_V2,
+            "pending record",
+        )?;
         let tx_id = read_content_id(&mut input, "transaction id")?;
         let parent = read_content_id(&mut input, "parent operation")?;
         let before_view = read_content_id(&mut input, "before view")?;
@@ -676,14 +735,16 @@ impl PendingRecord {
             phase,
             next_action,
             lock_owner,
+            object_format,
         })
     }
 }
 
-fn encode_plan(actions: &[Action]) -> Result<Vec<u8>> {
-    let mut total = PLAN_MAGIC.len() + size_of::<u64>();
+fn encode_plan(actions: &[Action], format: ObjectFormat) -> Result<Vec<u8>> {
+    let mut total =
+        PLAN_MAGIC.len() + size_of::<u64>() + usize::from(format == ObjectFormat::Sha256);
     for action in actions {
-        total = add_sizes(total, encoded_action_size(action)?)?;
+        total = add_sizes(total, encoded_action_size(action, format)?)?;
     }
     if total > MAX_VIEW_BYTES {
         return Err(Error::CorruptRecovery(format!(
@@ -691,21 +752,21 @@ fn encode_plan(actions: &[Action]) -> Result<Vec<u8>> {
         )));
     }
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(PLAN_MAGIC);
+    write_record_header(&mut out, PLAN_MAGIC, PLAN_MAGIC_V2, format);
     write_count(&mut out, actions.len());
     for action in actions {
-        encode_action(&mut out, action);
+        encode_action(&mut out, action, format);
     }
     debug_assert_eq!(out.len(), total);
     Ok(out)
 }
 
 #[allow(clippy::too_many_lines)]
-fn encoded_action_size(action: &Action) -> Result<usize> {
+fn encoded_action_size(action: &Action, format: ObjectFormat) -> Result<usize> {
     let mut size = 1_usize;
     match action {
         Action::RehydrateObject { .. } => {
-            size = add_sizes(size, OID_LEN + DIGEST_LEN)?;
+            size = add_sizes(size, format.raw_len() + DIGEST_LEN)?;
         }
         Action::WriteWorktreeEntry {
             path,
@@ -818,11 +879,12 @@ fn encoded_action_size(action: &Action) -> Result<usize> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn encode_action(out: &mut Vec<u8>, action: &Action) {
+fn encode_action(out: &mut Vec<u8>, action: &Action, format: ObjectFormat) {
     match action {
         Action::RehydrateObject { oid, content } => {
             out.push(1);
-            out.extend_from_slice(&oid.as_bytes());
+            debug_assert_eq!(oid.format(), format);
+            out.extend_from_slice(oid.as_slice());
             out.extend_from_slice(content.as_bytes());
         }
         Action::WriteWorktreeEntry {
@@ -947,14 +1009,12 @@ fn decode_plan(bytes: &[u8]) -> Result<Vec<Action>> {
         )));
     }
     let mut input = bytes;
-    take_exact(&mut input, PLAN_MAGIC.len())
-        .filter(|magic| *magic == PLAN_MAGIC)
-        .ok_or_else(|| Error::CorruptRecovery("invalid plan record header".to_owned()))?;
+    let format = read_record_header(&mut input, PLAN_MAGIC, PLAN_MAGIC_V2, "plan record")?;
     let count = read_count(&mut input)?;
     check_count(count, 2, input.len(), "plan action")?;
     let mut actions = Vec::with_capacity(count);
     for _ in 0..count {
-        actions.push(decode_action(&mut input)?);
+        actions.push(decode_action(&mut input, format)?);
     }
     if !input.is_empty() {
         return Err(Error::CorruptRecovery(
@@ -964,10 +1024,13 @@ fn decode_plan(bytes: &[u8]) -> Result<Vec<Action>> {
     Ok(actions)
 }
 
-fn decode_action(input: &mut &[u8]) -> Result<Action> {
+fn decode_action(input: &mut &[u8], format: ObjectFormat) -> Result<Action> {
     match take_byte(input)? {
         1 => Ok(Action::RehydrateObject {
-            oid: GitOid::from_bytes(read_fixed::<OID_LEN>(input, "rehydrate oid")?),
+            oid: GitOid::from_raw(
+                read_fixed_bytes(input, format.raw_len(), "rehydrate oid")?,
+                format,
+            )?,
             content: read_content_id(input, "rehydrate content")?,
         }),
         2 => {
@@ -1245,7 +1308,7 @@ pub(crate) fn run_delegated_with_hook(
     mut hook: impl FnMut(Failpoint) -> Result<()>,
     op: impl FnOnce() -> Result<DelegatedExit>,
 ) -> Result<DelegatedOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
         return Err(Error::UnsupportedRepository(
@@ -1276,6 +1339,7 @@ pub(crate) fn run_delegated_with_hook(
         timestamp_seconds,
         command,
         allow_conflict_rollback,
+        object_format: repo.object_format(),
     };
     hook(Failpoint::BeforePendingWrite)?;
     pending_dir.write_pointer(DELEGATED_RECORD, &record.encode()?)?;
@@ -1406,7 +1470,7 @@ pub(crate) fn run_delegated_continue_with_hook(
     mut hook: impl FnMut(Failpoint) -> Result<()>,
     op: impl FnOnce() -> Result<()>,
 ) -> Result<DelegatedContinueOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format()?);
     let _lock = store.try_lock()?;
     let pending_dir = store.pending_dir()?;
     if pending_dir.exists(ACTIVE_RECORD)? {
@@ -1500,7 +1564,7 @@ pub fn run_with_hook(
     plan: &MutationPlan,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<ContentId> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     run_locked_with_hook(repo, &store, &lock, plan, hook)
 }
@@ -1532,7 +1596,7 @@ pub(crate) fn run_locked_with_hook(
     known_cas.extend(known_cas_for_view(&target_view));
     validate_plan_inputs(store, &plan.actions)?;
     ensure_no_other_worktree_branch(repo, &plan.actions)?;
-    let plan_bytes = encode_plan(&plan.actions)?;
+    let plan_bytes = encode_plan(&plan.actions, repo.object_format())?;
     let plan_id = ContentId::for_bytes(&plan_bytes);
 
     let live_view = repo.capture_and_persist_view_with_known(store, &known_cas)?;
@@ -1569,6 +1633,7 @@ pub(crate) fn run_locked_with_hook(
         phase: PendingPhase::Prepared,
         next_action: 0,
         lock_owner: None,
+        object_format: repo.object_format(),
     };
     hook(Failpoint::BeforePendingWrite)?;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
@@ -1955,7 +2020,7 @@ fn validate_plan_inputs(store: &RecoveryStore, actions: &[Action]) -> Result<()>
 /// Verify a retained Git object by hashing its canonical bytes incrementally.
 fn verify_retained_object(store: &RecoveryStore, oid: GitOid, content: ContentId) -> Result<()> {
     let mut reader = store.content_reader(content, MAX_OBJECT_BYTES + 32)?;
-    let mut hasher = Sha1::new();
+    let mut hasher = ObjectHasher::new(oid.format());
     let mut chunk = vec![0_u8; 64 * 1024];
     loop {
         let read = reader.read(&mut chunk)?;
@@ -1964,10 +2029,7 @@ fn verify_retained_object(store: &RecoveryStore, oid: GitOid, content: ContentId
         }
         hasher.update(&chunk[..read]);
     }
-    let digest = hasher.finalize();
-    let mut bytes = [0_u8; OID_LEN];
-    bytes.copy_from_slice(&digest);
-    let actual = GitOid::from_bytes(bytes);
+    let actual = hasher.finish();
     if actual != oid {
         return Err(Error::CorruptRecovery(format!(
             "retained object {content} hashes to {actual}, expected {oid}"
@@ -2918,7 +2980,7 @@ fn strip_reuc_extension_if_present(git_dir: &Path, tx_id: ContentId) -> Result<(
     if git_meta.entry_kind(b"index.lock")?.is_some() {
         return Err(foreign_lock_error(b"index.lock"));
     }
-    let clean_bytes = crate::reset::serialize_index(&mut index)?;
+    let clean_bytes = crate::reset::serialize_index(&mut index, ObjectFormat::Sha1)?;
     let temp = worktree_temp_name(tx_id, usize::MAX);
     git_meta.write_entry_atomic(b"index", FileKind::Regular, &clean_bytes, &temp)
 }
@@ -2940,7 +3002,7 @@ mod tests {
                 target: BString::from(b"ref: refs/heads/main\n".to_vec()),
             },
         ];
-        let encoded = encode_plan(&actions).unwrap();
+        let encoded = encode_plan(&actions, ObjectFormat::Sha1).unwrap();
         assert_eq!(decode_plan(&encoded).unwrap(), actions);
     }
 
@@ -3010,7 +3072,7 @@ mod tests {
                 path: BString::from(b"logs/refs/heads/gone".to_vec()),
             },
         ];
-        let encoded_plan = encode_plan(&actions).unwrap();
+        let encoded_plan = encode_plan(&actions, ObjectFormat::Sha1).unwrap();
         assert_eq!(decode_plan(&encoded_plan).unwrap(), actions);
         for end in 0..encoded_plan.len() {
             assert!(decode_plan(&encoded_plan[..end]).is_err());
@@ -3036,6 +3098,7 @@ mod tests {
                 lock_rel_path: BString::from("index.lock"),
                 stage_name: BString::from("stage_deadbeef_5"),
             }),
+            object_format: ObjectFormat::Sha1,
         };
         let encoded_record = record.encode().unwrap();
         assert_eq!(PendingRecord::decode(&encoded_record).unwrap(), record);
@@ -3056,6 +3119,7 @@ mod tests {
             timestamp_seconds: 12345,
             command: BString::from("pull --merge origin"),
             allow_conflict_rollback: true,
+            object_format: ObjectFormat::Sha1,
         };
         let encoded_delegated = delegated.encode().unwrap();
         assert_eq!(

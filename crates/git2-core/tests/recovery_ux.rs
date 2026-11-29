@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 
 use bstr::BString;
 use git2_core::Error;
+use git2_core::object::ObjectFormat;
 use git2_core::oplog::{self, ChangeSummary, OplogOptions};
 use git2_core::recovery::{
     CapturePolicy, ContentId, IdPrefix, MIN_PREFIX_HEX_LEN, Operation, OperationKind, RecordKind,
@@ -509,6 +510,7 @@ fn change_summary_tracks_ref_additions_updates_deletions_and_head_moves() {
         ],
         index: None,
         files: Vec::new(),
+        object_format: ObjectFormat::Sha1,
         retained_objects: Vec::new(),
     };
     let after = View {
@@ -525,6 +527,7 @@ fn change_summary_tracks_ref_additions_updates_deletions_and_head_moves() {
         ],
         index: None,
         files: Vec::new(),
+        object_format: ObjectFormat::Sha1,
         retained_objects: Vec::new(),
     };
     let before_id = store.put_view(&before).unwrap();

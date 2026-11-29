@@ -9,7 +9,7 @@ use bstr::{BString, ByteSlice};
 use gix::ignore::glob::pattern::Case;
 use gix::index::entry::{Flags, Mode, Stat};
 
-use crate::object::{Commit, GitOid, ObjectKind, Tag};
+use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tag};
 use crate::paths::CheckedRoot;
 use crate::recovery::{
     ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View, check_view_size,
@@ -89,7 +89,7 @@ pub fn plan(
     options: &PathRestoreOptions,
     paths: &[OsString],
 ) -> Result<MutationPlan> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     reject_pending(&store)?;
     let prepared = prepare(repo, cwd, &store, options, paths)?;
     let target = prepared.view_id()?;
@@ -128,7 +128,7 @@ pub fn apply_with_hook(
     paths: &[OsString],
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<PathRestoreOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?;
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     reject_pending(&store)?;
     repo.import_external_changes_locked(&store, &lock)?;
@@ -194,7 +194,7 @@ fn prepare(
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
     let base_index = live_index
         .clone()
-        .unwrap_or_else(|| gix::index::State::new(gix::hash::Kind::Sha1));
+        .unwrap_or_else(|| gix::index::State::new(repo.object_format().to_gix()));
     let specs = resolve_literal_args(repo.workdir(), cwd, paths)?;
 
     let (staged, mut worktree) = (options.staged, options.worktree);
@@ -208,7 +208,7 @@ fn prepare(
     let source_tree = match options.source.as_deref() {
         Some(rev) => resolve_source_tree(&meta, &mut reader, rev)?,
         None if staged => head_tree(&meta, &mut reader, &live_view)?,
-        None => index_tree(&base_index)?,
+        None => index_tree(&base_index, repo.object_format())?,
     };
 
     let tracked = tracked_set(Some(&base_index));
@@ -251,7 +251,7 @@ fn prepare(
         }
     }
 
-    let mut new_index = extract_index_map(&base_index)?;
+    let mut new_index = extract_index_map(&base_index, repo.object_format())?;
     let mut written_paths = BTreeSet::new();
     for path in &matched {
         if let Some((kind, oid)) = source_tree.get(path) {
@@ -271,7 +271,7 @@ fn prepare(
         sanitize_index_df(&mut new_index, &written_paths);
     }
 
-    let index_bytes = Some(index_bytes_from_map(&new_index)?);
+    let index_bytes = Some(index_bytes_from_map(&new_index, repo.object_format())?);
     let decoded_index = index_bytes
         .as_ref()
         .map(|bytes| decode_index(bytes))
@@ -354,6 +354,7 @@ fn prepare(
             index: new_index_id,
             files: target_files.values().cloned().collect(),
             retained_objects: Vec::new(),
+            object_format: repo.object_format(),
         };
         let excludes = repo.global_excludes_file()?;
         let case = if repo.ignore_case() {
@@ -387,6 +388,7 @@ fn prepare(
         live_view.head.as_slice(),
         &live_view.refs,
         decoded_index.as_ref(),
+        objects.object_format(),
     )?;
     let retained_objects = retention::compute_roots_readonly(&objects, roots)?;
     check_view_size(
@@ -402,6 +404,7 @@ fn prepare(
         index: new_index_id,
         files: target_files.into_values().collect(),
         retained_objects,
+        object_format: repo.object_format(),
     };
     Ok(PreparedPath {
         live_view,
@@ -494,7 +497,10 @@ fn sanitize_target_files(
     Ok(())
 }
 
-fn extract_index_map(index: &gix::index::State) -> Result<BTreeMap<BString, IndexInfo>> {
+fn extract_index_map(
+    index: &gix::index::State,
+    format: ObjectFormat,
+) -> Result<BTreeMap<BString, IndexInfo>> {
     let mut map = BTreeMap::new();
     for entry in index.entries() {
         let path = BString::from(entry.path(index).as_bytes());
@@ -505,16 +511,14 @@ fn extract_index_map(index: &gix::index::State) -> Result<BTreeMap<BString, Inde
                 escape_path_bytes(path.as_slice())
             )));
         }
-        let oid_bytes: [u8; 20] = entry.id.as_slice().try_into().map_err(|_| {
-            Error::CorruptObject("index entry object id has unexpected length".to_owned())
-        })?;
+        let oid = GitOid::from_raw(entry.id.as_slice(), format)?;
         map.insert(
             path,
             IndexInfo {
                 stat: entry.stat,
                 flags: entry.flags,
                 mode,
-                oid: GitOid::from_bytes(oid_bytes),
+                oid,
             },
         );
     }
@@ -535,16 +539,22 @@ fn new_index_info(kind: FileKind, oid: GitOid) -> IndexInfo {
     }
 }
 
-fn index_bytes_from_map(entries: &BTreeMap<BString, IndexInfo>) -> Result<Vec<u8>> {
-    let mut state = gix::index::State::new(gix::hash::Kind::Sha1);
+fn index_bytes_from_map(
+    entries: &BTreeMap<BString, IndexInfo>,
+    format: ObjectFormat,
+) -> Result<Vec<u8>> {
+    let mut state = gix::index::State::new(format.to_gix());
     for (path, info) in entries {
-        let oid = gix::ObjectId::from_bytes_or_panic(&info.oid.as_bytes());
+        let oid = gix::ObjectId::from_bytes_or_panic(info.oid.as_slice());
         state.dangerously_push_entry(info.stat, oid, info.flags, info.mode, path.as_bstr());
     }
-    serialize_index(&mut state)
+    serialize_index(&mut state, format)
 }
 
-fn index_tree(index: &gix::index::State) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
+fn index_tree(
+    index: &gix::index::State,
+    format: ObjectFormat,
+) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
     let mut out = BTreeMap::new();
     for entry in index.entries() {
         let path = BString::from(entry.path(index).as_bytes());
@@ -559,10 +569,8 @@ fn index_tree(index: &gix::index::State) -> Result<BTreeMap<BString, (FileKind, 
                 )));
             }
         };
-        let oid_bytes: [u8; 20] = entry.id.as_slice().try_into().map_err(|_| {
-            Error::CorruptObject("index entry object id has unexpected length".to_owned())
-        })?;
-        out.insert(path, (kind, GitOid::from_bytes(oid_bytes)));
+        let oid = GitOid::from_raw(entry.id.as_slice(), format)?;
+        out.insert(path, (kind, oid));
     }
     Ok(out)
 }
@@ -585,7 +593,7 @@ fn head_tree(
 ) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
     let trimmed = trim_newline(view.head.as_slice());
     let commit = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = resolve_ref_chain(meta, target)?;
+        let (_, oid) = resolve_ref_chain(meta, target, view.object_format)?;
         match oid {
             Some(oid) => refs::peel_to_commit(reader, oid)?,
             None => return Ok(BTreeMap::new()),

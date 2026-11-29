@@ -79,7 +79,7 @@ pub use commit::CommitOptions;
 /// Errors returned by the local repository core.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("invalid SHA-1 object id: {0}")]
+    #[error("invalid Git object id: {0}")]
     InvalidOid(String),
 
     #[error("corrupt Git object: {0}")]
