@@ -456,6 +456,48 @@ pub(crate) fn commit_subject(reader: &mut BoundedReader, oid: GitOid) -> Result<
     Ok(BString::from(trim_newline(&msg[..line_end])))
 }
 
+/// Collect every `refs/heads/*` name whose OID differs between two packed-refs buffers.
+///
+/// A branch is reported when it appears, disappears, or points at a different OID in `after`.
+/// Branch entries shared by both buffers with the same OID are ignored.
+pub(crate) fn packed_refs_changed_heads(
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+    format: ObjectFormat,
+) -> Result<BTreeSet<BString>> {
+    let head_oids = |bytes: Option<&[u8]>| -> Result<BTreeMap<BString, GitOid>> {
+        let mut out = BTreeMap::new();
+        let Some(bytes) = bytes else {
+            return Ok(out);
+        };
+        for entry in gix::refs::packed::Iter::new(bytes, format.to_gix()).map_err(|error| {
+            Error::UnsupportedRepository(format!("invalid packed-refs: {error}"))
+        })? {
+            let reference = entry.map_err(|error| {
+                Error::UnsupportedRepository(format!("corrupt packed-refs entry: {error}"))
+            })?;
+            let name = reference.name.as_bstr().as_bytes();
+            if name.starts_with(b"refs/heads/") {
+                out.insert(
+                    BString::from(name),
+                    GitOid::from_hex_for(reference.target.as_bytes(), format)?,
+                );
+            }
+        }
+        Ok(out)
+    };
+
+    let before = head_oids(before)?;
+    let after = head_oids(after)?;
+    let mut changed = BTreeSet::new();
+    for name in before.keys().chain(after.keys()) {
+        if before.get(name) != after.get(name) {
+            changed.insert(name.clone());
+        }
+    }
+    Ok(changed)
+}
+
 fn find_packed_ref_oid(
     packed: &[u8],
     ref_name: &[u8],
