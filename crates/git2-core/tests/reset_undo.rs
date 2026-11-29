@@ -15,6 +15,7 @@ use git2_core::recovery::{ContentId, Operation, OperationKind, RecoveryStore};
 use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::reset::{self, MAX_FIRST_PARENT_STEPS, ResetMode};
 use git2_core::store::ObjectStore;
+use git2_core::transaction::{self, RecoveryRepository};
 use git2_core::undo;
 
 fn git_cmd(path: &Path, args: &[&str]) -> Output {
@@ -322,6 +323,48 @@ fn reset_hard_untracked_collision_and_ignored_obstruction() {
         fs::read(dir.path().join(".git/refs/heads/main")).unwrap(),
         head_before
     );
+}
+
+#[test]
+fn reset_hard_keeps_populated_and_empty_ignored_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    fs::write(dir.path().join("base.txt"), b"base\n").unwrap();
+    fs::write(dir.path().join(".gitignore"), b"ignored/\nempty-ignored/\n").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-q", "-m", "initial"]);
+    let first = String::from_utf8(git(dir.path(), &["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    fs::create_dir_all(dir.path().join("ignored/inner")).unwrap();
+    fs::write(dir.path().join("ignored/secret.txt"), b"precious\n").unwrap();
+    fs::create_dir(dir.path().join("empty-ignored")).unwrap();
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    // Dirty the tracked file so the hard reset really has worktree work to do.
+    fs::write(dir.path().join("base.txt"), b"dirty\n").unwrap();
+    reset::apply(&repo, ResetMode::Hard, &first).unwrap();
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"base\n");
+    assert_eq!(
+        fs::read(dir.path().join("ignored/secret.txt")).unwrap(),
+        b"precious\n"
+    );
+    assert!(dir.path().join("ignored/inner").is_dir());
+    assert!(dir.path().join("empty-ignored").is_dir());
+    let recovery = RecoveryRepository::open(dir.path()).unwrap();
+    assert!(transaction::pending(&recovery).unwrap().is_none());
+
+    undo::apply(&repo).unwrap();
+    assert_eq!(fs::read(dir.path().join("base.txt")).unwrap(), b"dirty\n");
+    assert_eq!(
+        fs::read(dir.path().join("ignored/secret.txt")).unwrap(),
+        b"precious\n"
+    );
+    assert!(dir.path().join("empty-ignored").is_dir());
+    git(dir.path(), &["fsck", "--full", "--strict"]);
 }
 
 #[test]

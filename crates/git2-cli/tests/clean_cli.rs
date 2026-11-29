@@ -327,3 +327,55 @@ fn nested_repository_and_oversized_file_are_refused() {
         b"small\n"
     );
 }
+
+#[test]
+fn ignored_directories_survive_clean_fd_and_undo() {
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "--quiet", "-b", "main"]);
+    fs::write(directory.path().join("root.txt"), b"root\n").unwrap();
+    fs::write(
+        directory.path().join(".gitignore"),
+        b"ignored/\nempty-ignored/\n",
+    )
+    .unwrap();
+    git(directory.path(), &["add", "."]);
+    git(directory.path(), &["commit", "-q", "-m", "initial"]);
+    assert!(git2(directory.path(), &["adopt"], None).status.success());
+
+    fs::create_dir_all(directory.path().join("ignored/inner")).unwrap();
+    fs::write(directory.path().join("ignored/secret"), b"precious\n").unwrap();
+    fs::create_dir(directory.path().join("empty-ignored")).unwrap();
+    fs::write(directory.path().join("loose.txt"), b"loose\n").unwrap();
+
+    assert_eq!(
+        stdout(&git2(directory.path(), &["clean", "-nd"], None)),
+        "Would remove loose.txt\n"
+    );
+    assert_eq!(
+        stdout(&git2(directory.path(), &["clean", "-fd"], None)),
+        "Removing loose.txt\n"
+    );
+    assert_eq!(
+        fs::read(directory.path().join("ignored/secret")).unwrap(),
+        b"precious\n"
+    );
+    assert!(directory.path().join("ignored/inner").is_dir());
+    assert!(directory.path().join("empty-ignored").is_dir());
+
+    let undone = git2(directory.path(), &["undo"], None);
+    assert!(
+        undone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(
+        fs::read(directory.path().join("loose.txt")).unwrap(),
+        b"loose\n"
+    );
+    assert_eq!(
+        fs::read(directory.path().join("ignored/secret")).unwrap(),
+        b"precious\n"
+    );
+    assert!(directory.path().join("empty-ignored").is_dir());
+    git(directory.path(), &["fsck", "--full", "--strict"]);
+}

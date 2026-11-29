@@ -24,8 +24,8 @@ use crate::reset::{
 use crate::restore::{
     IgnoreProfile, MAX_SYMLINK_TARGET_BYTES, ancestor_dir_set, check_nested_git_dir,
     component_count, decode_view_index_readonly, ensure_no_foreign_locks, file_map,
-    has_ancestor_in, is_gitignore_path, join_rel, mark_ancestors, push_dir_lifecycle_actions,
-    split_refs,
+    has_ancestor_in, is_gitignore_path, join_rel, mark_ancestors, mark_kept_dir,
+    push_dir_lifecycle_actions, split_refs,
 };
 use crate::retention::MAX_OBJECT_BYTES;
 use crate::stage::RepoFilter;
@@ -1202,7 +1202,9 @@ fn inspect_switch_worktree(
                     if must_descend {
                         queue.push_back(rel);
                     } else {
-                        mark_ancestors(rel.as_slice(), &mut scan.dirs_with_kept_entries);
+                        // Ignored in both profiles and never captured: keep the directory
+                        // itself so no `RemoveEmptyDir` action is planned for it.
+                        mark_kept_dir(rel.as_slice(), &mut scan.dirs_with_kept_entries);
                     }
                 }
                 PathEntryKind::Other => {

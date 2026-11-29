@@ -616,3 +616,244 @@ fn clean_entry_format_appends_slash_for_directories() {
         "Would remove dir/sub/"
     );
 }
+
+/// Two byte-identical repos with a populated and an empty ignored directory (neither is part
+/// of a recovery view). The right-hand copy is driven by real Git as the compatibility oracle.
+fn ignored_dir_repos() -> (tempfile::TempDir, tempfile::TempDir) {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    for directory in [left.path(), right.path()] {
+        git(
+            directory,
+            &["init", "--quiet", "-b", "main", "--object-format=sha1"],
+        );
+        fs::write(directory.join("tracked"), b"tracked\n").unwrap();
+        fs::write(directory.join(".gitignore"), b"ignored/\nempty-ignored/\n").unwrap();
+        git(directory, &["add", "."]);
+        git(directory, &["commit", "-q", "-m", "init"]);
+        fs::create_dir_all(directory.join("ignored/inner")).unwrap();
+        fs::write(directory.join("ignored/secret"), b"precious\n").unwrap();
+        fs::create_dir(directory.join("empty-ignored")).unwrap();
+        fs::write(directory.join("loose.txt"), b"loose\n").unwrap();
+    }
+    (left, right)
+}
+
+#[test]
+fn clean_fd_keeps_ignored_directories_like_git() {
+    let (left, right) = ignored_dir_repos();
+    let repo = LocalRepository::discover(left.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    assert_eq!(
+        preview_lines(left.path(), &options(true, false, true, &[]), left.path()),
+        git(right.path(), &["clean", "-nd"])
+            .lines()
+            .collect::<Vec<_>>()
+    );
+    let outcome = clean::apply(&repo, left.path(), &options(false, true, true, &[])).unwrap();
+    assert_eq!(
+        outcome.entries,
+        vec![CleanEntry {
+            path: b"loose.txt".as_slice().into(),
+            is_dir: false
+        }],
+        "clean must report only the untracked file, never ignored dirs: {:?}",
+        outcome.entries
+    );
+    git(right.path(), &["clean", "-fd"]);
+    assert_eq!(
+        git_status_bytes(left.path()),
+        git_status_bytes(right.path())
+    );
+    assert_eq!(
+        fs::read(left.path().join("ignored/secret")).unwrap(),
+        b"precious\n"
+    );
+    assert!(left.path().join("ignored/inner").is_dir());
+    assert!(left.path().join("empty-ignored").is_dir());
+    assert!(right.path().join("empty-ignored").is_dir());
+
+    undo::apply(&repo).unwrap();
+    assert_eq!(fs::read(left.path().join("loose.txt")).unwrap(), b"loose\n");
+    assert_eq!(
+        fs::read(left.path().join("ignored/secret")).unwrap(),
+        b"precious\n"
+    );
+    assert!(left.path().join("ignored/inner").is_dir());
+    assert!(left.path().join("empty-ignored").is_dir());
+    assert!(
+        !RecoveryStore::open(repo.git_dir())
+            .unwrap()
+            .has_pending()
+            .unwrap()
+    );
+    git(left.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn clean_fd_explicit_ignored_dir_pathspec_matches_git() {
+    let (left, right) = ignored_dir_repos();
+    let repo = LocalRepository::discover(left.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    assert_eq!(
+        preview_lines(
+            left.path(),
+            &options(true, false, true, &["ignored", "empty-ignored"]),
+            left.path()
+        ),
+        git(
+            right.path(),
+            &["clean", "-nd", "--", "ignored", "empty-ignored"]
+        )
+        .lines()
+        .collect::<Vec<_>>()
+    );
+    let outcome = clean::apply(
+        &repo,
+        left.path(),
+        &options(false, true, true, &["ignored", "empty-ignored"]),
+    )
+    .unwrap();
+    assert!(outcome.entries.is_empty());
+    assert_eq!(
+        fs::read(left.path().join("ignored/secret")).unwrap(),
+        b"precious\n"
+    );
+    assert!(left.path().join("empty-ignored").is_dir());
+}
+
+#[test]
+fn clean_fd_keeps_non_utf8_ignored_directory_like_git() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    let weird = OsStr::from_bytes(b"weird_\xffdir");
+    for directory in [left.path(), right.path()] {
+        git(
+            directory,
+            &["init", "--quiet", "-b", "main", "--object-format=sha1"],
+        );
+        fs::write(directory.join("tracked"), b"tracked\n").unwrap();
+        fs::write(directory.join(".gitignore"), b"weird_\xffdir/\n").unwrap();
+        git(directory, &["add", "."]);
+        git(directory, &["commit", "-q", "-m", "init"]);
+        fs::create_dir(directory.join(weird)).unwrap();
+        fs::write(directory.join(weird).join("secret"), b"precious\n").unwrap();
+        fs::write(directory.join("loose.txt"), b"loose\n").unwrap();
+    }
+    let repo = LocalRepository::discover(left.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    assert_eq!(
+        preview_lines(left.path(), &options(true, false, true, &[]), left.path()),
+        git(right.path(), &["clean", "-nd"])
+            .lines()
+            .collect::<Vec<_>>()
+    );
+    clean::apply(&repo, left.path(), &options(false, true, true, &[])).unwrap();
+    git(right.path(), &["clean", "-fd"]);
+    assert_eq!(
+        fs::read(left.path().join(weird).join("secret")).unwrap(),
+        b"precious\n"
+    );
+    assert_eq!(
+        git_status_bytes(left.path()),
+        git_status_bytes(right.path())
+    );
+}
+
+#[test]
+fn clean_fd_keeps_ancestor_of_nested_ignored_dir_like_git() {
+    let left = tempfile::tempdir().unwrap();
+    let right = tempfile::tempdir().unwrap();
+    for directory in [left.path(), right.path()] {
+        git(
+            directory,
+            &["init", "--quiet", "-b", "main", "--object-format=sha1"],
+        );
+        fs::write(directory.join("tracked"), b"tracked\n").unwrap();
+        fs::write(directory.join(".gitignore"), b"sub/ignored/\n").unwrap();
+        git(directory, &["add", "."]);
+        git(directory, &["commit", "-q", "-m", "init"]);
+        fs::create_dir_all(directory.join("sub/ignored")).unwrap();
+        fs::write(directory.join("sub/loose.txt"), b"loose\n").unwrap();
+    }
+    let repo = LocalRepository::discover(left.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    assert_eq!(
+        preview_lines(left.path(), &options(true, false, true, &[]), left.path()),
+        git(right.path(), &["clean", "-nd"])
+            .lines()
+            .collect::<Vec<_>>()
+    );
+    let outcome = clean::apply(&repo, left.path(), &options(false, true, true, &[])).unwrap();
+    assert_eq!(
+        git(right.path(), &["clean", "-fd"]),
+        "Removing sub/loose.txt\n"
+    );
+    let cwd_rel = clean::cwd_relative(&repo, left.path()).unwrap();
+    let ours: Vec<String> = outcome
+        .entries
+        .iter()
+        .map(|entry| clean::format_clean_line("Removing ", entry, cwd_rel.as_slice()))
+        .collect();
+    assert_eq!(ours, vec!["Removing sub/loose.txt"]);
+    assert!(left.path().join("sub/ignored").is_dir());
+    assert_eq!(
+        git_status_bytes(left.path()),
+        git_status_bytes(right.path())
+    );
+
+    undo::apply(&repo).unwrap();
+    assert_eq!(
+        fs::read(left.path().join("sub/loose.txt")).unwrap(),
+        b"loose\n"
+    );
+    assert!(left.path().join("sub/ignored").is_dir());
+    git(left.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn clean_race_refuses_before_removal_and_leaves_uncaptured_file_alone() {
+    let directory = init_repo();
+    fs::create_dir_all(directory.path().join("junk")).unwrap();
+    fs::write(directory.path().join("junk/old.txt"), b"captured\n").unwrap();
+    let repo = LocalRepository::discover(directory.path()).unwrap();
+    let adoption = repo.adopt(AdoptOptions::default()).unwrap();
+
+    let err = clean::apply_with_hook(
+        &repo,
+        directory.path(),
+        &options(false, true, true, &[]),
+        |failpoint| {
+            if failpoint == Failpoint::AfterPrepare {
+                fs::write(
+                    directory.path().join("junk/new.txt"),
+                    b"uncaptured precious\n",
+                )
+                .unwrap();
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("repository changed during capture"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read(directory.path().join("junk/new.txt")).unwrap(),
+        b"uncaptured precious\n"
+    );
+    assert_eq!(
+        fs::read(directory.path().join("junk/old.txt")).unwrap(),
+        b"captured\n",
+        "a refused clean must not remove captured files"
+    );
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+    assert_eq!(store.head().unwrap(), adoption.operation_id);
+    assert!(!store.has_pending().unwrap());
+}
