@@ -1174,6 +1174,16 @@ fn capture_refs(layout: &GitLayout) -> Result<Vec<(BString, BString)>> {
             BString::from(packed),
         );
     }
+    // `git stash list` is the reflog, not the ref: dropping an entry changes only this file.
+    // Capture it verbatim as one extra ref record with a reserved non-`refs/` name. Like every
+    // `logs/refs/*` file it is shared state in the common dir.
+    if let Some(log) = read_metadata(&common, b"logs/refs/stash", MAX_FIELD_BYTES)? {
+        crate::reflog::parse_stash_log(&log)?;
+        collected.insert(
+            BString::from(b"logs/refs/stash".to_vec()),
+            BString::from(log),
+        );
+    }
     Ok(collected.into_iter().collect())
 }
 

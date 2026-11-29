@@ -135,7 +135,7 @@ pub(crate) fn direct_head_symref(raw_head: &[u8]) -> Option<BString> {
 pub(crate) fn find_loose_symrefs_targeting(view: &View, target_ref: &[u8]) -> Vec<BString> {
     let mut callers = Vec::new();
     for (name, val) in &view.refs {
-        if name.as_slice() == b"packed-refs" {
+        if name.as_slice() == b"packed-refs" || name.as_slice() == b"logs/refs/stash" {
             continue;
         }
         if let Some(target) = trim_newline(val.as_slice()).strip_prefix(b"ref: ")
@@ -209,6 +209,9 @@ pub(crate) fn read_refs_with_prefix(
 pub(crate) fn collect_view_ref_names(view: &View) -> Result<BTreeSet<BString>> {
     let mut names = BTreeSet::new();
     for (name, val) in &view.refs {
+        if name.as_slice() == b"logs/refs/stash" {
+            continue;
+        }
         if name.as_slice() == b"packed-refs" {
             for entry in gix::refs::packed::Iter::new(val.as_slice(), gix::hash::Kind::Sha1)
                 .map_err(|error| {

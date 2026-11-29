@@ -439,6 +439,222 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year + i64::from(month <= 2), month, day)
 }
 
+/// One strictly parsed entry of `.git/logs/refs/stash`.
+///
+/// The raw line is kept so that views can restore the stash reflog byte for byte. Entries are
+/// stored oldest first, matching the on-disk file; `git stash list` displays them newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashLogEntry {
+    /// The first field: the `refs/stash` value before this entry was recorded.
+    pub old: GitOid,
+    /// The second field: the stash commit recorded by this entry.
+    pub new: GitOid,
+    /// The exact line bytes, including the trailing newline.
+    pub raw: BString,
+}
+
+impl StashLogEntry {
+    /// Return the reflog message (the bytes after the tab, excluding the newline).
+    #[must_use]
+    pub fn message(&self) -> &[u8] {
+        let line = &self.raw[..self.raw.len() - 1];
+        match line.iter().position(|&byte| byte == b'\t') {
+            Some(tab) => &line[tab + 1..],
+            None => &[],
+        }
+    }
+
+    fn with_old(self, old: GitOid) -> Self {
+        let mut raw = self.raw.clone();
+        raw[..40].copy_from_slice(old.to_hex().as_bytes());
+        Self {
+            old,
+            new: self.new,
+            raw,
+        }
+    }
+}
+
+/// Return the `refs/stash` object ID recorded in `view`, if any.
+///
+/// A symbolic or packed-only stash ref is not modeled; the loose value is authoritative.
+///
+/// # Errors
+///
+/// Returns an error if the loose ref bytes are malformed.
+pub fn lookup_stash_oid(view: &crate::recovery::View) -> Result<Option<GitOid>> {
+    let Some((_, value)) = view
+        .refs
+        .iter()
+        .find(|(name, _)| name.as_slice() == b"refs/stash")
+    else {
+        return Ok(None);
+    };
+    let trimmed = crate::reset::trim_newline(value.as_slice());
+    if trimmed.starts_with(b"ref: ") {
+        return Ok(None);
+    }
+    Ok(Some(GitOid::from_hex(trimmed)?))
+}
+
+/// Parse the whole stash reflog, refusing any malformed line.
+///
+/// Each line must be `<old> <new> <ident> <timestamp> <tz>\t<message>\n`, with lowercase
+/// 40-hex object IDs, a signed decimal timestamp, a numeric timezone, and a single-line message.
+///
+/// # Errors
+///
+/// Returns an error if a line is truncated, malformed, or contains forbidden bytes.
+pub fn parse_stash_log(bytes: &[u8]) -> Result<Vec<StashLogEntry>> {
+    let mut entries = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let relative_end = bytes[offset..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .ok_or_else(|| {
+                Error::CorruptRecovery("stash reflog ends with an incomplete line".to_owned())
+            })?;
+        let end = offset + relative_end;
+        let line = &bytes[offset..=end];
+        let (old, new) = parse_stash_line(&line[..line.len() - 1])?;
+        entries.push(StashLogEntry {
+            old,
+            new,
+            raw: BString::from(line.to_vec()),
+        });
+        offset = end + 1;
+    }
+    Ok(entries)
+}
+
+fn parse_stash_line(line: &[u8]) -> Result<(GitOid, GitOid)> {
+    if line.contains(&0) {
+        return Err(Error::CorruptRecovery(
+            "stash reflog line contains a NUL byte".to_owned(),
+        ));
+    }
+    let tab = line.iter().position(|&byte| byte == b'\t').ok_or_else(|| {
+        Error::CorruptRecovery("stash reflog line is missing its message tab".to_owned())
+    })?;
+    if line[tab + 1..]
+        .iter()
+        .any(|&byte| byte == b'\n' || byte == b'\r')
+    {
+        return Err(Error::CorruptRecovery(
+            "stash reflog message must be a single line".to_owned(),
+        ));
+    }
+    let left = &line[..tab];
+    let mut fields = left.splitn(3, |&byte| byte == b' ');
+    let old = parse_stash_oid(fields.next())?;
+    let new = parse_stash_oid(fields.next())?;
+    let ident_and_time = fields.next().ok_or_else(|| {
+        Error::CorruptRecovery("stash reflog line is missing identity and time".to_owned())
+    })?;
+    let timezone_end = ident_and_time.len();
+    let timezone_start = last_space(ident_and_time, timezone_end).ok_or_else(|| {
+        Error::CorruptRecovery("stash reflog line is missing its timezone".to_owned())
+    })?;
+    let timestamp_start = last_space(ident_and_time, timezone_start).ok_or_else(|| {
+        Error::CorruptRecovery("stash reflog line is missing its timestamp".to_owned())
+    })?;
+    let ident = &ident_and_time[..timestamp_start];
+    let timestamp = &ident_and_time[timestamp_start + 1..timezone_start];
+    let timezone = &ident_and_time[timezone_start + 1..];
+    if ident.is_empty() || ident.iter().any(|&byte| byte == b'\n' || byte == b'\r') {
+        return Err(Error::CorruptRecovery(
+            "stash reflog identity is malformed".to_owned(),
+        ));
+    }
+    let digits = timestamp.strip_prefix(b"-").unwrap_or(timestamp);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(Error::CorruptRecovery(
+            "stash reflog timestamp is malformed".to_owned(),
+        ));
+    }
+    if timezone.len() != 5
+        || !matches!(timezone[0], b'+' | b'-')
+        || !timezone[1..].iter().all(u8::is_ascii_digit)
+    {
+        return Err(Error::CorruptRecovery(
+            "stash reflog timezone is malformed".to_owned(),
+        ));
+    }
+    Ok((old, new))
+}
+
+fn last_space(bytes: &[u8], end: usize) -> Option<usize> {
+    bytes[..end].iter().rposition(|&byte| byte == b' ')
+}
+
+fn parse_stash_oid(field: Option<&[u8]>) -> Result<GitOid> {
+    let hex = field.ok_or_else(|| {
+        Error::CorruptRecovery("stash reflog line is missing an object ID".to_owned())
+    })?;
+    if hex.len() != 40
+        || !hex
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(Error::CorruptRecovery(
+            "stash reflog object ID is malformed".to_owned(),
+        ));
+    }
+    let text = std::str::from_utf8(hex).map_err(|_| {
+        Error::CorruptRecovery("stash reflog object ID is not lowercase hex".to_owned())
+    })?;
+    GitOid::from_hex(text.as_bytes())
+        .map_err(|_| Error::CorruptRecovery("stash reflog object ID is malformed".to_owned()))
+}
+
+/// Serialize stash reflog entries as the exact on-disk byte stream.
+#[must_use]
+pub fn serialize_stash_log(entries: &[StashLogEntry]) -> BString {
+    let mut out = BString::new(Vec::with_capacity(
+        entries.iter().map(|entry| entry.raw.len()).sum(),
+    ));
+    for entry in entries {
+        out.extend_from_slice(&entry.raw);
+    }
+    out
+}
+
+/// Remove one stash entry and rewrite the following entry's old object ID like
+/// `git reflog delete --rewrite --updateref` does.
+///
+/// `index` counts from the newest entry (`0` is `stash@{0}`). Returns the removed commit and
+/// the rewritten log; an empty log means `refs/stash` and its log must both be removed.
+///
+/// # Errors
+///
+/// Returns an error if `index` does not name an existing entry.
+pub fn drop_stash_entry(
+    entries: &[StashLogEntry],
+    index: usize,
+) -> Result<(StashLogEntry, Vec<StashLogEntry>)> {
+    let position = entries
+        .len()
+        .checked_sub(1)
+        .and_then(|last| {
+            if index <= last {
+                Some(last - index)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            Error::UnsupportedRepository(format!("stash@{{{index}}} is not a stash reference"))
+        })?;
+    let removed = entries[position].clone();
+    let mut updated = entries.to_vec();
+    updated.remove(position);
+    if let Some(following) = updated.get_mut(position) {
+        *following = following.clone().with_old(removed.old);
+    }
+    Ok((removed, updated))
+}
+
 /// Validate a planned reflog action before any mutation is attempted.
 ///
 /// # Errors

@@ -188,6 +188,7 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     verify_offline_redo(dir.path(), &no_path);
 
     verify_offline_clean(dir.path(), &no_path);
+    verify_offline_stash(dir.path(), &no_path);
     verify_offline_branch_switch_tag(dir.path(), &no_path);
 
     let dry_restore = git2(
@@ -231,6 +232,58 @@ fn verify_offline_redo(repo_dir: &Path, no_path: &[(&str, &str)]) {
     assert!(git2(repo_dir, &["undo"], no_path).status.success());
     assert_eq!(fs::read(repo_dir.join("v1.txt")).unwrap(), b"v1 edited\n");
     assert_eq!(fs::read(repo_dir.join("v2.txt")).unwrap(), b"v2 new\n");
+}
+
+fn verify_offline_stash(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    fs::write(repo_dir.join("offline-stash.txt"), b"offline stash\n").unwrap();
+    let push = git2(repo_dir, &["stash", "push", "-u", "-m", "offline"], no_path);
+    assert!(
+        push.status.success(),
+        "stash push: {}",
+        String::from_utf8_lossy(&push.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(push.stdout).unwrap(),
+        "Saved working directory and index state On main: offline\n"
+    );
+    let list = git2(repo_dir, &["stash", "list"], no_path);
+    assert!(list.status.success());
+    assert_eq!(
+        String::from_utf8(list.stdout).unwrap(),
+        "stash@{0}: On main: offline\n"
+    );
+    let show = git2(repo_dir, &["stash", "show"], no_path);
+    assert!(
+        show.status.success(),
+        "stash show: {}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+
+    let apply = git2(repo_dir, &["stash", "apply"], no_path);
+    assert!(
+        apply.status.success(),
+        "stash apply: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert!(repo_dir.join("offline-stash.txt").exists());
+
+    let drop = git2(repo_dir, &["stash", "drop"], no_path);
+    assert!(
+        drop.status.success(),
+        "stash drop: {}",
+        String::from_utf8_lossy(&drop.stderr)
+    );
+    let undo = git2(repo_dir, &["undo"], no_path);
+    assert!(
+        undo.status.success(),
+        "undo: {}",
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    let restored = git2(repo_dir, &["stash", "list"], no_path);
+    assert_eq!(
+        String::from_utf8(restored.stdout).unwrap(),
+        "stash@{0}: On main: offline\n"
+    );
 }
 
 fn verify_offline_oplog_flags(repo_dir: &Path, no_path: &[(&str, &str)]) {

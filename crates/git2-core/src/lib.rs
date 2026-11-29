@@ -58,6 +58,8 @@ pub mod signing;
 #[cfg(unix)]
 pub mod stage;
 #[cfg(unix)]
+pub mod stash;
+#[cfg(unix)]
 pub mod statcache;
 #[cfg(unix)]
 pub mod status;
