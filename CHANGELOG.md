@@ -39,6 +39,8 @@ All notable project changes are recorded here. The project has not made a suppor
 - Milestone 13 completion: `git2 stash [push [-u] [-m <msg>]] | list | show [-p] | apply | pop | drop [<stash>]` with Git-byte-identical stash commits, three-way apply, Git-compatible drop rewrites, and a verbatim `.git/logs/refs/stash` view ref entry whose new OIDs are retention roots; submodules, sparse checkouts, and linked worktrees are covered. All stash mutations are undoable.
 - Milestone 16 completion: owner-private `.git/git2/statcache` incremental scanning with whole-second racy-clean protection, CAS-digest verification, corrupt-cache rebuild, and `git2.statCache` opt-out; multi-phase HEAD/ref/index/file fingerprints, three bounded retries, foreign-lock refusals, and live-view re-verification before `Applying`.
 - Milestone 18: linked worktrees and `.git` files with per-worktree sidecars at `<git_dir>/git2/`, common-vs-per-worktree ref routing, and a checked-out-elsewhere refusal; submodule gitlinks and sparse checkouts with a regular index (opaque pinned pointers, skip-worktree flags preserved; sparse index and partial clones still refused); SHA-256 object-format repositories with 64-hex IDs, v3 views and v2 pending/plan/delegated records carrying 32-byte object IDs, and an explicit mixed-hash refusal.
+- Reproducible `scripts/benchmark.sh` baseline benchmark (`adopt`, warm `status`/`checkpoint`, sidecar footprint) and parallel RustSec `audit` job (`rustsec/audit-check@v2`) in `.github/workflows/ci.yml`.
+- Expanded multi-release roadmap (`docs/roadmap.md`, Milestones 20–37, `v0.5`–`v1.1+`) covering surgical view recovery, `--json` automation, early TLA+/fuzzing, daily-driver `alias git=git2` ergonomics, modern repo formats, zero-`git` local replacement, stacked workflows, and `Verus`/`Kani` verified safety kernels.
 
 ### Fixed
 
@@ -51,8 +53,12 @@ All notable project changes are recorded here. The project has not made a suppor
 - `reset` and the restore planner (restore, undo, redo, stash) refuse gitlink↔file transitions before any pending record is written; `recover` aborts cleanly when the first journal action cannot be applied, and `rollback` reverses only completed actions.
 - Path-scoped `restore` refuses skip-worktree paths and preserves existing index flags; `switch` and `reset` mark newly added paths outside the sparse cone as skip-worktree instead of materializing them.
 - Capture retries instead of failing when a file or lock disappears mid-scan because ordinary Git renamed it.
+- Isolated `signing::openpgp_signs_with_agent_when_available`'s temporary `GNUPGHOME` outside the test worktree so `gpg-agent` Unix sockets never trigger `Untrackable` worktree refusals, and gave `scan_concurrency::concurrent_ordinary_git_never_yields_a_torn_view` breathing room under full parallel test load.
 
 ### Changed
+
+- Consolidated 53 separate integration test binaries (`crates/*/tests/*.rs`) into one integration harness binary per crate (`tests/integration/main.rs`), cutting `target/` footprint from ~18 GiB to ~2.2 GiB across full debug, release, and doc builds.
+- Modularized `git2-core::recovery` (`codec.rs`, `cas.rs`, `disk.rs`), `git2-core::transaction` (`codec.rs`, `delegated.rs`), and `git2-cli` (`cli.rs`, `failpoints.rs`, `commands/{recovery,local,delegated,debug}.rs`) to separate pure codecs/types from I/O and keep CLI handlers maintainable; synced `docs/design.md` and `docs/development.md` with Milestones 15–19 and the new layout.
 
 - Hardened worktree/Git metadata ownership checks (`core.worktree` mismatch refusal), `ObjectStore::read`/`write` symlink and verification checks, bounded object/filter reads, and D/F capture edge cases.
 - Avoided redundant CAS decompressions and `fsync`s during unchanged `status`/`oplog`/`checkpoint` checks, swapped `fs2` for stdlib `File::try_lock`/`unlock`, removed unused helpers, and aligned status type-change reporting (`T`), clean `git2 add` no-ops, `git2 reset` symbolic branch refs and `--hard` EOL checkout, CLI pending guards on `status`/`checkpoint`, and repository documentation.

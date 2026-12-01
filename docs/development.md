@@ -41,7 +41,10 @@ git --version
 │   │   │   ├── paths.rs
 │   │   │   ├── reflog.rs
 │   │   │   ├── recovery.rs
-│   │   │   ├── recovery/disk.rs
+│   │   │   ├── recovery/
+│   │   │   │   ├── cas.rs
+│   │   │   │   ├── codec.rs
+│   │   │   │   └── disk.rs
 │   │   │   ├── redo.rs
 │   │   │   ├── refs.rs
 │   │   │   ├── remote.rs
@@ -61,19 +64,33 @@ git --version
 │   │   │   ├── switch.rs
 │   │   │   ├── tag.rs
 │   │   │   ├── transaction.rs
+│   │   │   ├── transaction/
+│   │   │   │   ├── codec.rs
+│   │   │   │   └── delegated.rs
 │   │   │   └── undo.rs
 │   │   └── tests/
-│   │       ├── linked_worktrees.rs
-│   │       ├── scan_concurrency.rs
-│   │       ├── sha256.rs
-│   │       ├── stash.rs
-│   │       ├── submodules_sparse.rs
-│   │       └── ... (see "Active integration test suites" below)
+│   │       ├── fixtures/
+│   │       └── integration/
+│   │           ├── main.rs
+│   │           └── ... (28 test modules in one harness binary)
 │   └── git2-cli/
-│       ├── src/main.rs
+│       ├── src/
+│       │   ├── main.rs
+│       │   ├── cli.rs
+│       │   ├── failpoints.rs
+│       │   └── commands/
+│       │       ├── mod.rs
+│       │       ├── debug.rs
+│       │       ├── delegated.rs
+│       │       ├── local.rs
+│       │       └── recovery.rs
 │       └── tests/
+│           └── integration/
+│               ├── main.rs
+│               └── ... (25 test modules in one harness binary)
 ├── docs/
 └── scripts/
+    ├── benchmark.sh
     ├── demo.sh
     └── package-release.sh
 ```
@@ -95,7 +112,7 @@ Module responsibilities:
 - `oplog`: read-only history queries, filters, `--since` parsing, and before/after change summaries;
 - `paths`: descriptor-relative, no-follow worktree & metadata path operations, streaming capture primitives, and scope-aware resolution to the worktree git dir or common dir;
 - `reflog`: `core.logAllRefUpdates` policy, Git-compatible line/identity construction, and pending-plan action execution;
-- `recovery` / `recovery::disk`: owner-private SHA-256 zlib CAS store, binary records, streaming CAS I/O, ID-prefix resolution, and the horizon pointer;
+- `recovery` (`codec`, `cas`, `disk`): owner-private SHA-256 zlib CAS store, pure binary record codecs and bounds, streaming CAS I/O, ID-prefix resolution, and the horizon pointer;
 - `redo`: explicit redo planner/applier over the latest undone view;
 - `refs`: shared reference validation, D/F conflict checks, packed-ref deletion, tag peeling, and revision/abbreviated-OID resolution;
 - `remote`: `remote` management (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`) over strict argv delegation;
@@ -112,7 +129,7 @@ Module responsibilities:
 - `store` / `store::packed`: loose object I/O, bounded packed-object reads, and incremental loose-object rehydration;
 - `switch`: native 2-tree `switch` (`-c` / `-C` / `--detach`) with dirty-worktree overwrite protection and `post-checkout`;
 - `tag`: native lightweight and annotated `tag` listing, creation (optionally signed), and deletion;
-- `transaction`: 4-phase pending journal, crash recovery, and 13 checked primitive actions including reflog appends;
+- `transaction` (`codec`, `delegated`): pure pending/plan/delegated binary codecs, 4-phase pending journal, crash recovery, 13 checked primitive actions including reflog appends, and delegated conflict/rollback lifecycle;
 - `undo`: semantic-index `undo` / redo over completed operations with actionable divergence refusals;
 - CLI `main`: parsing, output, and orchestration only.
 
@@ -258,7 +275,9 @@ Tests exist to prove Git interoperability and recovery safety using ordinary `gi
 
 ### Active integration test suites
 
-- **Core (`crates/git2-core/tests/`):**
+Each crate compiles its integration tests into a single harness binary (`tests/integration/main.rs`) to avoid per-file link bloat in `target/debug/`:
+
+- **Core (`crates/git2-core/tests/integration/`):**
   - `object_interop.rs`: differential canonical blob/loose/packed reads after `git gc --prune=now`.
   - `recovery_format.rs`: format 3 binary codecs, bounds, truncation, trailing bytes, legacy format 1/2 refusal.
   - `adoption.rs` & `retention.rs`: sidecar creation, policy bounds, ignore/refusal rules, external-change import, reachable Git object closure retention.
@@ -284,7 +303,7 @@ Tests exist to prove Git interoperability and recovery safety using ordinary `gi
   - `linked_worktrees.rs`: `.git`-file/common-dir discovery, per-worktree sidecars, shared-ref routing, checked-out-elsewhere refusals, separate Git dirs, and crash matrices.
   - `submodules_sparse.rs`: gitlink adoption/status/add/commit/diff/switch/reset/clean/undo, sparse cone/non-cone policy, retention survival, and failpoints.
   - `sha256.rs`: 32-byte OIDs, twin-repo differential parity, golden v3 view fixtures and corruption refusals, compat-format refusal, and retained-object rehydration.
-- **CLI (`crates/git2-cli/tests/`):**
+- **CLI (`crates/git2-cli/tests/integration/`):**
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
   - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.
   - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, and SHA-256 64-hex output with failpoint recovery.
@@ -316,12 +335,22 @@ Environment-dependent tests:
 6. `cargo build --release --workspace`;
 7. `GIT2_BIN="$PWD/target/release/git2" bash scripts/demo.sh`.
 
+A parallel `audit` job runs `rustsec/audit-check@v2` against `Cargo.lock` to flag RustSec security advisories automatically.
+
 <a id="verification-baseline"></a>
 
 ## Verification baseline (`0.1.0-alpha.1`)
 
 - **License audit (`cargo metadata --format-version 1`):** `163` resolved packages total; both workspace crates are `MIT` with `unsafe_code = "forbid"`; all transitive dependencies carry permissive or dual-permissive licenses (`MIT`, `Apache-2.0`, `BSD-3-Clause`, `0BSD`, `Unlicense`, `CC0-1.0`, `Zlib`, `Unicode-3.0`, plus one `MIT OR Apache-2.0 OR LGPL-2.1-or-later` crate usable under `MIT OR Apache-2.0`), with zero copyleft-only or unknown licenses.
-- **Baseline performance & disk footprint (`--release`, Linux, 200 tracked ~1 KiB files across 10 dirs):**
+- **Reproducible benchmark (`bash scripts/benchmark.sh`, `--release`, Linux, 1,000 tracked × 4 KiB files, median of 5 warm runs):**
+  - `git2 adopt` (cold): ~778 ms;
+  - `git status --porcelain=v1` (clean, reference): ~4 ms;
+  - `git2 status` (clean, warm statcache): ~257 ms;
+  - `git2 status` (1 dirty file, warm statcache): ~258 ms;
+  - `git2 checkpoint` (no-op, warm statcache): ~257 ms;
+  - `git2 checkpoint` (1 edited file, warm statcache): ~287 ms;
+  - `.git/git2/` disk footprint after 7 views / 2,019 CAS records: **1,125,584 bytes** (~1.07 MiB). Override `BENCH_FILES`, `BENCH_BYTES`, and `BENCH_ITERS` to scale runs when measuring M28/M29 storage and `fsmonitor` work.
+- **Earlier 200-file workflow baseline (`--release`, Linux, 200 tracked ~1 KiB files across 10 dirs):**
   - `git2 adopt`: ~117.2 ms;
   - `git2 status -z`: ~33.4 ms;
   - `git2 add` (1 modified file): ~160.4 ms;

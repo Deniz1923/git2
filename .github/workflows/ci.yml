@@ -31,3 +31,11 @@ jobs:
       - run: cargo build --release --workspace
       - name: Run disposable smoke demo
         run: GIT2_BIN="$PWD/target/release/git2" bash scripts/demo.sh
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

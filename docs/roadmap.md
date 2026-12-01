@@ -213,7 +213,7 @@ Unlock the full value of `.git/git2/` views beyond whole-repo `undo`, add struct
   - Path-scoped view restore inside the 4-phase pending journal (rehydrating/verifying only target CAS payloads, respecting symlink/path-escape/ignore guards, and recording an undoable operation).
   - Read-only view diff/show engines reusing `git2-core::diff` over verified CAS streams without materializing a temporary worktree.
   - Additive operation-label support within format `3\n` (documented in [recovery-format.md](recovery-format.md)) and verified standalone sidecar archive/check commands.
-  - **Workspace test-binary hygiene:** consolidate per-file integration test crates (`crates/*/tests/*.rs`) into one integration harness binary per crate (`tests/integration/main.rs` with submodules) so `target/debug/` stays fast and compact instead of growing linearly with every milestone.
+  - **Workspace test-binary hygiene:** consolidate per-file integration test crates (`crates/*/tests/*.rs`) into one integration harness binary per crate (`tests/integration/main.rs` with submodules) so `target/debug/` stays fast and compact instead of growing linearly with every milestone. **Delivered.**
 - **Exit criteria:**
   - A deleted or overwritten untracked or uncommitted file from any pre-horizon view is inspectable with `diff --view` / `show --view` and recoverable byte-for-byte via `restore --view <id> -- <path>` without disturbing other modified files.
   - `git2 verify` detects single-bit corruption, truncation, dangling view/CAS references, and invalid horizons across fixtures; interrupted surgical restores reconcile cleanly via `git2 recover`.
