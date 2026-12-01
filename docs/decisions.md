@@ -299,6 +299,13 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), and D032 (current compatibility target). Remaining decisions for upcoming milestones:
 
-- power-loss filesystem durability testing harness under strict sidecar sync rules (`v1.0` M22);
-- macOS (APFS case-insensitivity/Unicode normalization) and Windows (NTFS handles/ACLs/symlinks) recovery semantics (`v0.5` M20);
-- whether `v1.0` retains `git` subprocess delegation for wire transport or adopts native protocol libraries (`v1.0` M22).
+- operation-label / named-checkpoint additive format-3 metadata and `--json` schema versioning (`v0.5` M20–M21);
+- TLA+ trace-validation harness and continuous `cargo-fuzz` corpus design (`v0.5` M22);
+- strict unambiguous `checkout` shim semantics amending D019, global `alias git=git2` config/flag behavior, and pathspec/revision parsing (`v0.6` M23);
+- additive format-3 recovery-view representation for reftable refs, sparse indexes, shallow boundaries, and external clean/smudge filters / Git LFS (`v0.7` M26–M27);
+- packed/delta sidecar storage format, verified `git2 sidecar migrate` (format `3 -> 4`), undo-safe `.git/` repacking, and `fsmonitor` / opt-in `watch` boundaries (`v0.7` M28–M29);
+- native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M30–M32);
+- isolated `git2-kernel` verified subcrate boundary (D005) for Verus/Kani (`v0.9` M34);
+- power-loss filesystem durability testing harness under strict sidecar sync rules (`v1.0` M35);
+- whether `v1.0` retains `git` subprocess delegation for wire transport or adopts native protocol libraries (`v1.0` M35);
+- macOS (APFS case-insensitivity/Unicode normalization) and Windows (NTFS handles/ACLs/symlinks) recovery semantics (`v1.1+` M36).

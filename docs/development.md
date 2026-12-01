@@ -358,4 +358,4 @@ Environment-dependent tests:
 
 ## Local release packaging
 
-`scripts/package-release.sh` produces a versioned Linux archive (`target/release-dist/git2-<version>-linux-<arch>.tar.gz` and `.sha256`, bundling `README.md`, `LICENSE-MIT`, `SECURITY.md`, and `docs/runbook.md`). Both workspace crates currently keep `publish = false`, and public release tagging or binary distribution remains gated on separate maintainer authorization and `v0.5` release engineering ([roadmap](roadmap.md)).
+`scripts/package-release.sh` produces a versioned Linux archive (`target/release-dist/git2-<version>-linux-<arch>.tar.gz` and `.sha256`, bundling `README.md`, `LICENSE-MIT`, `SECURITY.md`, and `docs/runbook.md`). Both workspace crates currently keep `publish = false`, and public release tagging or binary distribution remains gated on separate maintainer authorization and `v1.1+` release engineering ([roadmap](roadmap.md)).

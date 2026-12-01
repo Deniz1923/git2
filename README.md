@@ -5,7 +5,7 @@
 The project uses ordinary Git repositories as its interchange format. It adds a private, clone-local operation history under `.git/git2/` and is being developed as a learning-first, portfolio-grade implementation of Git’s local mechanics.
 
 > [!WARNING]
-> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11–19 (`v0.2`–`v0.4` are complete); Milestones 20–22 remain Planned or Future. Always evaluate in disposable clones and keep external backups.
+> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11–19 (`v0.2`–`v0.4` are complete); Milestones 20–37 (`v0.5`–`v1.1+`) remain Planned or Future. Always evaluate in disposable clones and keep external backups.
 
 ## Current status
 
@@ -33,7 +33,7 @@ The project uses ordinary Git repositories as its interchange format. It adds a 
 | Delegated history commands | Implemented | `merge`, `rebase`, `cherry-pick`, `revert` with `--continue`/`--abort` over `pending/delegated`; conflict stops exit 1 |
 | Reflogs, signing & hooks | Implemented | Git reflog writes under `core.logAllRefUpdates`; GPG/SSH signing (`-S`, `tag -s/-u`, `gpg.format`); opt-in hooks (`git2.runHooks`, `--run-hooks`, `--no-verify`) with pre-hook snapshots |
 
-See the [full roadmap](docs/roadmap.md) (`v0.1` through `v1.0`) for completed work, upcoming milestones, and exit criteria.
+See the [full roadmap](docs/roadmap.md) (`v0.1` through `v1.1+`) for completed work, upcoming milestones, and exit criteria.
 
 ## Why this project exists
 
@@ -44,7 +44,7 @@ Git already has reflogs and recoverable objects, but recovery is fragmented acro
 3. Record the before/after transition in an immutable local operation log.
 4. Let the user restore an earlier view without rewriting or deleting that history.
 
-The current build implements all of `v0.1` plus Milestones 11–19: private format-3 storage, external-change import, the 4-phase pending-transaction journal, verified `restore --view`, `recover`, `reset`, `undo`/`redo`, `add`, `commit`/`commit --amend`, bounded `log`, `branch`, `switch`, `tag`, `diff`, `show`, path-scoped `restore`, `clean`, `stash`, `storage`, `gc`, `oplog` filters, delegated `merge`/`rebase`/`cherry-pick`/`revert`, plus delegated `remote`, `clone`, `fetch`, `pull`, and `push`. Git reflog writes, GPG/SSH signing, and opt-in client hooks are integrated with native mutations. M16 adds the stat cache and concurrent-Git consistency checks; M18 adds linked worktrees, submodule gitlinks/sparse checkouts, and SHA-256 repositories. Milestones 20–22 are not started.
+The current build implements all of `v0.1` plus Milestones 11–19: private format-3 storage, external-change import, the 4-phase pending-transaction journal, verified `restore --view`, `recover`, `reset`, `undo`/`redo`, `add`, `commit`/`commit --amend`, bounded `log`, `branch`, `switch`, `tag`, `diff`, `show`, path-scoped `restore`, `clean`, `stash`, `storage`, `gc`, `oplog` filters, delegated `merge`/`rebase`/`cherry-pick`/`revert`, plus delegated `remote`, `clone`, `fetch`, `pull`, and `push`. Git reflog writes, GPG/SSH signing, and opt-in client hooks are integrated with native mutations. M16 adds the stat cache and concurrent-Git consistency checks; M18 adds linked worktrees, submodule gitlinks/sparse checkouts, and SHA-256 repositories. Milestones 20–37 are not started.
 
 ## Supported environment
 
@@ -172,7 +172,7 @@ Read the [architecture](docs/design.md) and [recovery format](docs/recovery-form
 - [CLI reference](docs/cli.md)
 - [Recovery format](docs/recovery-format.md)
 - [Operations & recovery runbook](docs/runbook.md)
-- [Roadmap (`v0.1`–`v1.0`)](docs/roadmap.md)
+- [Roadmap (`v0.1`–`v1.1+`)](docs/roadmap.md)
 - [Development, testing & verification](docs/development.md)
 - [Architecture decisions](docs/decisions.md)
 - [Contributing](CONTRIBUTING.md)

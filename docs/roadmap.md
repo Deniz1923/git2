@@ -1,20 +1,34 @@
 # Roadmap
 
-Last reconciled with `main`: 2026-11-29.
+Last reconciled with `main`: 2026-12-01.
 
 > [!WARNING]
-> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–19** (`v0.2`–`v0.4`) are complete. Milestones **20–22** remain Future/Planned. The experimental warning stays in place until every **v1.0** gate passes.
+> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–19** (`v0.2`–`v0.4`) are complete. Milestones **20–37** (`v0.5`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
 
 ## How to read this roadmap
 
-This roadmap is an engineering plan organized by release milestone. A milestone is complete only when its commands, recovery invariants, differential Git checks, process-crash/refusal coverage, and documentation all meet its listed exit criteria.
+This roadmap is an engineering plan organized by release milestone toward a **full, safety-first daily-driver Git replacement** on Linux—with `alias git=git2` ergonomics, beyond-Git stacked/history workflows, a **zero-`git` local binary**, and **formal verification (TLA+ and Verus/Kani)** of its safety-critical core—followed by cross-platform support and public distribution. A milestone is complete only when its commands, recovery invariants, differential Git checks, process-crash/refusal coverage, and documentation all meet its listed exit criteria.
 
 - **Status labels:** **Done** (implemented and verified on Linux CI), **Planned** (designed next), **Future** (later release track).
 - **Guiding rules:**
   - Ordinary Git remains the repository format and compatibility oracle.
-  - Every new local mutation executes inside the pending-transaction journal (or an explicitly documented conflict-safe delegated wrapper) so interruptions never lose the pre-operation view.
+  - Every new local mutation executes inside the pending-transaction journal (or an explicitly documented conflict-safe delegated wrapper during the transition to native Rust) so interruptions never lose the pre-operation view.
   - Never silently degrade recovery scope, and never silently prune reachable recovery history.
+  - Keep safety-by-default guardrails intact even under `alias git=git2` (opt-in hooks configurable globally, dry-run/non-ignored `clean`, unambiguous `checkout` shim onto `switch`/`restore`).
   - Do not scaffold unimplemented CLI subcommands as `todo!()` placeholders.
+
+### Recovery format evolution policy
+
+To avoid stranding daily-driver repositories with months of local history:
+- Milestones **20–27** keep `.git/git2/` strictly **additive within format `3\n`**, using versioned record headers and optional top-level metadata files (following the precedent set by M15 `horizon` and M18 SHA-256 v3 views).
+- Whenever a later storage change (such as M28 packed/delta CAS) requires incrementing the sidecar marker to format `4\n`, that milestone **must** ship an explicit, verified, non-destructive `git2 sidecar migrate` command alongside refusal-by-default for unmigrated writes—never forcing users to discard or manually archive their history.
+
+### Explicit non-goals (current track)
+
+To keep scope focused on recovery, daily usability, and a zero-`git` local binary, the following are deliberately out of scope through `v1.0`:
+- Built-in interactive terminal TUI (stay classic Git-style CLI with human, porcelain, `-z`, and `--json` output).
+- Partial/promisor clones (`--filter=blob:none`) and bare repositories.
+- Blind transparent passthrough of unknown mutating `git` subcommands (preserves ADR [D012](decisions.md#d012--refusal-beats-partial-safety) refusal-before-mutation guarantees).
 
 ---
 
@@ -179,11 +193,268 @@ Expand `git2` beyond single-worktree SHA-1 repositories and introduce native/rec
 
 ---
 
-## v0.5 — Cross-Platform & Public Distribution
+## v0.5 — Recovery Power, Automation & Early Verification Foundation
 
-Bring verified recovery guarantees to macOS and Windows and prepare reproducible multi-platform distribution channels.
+Unlock the full value of `.git/git2/` views beyond whole-repo `undo`, add structured automation output, consolidate test harnesses to keep build sizes lean, and stand up TLA+ protocol specs and codec fuzzing early so every subsequent milestone builds on a verified foundation.
 
-### Milestone 20 — Native macOS & Windows Recovery
+### Milestone 20 — Surgical View Recovery, Inspection & Test Harness Hygiene
+
+**Status: Planned**
+
+- **Commands & flags:**
+  - `git2 restore --view <id|prefix> [--dry-run] -- <path>...` (path-scoped recovery from any saved view, including uncommitted and non-ignored untracked files, without rewinding unrelated worktree/index/ref state)
+  - `git2 diff --view <id|prefix> [<id|prefix>] [--stat] [--] [<path>...]` (compare two recovery views, or a view against live worktree/index/refs)
+  - `git2 show --view <id|prefix> [<path>]` (inspect view metadata, refs, and captured file bytes directly from `.git/git2/`)
+  - `git2 checkpoint [-m|--message <label>]` (optional human/script label recorded via additive format-3 metadata)
+  - `git2 oplog --path <path>...` (filter operation history to transitions touching specific paths)
+  - `git2 verify` (read-only full integrity audit of `.git/git2/` CAS, views, operations, horizon, and pending state without running `gc`)
+  - `git2 sidecar export <archive> | import <archive>` (archive/restore a worktree's `.git/git2/` sidecar cleanly, closing the manual-archive gap around `git worktree remove`)
+- **Deliverables:**
+  - Path-scoped view restore inside the 4-phase pending journal (rehydrating/verifying only target CAS payloads, respecting symlink/path-escape/ignore guards, and recording an undoable operation).
+  - Read-only view diff/show engines reusing `git2-core::diff` over verified CAS streams without materializing a temporary worktree.
+  - Additive operation-label support within format `3\n` (documented in [recovery-format.md](recovery-format.md)) and verified standalone sidecar archive/check commands.
+  - **Workspace test-binary hygiene:** consolidate per-file integration test crates (`crates/*/tests/*.rs`) into one integration harness binary per crate (`tests/integration/main.rs` with submodules) so `target/debug/` stays fast and compact instead of growing linearly with every milestone.
+- **Exit criteria:**
+  - A deleted or overwritten untracked or uncommitted file from any pre-horizon view is inspectable with `diff --view` / `show --view` and recoverable byte-for-byte via `restore --view <id> -- <path>` without disturbing other modified files.
+  - `git2 verify` detects single-bit corruption, truncation, dangling view/CAS references, and invalid horizons across fixtures; interrupted surgical restores reconcile cleanly via `git2 recover`.
+  - Consolidated integration tests run the full existing suite with zero dropped coverage and substantially smaller `target/debug/` footprint.
+
+### Milestone 21 — Machine-Readable CLI & Automation Workflows
+
+**Status: Planned**
+
+- **Commands & flags:**
+  - `--json` (versioned, stable JSON schema) across `status`, `oplog`, `storage`, `gc`, `recover --status`, `verify`, `diff --stat`, `show --view`, and `checkpoint`
+  - Named checkpoint sessions / tags (`git2 checkpoint -m <label> --tag <name>` and `restore --view <name>`) stored additively under `.git/git2/` for grouping multi-step script or AI-agent edits cleanly
+  - Structured exit codes and machine-readable conflict/divergence payloads (naming diverging scopes, conflicted raw/encoded paths, and exact recovery commands)
+- **Deliverables:**
+  - Byte-safe JSON encoding convention (lossless handling for non-UTF-8 Unix paths alongside UTF-8 convenience fields) and explicit `schema_version` field in every `--json` response.
+  - Non-interactive safety contract so scripts and coding agents can checkpoint, inspect, detect divergence/conflicts, and roll back deterministically without scraping human text.
+- **Exit criteria:**
+  - JSON schemas are snapshot-tested against valid, conflicted, diverged, horizon-bounded, and non-UTF-8-path repositories with zero unescaped/lossy path corruption.
+
+### Milestone 22 — Formal Protocol Foundation (TLA+) & Continuous Codec Fuzzing
+
+**Status: Planned**
+
+- **Deliverables:**
+  - **TLA+ specifications** (checked by TLC in CI) modeling the existing core protocols before M26–M32 add new storage and merge complexity:
+    - the 4-phase pending transaction journal (`Prepared -> Applying -> Finalizing -> Committed`) and crash/recovery idempotence at every step;
+    - `pending/delegated` conflict and rollback lifecycles;
+    - reachability-verified `gc` and `horizon` publication invariants (proving no record reachable from `HEAD` or active `pending/` is ever deleted under crashes or restarts);
+    - staged-inode lock attribution and concurrent ordinary-`git` interleavings.
+  - **Trace validation harness:** emit structured state traces from real `git2` crash-failpoint test runs and validate them against the TLA+ specs.
+  - **Continuous codec fuzzing (`cargo-fuzz`):** establish fuzz targets over every existing binary decoder (`View`, `Operation`, `Policy`, `PendingRecord`, `DelegatedRecord`, `MutationPlan`, Git objects/indexes, `--json` edge cases), to be extended incrementally whenever later milestones add new record types.
+- **Exit criteria:**
+  - TLC verifies all core safety and recovery invariants with zero counterexamples in CI, trace validation passes across existing failpoint tests, and fuzz targets run cleanly in CI smoke mode with zero panics or OOMs.
+
+---
+
+## v0.6 — Daily-Driver UX, `alias git=git2` & Pathspec/Revision Completeness
+
+Close the everyday Git ergonomics gap—including pathspecs, full revision syntax, interactive staging, and script-critical plumbing—so a developer can alias `git=git2` and stay in `git2` all day while preserving `git2`'s safety-by-default guardrails.
+
+### Milestone 23 — Core Daily Plumbing, Pathspecs, Revisions & `alias git=git2`
+
+**Status: Future**
+
+- **Commands & flags:**
+  - `git2 init [-b <branch>] [--object-format=sha1|sha256] [--no-adopt] [<dir>]` (native repo initialization with automatic adoption)
+  - `git2 rm [-r] [-f] [--cached] [--] <pathspec>...` and `git2 mv [-f] <src>... <dst>` (native, 4-phase journaled, undoable)
+  - Global Git options before subcommands: `-C <path>`, `-c <name>=<value>`, `--git-dir=<path>`, `--work-tree=<path>`, `--no-pager`
+  - Git `[alias]` expansion from repository/global config (recursive-cycle protected, with recovery preserved for every expanded `git2` command)
+  - Strict, unambiguous `git2 checkout` compatibility shim (forwarding unambiguous `-b`/`-B`, `--detach`, and `-- <pathspec>...` forms onto `switch`/`restore`, while refusing ambiguous branch-vs-path syntax with an exact `switch`/`restore` command hint; formalizes an amendment to ADR [D019](decisions.md#d019--dedicated-switch-instead-of-an-overloaded-checkout-command))
+  - Shell completions (`bash`, `zsh`, `fish`) and generated manpages
+- **Core parsing upgrades (shared across commands):**
+  - **Git pathspecs:** glob matching (`*.rs`, `crates/**`) and pathspec magic (`:(exclude)` / `:!`, `:(top)` / `:/`, `:(literal)`, `:(glob)`) across `add`, `rm`, `restore`, `clean`, `diff`, `log`, `status`, and `oplog --path`.
+  - **Full revision expressions:** `A..B`, `A...B` (symmetric diff / merge-base), `rev:path` (e.g., `HEAD:Cargo.toml`), `@{u}` / `@{upstream}`, `HEAD@{N}` / reflog selectors, `^N` parent selectors, and `:/<text>` message search.
+- **Deliverables:**
+  - Native `init`, `rm`, and `mv` with differential Git parity and failpoint-tested rollback.
+  - Global option parsing, config `[alias]` dispatch, pathspec matching, and shared revision resolver in `git2-core` + `git2-cli`.
+  - Safety-by-default preserved: hooks remain opt-in (easily enabled globally via `git2.runHooks = true` in `~/.gitconfig`), and `clean` remains dry-run by default without `-x`/`-X`.
+- **Exit criteria:**
+  - Differential tests verify `init`, `rm`, `mv`, global `-C`/`-c`, `[alias]`, unambiguous `checkout`, pathspec globs/exclusions, and full revision expressions against ordinary Git, with full `undo`/`redo` and crash-recovery coverage.
+
+### Milestone 24 — Terminal Ergonomics & Rich Inspection
+
+**Status: Future**
+
+- **Commands & flags:**
+  - `$EDITOR` / `GIT_EDITOR` / `core.editor` support for `commit`, `commit --amend`, and `tag -a` (while keeping `-m` / `--no-edit` non-interactive)
+  - Terminal color (`color.ui`, `--color=auto|always|never`) and automatic pager (`GIT_PAGER`, `core.pager`, `--no-pager`, TTY detection) for `diff`, `log`, `show`, `status`, and `oplog`
+  - Rich `git2 log` (`--oneline`, `--graph`, `--decorate`, `--stat`, `-p`, `--all`, `<rev>..<rev>`, `<rev>...<rev>`, `--author`, `--grep`, `--since`/`--until`, `-- <pathspec>...`)
+  - Rich `git2 diff` & `git2 show` (rename/copy detection `-M`/`-C`, `--word-diff`, `--name-only`/`--name-status`, merge commit combined diff, `*.bin -diff` attribute support) and `git2 range-diff` (comparing two commit ranges or before/after rewrite versions from `oplog`)
+  - Interactive hunk staging: `git2 add -p` / `git2 restore -p` (hunk splitting, editing, and transactional index writes inside the 4-phase journal)
+- **Deliverables:**
+  - Safe editor temp-file handoff (respecting `COMMIT_EDITMSG` / hook edits and aborting cleanly on empty message or non-zero editor exit before starting the journal).
+  - Non-TTY / porcelain / `-z` / `--json` paths strictly bypass color and pager so scripting never breaks.
+  - Interactive patch application tested via scripted PTY/stdin harnesses with full `undo` and failpoint coverage.
+- **Exit criteria:**
+  - Interactive `commit`, `add -p`, `restore -p`, `range-diff`, and rich `log`/`diff` pass differential Git checks, preserve clean non-TTY output, and recover byte-for-byte via `git2 undo` and `git2 recover`.
+
+### Milestone 25 — Curated Delegated Tail & Script Plumbing
+
+**Status: Future**
+
+- **Commands:**
+  - Read-only & script-critical plumbing: `git2 config`, `git2 rev-parse`, `git2 reflog` (read/show), `git2 grep`, `git2 blame`, `git2 describe`, `git2 check-ignore`, `git2 merge-base`, `git2 ls-files`, `git2 ls-remote`, `git2 shortlog`, `git2 fsck` (`.git/` object/ref integrity), `git2 archive`
+  - Patch & stateful workflows: `git2 apply`, `git2 format-patch`, `git2 am`, `git2 worktree` (`add`, `list`, `remove`, `move`, `prune`, with safe sidecar warning/archiving on `remove`), `git2 submodule` (`status`, `update`, `init`, `add`), `git2 bisect` (`start`, `good`, `bad`, `reset`, `run`), and `git2 rebase -i`
+- **Deliverables:**
+  - Strict-argv delegation for read-only/script plumbing and `pending/delegated` conflict/rollback wrapping for mutating commands (extending ADR [D021](decisions.md#d021--delegate-multi-step-history-commands-over-pendingdelegated)).
+  - Comprehensive differential Git and crash-recovery test suites written against the public CLI contract—explicitly designed to serve as the exact verification harness when Milestones 30–32 replace these commands with native Rust.
+  - Safe `git2 worktree remove` integration that warns or auto-archives the worktree's `.git/worktrees/<id>/git2/` sidecar rather than silently losing its history.
+- **Exit criteria:**
+  - Every delegated mutating command captures `before_view`, recovers cleanly from interruption or conflicts via `git2 recover [--rollback]`, and passes `git fsck --full --strict` and privacy checks.
+
+---
+
+## v0.7 — Modern Formats, Sidecar Scale & Live Performance
+
+Eliminate common real-world repository refusals in [compatibility.md](compatibility.md) (upholding ADR [D032](decisions.md#d032--amendment-to-d007-expanded-repository-support)) and make `.git/git2/` and `.git/` fast, compact, and maintainable over months of daily use.
+
+### Milestone 26 — Reftable Backend & Sparse Indexes
+
+**Status: Future**
+
+- **Deliverables:**
+  - **Reftable reference storage (`extensions.refStorage = reftable`):** capture, verify, and transactionally restore reftable ref state alongside reflog integration and additive format-3 versioned view records, matching Git's ref visibility and locking semantics.
+  - **Sparse indexes (`index.sparse = true`, `sdir` entries):** decode, semantically validate, retain reachable tree objects for collapsed sparse directory entries, and restore sparse indexes cleanly in `status`, `add`, `commit`, `switch`, `restore`, `stash`, and `undo`.
+  - Extend M22's TLA+ transaction specs and `cargo-fuzz` targets to cover reftable and sparse-index codecs.
+- **Exit criteria:**
+  - Full adoption, status, staging, commit, branch/switch, undo/redo, GC, fuzzing, and child-process crash-recovery suites pass on both reftable and sparse-index repositories (SHA-1 and SHA-256), verified with `git fsck --full --strict`.
+
+### Milestone 27 — Shallow Clones & Safe External Filters / Git LFS
+
+**Status: Future**
+
+- **Deliverables:**
+  - **Shallow clones (`.git/shallow`):** capture shallow boundary metadata explicitly via additive format-3 view records, bound Git object retention cleanly at shallow grafts instead of failing on missing parent history, and restore shallow state faithfully.
+  - **External clean/smudge filters & Git LFS:** explicit, opt-in or policy-bounded support for `filter=` clean/smudge/process drivers (including `git-lfs`), capturing raw worktree bytes and index pointers cleanly so `undo`/`restore --view` never corrupts LFS pointers or drops local large-file edits.
+- **Exit criteria:**
+  - Shallow clones and Git LFS / custom-filter test repositories pass round-trip capture, `add`/`commit`/`switch`/`reset`, `undo`/`redo`, `gc`, and crash-recovery checks without leaking recovery metadata or breaking `git fsck`.
+
+### Milestone 28 — Packed Sidecar Storage, Format Migration & Undo-Safe `.git/` Maintenance
+
+**Status: Future**
+
+- **Commands & features:**
+  - **Packed/delta sidecar storage:** cross-version delta or content-defined-chunk (CDC) + zstd packing for `.git/git2/cas/` so repeated edits to large files do not store full redundant copies over months of daily use, while keeping content-addressed SHA-256 verification and bounded-memory streaming intact.
+  - **Explicit, verified format migration (`git2 sidecar migrate`):** if packed sidecars increment the sidecar marker to format `4\n`, ship an atomic, verified, non-destructive `format 3 -> 4` migrator (preserving rollback safety on interruption) plus TLA+ and `cargo-fuzz` updates for the new pack format.
+  - **Undo-safe `.git/` repository maintenance:** native `git2 repack` / `git2 maintenance` to pack loose `.git/objects/` cleanly without breaking `git2 undo` the way ordinary `git gc` repacking `packed-refs` does today.
+- **Exit criteria:**
+  - Multi-version large-file benchmarks demonstrate substantial sidecar compression savings with unchanged SHA-256 verification, `git2 verify`/`gc` safety, and crash-tested `sidecar migrate`.
+  - Running `git2 maintenance` / `git2 repack` preserves `git2 undo` compatibility and passes `git fsck --full --strict`.
+
+### Milestone 29 — `fsmonitor` Integration & Opt-In Auto-Checkpoint Watcher
+
+**Status: Future**
+
+- **Commands & features:**
+  - **`fsmonitor` / `inotify` fast worktree scans:** consume Git's `fsmonitor` or Linux `inotify` events alongside `.git/git2/statcache` for near-instant `status` and capture on large repositories, falling back transparently to verified full scans on event overflow or missed notifications.
+  - **Opt-in background auto-checkpoint (`git2 watch` / config opt-in):** strictly opt-in, lock-respecting watcher with debouncing so IDE edits made between `git2` commands can be automatically captured as `git2:watch` checkpoints without interfering with interactive mutations.
+- **Exit criteria:**
+  - `fsmonitor`-accelerated scans match full-scan views byte-for-byte under rapid file churn and event-queue overflow tests; concurrent `git2 watch` + interactive commands never corrupt state or deadlock on `.git/git2/lock`.
+
+---
+
+## v0.8 — Zero-`git` Local Binary & Beyond-Git Workflows
+
+Eliminate the runtime dependency on an installed `git` executable for **every local command**, replacing M17 and M25's delegated wrappers with native Rust implementations behind the exact same CLI and differential test suite—and then build beyond-Git stacked/history workflows directly on the native engine with zero rewrite waste. Only network wire transport (`clone`, `fetch`, `pull`, `push`, `ls-remote`) remains delegated until evaluated in M35.
+
+### Milestone 30 — Native Local Read-Only Plumbing & Inspection
+
+**Status: Future**
+
+- **Deliverables:**
+  - Replace M25's delegated read-only commands with native Rust in `git2-core`: `config` (reads), `rev-parse`, `reflog`, `grep` (byte-safe search across worktree/index/trees honoring ignores and pathspecs), `blame` (line-history attribution), `describe`, `check-ignore`, `merge-base`, `ls-files`, `shortlog`, `fsck` (`.git/` object/ref/index verification), and `archive`.
+  - Expand the `PATH=""` offline smoke suite to cover every replaced command.
+- **Exit criteria:**
+  - All M25 read-only differential and refusal tests pass with `PATH=""` (zero installed `git` binary reachable) on Linux.
+
+### Milestone 31 — Native Local Mutating Plumbing, Patching & Worktree/Bisect
+
+**Status: Future**
+
+- **Deliverables:**
+  - Replace M25's delegated mutating plumbing with native Rust inside the 4-phase pending journal: `config` (lockfile-safe writes), `apply`, `format-patch`, `am`, `worktree` management (creating/moving/removing linked worktrees and managing/archiving their per-worktree sidecars natively), `bisect` (journaled binary search with clean `undo`/`reset`), and local `submodule` plumbing.
+  - Expand the `PATH=""` offline smoke suite and failpoint crash matrix to cover every replaced mutating command.
+- **Exit criteria:**
+  - All M25 mutating differential, refusal, undo/redo, and crash-recovery tests pass with `PATH=""` on Linux.
+
+### Milestone 32 — Native Local History, Merge Engine & `rerere`
+
+**Status: Future**
+
+- **Deliverables:**
+  - Native Rust three-way merge engine (ORT-style rename-aware tree merge, content merge with standard conflict markers, multi-stage index entries, and clean conflict-state tracking inside `.git/git2/`).
+  - Native `git2 merge`, `git2 cherry-pick`, `git2 revert`, and `git2 rebase` (including interactive `rebase -i` todo execution, `--onto`, `--update-refs`, `--continue`, `--abort`, `--skip`), amending ADR [D021](decisions.md#d021--delegate-multi-step-history-commands-over-pendingdelegated) while keeping `git2 recover` / `recover --rollback` and undo semantics intact.
+  - Full multi-stage index conflict support in recovery views and native `git2 rerere` (recording and reusing conflict resolutions cleanly across rebases and stacked workflows).
+  - Extend M22's TLA+ specifications and `cargo-fuzz` targets to cover the native merge/rebase conflict state machine and multi-stage index views.
+- **Exit criteria:**
+  - Complete conflict, resolution, `rerere`, abort/rollback, interactive rebase, and crash-recovery matrices pass with `PATH=""` (100% zero-`git` local binary) and match `git fsck --full --strict` and differential Git outcomes.
+
+### Milestone 33 — Beyond-Git Ergonomics: Stacked & History Workflows
+
+**Status: Future**
+
+- **Commands:**
+  - `git2 absorb` (automatically match staged or unstaged hunks to the right earlier unpushed commit as fixups/rewrites, built directly on M32's native engine and undoable in one `git2 undo`)
+  - `git2 restack` (keep stacked descendant branches synchronized cleanly on top of M32's native rebase/`--update-refs` + `rerere` engine)
+  - `git2 split` & `git2 squash` (ergonomic single-command commit splitting and squashing without hand-editing `rebase -i` todo files)
+- **Deliverables:**
+  - 100% ordinary Git compatibility—all rewritten commits and updated branch refs are standard Git objects/refs with zero custom ref namespaces, and zero `git` subprocess dependency (`PATH=""` verified).
+  - Every command runs through verified recovery snapshots so multi-branch restacks or absorbs roll back atomically on conflict or via `git2 undo`.
+- **Exit criteria:**
+  - `absorb`, `restack`, `split`, and `squash` pass `PATH=""` execution, Git-interoperability checks (`git fsck --full --strict`), conflict rollback tests, and full one-step `git2 undo` / `redo` round trips.
+
+---
+
+## v0.9 — Verified Rust Safety Kernels (`Verus` & `Kani`)
+
+After the full native local engine settles, lock in deductive code-level proofs directly on the pure Rust safety kernels alongside end-to-end TLA+ trace validation—without trying to verify external dependencies (`gix`, zlib) or OS syscalls, and without pinning back the main Rust workspace toolchain.
+
+### Milestone 34 — Verified `git2-kernel` (`Verus` & `Kani`) & Full TLA+ Trace Validation
+
+**Status: Future**
+
+- **Deliverables:**
+  - Extract pure, syscall-free, `gix`-free safety logic into a small isolated subcrate (`git2-kernel`, honoring ADR [D005](decisions.md#d005--two-crates-until-a-real-boundary-appears)'s security/verification boundary rule) called directly by `git2-core`:
+    - transaction state-machine transitions and recovery reconciliation logic (including native merge/conflict states);
+    - GC reachability graph and horizon cutoff invariants;
+    - repository-relative path and pathspec safety validator (proving impossibility of `..`, `.`, absolute, empty-component, or `.git` path escapes);
+    - binary codec bounds checks and encode/decode round-trip properties (`View`, `Operation`, `Policy`, `PendingRecord`, `MutationPlan`, packed CAS headers).
+  - Deductive **Verus** proofs for core invariants and **Kani** bounded model-checking harnesses for panic-freedom, overflow-freedom, and codec parsing safety, run in a dedicated pinned-toolchain CI job so the main workspace remains free to track modern Rust.
+  - Complete end-to-end **TLA+ trace validation** across the finished native journal, GC/horizon, packed sidecar, and merge/rebase failpoint suites.
+- **Exit criteria:**
+  - Every `git2-kernel` Verus proof, Kani harness, TLC model check, and trace-validation suite passes cleanly in CI, and `git2-core` delegates all covered safety checks directly to `git2-kernel` with zero duplicated logic.
+
+---
+
+## v1.0 — Linux Durability, Stability & Hardening Gate
+
+Harden the complete, formally verified, zero-`git` Linux daily driver to production durability and freeze its format and CLI before expanding to other platforms.
+
+### Milestone 35 — Durability, Fuzzing, Streaming Retention & `v1.0` Gate
+
+**Status: Future**
+
+- **Deliverables:**
+  - **Power-loss durability testing:** automated filesystem fault-injection / crash-loop suite (e.g., `dm-flakey` / block-layer write-order testing on Linux) verifying durability across `cas/`, `views/`, `operations/`, `pending/`, and `.git/`.
+  - **Long-running fuzzing & property testing:** expand M22's `cargo-fuzz` corpus and property-test suite across all codecs (including packed CAS, reftable, sparse indexes, multi-stage conflicts, and `--json` serializers) and randomized command-sequence recovery invariants.
+  - **Close remaining alpha risks:** stream Git object payloads during capture retention (removing the 128 MiB in-memory object buffer caveat in [compatibility.md](compatibility.md)) and replace string-matched packed object-not-found checks with typed errors.
+  - **Format & CLI stability guarantee:** freeze recovery-store schema stability rules, backward-compatibility/migration commitments, and CLI / `--json` stability guarantees.
+  - **Native wire transport evaluation:** evaluate replacing or complementing delegated `git` remote transport (`clone`/`fetch`/`pull`/`push`/`ls-remote`) with native Rust protocol support (`gix-transport` / smart HTTP & SSH) for a 100% standalone binary.
+  - **Graduate from experimental status on Linux:** remove the experimental/"not safe for important repositories" warning only after every `v1.0` verification gate passes with zero known open data-loss bugs.
+- **Exit criteria:**
+  - Power-loss fault-injection loops, long-running fuzz campaigns, 512 MiB+ streaming capture/retention memory bounds, formal verification suites (M22 & M34), and the full Linux differential + `PATH=""` suites pass with zero known data-loss bugs.
+
+---
+
+## v1.1+ — Cross-Platform & Public Distribution (Lower Priority)
+
+Once the Linux daily driver is feature-complete, zero-`git` locally, formally verified, and durability-hardened, extend the settled design to additional operating systems and distribution channels.
+
+### Milestone 36 — Native macOS & Windows Recovery
 
 **Status: Future**
 
@@ -193,31 +464,16 @@ Bring verified recovery guarantees to macOS and Windows and prepare reproducible
 - **Exit criteria:**
   - Full test and crash-recovery suites pass natively on Linux, macOS, and Windows runners with documented platform-specific semantics.
 
-### Milestone 21 — Release Engineering & Packaging
+### Milestone 37 — Release Engineering & Public Distribution
 
 **Status: Future**
 
 - **Deliverables:**
-  - Automated tag-triggered release workflow producing reproducible binaries/archives (`tar.gz` / `zip`) + SHA-256 checksums across Linux, macOS, and Windows.
+  - Automated tag-triggered release workflow producing reproducible binaries/archives (`tar.gz` / `zip`) + SHA-256 checksums across Linux, macOS, and Windows (building on [scripts/package-release.sh](../scripts/package-release.sh)).
   - Package manager distribution readiness (Homebrew tap/formula, `cargo-binstall` metadata, and crates.io publication readiness for `git2-cli` once explicitly authorized).
-  - Clean user migration/upgrade guide between pre-1.0 recovery format versions (if format `4+` is introduced).
+  - Clean user migration/upgrade guide between recovery format versions (building on M28's `git2 sidecar migrate`).
 - **Exit criteria:**
   - Dry-run release tagging verifies checksums, provenance, and clean installation on every supported OS.
-
----
-
-## v1.0 — Production-Hardened Release
-
-### Milestone 22 — Durability, Stability & 1.0 Gate
-
-**Status: Future**
-
-- **Deliverables:**
-  - **Power-loss durability testing:** automated filesystem fault-injection / crash-loop suite (e.g., `dm-flakey` / block-layer write-order testing on Linux) verifying durability across `cas/`, `views/`, `operations/`, `pending/`, and `.git/`.
-  - **Fuzzing & property testing:** continuous fuzz targets (`cargo-fuzz` / property tests) over all binary codecs (`View`, `Operation`, `Policy`, `PendingRecord`, `DelegatedRecord`, `MutationPlan`, Git objects/indexes) and transaction recovery invariants.
-  - **Format & CLI stability guarantee:** freeze recovery-store schema stability rules, backward-compatibility/migration commitments, and CLI stability guarantees.
-  - **Native transport evaluation:** evaluate replacing or complementing delegated `git` remote transport (`fetch`/`push`/`clone`) with native protocol support where safety or UX justifies it.
-  - **Graduate from experimental status:** remove the experimental/"not safe for important repositories" warning only after every v1.0 verification gate passes with zero known open data-loss bugs.
 
 ---
 
@@ -231,6 +487,10 @@ Bring verified recovery guarantees to macOS and Windows and prepare reproducible
 - Byte-safe Unix path fixtures (non-UTF-8 bytes, spaces, tabs, newlines, leading `-`, symlinks, executables) and case-collision fixtures on macOS/Windows.
 - Deterministic failpoints and child-process `abort()` crash-recovery tests for every new mutating path.
 - Privacy verification proving recovery metadata never leaves `.git/git2/` or leaks over `git push --mirror`.
+- `PATH=""` offline checks for every native local command (zero runtime dependency on installed `git`).
+- `--json` schema snapshot tests for every command supporting structured output (M21+).
+- TLA+ model/trace updates, `cargo-fuzz` targets, and `git2-kernel` Verus/Kani checks whenever protocol state machines, safety validators, or binary codecs change (M22+ / M34+).
+- Integration-test harness hygiene: add new suites as modules under each crate's consolidated integration harness rather than adding standalone test binaries that bloat `target/debug/` (M20+).
 
 ### Review questions
 
@@ -245,7 +505,7 @@ Bring verified recovery guarantees to macOS and Windows and prepare reproducible
 ### Definition of done
 
 1. Supported behavior, limitations, and error cases are explicit in CLI output and docs.
-2. Core logic lives in `git2-core` cleanly separated from `git2-cli` presentation.
-3. Differential, refusal, corruption, and crash-recovery tests exist and pass with no ignored (`#[ignore]`) placeholders.
+2. Core logic lives in `git2-core` (and `git2-kernel` for formally verified pure logic once introduced in M34) cleanly separated from `git2-cli` presentation.
+3. Differential, refusal, corruption, crash-recovery, and (where applicable) `PATH=""`, `--json`, TLA+, fuzz, and Verus/Kani tests exist and pass with no ignored (`#[ignore]`) placeholders.
 4. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` pass cleanly.
 5. `README.md`, `docs/cli.md`, `docs/compatibility.md`, `docs/recovery-format.md`, `docs/decisions.md`, `docs/development.md`, `docs/runbook.md`, and `CHANGELOG.md` match the implementation with zero broken links.

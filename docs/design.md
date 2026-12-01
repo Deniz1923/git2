@@ -39,17 +39,17 @@ The ordinary Git repository remains authoritative for collaboration and interope
 
 The core currently owns:
 
-- SHA-1 object identifiers and canonical Git object hashing;
-- byte-safe raw objects, signatures, commits, trees, and tree modes;
+- SHA-1 and SHA-256 object identifiers and canonical Git object hashing;
+- byte-safe raw objects, signatures, commits, trees, tree modes, and annotated tags;
 - atomic loose-object writes and verified loose-object reads;
 - packed-object reads delegated to `gix`;
-- supported-repository discovery and refusal checks;
-- snapshot capture of HEAD, refs, index, and eligible worktree entries;
-- SHA-256 zlib-compressed content-addressed recovery storage (format 3);
+- supported-repository discovery (including linked worktrees, `.git` files, sparse checkouts with regular indexes, and opaque gitlinks) and refusal checks;
+- snapshot capture of HEAD, refs, `.git/logs/refs/stash`, index, and eligible worktree entries;
+- SHA-256 zlib-compressed content-addressed recovery storage (format 3) with streaming 64 KiB CAS I/O;
 - Git object-closure retention and explicit `checkpoint` capture;
-- immutable views and operation records;
-- advisory locking and external-change import;
-- deterministic two-column status modeling.
+- immutable views, operation records, `.git/git2/horizon`, explicit `storage` reporting, and reachability-verified `gc`;
+- advisory locking, `.git/git2/statcache` incremental scans, multi-phase concurrency checks, and external-change import;
+- native reflog writes, GPG/SSH signing, opt-in client hooks, and deterministic two-column status modeling (with optional `-M` rename detection).
 
 The core is private to this workspace before 1.0. Rust APIs may change freely; Git writes and documented recovery-format compatibility require explicit review.
 
@@ -82,21 +82,21 @@ git2 implements the semantics that teach and distinguish the project, while reus
 | Index decoding and filter/attribute evaluation | `gix` |
 | Ignore/path traversal and status plumbing | `gix` |
 | SHA-1 and SHA-256 compression/digests | focused Rust crates |
-| Clone, fetch, pull, push, and remote transport | installed `git` via strict argv |
+| Clone, fetch, pull, push, remote transport, and multi-step history (`merge`, `rebase`, `cherry-pick`, `revert`) | installed `git` via strict argv (local history moves to native Rust in M32) |
 
-Subprocesses use explicit argument vectors with `-c protocol.ext.allow=never` and `--` argument barriers—never shell interpolation. All local commands retain zero runtime dependency on an installed `git` binary.
+Subprocesses use explicit argument vectors with `-c protocol.ext.allow=never` and `--` argument barriers—never shell interpolation. Native local commands retain zero runtime dependency on an installed `git` binary (verified with `PATH=""`, except for opt-in hooks and signing programs).
 
 ## Data domains
 
 ### Git domain
 
-Git object IDs are SHA-1 for the current target. Object bytes follow Git’s canonical format:
+Git object IDs support both SHA-1 (20 bytes / 40 hex) and SHA-256 (32 bytes / 64 hex) repositories. Object bytes follow Git’s canonical format:
 
 ```text
 <kind> <decimal-length> NUL <payload>
 ```
 
-Commit messages, identities, header values, and paths are bytes, not assumed UTF-8. Tree entries retain order when parsed and serialized. Gitlinks can be represented by the object model but are rejected by repository adoption because submodule state is not recoverable yet.
+Commit messages, identities, header values, and paths are bytes, not assumed UTF-8. Tree entries retain order when parsed and serialized. Gitlinks (`160000`) are captured and restored as opaque pinned pointers that retain no submodule objects; nested or uninitialized submodules under the worktree are refused at capture.
 
 ### Recovery domain
 
@@ -105,14 +105,14 @@ Recovery content, views, and operations use SHA-256 identifiers. This intentiona
 A view captures:
 
 - raw `.git/HEAD` bytes;
-- loose ref files below `.git/refs/`;
+- loose ref files below `.git/refs/` (plus `.git/logs/refs/stash` verbatim as a named view ref entry);
 - raw `.git/packed-refs`, if present;
 - raw index bytes, if an index exists;
 - present tracked worktree entries;
 - present non-ignored untracked worktree entries;
 - regular/executable/symlink kind and content for each captured path.
 
-Ignored files, Git config, hooks, reflogs, object packs, remotes, and platform metadata such as ownership are not part of a view.
+Ignored files, Git config, hooks, generic reflogs (other than `.git/logs/refs/stash`), object packs, remotes, and platform metadata such as ownership are not part of a view.
 
 An operation links a parent operation and before/after view IDs with a kind and Unix timestamp. Existing operation and view records are immutable.
 
@@ -156,20 +156,20 @@ Status uses `gix` to compare HEAD → index and index → worktree. git2 merges 
 
 ## Implemented mutation protocol
 
-Implemented native Git mutations (`restore`, `reset`, `undo`, `add`, `commit`, `branch`, `switch`, `tag`, and recovery via `recover`) run through a constrained 4-phase (`Prepared -> Applying -> Finalizing -> Committed`) state machine over a fixed vocabulary of primitive checked actions:
+Implemented native Git mutations (`restore` view and path, `reset`, `undo`, `redo`, `add`, `clean`, `stash`, `commit`, `commit --amend`, `branch`, `switch`, `tag`, and recovery via `recover`) run through a constrained 4-phase (`Prepared -> Applying -> Finalizing -> Committed`) state machine over a fixed vocabulary of primitive checked actions:
 
 1. Validate all repository and command preconditions.
 2. Acquire the git2 recovery lock.
 3. Import any state change made by another Git client.
 4. Persist and fsync the complete pre-operation view.
 5. Write and fsync a pending transaction record (`Prepared`).
-6. Advance through `Applying` using individually verifiable primitive actions (object rehydration, checked worktree writes/removals, empty-directory updates, index writes/removals, and transactional ref/HEAD updates).
+6. Advance through `Applying` using individually verifiable primitive actions (object rehydration, checked worktree writes/removals, empty-directory updates, index writes/removals, transactional ref/HEAD updates, and append-only reflog updates).
 7. Capture and verify the post-operation view (`Finalizing`), append the immutable git2 operation, and atomically update git2 HEAD (`Committed`).
 8. Remove the pending record and sync its directory.
 
 On startup, `git2 recover` reconciles a pending record idempotently before another mutation: aborting cleanly if `Prepared`, resuming and finalizing if `Applying`/`Finalizing`, or cleaning pending state without duplicating history if recovery `HEAD` already selected the deterministic operation ID. (`--rollback` can also revert un-selected `Prepared`/`Applying`/`Finalizing` states.)
 
-Delegated network/remote mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`) capture and sync `before_view` first, then persist `.git/git2/pending/delegated` (`PendingPhase::Delegated = 5`) before invoking installed `git` via strict argv. If `git pull --merge` or `--rebase` stops with unresolved conflicts or a process is killed mid-flight, `pending/delegated` remains active: `git2 recover --rollback` removes transient conflict state (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/`, `rebase-apply/`, `sequencer/`, etc.) and restores `before_view`, whereas manually resolving conflicts in Git and running `git2 recover` strips optional `REUC` index extensions and finalizes an undoable operation. `git2:push` records are explicitly refused by `git2 undo`.
+Delegated network/remote mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`) and delegated multi-step history commands (`merge`, `rebase`, `cherry-pick`, `revert`) capture and sync `before_view` first, then persist `.git/git2/pending/delegated` (`PendingPhase::Delegated = 5`) before invoking installed `git` via strict argv. If `git pull --merge`/`--rebase` or a delegated history command stops with unresolved conflicts or a process is killed mid-flight, `pending/delegated` remains active: `--abort` / `git2 recover --rollback` removes transient conflict state (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/`, `rebase-apply/`, `sequencer/`, etc.) and restores `before_view`, whereas manually resolving conflicts in Git and running `--continue` / `git2 recover` strips optional `REUC` index extensions and finalizes an undoable operation. `git2:push` records are explicitly refused by `git2 undo`.
 
 ## Undo semantics
 
@@ -202,11 +202,11 @@ The following invariants are enforced in the current implementation:
 - Ref and index writes use staged-inode lock attribution and compare-and-swap semantics.
 - The pre-operation view remains reachable even if post-operation capture fails.
 
-Remaining `v0.3+` hardening targets (streaming CAS capture/decompression, multi-phase concurrent ordinary-`git` race detection, and power-loss fault injection) are tracked in the [roadmap](roadmap.md).
+Remaining hardening targets (TLA+ protocol specs, `Verus`/`Kani` verified safety kernels, `cargo-fuzz` codec fuzzing, `dm-flakey` power-loss fault injection, and streaming Git-object retention during capture) are tracked in the [roadmap](roadmap.md).
 
 ## Concurrency model
 
-The advisory lock under `.git/git2/lock` serializes cooperating `git2` writers. Ordinary `git` does not take this lock and uses `.git/*.lock` files instead, which `git2` detects and refuses untouched via staged-inode attribution. Full multi-phase consistency/retry checks across concurrent ordinary `git` worktree/ref modifications remain a planned `v0.3` (Milestone 16) improvement.
+The advisory lock under `.git/git2/lock` serializes cooperating `git2` writers. Ordinary `git` does not take this lock and uses `.git/*.lock` files instead, which `git2` detects and refuses untouched (via foreign-lock checks on capture and staged-inode attribution inside mutations). Captures use the owner-private, rebuildable `.git/git2/statcache` with whole-second racy-clean protection and multi-phase before/after fingerprinting of `HEAD`, refs, index, and file metadata—retrying up to three times on concurrent drift and re-capturing the full live view immediately before entering `Applying`.
 
 ## Error policy
 
@@ -214,8 +214,8 @@ The default is refusal, not best effort. Unknown formats, corrupt content, unsup
 
 ## Performance and storage
 
-Snapshots are content-addressed, so unchanged file and index bytes deduplicate naturally. Views and operations are small immutable records. There is no garbage collector or silent pruning policy yet.
+Snapshots are content-addressed and zlib-compressed in `cas/` (format 3), so unchanged file and index bytes deduplicate naturally. Views and operations are small immutable records. Recovery data is never pruned automatically (ADR [D014](decisions.md#d014--no-silent-recovery-pruning)): `git2 storage` reports the footprint and reachability split, and `git2 gc [--dry-run] [--keep-last N | --keep-days D]` prunes only unreachable records after verifying every record and durably publishing `.git/git2/horizon`.
 
-The CLI warns when an adoption captures at least 5 GiB. The default limit is 100 MiB per eligible regular file. `--max-file-mib` sets a persisted limit of up to 1024 MiB. Keeping per-file bounds tight prevents unbounded memory use during in-memory captures and restores.
+The CLI warns when an adoption captures at least 5 GiB. The default limit is 100 MiB per eligible regular file; `--max-file-mib` sets a persisted limit of up to 1024 MiB. Eligible regular-file capture, restore, and loose-object rehydration stream in 64 KiB chunks with bounded memory (< 128 MiB RSS verified on a 512 MiB file), while Git-object payload retention during capture still materializes individual objects up to 128 MiB.
 
-Future performance work should follow correctness evidence: streaming CAS writes, bounded memory, incremental scans, and explicit `git2 gc` reporting are later milestones.
+Future storage and performance milestones add cross-version packed/delta CAS storage and undo-safe `.git/` repacking (M28), `fsmonitor` fast scanning (M29), and streaming Git-object capture retention (M35).
