@@ -1,0 +1,810 @@
+//! Command-line argument definitions and parsers for `git2`.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use clap::{Args, Parser, Subcommand};
+#[cfg(unix)]
+use git2_core::log::DEFAULT_LOG_COUNT;
+use git2_core::object::GitOid;
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+pub(crate) struct HookCliFlags {
+    pub(crate) run_hooks: bool,
+    pub(crate) no_verify: bool,
+}
+
+/// A learning-first Git-compatible client with local recovery.
+#[derive(Parser)]
+#[command(name = "git2", version, about)]
+pub(crate) struct Cli {
+    #[command(subcommand)]
+    pub(crate) command: Command,
+}
+
+/// Similarity threshold accepted by `git2 status -M` / `--find-renames`.
+///
+/// The value is a fraction in `0.0..=1.0`, parsed exactly like Git's
+/// `parse_rename_score`: digits form `num / 10^digits` (so `-M9` is `0.9` and
+/// `-M100` is `0.1`), a `.` restarts the fraction, and `%` sets the scale to
+/// `100` (`100%` therefore requires an exact rename).
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RenameThreshold(pub(crate) f32);
+
+#[cfg(unix)]
+impl FromStr for RenameThreshold {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        // Direct port of Git's `parse_rename_score` in diff.c.
+        let bytes = value.as_bytes();
+        let mut num: u64 = 0;
+        let mut scale: u64 = 1;
+        let mut dot = false;
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if !dot && byte == b'.' {
+                scale = 1;
+                dot = true;
+            } else if byte == b'%' {
+                scale = if dot { scale * 100 } else { 100 };
+                index += 1;
+                break;
+            } else if byte.is_ascii_digit() {
+                if scale < 100_000 {
+                    scale *= 10;
+                    num = num * 10 + u64::from(byte - b'0');
+                }
+            } else {
+                break;
+            }
+            index += 1;
+        }
+        if index != bytes.len() {
+            return Err(format!(
+                "invalid rename similarity '{value}'; expected a percentage"
+            ));
+        }
+        // Git's internal score is `num >= scale ? MAX_SCORE : num * MAX_SCORE / scale`.
+        // Permille keeps sub-percent thresholds exact and converts losslessly to f32.
+        let permille = if num >= scale {
+            1000_u16
+        } else {
+            u16::try_from(num * 1000 / scale).expect("num < scale bounds the quotient")
+        };
+        // Git treats a parsed score of zero as "unset" and falls back to its
+        // 50% default, so `-M0` and `-M0%` behave like a bare `-M`.
+        let permille = if permille == 0 { 500 } else { permille };
+        Ok(Self(f32::from(permille) / 1000.0))
+    }
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Command {
+    /// Capture a recovery baseline for an existing supported Git repository.
+    #[cfg(unix)]
+    Adopt {
+        /// Refuse eligible files larger than this many MiB.
+        #[arg(long, default_value_t = 100)]
+        max_file_mib: u64,
+    },
+
+    /// Save an explicit checkpoint of an adopted repository.
+    #[cfg(unix)]
+    Checkpoint,
+
+    /// Stage literal file or directory paths (including deletions) or `--all` into the index.
+    #[cfg(unix)]
+    Add {
+        /// Stage all non-ignored and tracked changes, including deletions, across the repository.
+        #[arg(short = 'A', long, conflicts_with = "paths")]
+        all: bool,
+
+        /// Literal files or directories relative to the current directory (use `--` for leading `-`).
+        #[arg(value_name = "PATH")]
+        paths: Vec<OsString>,
+    },
+
+    /// Remove captured non-ignored untracked files (dry run unless `-f` is given).
+    #[cfg(unix)]
+    Clean {
+        /// Preview removals without touching the worktree (implied without `-f`).
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+
+        /// Actually remove the in-scope untracked entries.
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Include wholly-untracked directories recursively.
+        #[arg(short = 'd')]
+        dirs: bool,
+
+        /// Literal files or directories relative to the current directory (use `--` for leading `-`).
+        #[arg(value_name = "PATH")]
+        paths: Vec<OsString>,
+    },
+
+    /// Stash local changes, or manage the stash list (`push`, `list`, `show`, `apply`, `pop`, `drop`).
+    #[cfg(unix)]
+    Stash(StashArgs),
+
+    /// Record staged changes as a new commit, or amend the current commit.
+    #[cfg(unix)]
+    #[allow(clippy::struct_excessive_bools)]
+    Commit {
+        /// Replace the current commit instead of creating a new one.
+        #[arg(long)]
+        amend: bool,
+
+        /// Commit message describing the staged snapshot.
+        #[arg(
+            short = 'm',
+            long = "message",
+            value_name = "MESSAGE",
+            required_unless_present_any = ["amend", "no_edit"]
+        )]
+        message: Option<String>,
+
+        /// Reuse the current commit's message without opening an editor (requires --amend).
+        #[arg(long)]
+        no_edit: bool,
+
+        /// Sign the commit with GPG or SSH, optionally using the given key ID.
+        ///
+        /// Three states matter: absent (follow config), present without a value (`-S`), and
+        /// present with a key (`-S<keyid>`).
+        #[allow(clippy::option_option)]
+        #[arg(short = 'S', long = "gpg-sign", value_name = "KEYID", num_args = 0..=1)]
+        gpg_sign: Option<Option<String>>,
+
+        /// Do not sign, overriding `commit.gpgSign`.
+        #[arg(long = "no-gpg-sign", conflicts_with = "gpg_sign")]
+        no_gpg_sign: bool,
+
+        /// Run opt-in client hooks (also enabled by `git2.runHooks = true`).
+        #[arg(long)]
+        run_hooks: bool,
+
+        /// Skip all commit hooks without needing an opt-in (like git commit --no-verify).
+        #[arg(long)]
+        no_verify: bool,
+    },
+
+    /// Show bounded first-parent commit history reachable from HEAD.
+    #[cfg(unix)]
+    Log {
+        /// Limit the number of commits shown (default 50, max 10000).
+        #[arg(short = 'n', long = "max-count", default_value_t = DEFAULT_LOG_COUNT)]
+        max_count: usize,
+    },
+
+    /// List, create, rename, or delete local branches.
+    #[cfg(unix)]
+    Branch(BranchArgs),
+
+    /// Switch branches or detach HEAD safely with dirty-worktree overwrite protection.
+    #[cfg(unix)]
+    Switch(SwitchArgs),
+
+    /// List, create (lightweight or annotated), or delete tags.
+    #[cfg(unix)]
+    Tag(TagArgs),
+
+    /// Restore literal paths from the index or a revision, or a recorded recovery view.
+    #[cfg(unix)]
+    Restore(RestoreArgs),
+
+    /// Move HEAD (or the current branch), optionally resetting index and worktree paths.
+    #[cfg(unix)]
+    Reset {
+        /// Move only HEAD or the current branch without changing index or working tree.
+        #[arg(long, group = "mode")]
+        soft: bool,
+
+        /// Reset HEAD (or its branch) and the index without changing working tree (default).
+        #[arg(long, group = "mode")]
+        mixed: bool,
+
+        /// Reset HEAD (or its branch), index, and tracked working tree paths.
+        #[arg(long, group = "mode")]
+        hard: bool,
+
+        /// Commit target (`HEAD`, local branch, full commit ID, and optional `~N`).
+        #[arg(default_value = "HEAD")]
+        commit: String,
+    },
+
+    /// Undo the latest eligible completed git2 mutation (or undo an undo to redo).
+    #[cfg(unix)]
+    Undo {
+        /// Preview changes without modifying Git state or recovery history.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Redo the latest undone operation by re-applying its view as a new operation.
+    #[cfg(unix)]
+    Redo {
+        /// Preview changes without modifying Git state or recovery history.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Inspect, reconcile, or roll back an interrupted pending transaction.
+    #[cfg(unix)]
+    Recover {
+        /// Inspect pending transaction status without modifying anything.
+        #[arg(long, conflicts_with = "rollback")]
+        status: bool,
+
+        /// Roll back an un-selected pending transaction to its pre-operation view.
+        #[arg(long, conflicts_with = "status")]
+        rollback: bool,
+    },
+
+    /// Show the immutable local operation history, newest first.
+    #[cfg(unix)]
+    Oplog(OplogArgs),
+
+    /// Report the on-disk footprint of the private recovery sidecar.
+    #[cfg(unix)]
+    Storage {
+        /// Emit stable `key value` lines for scripts.
+        #[arg(long)]
+        porcelain: bool,
+    },
+
+    /// Remove unreachable recovery records, optionally past a retention horizon.
+    #[cfg(unix)]
+    Gc {
+        /// Preview removals without writing anything or taking the advisory lock.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Keep only the newest N operations (never drops the selected operation).
+        #[arg(long, group = "horizon", value_name = "N")]
+        keep_last: Option<usize>,
+
+        /// Keep operations newer than this many days (never drops the selected operation).
+        #[arg(long, group = "horizon", value_name = "DAYS")]
+        keep_days: Option<u64>,
+
+        /// Emit stable `key value` lines for scripts.
+        #[arg(long)]
+        porcelain: bool,
+    },
+
+    /// Show changes between HEAD, the index, and the working tree.
+    #[cfg(unix)]
+    Status {
+        /// Terminate records with NUL for byte-safe scripting.
+        #[arg(short = 'z', long)]
+        nul: bool,
+
+        /// Detect renames between HEAD and the index (default 50% similarity).
+        ///
+        /// Values follow Git: `-M9` is 90%, `-M100` is 10%, and only a trailing
+        /// `%` makes the number a literal percentage (`-M100%` is exact).
+        /// Examples: `-M90`, `-M90%`, `--find-renames=90`, `-M.9`.
+        #[arg(
+            short = 'M',
+            long = "find-renames",
+            num_args = 0..=1,
+            default_missing_value = "50",
+            value_name = "n"
+        )]
+        find_renames: Option<RenameThreshold>,
+    },
+
+    /// Show Git-style unified diffs or a compact change summary.
+    #[cfg(unix)]
+    Diff {
+        /// Compare HEAD (or the given commit) with the index instead of the working tree.
+        #[arg(long, visible_alias = "cached")]
+        staged: bool,
+
+        /// Show a compact diffstat instead of the full patch.
+        #[arg(long)]
+        stat: bool,
+
+        /// Commit revisions or literal paths; Git-style disambiguation applies without `--`.
+        #[arg(value_name = "ARG")]
+        args: Vec<OsString>,
+
+        /// Literal files or directories relative to the current directory (after `--`).
+        #[arg(last = true, value_name = "PATH")]
+        paths: Vec<OsString>,
+    },
+
+    /// Inspect a commit, tag, tree, or blob object (defaults to HEAD).
+    #[cfg(unix)]
+    Show {
+        /// Revision or object ID to inspect.
+        #[arg(value_name = "OBJECT")]
+        object: Option<String>,
+    },
+
+    /// Manage configured remote repositories (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`).
+    #[cfg(unix)]
+    Remote(RemoteArgs),
+
+    /// Clone a repository and adopt it into local `.git/git2/` recovery storage.
+    #[cfg(unix)]
+    Clone {
+        /// Check out this branch instead of the remote's HEAD branch.
+        #[arg(short = 'b', long)]
+        branch: Option<String>,
+
+        /// Name to assign the upstream remote instead of `origin`.
+        #[arg(short = 'o', long, value_name = "NAME")]
+        origin: Option<String>,
+
+        /// Skip automatic `.git/git2/` recovery adoption after cloning.
+        #[arg(long)]
+        no_adopt: bool,
+
+        /// Refuse eligible files larger than this many MiB when auto-adopting.
+        #[arg(long, default_value_t = 100)]
+        max_file_mib: u64,
+
+        /// Source repository URL or path.
+        #[arg(value_name = "URL")]
+        url: String,
+
+        /// Destination working directory.
+        #[arg(value_name = "DIRECTORY")]
+        directory: Option<PathBuf>,
+    },
+
+    /// Fetch objects and refs from a remote into an adopted repository.
+    #[cfg(unix)]
+    Fetch {
+        /// Fetch from all configured remotes.
+        #[arg(long)]
+        all: bool,
+
+        /// Prune deleted remote-tracking branches.
+        #[arg(short = 'p', long)]
+        prune: bool,
+
+        /// Fetch all tags from the remote.
+        #[arg(short = 't', long)]
+        tags: bool,
+
+        /// Remote name or URL to fetch from.
+        #[arg(value_name = "REMOTE")]
+        remote: Option<String>,
+
+        /// Explicit refspecs to fetch.
+        #[arg(value_name = "REFSPEC")]
+        refspecs: Vec<String>,
+    },
+
+    /// Fetch and update the current branch (`--ff-only` by default; `--merge`/`--rebase` are conflict-recoverable).
+    #[cfg(unix)]
+    Pull(PullArgs),
+
+    /// Push local refs to a remote repository (not undoable by local `git2 undo`).
+    #[cfg(unix)]
+    Push(PushArgs),
+
+    /// Merge a commit into the current branch (delegated to Git, conflict-recoverable).
+    #[cfg(unix)]
+    Merge(MergeArgs),
+
+    /// Rebase the current branch onto an upstream (delegated to Git, conflict-recoverable).
+    #[cfg(unix)]
+    Rebase(RebaseArgs),
+
+    /// Cherry-pick commits onto the current branch (delegated to Git, conflict-recoverable).
+    #[cfg(unix)]
+    CherryPick(PickArgs),
+
+    /// Revert commits on the current branch (delegated to Git, conflict-recoverable).
+    #[cfg(unix)]
+    Revert(PickArgs),
+
+    /// Inspect the object layer while the user-facing commands are built.
+    Debug(DebugArgs),
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct StashArgs {
+    /// Include non-ignored untracked files in the stash (default push only).
+    #[arg(short = 'u', long = "include-untracked")]
+    pub(crate) include_untracked: bool,
+
+    /// Stash message, producing `On <branch>: <msg>` instead of `WIP on ...`.
+    #[arg(short = 'm', long = "message", value_name = "MESSAGE")]
+    pub(crate) message: Option<String>,
+
+    #[command(subcommand)]
+    pub(crate) command: Option<StashCommand>,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+pub(crate) enum StashCommand {
+    /// Save local changes to a new stash entry (the default).
+    Push {
+        /// Include non-ignored untracked files.
+        #[arg(short = 'u', long = "include-untracked")]
+        include_untracked: bool,
+        /// Stash message.
+        #[arg(short = 'm', long = "message", value_name = "MESSAGE")]
+        message: Option<String>,
+    },
+    /// List stash entries, newest first.
+    List,
+    /// Show a stash's diffstat (default) or unified patch.
+    Show {
+        /// Print the patch instead of the diffstat.
+        #[arg(short = 'p')]
+        patch: bool,
+        /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
+        stash: Option<String>,
+    },
+    /// Apply a stash without dropping it.
+    Apply {
+        /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
+        stash: Option<String>,
+    },
+    /// Apply a stash and drop it in one journaled transaction.
+    Pop {
+        /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
+        stash: Option<String>,
+    },
+    /// Drop a stash entry from the stash list.
+    Drop {
+        /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
+        stash: Option<String>,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct OplogArgs {
+    /// Limit the number of matching operations shown (newest first).
+    #[arg(short = 'n', long = "max-count", value_name = "N")]
+    pub(crate) max_count: Option<usize>,
+
+    /// Print one abbreviated line per operation.
+    #[arg(long)]
+    pub(crate) oneline: bool,
+
+    /// Show only this exact kind (`reset` also matches `git2:reset`).
+    #[arg(long, value_name = "KIND")]
+    pub(crate) kind: Option<String>,
+
+    /// Show operations at or after Unix seconds, YYYY-MM-DD, or YYYY-MM-DDTHH:MM:SSZ.
+    #[arg(long, value_name = "TIME")]
+    pub(crate) since: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct BranchArgs {
+    /// Show commit hash and subject alongside each branch.
+    #[arg(short = 'v', long, conflicts_with_all = ["delete", "force_delete", "move_branch"])]
+    pub(crate) verbose: bool,
+
+    /// Delete a fully merged branch.
+    #[arg(short = 'd', long, conflicts_with_all = ["force_delete", "move_branch"])]
+    pub(crate) delete: bool,
+
+    /// Force-delete a branch regardless of merge status.
+    #[arg(short = 'D', conflicts_with_all = ["delete", "move_branch"])]
+    pub(crate) force_delete: bool,
+
+    /// Rename a branch (`[<old>] <new>`).
+    #[arg(short = 'm', long = "move", conflicts_with_all = ["delete", "force_delete"])]
+    pub(crate) move_branch: bool,
+
+    /// Branch name(s) or start point.
+    #[arg(value_name = "ARG")]
+    pub(crate) args: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct RestoreArgs {
+    /// Recovery view identifier: full 64-character ID or a unique prefix of at least 8 hex
+    /// characters (mutually exclusive with paths and flags).
+    #[arg(
+        long,
+        value_name = "VIEW",
+        conflicts_with_all = ["staged", "worktree", "source", "paths"]
+    )]
+    pub(crate) view: Option<String>,
+
+    /// Restore index entries for the matched paths (source defaults to HEAD).
+    #[arg(long, conflicts_with = "view")]
+    pub(crate) staged: bool,
+
+    /// Restore worktree files for the matched paths (source defaults to the index).
+    #[arg(long, conflicts_with = "view")]
+    pub(crate) worktree: bool,
+
+    /// Revision whose tree supplies the restored blobs.
+    #[arg(short = 's', long, value_name = "REV", conflicts_with = "view")]
+    pub(crate) source: Option<String>,
+
+    /// Preview changes without modifying Git state or recovery history.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+
+    /// Literal files or directories relative to the current directory (use `--` for leading `-`).
+    #[arg(value_name = "PATH")]
+    pub(crate) paths: Vec<OsString>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct SwitchArgs {
+    /// Run opt-in client hooks such as `post-checkout` (also enabled by `git2.runHooks = true`).
+    #[arg(long)]
+    pub(crate) run_hooks: bool,
+
+    /// Create a new branch at `<start-point>` (or `HEAD`) and switch to it.
+    #[arg(short = 'c', long, value_name = "NEW_BRANCH", conflicts_with_all = ["force_create", "detach"])]
+    pub(crate) create: Option<String>,
+
+    /// Create or reset `<NEW_BRANCH>` to `<start-point>` (or `HEAD`) and switch to it.
+    #[arg(short = 'C', long, value_name = "NEW_BRANCH", conflicts_with_all = ["create", "detach"])]
+    pub(crate) force_create: Option<String>,
+
+    /// Detach `HEAD` at a commit, branch, or tag instead of switching to a branch.
+    #[arg(short = 'd', long, conflicts_with_all = ["create", "force_create"])]
+    pub(crate) detach: bool,
+
+    /// Target branch or commit/tag revision.
+    #[arg(value_name = "TARGET")]
+    pub(crate) target: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct TagArgs {
+    /// List tags.
+    #[arg(short = 'l', long, conflicts_with_all = ["annotate", "message", "delete"])]
+    pub(crate) list: bool,
+
+    /// Create an annotated tag object (requires `-m`).
+    #[arg(short = 'a', long, conflicts_with = "delete")]
+    pub(crate) annotate: bool,
+
+    /// Create a signed annotated tag (implies `-a`; requires `-m`).
+    #[arg(short = 's', long, conflicts_with_all = ["delete", "list"])]
+    pub(crate) sign: bool,
+
+    /// Sign an annotated tag with the given key (implies `-s`).
+    #[arg(
+        short = 'u',
+        long = "local-user",
+        value_name = "KEYID",
+        conflicts_with_all = ["delete", "list", "sign"]
+    )]
+    pub(crate) local_user: Option<String>,
+
+    /// Tag message for an annotated tag.
+    #[arg(
+        short = 'm',
+        long = "message",
+        value_name = "MESSAGE",
+        conflicts_with = "delete"
+    )]
+    pub(crate) message: Option<String>,
+
+    /// Delete a tag.
+    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "list"])]
+    pub(crate) delete: bool,
+
+    /// Tag name and optional target commit/object.
+    #[arg(value_name = "ARG")]
+    pub(crate) args: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct PullArgs {
+    /// Only allow fast-forward updates (default).
+    #[arg(long, group = "pull_mode")]
+    pub(crate) ff_only: bool,
+
+    /// Allow non-fast-forward merge commits (conflict-recoverable).
+    #[arg(long, group = "pull_mode")]
+    pub(crate) merge: bool,
+
+    /// Rebase local commits onto upstream (conflict-recoverable).
+    #[arg(long, group = "pull_mode")]
+    pub(crate) rebase: bool,
+
+    /// Prune deleted remote-tracking branches during fetch.
+    #[arg(short = 'p', long)]
+    pub(crate) prune: bool,
+
+    /// Remote name or URL to pull from.
+    #[arg(value_name = "REMOTE")]
+    pub(crate) remote: Option<String>,
+
+    /// Explicit refspecs to pull.
+    #[arg(value_name = "REFSPEC")]
+    pub(crate) refspecs: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct PushArgs {
+    /// Set upstream tracking reference for pushed branches.
+    #[arg(short = 'u', long)]
+    pub(crate) set_upstream: bool,
+
+    /// Push all local tags.
+    #[arg(long)]
+    pub(crate) tags: bool,
+
+    /// Delete the named remote refs.
+    #[arg(short = 'd', long)]
+    pub(crate) delete: bool,
+
+    /// Protect remote branch tips with `--force-with-lease`.
+    #[arg(long, conflicts_with = "force")]
+    pub(crate) force_with_lease: bool,
+
+    /// Force-update remote refs without lease protection.
+    #[arg(short = 'f', long, conflicts_with = "force_with_lease")]
+    pub(crate) force: bool,
+
+    /// Preview push updates without sending refs to the remote.
+    #[arg(short = 'n', long)]
+    pub(crate) dry_run: bool,
+
+    /// Remote name or URL to push to.
+    #[arg(value_name = "REMOTE")]
+    pub(crate) remote: Option<String>,
+
+    /// Explicit refspecs to push.
+    #[arg(value_name = "REFSPEC")]
+    pub(crate) refspecs: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct RemoteArgs {
+    /// Show URLs alongside remote names when listing remotes.
+    #[arg(short = 'v', long)]
+    pub(crate) verbose: bool,
+
+    #[command(subcommand)]
+    pub(crate) command: Option<RemoteCommand>,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+pub(crate) enum RemoteCommand {
+    /// Add a new remote repository.
+    Add { name: String, url: String },
+    /// Remove a configured remote repository.
+    Remove { name: String },
+    /// Rename a configured remote repository.
+    Rename { old: String, new: String },
+    /// Print configured URLs for a remote repository.
+    GetUrl {
+        #[arg(long)]
+        push: bool,
+        #[arg(long)]
+        all: bool,
+        name: String,
+    },
+    /// Change the URL of an existing remote repository.
+    SetUrl {
+        #[arg(long)]
+        push: bool,
+        name: String,
+        new_url: String,
+        old_url: Option<String>,
+    },
+}
+
+/// Shared `--continue` / `--abort` lifecycle flags for delegated history commands.
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct ContinueAbortArgs {
+    /// Finish a stopped operation after resolving conflicts in Git.
+    #[arg(long = "continue", conflicts_with = "abort")]
+    pub(crate) continue_op: bool,
+
+    /// Abort a stopped operation and restore the pre-command view byte-for-byte.
+    #[arg(long, conflicts_with = "continue_op")]
+    pub(crate) abort: bool,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct MergeArgs {
+    /// Refuse a non-fast-forward merge instead of creating a merge commit.
+    #[arg(long, group = "merge_mode", conflicts_with_all = ["continue_op", "abort"])]
+    pub(crate) ff_only: bool,
+
+    /// Always create a merge commit, even for a fast-forward update.
+    #[arg(long, group = "merge_mode", conflicts_with_all = ["continue_op", "abort"])]
+    pub(crate) no_ff: bool,
+
+    /// Merge commit message (passed to Git as `-m <msg>`).
+    #[arg(short = 'm', long = "message", value_name = "MESSAGE", conflicts_with_all = ["continue_op", "abort"])]
+    pub(crate) message: Option<String>,
+
+    #[command(flatten)]
+    pub(crate) action: ContinueAbortArgs,
+
+    /// Commit, branch, tag, or revision to merge.
+    #[arg(value_name = "COMMIT", required_unless_present_any = ["continue_op", "abort"])]
+    pub(crate) commit: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct RebaseArgs {
+    /// Replay commits onto `<NEWBASE>` instead of `<UPSTREAM>`.
+    #[arg(long, value_name = "NEWBASE", conflicts_with_all = ["continue_op", "abort"])]
+    pub(crate) onto: Option<String>,
+
+    #[command(flatten)]
+    pub(crate) action: ContinueAbortArgs,
+
+    /// Upstream revision to rebase onto.
+    #[arg(value_name = "UPSTREAM", required_unless_present_any = ["continue_op", "abort"])]
+    pub(crate) upstream: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct PickArgs {
+    #[command(flatten)]
+    pub(crate) action: ContinueAbortArgs,
+
+    /// Commits or commit ranges to apply, in order.
+    #[arg(value_name = "COMMIT", required_unless_present_any = ["continue_op", "abort"])]
+    pub(crate) commits: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct DebugArgs {
+    #[command(subcommand)]
+    pub(crate) command: DebugCommand,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DebugCommand {
+    /// Hash a file as a blob without modifying the repository.
+    HashObject {
+        /// Read object data from standard input.
+        #[arg(long, conflicts_with = "path")]
+        stdin: bool,
+
+        /// File whose bytes should be hashed.
+        path: Option<PathBuf>,
+    },
+
+    /// Print an object from the current repository.
+    CatObject {
+        /// Print only the object's type.
+        #[arg(short = 't', long)]
+        type_only: bool,
+
+        /// Full 40-character object identifier.
+        oid: GitOid,
+    },
+}

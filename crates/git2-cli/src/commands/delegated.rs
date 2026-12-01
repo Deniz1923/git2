@@ -1,0 +1,502 @@
+//! Delegated remote/networking and multi-step history commands.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use anyhow::Context;
+use git2_core::history::{
+    self, HistoryKind, HistoryOutcome, HistoryStatus, MergeOptions, PickOptions, RebaseOptions,
+};
+use git2_core::network::{
+    self, CloneOptions, FetchOptions, FetchOutcome, PullMode, PullOptions, PullOutcome,
+    PushOptions, PushOutcome,
+};
+use git2_core::remote::{self, RemoteAction, RemoteOutput};
+use git2_core::repository::LocalRepository;
+use git2_core::transaction::RecoveryRepository;
+
+use super::ensure_no_pending;
+use crate::cli::{
+    ContinueAbortArgs, MergeArgs, PickArgs, PullArgs, PushArgs, RebaseArgs, RemoteArgs,
+    RemoteCommand,
+};
+#[cfg(debug_assertions)]
+use crate::failpoints::test_failpoint_hook;
+
+#[cfg(unix)]
+pub(crate) fn run_remote(args: RemoteArgs) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let action = match args.command {
+        None => RemoteAction::List {
+            verbose: args.verbose,
+        },
+        Some(RemoteCommand::Add { name, url }) => RemoteAction::Add { name, url },
+        Some(RemoteCommand::Remove { name }) => RemoteAction::Remove { name },
+        Some(RemoteCommand::Rename { old, new }) => RemoteAction::Rename { old, new },
+        Some(RemoteCommand::GetUrl { push, all, name }) => RemoteAction::GetUrl { name, push, all },
+        Some(RemoteCommand::SetUrl {
+            push,
+            name,
+            new_url,
+            old_url,
+        }) => RemoteAction::SetUrl {
+            name,
+            new_url,
+            old_url,
+            push,
+        },
+    };
+    let output = run_remote_apply(&repository, &action).context("remote command failed")?;
+    if !output.stdout.is_empty() {
+        io::stdout()
+            .lock()
+            .write_all(&output.stdout)
+            .context("could not write remote output to standard output")?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_clone(
+    branch: Option<String>,
+    origin: Option<String>,
+    no_adopt: bool,
+    max_file_mib: u64,
+    url: String,
+    directory: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let max_file_bytes = max_file_mib
+        .checked_mul(1024 * 1024)
+        .context("--max-file-mib is too large")?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let outcome = network::clone_repo(
+        &cwd,
+        &CloneOptions {
+            url,
+            directory,
+            branch,
+            origin,
+            adopt: !no_adopt,
+            max_file_bytes,
+        },
+    )
+    .context("could not clone repository")?;
+    if let Some(adoption) = outcome.adoption {
+        println!(
+            "cloned {} and adopted {} files ({} bytes) as view {}",
+            outcome.workdir.display(),
+            adoption.file_count,
+            adoption.content_bytes,
+            adoption.view_id
+        );
+    } else {
+        println!("cloned {} without adoption", outcome.workdir.display());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_fetch(
+    all: bool,
+    prune: bool,
+    tags: bool,
+    remote: Option<String>,
+    refspecs: Vec<String>,
+) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let outcome = run_fetch_apply(
+        &repository,
+        &FetchOptions {
+            remote,
+            refspecs,
+            all,
+            prune,
+            tags,
+        },
+    )
+    .context("could not fetch from remote")?;
+    if let Some(op_id) = outcome.operation_id {
+        println!(
+            "fetched at view {} as operation {}",
+            outcome.after_view, op_id
+        );
+    } else {
+        println!(
+            "fetch complete; already up to date at view {}",
+            outcome.after_view
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_pull(args: PullArgs) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let mode = if args.merge {
+        PullMode::Merge
+    } else if args.rebase {
+        PullMode::Rebase
+    } else {
+        PullMode::FfOnly
+    };
+    let _ = args.ff_only;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let outcome = run_pull_apply(
+        &repository,
+        &PullOptions {
+            mode,
+            prune: args.prune,
+            remote: args.remote,
+            refspecs: args.refspecs,
+        },
+    )
+    .context("could not pull from remote")?;
+    if let Some(op_id) = outcome.operation_id {
+        println!(
+            "pulled at view {} as operation {}",
+            outcome.after_view, op_id
+        );
+    } else {
+        println!("already up to date at view {}", outcome.after_view);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_push(args: PushArgs) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    if !args.dry_run {
+        if args.force {
+            eprintln!(
+                "warning: force-pushing rewrites remote history and cannot be undone by local `git2 undo`"
+            );
+        } else {
+            eprintln!("note: remote pushes cannot be undone by local `git2 undo`");
+        }
+    }
+    let outcome = run_push_apply(
+        &repository,
+        &PushOptions {
+            remote: args.remote,
+            refspecs: args.refspecs,
+            set_upstream: args.set_upstream,
+            tags: args.tags,
+            delete: args.delete,
+            force_with_lease: args.force_with_lease,
+            force: args.force,
+            dry_run: args.dry_run,
+        },
+    )
+    .context("could not push to remote")?;
+    if let (Some(op_id), Some(after_view)) = (outcome.operation_id, outcome.after_view) {
+        println!("pushed at view {after_view} as operation {op_id}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_merge(args: MergeArgs) -> anyhow::Result<()> {
+    if let Some(outcome) = history_action(&args.action, HistoryKind::Merge)? {
+        return report_history(&outcome, &args.commit.unwrap_or_default());
+    }
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let commit = args.commit.clone().unwrap_or_default();
+    let outcome = run_merge_apply(
+        &repository,
+        &MergeOptions {
+            ff_only: args.ff_only,
+            no_ff: args.no_ff,
+            message: args.message.clone(),
+            commit: commit.clone(),
+        },
+    )
+    .context("could not merge through Git")?;
+    report_history(&outcome, &commit)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_rebase(args: &RebaseArgs) -> anyhow::Result<()> {
+    if let Some(outcome) = history_action(&args.action, HistoryKind::Rebase)? {
+        return report_history(&outcome, args.upstream.as_deref().unwrap_or_default());
+    }
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let upstream = args.upstream.clone().unwrap_or_default();
+    let detail = match &args.onto {
+        Some(newbase) => format!("--onto {newbase} {upstream}"),
+        None => upstream.clone(),
+    };
+    let outcome = run_rebase_apply(
+        &repository,
+        &RebaseOptions {
+            onto: args.onto.clone(),
+            upstream,
+        },
+    )
+    .context("could not rebase through Git")?;
+    report_history(&outcome, &detail)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_cherry_pick(args: &PickArgs) -> anyhow::Result<()> {
+    if let Some(outcome) = history_action(&args.action, HistoryKind::CherryPick)? {
+        return report_history(&outcome, &args.commits.join(" "));
+    }
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let detail = args.commits.join(" ");
+    let outcome = run_pick_apply(
+        &repository,
+        HistoryKind::CherryPick,
+        &PickOptions {
+            commits: args.commits.clone(),
+        },
+    )
+    .context("could not cherry-pick through Git")?;
+    report_history(&outcome, &detail)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_revert(args: &PickArgs) -> anyhow::Result<()> {
+    if let Some(outcome) = history_action(&args.action, HistoryKind::Revert)? {
+        return report_history(&outcome, &args.commits.join(" "));
+    }
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let detail = args.commits.join(" ");
+    let outcome = run_pick_apply(
+        &repository,
+        HistoryKind::Revert,
+        &PickOptions {
+            commits: args.commits.clone(),
+        },
+    )
+    .context("could not revert through Git")?;
+    report_history(&outcome, &detail)
+}
+
+#[cfg(unix)]
+fn history_action(
+    action: &ContinueAbortArgs,
+    kind: HistoryKind,
+) -> anyhow::Result<Option<HistoryOutcome>> {
+    if !action.continue_op && !action.abort {
+        return Ok(None);
+    }
+    let recovery =
+        RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+    let outcome = if action.continue_op {
+        run_history_continue_apply(&recovery, kind)
+            .with_context(|| format!("could not continue {kind} through Git"))?
+    } else {
+        history::abort(&recovery, kind).with_context(|| format!("could not abort {kind}"))?
+    };
+    Ok(Some(outcome))
+}
+
+#[cfg(unix)]
+fn report_history(outcome: &HistoryOutcome, detail: &str) -> anyhow::Result<()> {
+    let label = if detail.is_empty() {
+        outcome.kind.to_string()
+    } else {
+        format!("{} {}", outcome.kind, detail)
+    };
+    match outcome.status {
+        HistoryStatus::Applied => println!(
+            "{label} at view {} as operation {}",
+            outcome.after_view,
+            outcome
+                .operation_id
+                .context("applied history has no operation")?
+        ),
+        HistoryStatus::UpToDate => {
+            println!("{label}: already up to date at view {}", outcome.after_view);
+        }
+        HistoryStatus::Aborted => println!(
+            "aborted {}; restored pre-operation view {}",
+            outcome.kind, outcome.before_view
+        ),
+        HistoryStatus::Stopped => {
+            // Conflicts are an expected intermediate state, not an anyhow error: print the
+            // byte-safe report ourselves and exit non-zero without an `Error:` prefix.
+            {
+                let mut stderr = io::stderr().lock();
+                if outcome.conflicts.is_empty() {
+                    writeln!(stderr, "{label} stopped with conflicts")?;
+                } else {
+                    writeln!(stderr, "{label} stopped with conflicts in:")?;
+                    for path in &outcome.conflicts {
+                        stderr.write_all(b"  ")?;
+                        stderr.write_all(path.as_slice())?;
+                        stderr.write_all(b"\n")?;
+                    }
+                }
+                writeln!(
+                    stderr,
+                    "Resolve them with `git add <path>`, then run `git2 {} --continue`; or run `git2 {} --abort` to restore view {}",
+                    outcome.kind, outcome.kind, outcome.before_view
+                )?;
+            }
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_merge_apply(
+    repository: &LocalRepository,
+    options: &MergeOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    history::merge_with_hook(repository, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_merge_apply(
+    repository: &LocalRepository,
+    options: &MergeOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    history::merge(repository, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_rebase_apply(
+    repository: &LocalRepository,
+    options: &RebaseOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    history::rebase_with_hook(repository, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_rebase_apply(
+    repository: &LocalRepository,
+    options: &RebaseOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    history::rebase(repository, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_pick_apply(
+    repository: &LocalRepository,
+    kind: HistoryKind,
+    options: &PickOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    match kind {
+        HistoryKind::CherryPick => {
+            history::cherry_pick_with_hook(repository, options, test_failpoint_hook())
+        }
+        HistoryKind::Revert => {
+            history::revert_with_hook(repository, options, test_failpoint_hook())
+        }
+        HistoryKind::Merge | HistoryKind::Rebase => Err(git2_core::Error::UnsupportedRepository(
+            "pick helper only supports cherry-pick and revert".to_owned(),
+        )),
+    }
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_pick_apply(
+    repository: &LocalRepository,
+    kind: HistoryKind,
+    options: &PickOptions,
+) -> git2_core::Result<HistoryOutcome> {
+    match kind {
+        HistoryKind::CherryPick => history::cherry_pick(repository, options),
+        HistoryKind::Revert => history::revert(repository, options),
+        HistoryKind::Merge | HistoryKind::Rebase => Err(git2_core::Error::UnsupportedRepository(
+            "pick helper only supports cherry-pick and revert".to_owned(),
+        )),
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_history_continue_apply(
+    recovery: &RecoveryRepository,
+    kind: HistoryKind,
+) -> git2_core::Result<HistoryOutcome> {
+    history::continue_operation_with_hook(recovery, kind, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_history_continue_apply(
+    recovery: &RecoveryRepository,
+    kind: HistoryKind,
+) -> git2_core::Result<HistoryOutcome> {
+    history::continue_operation(recovery, kind)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_remote_apply(
+    repository: &LocalRepository,
+    action: &RemoteAction,
+) -> git2_core::Result<RemoteOutput> {
+    remote::run_with_hook(repository, action, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_remote_apply(
+    repository: &LocalRepository,
+    action: &RemoteAction,
+) -> git2_core::Result<RemoteOutput> {
+    remote::run(repository, action)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_fetch_apply(
+    repository: &LocalRepository,
+    options: &FetchOptions,
+) -> git2_core::Result<FetchOutcome> {
+    network::fetch_with_hook(repository, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_fetch_apply(
+    repository: &LocalRepository,
+    options: &FetchOptions,
+) -> git2_core::Result<FetchOutcome> {
+    network::fetch(repository, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_pull_apply(
+    repository: &LocalRepository,
+    options: &PullOptions,
+) -> git2_core::Result<PullOutcome> {
+    network::pull_with_hook(repository, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_pull_apply(
+    repository: &LocalRepository,
+    options: &PullOptions,
+) -> git2_core::Result<PullOutcome> {
+    network::pull(repository, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_push_apply(
+    repository: &LocalRepository,
+    options: &PushOptions,
+) -> git2_core::Result<PushOutcome> {
+    network::push_with_hook(repository, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_push_apply(
+    repository: &LocalRepository,
+    options: &PushOptions,
+) -> git2_core::Result<PushOutcome> {
+    network::push(repository, options)
+}

@@ -1,0 +1,1114 @@
+//! Pure transaction plan, pending-record, and delegated-record binary codecs and types.
+//!
+//! This module performs no filesystem or OS calls; it defines the constrained
+//! action vocabulary, 4-phase state machine types, and bounded record codecs.
+
+use std::fmt::Write as _;
+
+use bstr::BString;
+
+use crate::object::{GitOid, ObjectFormat};
+use crate::recovery::{
+    ContentId, DIGEST_LEN, FileKind, MAX_OPERATION_BYTES, MAX_VIEW_BYTES, Operation, OperationKind,
+    add_sizes, check_count, checked_field, read_bytes, read_content_id, read_count, read_fixed,
+    read_fixed_bytes, read_u64, take_byte, take_exact, write_bytes, write_count,
+};
+use crate::{Error, Result};
+
+const PLAN_MAGIC: &[u8] = b"git2-plan\0\x01";
+/// Versioned plan header for SHA-256 repositories; an object-format byte follows.
+const PLAN_MAGIC_V2: &[u8] = b"git2-plan\0\x02";
+const PENDING_MAGIC: &[u8] = b"git2-pending\0\x01";
+const PENDING_MAGIC_V2: &[u8] = b"git2-pending\0\x02";
+pub(super) const DELEGATED_MAGIC: &[u8] = b"git2-delegated\0\x01";
+/// SHA-1 delegated record with a pseudo-ref section (the only version we write for SHA-1).
+pub(super) const DELEGATED_MAGIC_V2: &[u8] = b"git2-delegated\0\x02";
+/// SHA-256 delegated record: an object-format byte follows, then body and pseudo-ref section.
+pub(super) const DELEGATED_MAGIC_V3: &[u8] = b"git2-delegated\0\x03";
+
+/// Expected or target state of one captured worktree entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryState {
+    pub kind: FileKind,
+    pub content: ContentId,
+}
+
+/// One primitive checked action in the constrained mutation plan vocabulary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    RehydrateObject {
+        oid: GitOid,
+        content: ContentId,
+    },
+    WriteWorktreeEntry {
+        path: BString,
+        expected_before: Option<EntryState>,
+        target: EntryState,
+    },
+    RemoveWorktreeEntry {
+        path: BString,
+        expected_before: EntryState,
+    },
+    EnsureDir {
+        path: BString,
+    },
+    RemoveEmptyDir {
+        path: BString,
+    },
+    WriteIndex {
+        expected_before: Option<ContentId>,
+        target: ContentId,
+    },
+    RemoveIndex {
+        expected_before: ContentId,
+    },
+    WriteRef {
+        name: BString,
+        expected_before: Option<BString>,
+        target: BString,
+    },
+    RemoveRef {
+        name: BString,
+        expected_before: BString,
+    },
+    WritePackedRefs {
+        expected_before: Option<BString>,
+        target: Option<BString>,
+    },
+    WriteHead {
+        expected_before: BString,
+        target: BString,
+    },
+    /// Append an exact Git reflog line, optionally moving an existing log first.
+    AppendReflog {
+        path: BString,
+        line: BString,
+        move_from: Option<BString>,
+    },
+    /// Remove a deleted branch's reflog file (idempotent).
+    RemoveReflog {
+        path: BString,
+    },
+}
+
+/// Target scope of a single planned change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChangeScope {
+    Object,
+    Worktree,
+    Directory,
+    Index,
+    Ref,
+    PackedRefs,
+    Head,
+}
+
+/// Effect kind of a single planned change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ChangeKind {
+    Rehydrate,
+    Add,
+    Replace,
+    Remove,
+}
+
+/// Human- and script-readable preview item for a planned mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub scope: ChangeScope,
+    pub kind: ChangeKind,
+    pub path: BString,
+}
+
+/// Escape raw path bytes into a single-line printable ASCII string.
+#[must_use]
+pub fn escape_path_bytes(bytes: &[u8]) -> String {
+    let needs_quotes = bytes
+        .iter()
+        .any(|&b| b < 0x20 || b == 0x7f || b >= 0x80 || b == b'\\' || b == b'"');
+    if !needs_quotes && let Ok(valid) = std::str::from_utf8(bytes) {
+        return valid.to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('"');
+    for &byte in bytes {
+        match byte {
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            0x20..=0x7e => out.push(char::from(byte)),
+            other => {
+                let _ = write!(out, "\\x{other:02x}");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Format a [`Change`] into one single-line byte-safe preview line.
+#[must_use]
+pub fn format_change_line(change: &Change) -> String {
+    let kind = match change.kind {
+        ChangeKind::Rehydrate => "rehydrate",
+        ChangeKind::Add => "add",
+        ChangeKind::Replace => "replace",
+        ChangeKind::Remove => "remove",
+    };
+    let scope = match change.scope {
+        ChangeScope::Object => "object",
+        ChangeScope::Worktree => "worktree",
+        ChangeScope::Directory => "dir",
+        ChangeScope::Index => "index",
+        ChangeScope::Ref => "ref",
+        ChangeScope::PackedRefs => "packed-refs",
+        ChangeScope::Head => "head",
+    };
+    format!(
+        "{kind} {scope} {}",
+        escape_path_bytes(change.path.as_slice())
+    )
+}
+
+/// A self-contained mutation plan bound to observed recovery and live-repository views.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationPlan {
+    pub expected_head: ContentId,
+    pub before_view: ContentId,
+    pub target_view: ContentId,
+    pub command: BString,
+    pub actions: Vec<Action>,
+    pub changes: Vec<Change>,
+}
+
+impl MutationPlan {
+    /// Return the planned human/script preview items for this mutation plan.
+    #[must_use]
+    pub fn changes(&self) -> &[Change] {
+        &self.changes
+    }
+
+    /// Derive semantic preview changes from an ordered list of primitive actions.
+    #[must_use]
+    pub fn changes_for_actions(actions: &[Action]) -> Vec<Change> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::RehydrateObject { oid, .. } => Some(Change {
+                    scope: ChangeScope::Object,
+                    kind: ChangeKind::Rehydrate,
+                    path: BString::from(oid.to_string()),
+                }),
+                Action::WriteWorktreeEntry {
+                    path,
+                    expected_before,
+                    ..
+                } => Some(Change {
+                    scope: ChangeScope::Worktree,
+                    kind: if expected_before.is_some() {
+                        ChangeKind::Replace
+                    } else {
+                        ChangeKind::Add
+                    },
+                    path: path.clone(),
+                }),
+                Action::RemoveWorktreeEntry { path, .. } => Some(Change {
+                    scope: ChangeScope::Worktree,
+                    kind: ChangeKind::Remove,
+                    path: path.clone(),
+                }),
+                Action::EnsureDir { .. }
+                | Action::RemoveEmptyDir { .. }
+                | Action::AppendReflog { .. }
+                | Action::RemoveReflog { .. } => None,
+                Action::WriteIndex {
+                    expected_before, ..
+                } => Some(Change {
+                    scope: ChangeScope::Index,
+                    kind: if expected_before.is_some() {
+                        ChangeKind::Replace
+                    } else {
+                        ChangeKind::Add
+                    },
+                    path: BString::from("index"),
+                }),
+                Action::RemoveIndex { .. } => Some(Change {
+                    scope: ChangeScope::Index,
+                    kind: ChangeKind::Remove,
+                    path: BString::from("index"),
+                }),
+                Action::WriteRef {
+                    name,
+                    expected_before,
+                    ..
+                } => Some(Change {
+                    scope: ChangeScope::Ref,
+                    kind: if expected_before.is_some() {
+                        ChangeKind::Replace
+                    } else {
+                        ChangeKind::Add
+                    },
+                    path: name.clone(),
+                }),
+                Action::RemoveRef { name, .. } => Some(Change {
+                    scope: ChangeScope::Ref,
+                    kind: ChangeKind::Remove,
+                    path: name.clone(),
+                }),
+                Action::WritePackedRefs {
+                    expected_before,
+                    target,
+                } => Some(Change {
+                    scope: ChangeScope::PackedRefs,
+                    kind: match (expected_before.is_some(), target.is_some()) {
+                        (false, true) => ChangeKind::Add,
+                        (true, false) => ChangeKind::Remove,
+                        _ => ChangeKind::Replace,
+                    },
+                    path: BString::from("packed-refs"),
+                }),
+                Action::WriteHead { .. } => Some(Change {
+                    scope: ChangeScope::Head,
+                    kind: ChangeKind::Replace,
+                    path: BString::from("HEAD"),
+                }),
+            })
+            .collect()
+    }
+}
+
+/// The persisted phases of a pending transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingPhase {
+    Prepared = 1,
+    Applying = 2,
+    Finalizing = 3,
+    Committed = 4,
+    Delegated = 5,
+}
+
+impl PendingPhase {
+    const fn code(self) -> u8 {
+        self as u8
+    }
+
+    fn from_code(code: u8) -> Result<Self> {
+        match code {
+            1 => Ok(Self::Prepared),
+            2 => Ok(Self::Applying),
+            3 => Ok(Self::Finalizing),
+            4 => Ok(Self::Committed),
+            5 => Ok(Self::Delegated),
+            _ => Err(Error::CorruptRecovery(format!(
+                "unknown pending transaction phase {code}"
+            ))),
+        }
+    }
+}
+
+/// Read-only diagnostic summary of a pending transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingSummary {
+    pub tx_id: ContentId,
+    pub parent: ContentId,
+    pub before_view: ContentId,
+    pub target_view: ContentId,
+    pub plan_id: ContentId,
+    pub command: BString,
+    pub phase: PendingPhase,
+    pub next_action: usize,
+    pub total_actions: usize,
+    pub operation_id: ContentId,
+    pub conflict_state: bool,
+}
+
+/// Result of reconciling or rolling back a pending transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    Clean,
+    Aborted {
+        before_view: ContentId,
+    },
+    RolledBack {
+        before_view: ContentId,
+    },
+    Finalized {
+        operation_id: ContentId,
+        after_view: ContentId,
+    },
+}
+
+/// Deterministic failure-injection hooks used by crash-recovery tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failpoint {
+    BeforePendingWrite,
+    AfterPrepare,
+    BeforeLockPublish(usize),
+    AfterLockPublish(usize),
+    BeforeAction(usize),
+    AfterAction(usize),
+    BeforeFinalize,
+    AfterOperationWrite,
+    AfterHeadSelection,
+    BeforePendingCleanup,
+    RecoverAfterOperationWrite,
+    RecoverAfterHeadSelection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LockOwner {
+    pub(super) action_index: usize,
+    pub(super) dev: u64,
+    pub(super) ino: u64,
+    pub(super) lock_rel_path: BString,
+    pub(super) stage_name: BString,
+}
+
+/// Exact pre-command bytes of Git pseudo-refs that recovery views do not capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PseudoRefs {
+    pub(super) orig_head: Option<BString>,
+    pub(super) fetch_head: Option<BString>,
+}
+
+fn write_record_header(out: &mut Vec<u8>, v1: &[u8], v2: &[u8], format: ObjectFormat) {
+    if format == ObjectFormat::Sha1 {
+        out.extend_from_slice(v1);
+    } else {
+        out.extend_from_slice(v2);
+        out.push(format.code());
+    }
+}
+
+fn read_record_header(input: &mut &[u8], v1: &[u8], v2: &[u8], noun: &str) -> Result<ObjectFormat> {
+    let header_len = v1.len();
+    let header = take_exact(input, header_len)
+        .ok_or_else(|| Error::CorruptRecovery(format!("{noun} header is truncated")))?;
+    if header == v1 {
+        return Ok(ObjectFormat::Sha1);
+    }
+    if header != v2 {
+        return Err(Error::CorruptRecovery(format!("invalid {noun} header")));
+    }
+    let format = ObjectFormat::from_code(take_byte(input)?)?;
+    if format != ObjectFormat::Sha256 {
+        return Err(Error::CorruptRecovery(format!(
+            "{noun} declares {format} with an incompatible record version"
+        )));
+    }
+    Ok(format)
+}
+
+/// Read a delegated record header, returning the object format and whether the record is a
+/// legacy v1 record (which has no pseudo-ref section). Three layouts are accepted:
+///
+/// * `git2-delegated\0\x01`: legacy SHA-1, no pseudo-ref section (decode only, never written).
+/// * `git2-delegated\0\x02`: SHA-1 with a pseudo-ref section.
+/// * `git2-delegated\0\x03`: an object-format byte (0x02 = SHA-256), body, pseudo-ref section.
+///
+/// # Errors
+///
+/// Returns [`Error::CorruptRecovery`] for a truncated header, an unknown version, an unknown
+/// format code, or a format that is incompatible with the record version.
+fn read_delegated_header(input: &mut &[u8]) -> Result<(ObjectFormat, bool)> {
+    const NOUN: &str = "delegated pending record";
+    let magic = take_exact(input, DELEGATED_MAGIC.len())
+        .ok_or_else(|| Error::CorruptRecovery(format!("{NOUN} header is truncated")))?;
+    if magic == DELEGATED_MAGIC {
+        return Ok((ObjectFormat::Sha1, true));
+    }
+    if magic == DELEGATED_MAGIC_V2 {
+        return Ok((ObjectFormat::Sha1, false));
+    }
+    if magic == DELEGATED_MAGIC_V3 {
+        let format = ObjectFormat::from_code(take_byte(input)?)?;
+        if format != ObjectFormat::Sha256 {
+            return Err(Error::CorruptRecovery(format!(
+                "{NOUN} declares {format} with an incompatible record version"
+            )));
+        }
+        return Ok((format, false));
+    }
+    Err(Error::CorruptRecovery(format!("invalid {NOUN} header")))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DelegatedRecord {
+    pub(super) tx_id: ContentId,
+    pub(super) parent: ContentId,
+    pub(super) before_view: ContentId,
+    pub(super) timestamp_seconds: i64,
+    pub(super) command: BString,
+    pub(super) allow_conflict_rollback: bool,
+    /// `None` in a legacy v1 record, whose pseudo-ref state is unknown and must be left alone.
+    pub(super) pseudo_refs: Option<PseudoRefs>,
+    pub(super) object_format: ObjectFormat,
+}
+
+impl DelegatedRecord {
+    /// Refuse a record whose object format does not match the repository reading it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptRecovery`] when the formats differ.
+    pub(super) fn ensure_format(&self, expected: ObjectFormat) -> Result<()> {
+        if self.object_format != expected {
+            return Err(Error::CorruptRecovery(format!(
+                "delegated pending record uses {} but the repository uses {expected}",
+                self.object_format
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+        let mut total = DELEGATED_MAGIC_V2.len()
+            + DIGEST_LEN * 3
+            + usize::from(self.object_format == ObjectFormat::Sha256)
+            + size_of::<i64>()
+            + size_of::<u64>()
+            + checked_field(self.command.len(), "delegated command")?
+            + 1
+            + 1;
+        if let Some(refs) = &self.pseudo_refs {
+            for (bytes, noun) in [
+                (refs.orig_head.as_ref(), "delegated ORIG_HEAD"),
+                (refs.fetch_head.as_ref(), "delegated FETCH_HEAD"),
+            ] {
+                total = add_sizes(total, 1)?;
+                if let Some(bytes) = bytes {
+                    total = add_sizes(total, size_of::<u64>())?;
+                    total = add_sizes(total, checked_field(bytes.len(), noun)?)?;
+                }
+            }
+        }
+        if total > MAX_OPERATION_BYTES {
+            return Err(Error::CorruptRecovery(format!(
+                "delegated pending record is {total} bytes, above the {MAX_OPERATION_BYTES} byte limit"
+            )));
+        }
+        let mut out = Vec::with_capacity(total);
+        // SHA-1 uses v2 (with pseudo-refs); SHA-256 uses v3, whose header carries the format.
+        write_record_header(
+            &mut out,
+            DELEGATED_MAGIC_V2,
+            DELEGATED_MAGIC_V3,
+            self.object_format,
+        );
+        out.extend_from_slice(self.tx_id.as_bytes());
+        out.extend_from_slice(self.parent.as_bytes());
+        out.extend_from_slice(self.before_view.as_bytes());
+        out.extend_from_slice(&self.timestamp_seconds.to_le_bytes());
+        write_bytes(&mut out, self.command.as_ref());
+        out.push(u8::from(self.allow_conflict_rollback));
+        match &self.pseudo_refs {
+            None => out.push(0),
+            Some(refs) => {
+                out.push(1);
+                encode_opt_bytes(&mut out, refs.orig_head.as_ref());
+                encode_opt_bytes(&mut out, refs.fetch_head.as_ref());
+            }
+        }
+        debug_assert_eq!(out.len(), total);
+        Ok(out)
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_OPERATION_BYTES {
+            return Err(Error::CorruptRecovery(format!(
+                "delegated pending record of {} bytes exceeds the {MAX_OPERATION_BYTES} byte limit",
+                bytes.len()
+            )));
+        }
+        let mut input = bytes;
+        let (object_format, legacy) = read_delegated_header(&mut input)?;
+        let tx_id = read_content_id(&mut input, "delegated transaction id")?;
+        let parent = read_content_id(&mut input, "delegated parent operation")?;
+        let before_view = read_content_id(&mut input, "delegated before view")?;
+        let ts_bytes = read_fixed::<8>(&mut input, "delegated timestamp")?;
+        let timestamp_seconds = i64::from_le_bytes(ts_bytes);
+        let command = read_bytes(&mut input)?;
+        let allow_conflict_rollback = match take_byte(&mut input)? {
+            0 => false,
+            1 => true,
+            marker => {
+                return Err(Error::CorruptRecovery(format!(
+                    "invalid delegated conflict marker {marker}"
+                )));
+            }
+        };
+        let pseudo_refs = if legacy {
+            None
+        } else {
+            match take_byte(&mut input)? {
+                0 => None,
+                1 => Some(PseudoRefs {
+                    orig_head: decode_opt_bytes(&mut input, "delegated ORIG_HEAD")?,
+                    fetch_head: decode_opt_bytes(&mut input, "delegated FETCH_HEAD")?,
+                }),
+                marker => {
+                    return Err(Error::CorruptRecovery(format!(
+                        "invalid delegated pseudo-ref marker {marker}"
+                    )));
+                }
+            }
+        };
+        if !input.is_empty() {
+            return Err(Error::CorruptRecovery(
+                "trailing bytes after delegated pending record".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tx_id,
+            parent,
+            before_view,
+            timestamp_seconds,
+            command,
+            allow_conflict_rollback,
+            pseudo_refs,
+            object_format,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingRecord {
+    pub(super) tx_id: ContentId,
+    pub(super) parent: ContentId,
+    pub(super) before_view: ContentId,
+    pub(super) target_view: ContentId,
+    pub(super) plan_id: ContentId,
+    pub(super) timestamp_seconds: i64,
+    pub(super) command: BString,
+    pub(super) phase: PendingPhase,
+    pub(super) next_action: usize,
+    pub(super) lock_owner: Option<LockOwner>,
+    pub(super) object_format: ObjectFormat,
+}
+
+impl PendingRecord {
+    pub(super) fn operation(&self) -> Operation {
+        Operation {
+            parent: Some(self.parent),
+            before: self.before_view,
+            after: self.target_view,
+            kind: OperationKind::Git2(self.command.clone()),
+            timestamp_seconds: self.timestamp_seconds,
+        }
+    }
+
+    pub(super) fn operation_id(&self) -> Result<ContentId> {
+        Ok(ContentId::for_bytes(&self.operation().encode()?))
+    }
+
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+        let mut total = PENDING_MAGIC.len()
+            + DIGEST_LEN * 5
+            + usize::from(self.object_format == ObjectFormat::Sha256)
+            + size_of::<i64>()
+            + size_of::<u64>()
+            + checked_field(self.command.len(), "pending command")?
+            + 1
+            + size_of::<u64>()
+            + 1;
+        if let Some(owner) = &self.lock_owner {
+            total = add_sizes(total, size_of::<u64>() * 3)?;
+            total = add_sizes(total, size_of::<u64>())?;
+            total = add_sizes(
+                total,
+                checked_field(owner.lock_rel_path.len(), "lock path")?,
+            )?;
+            total = add_sizes(total, size_of::<u64>())?;
+            total = add_sizes(total, checked_field(owner.stage_name.len(), "stage name")?)?;
+        }
+        if total > MAX_OPERATION_BYTES {
+            return Err(Error::CorruptRecovery(format!(
+                "pending record is {total} bytes, above the {MAX_OPERATION_BYTES} byte limit"
+            )));
+        }
+        let mut out = Vec::with_capacity(total);
+        write_record_header(
+            &mut out,
+            PENDING_MAGIC,
+            PENDING_MAGIC_V2,
+            self.object_format,
+        );
+        out.extend_from_slice(self.tx_id.as_bytes());
+        out.extend_from_slice(self.parent.as_bytes());
+        out.extend_from_slice(self.before_view.as_bytes());
+        out.extend_from_slice(self.target_view.as_bytes());
+        out.extend_from_slice(self.plan_id.as_bytes());
+        out.extend_from_slice(&self.timestamp_seconds.to_le_bytes());
+        write_bytes(&mut out, self.command.as_ref());
+        out.push(self.phase.code());
+        write_count(&mut out, self.next_action);
+        match &self.lock_owner {
+            Some(owner) => {
+                out.push(1);
+                write_count(&mut out, owner.action_index);
+                out.extend_from_slice(&owner.dev.to_le_bytes());
+                out.extend_from_slice(&owner.ino.to_le_bytes());
+                write_bytes(&mut out, owner.lock_rel_path.as_ref());
+                write_bytes(&mut out, owner.stage_name.as_ref());
+            }
+            None => out.push(0),
+        }
+        debug_assert_eq!(out.len(), total);
+        Ok(out)
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_OPERATION_BYTES {
+            return Err(Error::CorruptRecovery(format!(
+                "pending record of {} bytes exceeds the {MAX_OPERATION_BYTES} byte limit",
+                bytes.len()
+            )));
+        }
+        let mut input = bytes;
+        let object_format = read_record_header(
+            &mut input,
+            PENDING_MAGIC,
+            PENDING_MAGIC_V2,
+            "pending record",
+        )?;
+        let tx_id = read_content_id(&mut input, "transaction id")?;
+        let parent = read_content_id(&mut input, "parent operation")?;
+        let before_view = read_content_id(&mut input, "before view")?;
+        let target_view = read_content_id(&mut input, "target view")?;
+        let plan_id = read_content_id(&mut input, "plan id")?;
+        let ts_bytes = read_fixed::<8>(&mut input, "pending timestamp")?;
+        let timestamp_seconds = i64::from_le_bytes(ts_bytes);
+        let command = read_bytes(&mut input)?;
+        let phase = PendingPhase::from_code(take_byte(&mut input)?)?;
+        let next_action = read_count(&mut input)?;
+        let lock_owner = match take_byte(&mut input)? {
+            0 => None,
+            1 => {
+                let action_index = read_count(&mut input)?;
+                let dev = read_u64(&mut input)?;
+                let ino = read_u64(&mut input)?;
+                let lock_rel_path = read_bytes(&mut input)?;
+                let stage_name = read_bytes(&mut input)?;
+                Some(LockOwner {
+                    action_index,
+                    dev,
+                    ino,
+                    lock_rel_path,
+                    stage_name,
+                })
+            }
+            marker => {
+                return Err(Error::CorruptRecovery(format!(
+                    "invalid pending lock-owner marker {marker}"
+                )));
+            }
+        };
+        if !input.is_empty() {
+            return Err(Error::CorruptRecovery(
+                "pending record has trailing bytes".to_owned(),
+            ));
+        }
+        Ok(Self {
+            tx_id,
+            parent,
+            before_view,
+            target_view,
+            plan_id,
+            timestamp_seconds,
+            command,
+            phase,
+            next_action,
+            lock_owner,
+            object_format,
+        })
+    }
+}
+
+pub(super) fn encode_plan(actions: &[Action], format: ObjectFormat) -> Result<Vec<u8>> {
+    let mut total =
+        PLAN_MAGIC.len() + size_of::<u64>() + usize::from(format == ObjectFormat::Sha256);
+    for action in actions {
+        total = add_sizes(total, encoded_action_size(action, format)?)?;
+    }
+    if total > MAX_VIEW_BYTES {
+        return Err(Error::CorruptRecovery(format!(
+            "the encoded plan is {total} bytes, above the {MAX_VIEW_BYTES} byte limit"
+        )));
+    }
+    let mut out = Vec::with_capacity(total);
+    write_record_header(&mut out, PLAN_MAGIC, PLAN_MAGIC_V2, format);
+    write_count(&mut out, actions.len());
+    for action in actions {
+        encode_action(&mut out, action, format);
+    }
+    debug_assert_eq!(out.len(), total);
+    Ok(out)
+}
+
+#[allow(clippy::too_many_lines)]
+fn encoded_action_size(action: &Action, format: ObjectFormat) -> Result<usize> {
+    let mut size = 1_usize;
+    match action {
+        Action::RehydrateObject { .. } => {
+            size = add_sizes(size, format.raw_len() + DIGEST_LEN)?;
+        }
+        Action::WriteWorktreeEntry {
+            path,
+            expected_before,
+            ..
+        } => {
+            size = add_sizes(size, size_of::<u64>())?;
+            size = add_sizes(size, checked_field(path.len(), "action path")?)?;
+            size = add_sizes(
+                size,
+                1 + if expected_before.is_some() {
+                    1 + DIGEST_LEN
+                } else {
+                    0
+                },
+            )?;
+            size = add_sizes(size, 1 + DIGEST_LEN)?;
+        }
+        Action::RemoveWorktreeEntry { path, .. } => {
+            size = add_sizes(size, size_of::<u64>())?;
+            size = add_sizes(size, checked_field(path.len(), "action path")?)?;
+            size = add_sizes(size, 1 + DIGEST_LEN)?;
+        }
+        Action::EnsureDir { path } | Action::RemoveEmptyDir { path } => {
+            size = add_sizes(size, size_of::<u64>())?;
+            size = add_sizes(size, checked_field(path.len(), "action dir")?)?;
+        }
+        Action::WriteIndex {
+            expected_before, ..
+        } => {
+            size = add_sizes(
+                size,
+                1 + if expected_before.is_some() {
+                    DIGEST_LEN
+                } else {
+                    0
+                },
+            )?;
+            size = add_sizes(size, DIGEST_LEN)?;
+        }
+        Action::RemoveIndex { .. } => {
+            size = add_sizes(size, DIGEST_LEN)?;
+        }
+        Action::WriteRef {
+            name,
+            expected_before,
+            target,
+        } => {
+            size = add_sizes(size, size_of::<u64>())?;
+            size = add_sizes(size, checked_field(name.len(), "ref name")?)?;
+            size = add_sizes(size, 1)?;
+            if let Some(before) = expected_before {
+                size = add_sizes(size, size_of::<u64>())?;
+                size = add_sizes(size, checked_field(before.len(), "expected ref")?)?;
+            }
+            size = add_sizes(size, size_of::<u64>())?;
+            size = add_sizes(size, checked_field(target.len(), "target ref")?)?;
+        }
+        Action::RemoveRef {
+            name,
+            expected_before,
+        } => {
+            size = add_sizes(size, size_of::<u64>())?;
+            size = add_sizes(size, checked_field(name.len(), "ref name")?)?;
+            size = add_sizes(size, size_of::<u64>())?;
+            size = add_sizes(size, checked_field(expected_before.len(), "expected ref")?)?;
+        }
+        Action::WritePackedRefs {
+            expected_before,
+            target,
+        } => {
+            size = add_sizes(size, 2)?;
+            if let Some(before) = expected_before {
+                size = add_sizes(size, size_of::<u64>())?;
+                size = add_sizes(size, checked_field(before.len(), "expected packed-refs")?)?;
+            }
+            if let Some(after) = target {
+                size = add_sizes(size, size_of::<u64>())?;
+                size = add_sizes(size, checked_field(after.len(), "target packed-refs")?)?;
+            }
+        }
+        Action::WriteHead {
+            expected_before,
+            target,
+        } => {
+            size = add_sizes(size, size_of::<u64>() * 2)?;
+            size = add_sizes(size, checked_field(expected_before.len(), "expected HEAD")?)?;
+            size = add_sizes(size, checked_field(target.len(), "target HEAD")?)?;
+        }
+        Action::AppendReflog {
+            path,
+            line,
+            move_from,
+        } => {
+            size = add_sizes(size, size_of::<u64>() * 2)?;
+            size = add_sizes(size, checked_field(path.len(), "reflog path")?)?;
+            size = add_sizes(size, checked_field(line.len(), "reflog line")?)?;
+            size = add_sizes(size, 1)?;
+            if let Some(from) = move_from {
+                size = add_sizes(size, size_of::<u64>())?;
+                size = add_sizes(size, checked_field(from.len(), "reflog move source")?)?;
+            }
+        }
+        Action::RemoveReflog { path } => {
+            size = add_sizes(size, size_of::<u64>())?;
+            size = add_sizes(size, checked_field(path.len(), "reflog path")?)?;
+        }
+    }
+    Ok(size)
+}
+
+#[allow(clippy::too_many_lines)]
+fn encode_action(out: &mut Vec<u8>, action: &Action, format: ObjectFormat) {
+    match action {
+        Action::RehydrateObject { oid, content } => {
+            out.push(1);
+            debug_assert_eq!(oid.format(), format);
+            out.extend_from_slice(oid.as_slice());
+            out.extend_from_slice(content.as_bytes());
+        }
+        Action::WriteWorktreeEntry {
+            path,
+            expected_before,
+            target,
+        } => {
+            out.push(2);
+            write_bytes(out, path.as_ref());
+            match expected_before {
+                Some(state) => {
+                    out.push(1);
+                    out.push(state.kind.code());
+                    out.extend_from_slice(state.content.as_bytes());
+                }
+                None => out.push(0),
+            }
+            out.push(target.kind.code());
+            out.extend_from_slice(target.content.as_bytes());
+        }
+        Action::RemoveWorktreeEntry {
+            path,
+            expected_before,
+        } => {
+            out.push(3);
+            write_bytes(out, path.as_ref());
+            out.push(expected_before.kind.code());
+            out.extend_from_slice(expected_before.content.as_bytes());
+        }
+        Action::EnsureDir { path } => {
+            out.push(4);
+            write_bytes(out, path.as_ref());
+        }
+        Action::RemoveEmptyDir { path } => {
+            out.push(5);
+            write_bytes(out, path.as_ref());
+        }
+        Action::WriteIndex {
+            expected_before,
+            target,
+        } => {
+            out.push(6);
+            match expected_before {
+                Some(id) => {
+                    out.push(1);
+                    out.extend_from_slice(id.as_bytes());
+                }
+                None => out.push(0),
+            }
+            out.extend_from_slice(target.as_bytes());
+        }
+        Action::RemoveIndex { expected_before } => {
+            out.push(7);
+            out.extend_from_slice(expected_before.as_bytes());
+        }
+        Action::WriteRef {
+            name,
+            expected_before,
+            target,
+        } => {
+            out.push(8);
+            write_bytes(out, name.as_ref());
+            encode_opt_bytes(out, expected_before.as_ref());
+            write_bytes(out, target.as_ref());
+        }
+        Action::RemoveRef {
+            name,
+            expected_before,
+        } => {
+            out.push(9);
+            write_bytes(out, name.as_ref());
+            write_bytes(out, expected_before.as_ref());
+        }
+        Action::WritePackedRefs {
+            expected_before,
+            target,
+        } => {
+            out.push(10);
+            encode_opt_bytes(out, expected_before.as_ref());
+            encode_opt_bytes(out, target.as_ref());
+        }
+        Action::WriteHead {
+            expected_before,
+            target,
+        } => {
+            out.push(11);
+            write_bytes(out, expected_before.as_ref());
+            write_bytes(out, target.as_ref());
+        }
+        Action::AppendReflog {
+            path,
+            line,
+            move_from,
+        } => {
+            out.push(12);
+            write_bytes(out, path.as_ref());
+            write_bytes(out, line.as_ref());
+            encode_opt_bytes(out, move_from.as_ref());
+        }
+        Action::RemoveReflog { path } => {
+            out.push(13);
+            write_bytes(out, path.as_ref());
+        }
+    }
+}
+
+fn encode_opt_bytes(out: &mut Vec<u8>, value: Option<&BString>) {
+    match value {
+        Some(bytes) => {
+            out.push(1);
+            write_bytes(out, bytes.as_ref());
+        }
+        None => out.push(0),
+    }
+}
+
+pub(super) fn decode_plan(bytes: &[u8]) -> Result<Vec<Action>> {
+    if bytes.len() > MAX_VIEW_BYTES {
+        return Err(Error::CorruptRecovery(format!(
+            "plan record of {} bytes exceeds the {MAX_VIEW_BYTES} byte limit",
+            bytes.len()
+        )));
+    }
+    let mut input = bytes;
+    let format = read_record_header(&mut input, PLAN_MAGIC, PLAN_MAGIC_V2, "plan record")?;
+    let count = read_count(&mut input)?;
+    check_count(count, 2, input.len(), "plan action")?;
+    let mut actions = Vec::with_capacity(count);
+    for _ in 0..count {
+        actions.push(decode_action(&mut input, format)?);
+    }
+    if !input.is_empty() {
+        return Err(Error::CorruptRecovery(
+            "plan record has trailing bytes".to_owned(),
+        ));
+    }
+    Ok(actions)
+}
+
+fn decode_action(input: &mut &[u8], format: ObjectFormat) -> Result<Action> {
+    match take_byte(input)? {
+        1 => Ok(Action::RehydrateObject {
+            oid: GitOid::from_raw(
+                read_fixed_bytes(input, format.raw_len(), "rehydrate oid")?,
+                format,
+            )?,
+            content: read_content_id(input, "rehydrate content")?,
+        }),
+        2 => {
+            let path = read_bytes(input)?;
+            let expected_before = match take_byte(input)? {
+                0 => None,
+                1 => Some(decode_entry_state(input)?),
+                marker => {
+                    return Err(Error::CorruptRecovery(format!(
+                        "invalid expected-before marker {marker}"
+                    )));
+                }
+            };
+            let target = decode_entry_state(input)?;
+            Ok(Action::WriteWorktreeEntry {
+                path,
+                expected_before,
+                target,
+            })
+        }
+        3 => Ok(Action::RemoveWorktreeEntry {
+            path: read_bytes(input)?,
+            expected_before: decode_entry_state(input)?,
+        }),
+        4 => Ok(Action::EnsureDir {
+            path: read_bytes(input)?,
+        }),
+        5 => Ok(Action::RemoveEmptyDir {
+            path: read_bytes(input)?,
+        }),
+        6 => {
+            let expected_before = match take_byte(input)? {
+                0 => None,
+                1 => Some(read_content_id(input, "expected index")?),
+                marker => {
+                    return Err(Error::CorruptRecovery(format!(
+                        "invalid expected-index marker {marker}"
+                    )));
+                }
+            };
+            let target = read_content_id(input, "target index")?;
+            Ok(Action::WriteIndex {
+                expected_before,
+                target,
+            })
+        }
+        7 => Ok(Action::RemoveIndex {
+            expected_before: read_content_id(input, "expected index")?,
+        }),
+        8 => Ok(Action::WriteRef {
+            name: read_bytes(input)?,
+            expected_before: decode_opt_bytes(input, "expected ref")?,
+            target: read_bytes(input)?,
+        }),
+        9 => Ok(Action::RemoveRef {
+            name: read_bytes(input)?,
+            expected_before: read_bytes(input)?,
+        }),
+        10 => Ok(Action::WritePackedRefs {
+            expected_before: decode_opt_bytes(input, "expected packed-refs")?,
+            target: decode_opt_bytes(input, "target packed-refs")?,
+        }),
+        11 => Ok(Action::WriteHead {
+            expected_before: read_bytes(input)?,
+            target: read_bytes(input)?,
+        }),
+        12 => Ok(Action::AppendReflog {
+            path: read_bytes(input)?,
+            line: read_bytes(input)?,
+            move_from: decode_opt_bytes(input, "reflog move source")?,
+        }),
+        13 => Ok(Action::RemoveReflog {
+            path: read_bytes(input)?,
+        }),
+        code => Err(Error::CorruptRecovery(format!(
+            "unknown transaction action code {code}"
+        ))),
+    }
+}
+
+fn decode_entry_state(input: &mut &[u8]) -> Result<EntryState> {
+    let kind = FileKind::from_code(take_byte(input)?)?;
+    let content = read_content_id(input, "entry content")?;
+    Ok(EntryState { kind, content })
+}
+
+fn decode_opt_bytes(input: &mut &[u8], noun: &str) -> Result<Option<BString>> {
+    match take_byte(input)? {
+        0 => Ok(None),
+        1 => Ok(Some(read_bytes(input)?)),
+        marker => Err(Error::CorruptRecovery(format!(
+            "invalid {noun} marker {marker}"
+        ))),
+    }
+}
