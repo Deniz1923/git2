@@ -1,0 +1,55 @@
+#[cfg(unix)]
+mod adoption;
+#[cfg(unix)]
+mod branch_switch_tag;
+#[cfg(unix)]
+mod clean;
+#[cfg(unix)]
+mod commit_amend;
+#[cfg(unix)]
+mod commit_log;
+#[cfg(unix)]
+mod diff_show;
+#[cfg(unix)]
+mod history;
+#[cfg(unix)]
+mod hooks;
+#[cfg(unix)]
+mod linked_worktrees;
+#[cfg(unix)]
+mod network;
+mod object_interop;
+#[cfg(unix)]
+mod recovery_format;
+#[cfg(unix)]
+mod recovery_ux;
+#[cfg(unix)]
+mod reflog;
+#[cfg(unix)]
+mod reset_undo;
+#[cfg(unix)]
+mod restore;
+#[cfg(unix)]
+mod retention;
+#[cfg(unix)]
+mod scan_concurrency;
+#[cfg(unix)]
+mod sha256;
+#[cfg(unix)]
+mod signing;
+#[cfg(unix)]
+mod stage;
+#[cfg(unix)]
+mod stash;
+#[cfg(unix)]
+mod status_interop;
+#[cfg(unix)]
+mod status_renames;
+#[cfg(unix)]
+mod storage_gc;
+#[cfg(unix)]
+mod streaming;
+#[cfg(unix)]
+mod submodules_sparse;
+#[cfg(unix)]
+mod transaction;

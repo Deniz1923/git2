@@ -1,0 +1,50 @@
+#[cfg(unix)]
+mod branch_switch_tag_cli;
+#[cfg(unix)]
+mod clean_cli;
+#[cfg(unix)]
+mod cli;
+#[cfg(unix)]
+mod commit_amend_cli;
+#[cfg(unix)]
+mod commit_log_cli;
+#[cfg(all(unix, debug_assertions))]
+mod crash_recovery;
+#[cfg(unix)]
+mod diff_show_cli;
+#[cfg(unix)]
+mod history_cli;
+#[cfg(unix)]
+mod hooks_cli;
+#[cfg(unix)]
+mod linked_worktrees_cli;
+#[cfg(unix)]
+mod network_cli;
+#[cfg(all(unix, debug_assertions))]
+mod recovery_ux_cli;
+#[cfg(unix)]
+mod reflog_cli;
+#[cfg(unix)]
+mod release_readiness;
+#[cfg(all(unix, debug_assertions))]
+mod reset_undo_cli;
+#[cfg(all(unix, debug_assertions))]
+mod restore_cli;
+#[cfg(unix)]
+mod scan_concurrency_cli;
+#[cfg(unix)]
+mod sha256_cli;
+#[cfg(unix)]
+mod signing_cli;
+#[cfg(all(unix, debug_assertions))]
+mod stage_cli;
+#[cfg(unix)]
+mod stash_cli;
+#[cfg(unix)]
+mod status_renames_cli;
+#[cfg(unix)]
+mod storage_gc_cli;
+#[cfg(unix)]
+mod streaming_cli;
+#[cfg(all(unix, debug_assertions))]
+mod submodules_sparse_cli;
