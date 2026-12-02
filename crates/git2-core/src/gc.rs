@@ -1,5 +1,5 @@
 //! Read-only footprint reporting and reachability-based collection of the
-//! private format 3 sidecar.
+//! private format 4 sidecar.
 //!
 //! Collection is explicit and verifiable: every record in `cas/`, `views/`, and
 //! `operations/` is decoded and verified before any byte is removed. A new

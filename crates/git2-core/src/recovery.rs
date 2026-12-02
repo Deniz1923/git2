@@ -1,12 +1,12 @@
 //! Versioned, owner-private, content-addressed storage for recovery views.
 //!
-//! The database under `.git/git2` is format `3\n`: a private `format` marker, a
+//! The database under `.git/git2` is format `4\n`: a private `format` marker, a
 //! versioned `policy` record, an advisory `lock`, immutable zlib-compressed
 //! SHA-256 content under `cas` plus immutable records under `operations` and
 //! `views`, a `pending` directory for the mutation journal, and one atomically
 //! replaced `HEAD` pointer. Every filesystem access is descriptor-relative and
 //! never follows symlinks, and effective ownership and permission bits are
-//! verified along the way. Legacy format 1 and format 2 databases are refused
+//! verified along the way. Legacy format 1, 2, and 3 databases are refused
 //! byte-for-byte untouched rather than migrated or reinterpreted.
 
 use std::fs::File;
@@ -46,7 +46,7 @@ pub(crate) use self::codec::{
 use self::disk::Directory;
 
 /// The on-disk format marker this version writes and reads.
-const FORMAT: &[u8] = b"3\n";
+const FORMAT: &[u8] = b"4\n";
 /// Optional additive pointer to the oldest operation retained by `git2 gc`.
 ///
 /// Format 3 readers that do not know about this file keep working on stores
@@ -117,10 +117,10 @@ impl Drop for RecoveryLock {
 }
 
 impl RecoveryStore {
-    /// Create a brand-new format 3 recovery database under `git_dir`.
+    /// Create a brand-new format 4 recovery database under `git_dir`.
     ///
     /// Creation is exclusive: any pre-existing `git2` entry is refused without
-    /// modifying a byte, and a legacy format 1 or 2 store earns the same
+    /// modifying a byte, and a legacy format 1, 2, or 3 store earns the same
     /// preservation advice that opening reports.
     ///
     /// # Errors
@@ -164,12 +164,12 @@ impl RecoveryStore {
         Directory::open_git_dir(git_dir.as_ref())?.exists("git2")
     }
 
-    /// Open an existing format 3 recovery database.
+    /// Open an existing format 4 recovery database.
     ///
     /// Opening first reads only the format marker with relaxed permission checks,
-    /// so a legacy format 1 or 2 store earns format-specific preservation advice
+    /// so a legacy format 1, 2, or 3 store earns format-specific preservation advice
     /// even when its old directories and files carry ordinary 0755/0644 modes. For
-    /// format 3, open validates the store and its top-level entries. Fanout
+    /// format 4, open validates the store and its top-level entries. Fanout
     /// directories and records are checked when accessed.
     ///
     /// # Errors
@@ -191,10 +191,15 @@ impl RecoveryStore {
             directory.read_with_permissions("format", 32, false),
             "format",
         )?;
-        if actual == b"1\n" || actual == b"2\n" {
-            let legacy = if actual == b"1\n" { '1' } else { '2' };
+        if matches!(actual.as_slice(), b"1\n" | b"2\n" | b"3\n") {
+            let legacy = actual[0] as char;
+            let why = if actual == b"3\n" {
+                " Format 3 views can contain another worktree's private refs in linked-worktree repositories."
+            } else {
+                ""
+            };
             return Err(Error::UnsupportedRepository(format!(
-                "git2 recovery format {legacy} is not supported; the store was left untouched. \
+                "git2 recovery format {legacy} is not supported; the store was left untouched.{why} \
                  Archive the entire .git/git2 directory separately before adopting again"
             )));
         }
@@ -1056,7 +1061,11 @@ mod tests {
 
     #[test]
     fn initialize_is_exclusive_and_preserves_legacy_stores() {
-        for (marker, expected) in [(b"1\n".as_slice(), '1'), (b"2\n".as_slice(), '2')] {
+        for (marker, expected) in [
+            (b"1\n".as_slice(), '1'),
+            (b"2\n".as_slice(), '2'),
+            (b"3\n".as_slice(), '3'),
+        ] {
             let git_dir = tempfile::tempdir().unwrap();
             let root = git_dir.path().join("git2");
             std::fs::create_dir(&root).unwrap();

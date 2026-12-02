@@ -11,6 +11,7 @@ use git2_core::recovery::{
 
 const LEGACY_FORMAT: &[u8] = include_bytes!("../fixtures/recovery/format-v1.txt");
 const LEGACY_FORMAT_V2: &[u8] = include_bytes!("../fixtures/recovery/format-v2.txt");
+const LEGACY_FORMAT_V3: &[u8] = include_bytes!("../fixtures/recovery/format-v3.txt");
 
 fn initialize(git_dir: &Path) -> RecoveryStore {
     RecoveryStore::initialize(git_dir, CapturePolicy::default()).unwrap()
@@ -79,6 +80,31 @@ fn v2_is_refused_without_a_byte_changed() {
     assert!(RecoveryStore::initialize(git_dir.path(), CapturePolicy::default()).is_err());
     assert_eq!(fs::read(root.join("format")).unwrap(), LEGACY_FORMAT_V2);
     assert_eq!(fs::read(root.join("HEAD")).unwrap(), b"v2 sentinel history");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+}
+
+#[test]
+fn v3_is_refused_without_a_byte_changed() {
+    let git_dir = tempfile::tempdir().unwrap();
+    let root = git_dir.path().join("git2");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    for (name, bytes) in [
+        ("format", LEGACY_FORMAT_V3),
+        ("HEAD", b"v3 sentinel history"),
+    ] {
+        let path = root.join(name);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let Err(Error::UnsupportedRepository(message)) = RecoveryStore::open(git_dir.path()) else {
+        panic!("a version 3 store must be refused");
+    };
+    assert!(message.contains('3'), "{message}");
+    assert!(RecoveryStore::initialize(git_dir.path(), CapturePolicy::default()).is_err());
+    assert_eq!(fs::read(root.join("format")).unwrap(), LEGACY_FORMAT_V3);
+    assert_eq!(fs::read(root.join("HEAD")).unwrap(), b"v3 sentinel history");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
 }
 

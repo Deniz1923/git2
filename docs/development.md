@@ -309,7 +309,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
 
 - **Core (`crates/git2-core/tests/integration/`):**
   - `object_interop.rs`: differential canonical blob/loose/packed reads after `git gc --prune=now`.
-  - `recovery_format.rs`: format 3 binary codecs, bounds, truncation, trailing bytes, legacy format 1/2 refusal.
+  - `recovery_format.rs`: format 4 binary codecs, bounds, truncation, trailing bytes, legacy format 1–3 refusal.
   - `adoption.rs` & `retention.rs`: sidecar creation, policy bounds, ignore/refusal rules, external-change import, reachable Git object closure retention.
   - `status_interop.rs`: differential `status` / `-z` parity across modes, symlinks, non-UTF-8/tab/newline paths, unborn/detached `HEAD`, nested/global ignores.
   - `transaction.rs`: 4-phase pending journal, staged-inode lock attribution, foreign-lock refusal, failpoints, real child `abort()`, double crashes, and rollback.

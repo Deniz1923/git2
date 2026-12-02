@@ -20,7 +20,7 @@ This roadmap is an engineering plan organized by release milestone toward a **fu
 ### Recovery format evolution policy
 
 To avoid stranding daily-driver repositories with months of local history:
-- Milestones **20–27** keep `.git/git2/` strictly **additive within format `3\n`**, using versioned record headers and optional top-level metadata files (following the precedent set by M15 `horizon` and M18 SHA-256 v3 views).
+- Milestones **20–22** shipped under format `3\n`. The audit fix bumps the current marker to **format `4\n`** and refuses formats 1–3, because format-3 views captured in linked worktrees could contain another worktree's private refs. Milestones **23–27** keep `.git/git2/` strictly **additive within format `4\n`**, using versioned record headers and optional top-level metadata files (following the precedent set by M15 `horizon` and M18 SHA-256 v3 views).
 - Whenever a later storage change (such as M28 packed/delta CAS) requires incrementing the sidecar marker to format `4\n`, that milestone **must** ship an explicit, verified, non-destructive `git2 sidecar migrate` command alongside refusal-by-default for unmigrated writes—never forcing users to discard or manually archive their history.
 
 ### Explicit non-goals (current track)
@@ -318,7 +318,7 @@ Eliminate common real-world repository refusals in [compatibility.md](compatibil
 **Status: Future**
 
 - **Deliverables:**
-  - **Reftable reference storage (`extensions.refStorage = reftable`):** capture, verify, and transactionally restore reftable ref state alongside reflog integration and additive format-3 versioned view records, matching Git's ref visibility and locking semantics.
+  - **Reftable reference storage (`extensions.refStorage = reftable`):** capture, verify, and transactionally restore reftable ref state alongside reflog integration and additive format-4 versioned view records, matching Git's ref visibility and locking semantics.
   - **Sparse indexes (`index.sparse = true`, `sdir` entries):** decode, semantically validate, retain reachable tree objects for collapsed sparse directory entries, and restore sparse indexes cleanly in `status`, `add`, `commit`, `switch`, `restore`, `stash`, and `undo`.
   - Extend M22's TLA+ transaction specs and `cargo-fuzz` targets to cover reftable and sparse-index codecs.
 - **Exit criteria:**
@@ -329,7 +329,7 @@ Eliminate common real-world repository refusals in [compatibility.md](compatibil
 **Status: Future**
 
 - **Deliverables:**
-  - **Shallow clones (`.git/shallow`):** capture shallow boundary metadata explicitly via additive format-3 view records, bound Git object retention cleanly at shallow grafts instead of failing on missing parent history, and restore shallow state faithfully.
+  - **Shallow clones (`.git/shallow`):** capture shallow boundary metadata explicitly via additive format-4 view records, bound Git object retention cleanly at shallow grafts instead of failing on missing parent history, and restore shallow state faithfully.
   - **External clean/smudge filters & Git LFS:** explicit, opt-in or policy-bounded support for `filter=` clean/smudge/process drivers (including `git-lfs`), capturing raw worktree bytes and index pointers cleanly so `undo`/`restore --view` never corrupts LFS pointers or drops local large-file edits.
 - **Exit criteria:**
   - Shallow clones and Git LFS / custom-filter test repositories pass round-trip capture, `add`/`commit`/`switch`/`reset`, `undo`/`redo`, `gc`, and crash-recovery checks without leaking recovery metadata or breaking `git fsck`.
@@ -340,7 +340,7 @@ Eliminate common real-world repository refusals in [compatibility.md](compatibil
 
 - **Commands & features:**
   - **Packed/delta sidecar storage:** cross-version delta or content-defined-chunk (CDC) + zstd packing for `.git/git2/cas/` so repeated edits to large files do not store full redundant copies over months of daily use, while keeping content-addressed SHA-256 verification and bounded-memory streaming intact.
-  - **Explicit, verified format migration (`git2 sidecar migrate`):** if packed sidecars increment the sidecar marker to format `4\n`, ship an atomic, verified, non-destructive `format 3 -> 4` migrator (preserving rollback safety on interruption) plus TLA+ and `cargo-fuzz` updates for the new pack format.
+  - **Explicit, verified format migration (`git2 sidecar migrate`):** if packed sidecars increment the sidecar marker to format `5\n`, ship an atomic, verified, non-destructive `format 4 -> 5` migrator (preserving rollback safety on interruption) plus TLA+ and `cargo-fuzz` updates for the new pack format.
   - **Undo-safe `.git/` repository maintenance:** native `git2 repack` / `git2 maintenance` to pack loose `.git/objects/` cleanly without breaking `git2 undo` the way ordinary `git gc` repacking `packed-refs` does today.
 - **Exit criteria:**
   - Multi-version large-file benchmarks demonstrate substantial sidecar compression savings with unchanged SHA-256 verification, `git2 verify`/`gc` safety, and crash-tested `sidecar migrate`.

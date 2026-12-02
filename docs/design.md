@@ -45,7 +45,7 @@ The core currently owns:
 - packed-object reads delegated to `gix`;
 - supported-repository discovery (including linked worktrees, `.git` files, sparse checkouts with regular indexes, and opaque gitlinks) and refusal checks;
 - snapshot capture of HEAD, refs, `.git/logs/refs/stash`, index, and eligible worktree entries;
-- SHA-256 zlib-compressed content-addressed recovery storage (format 3) with streaming 64 KiB CAS I/O;
+- SHA-256 zlib-compressed content-addressed recovery storage (format 4) with streaming 64 KiB CAS I/O;
 - Git object-closure retention and explicit `checkpoint` capture;
 - immutable views, operation records, `.git/git2/horizon`, explicit `storage` reporting, and reachability-verified `gc`;
 - advisory locking, `.git/git2/statcache` incremental scans, multi-phase concurrency checks, and external-change import;
@@ -214,7 +214,7 @@ The default is refusal, not best effort. Unknown formats, corrupt content, unsup
 
 ## Performance and storage
 
-Snapshots are content-addressed and zlib-compressed in `cas/` (format 3), so unchanged file and index bytes deduplicate naturally. Views and operations are small immutable records. Recovery data is never pruned automatically (ADR [D014](decisions.md#d014--no-silent-recovery-pruning)): `git2 storage` reports the footprint and reachability split, and `git2 gc [--dry-run] [--keep-last N | --keep-days D]` prunes only unreachable records after verifying every record and durably publishing `.git/git2/horizon`.
+Snapshots are content-addressed and zlib-compressed in `cas/` (format 4), so unchanged file and index bytes deduplicate naturally. Views and operations are small immutable records. Recovery data is never pruned automatically (ADR [D014](decisions.md#d014--no-silent-recovery-pruning)): `git2 storage` reports the footprint and reachability split, and `git2 gc [--dry-run] [--keep-last N | --keep-days D]` prunes only unreachable records after verifying every record and durably publishing `.git/git2/horizon`.
 
 The CLI warns when an adoption captures at least 5 GiB. The default limit is 100 MiB per eligible regular file; `--max-file-mib` sets a persisted limit of up to 1024 MiB. Eligible regular-file capture, restore, and loose-object rehydration stream in 64 KiB chunks with bounded memory (< 128 MiB RSS verified on a 512 MiB file), while Git-object payload retention during capture still materializes individual objects up to 128 MiB.
 

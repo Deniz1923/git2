@@ -2,9 +2,9 @@
 
 ## Status and compatibility
 
-The recovery sidecar format is currently version 3 and is experimental. Format 1 and format 2 stores are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All recovery, local mutation, inspection, storage-management, verification, archiving, and delegated commands (`adopt`, `checkpoint [-m <label>]`, `status`, `oplog [--path]`, `restore --view <id|prefix> [--dry-run] [-- <path>...]`, path-scoped `restore`, `recover [--status | --rollback]`, `reset`, `undo`, `redo`, `add`, `clean`, `stash`, `commit`, `commit --amend`, `log`, `branch`, `switch`, `tag`, `diff [--view]`, `show [--view]`, `storage`, `gc`, `verify`, `sidecar export|import`, `merge`, `rebase`, `cherry-pick`, `revert`, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 3 stores. Plain `diff` and `show` (without `--view`) are read-only and do not open the store.
+The recovery sidecar format is currently version 4 and is experimental. Formats 1, 2, and 3 are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All recovery, local mutation, inspection, storage-management, verification, archiving, and delegated commands (`adopt`, `checkpoint [-m <label>]`, `status`, `oplog [--path]`, `restore --view <id|prefix> [--dry-run] [-- <path>...]`, path-scoped `restore`, `recover [--status | --rollback]`, `reset`, `undo`, `redo`, `add`, `clean`, `stash`, `commit`, `commit --amend`, `log`, `branch`, `switch`, `tag`, `diff [--view]`, `show [--view]`, `storage`, `gc`, `verify`, `sidecar export|import`, `merge`, `rebase`, `cherry-pick`, `revert`, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 4 stores. Plain `diff` and `show` (without `--view`) are read-only and do not open the store.
 
-The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 3 keeps the format 2 binary view, operation, and policy record layouts intact and adds RFC 1950 zlib compression to on-disk `cas/` entries. The additive `.git/git2/horizon` pointer, the two reflog action tags below, and the additive `git2-operation\0\x02` labeled operation header do not change the format marker or existing record layouts; `v1` operations and tags 1–11 decode unchanged. Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
+The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 4 keeps the format-3 binary view, operation, policy, pending, and CAS record layouts intact; it changes the top-level marker and the linked-worktree private-ref semantics. Format-3 views captured in a linked worktree could include another worktree's `refs/worktree/*`, `refs/bisect/*`, or `refs/rewritten/*`; format 4 captures only the current worktree's own private refs. Formats 1–3 are refused. The additive `.git/git2/horizon` pointer, the two reflog action tags below, and the additive `git2-operation\0\x02` labeled operation header do not change the format marker or existing record layouts; `v1` operations and tags 1–11 decode unchanged. Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
 
 SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x01`, delegated `git2-delegated\0\x01`/`\x02`, operation `git2-operation\0\x01` (or `\x02` when a label message is attached). SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x02` + `0x02`, delegated `git2-delegated\0\x03` + `0x02`, and operation v1/v2 records. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
 
@@ -52,7 +52,7 @@ The store is versioned per worktree rather than per repository. For the main wor
 
 ## Non-goals
 
-Version 3 does not:
+Version 4 does not:
 
 - encrypt recovery content;
 - authenticate content against a secret key;
@@ -91,10 +91,10 @@ The first byte of hexadecimal output provides a 256-directory fanout. Git SHA-1 
 Exact bytes for the current format:
 
 ```text
-3\n
+4\n
 ```
 
-An existing different value is refused as an unsupported repository. Creating the store writes this file atomically. The marker is the only file read before checking for owner-private permissions so that older stores (`1\n` or `2\n`) can be identified without modifying them.
+An existing different value is refused as an unsupported repository. Creating the store writes this file atomically. The marker is the only file read before checking for owner-private permissions so that older stores (`1\n`, `2\n`, or `3\n`) can be identified without modifying them.
 
 ### `policy`
 
@@ -329,7 +329,7 @@ An adoption operation has no parent and currently uses the same view ID for `bef
 
 ## Sidecar archives (`git2 sidecar export | import`)
 
-`git2 sidecar export <archive>` writes a standalone, SHA-256-verified binary archive of a verified format-3 sidecar (after acquiring the advisory lock, refusing non-empty `pending/`, and passing a full read-only `verify` audit):
+`git2 sidecar export <archive>` writes a standalone, SHA-256-verified binary archive of a verified format-4 sidecar (after acquiring the advisory lock, refusing non-empty `pending/`, and passing a full read-only `verify` audit):
 
 ```text
 magic:                  22 bytes ("git2-sidecar-archive\0\x01")
@@ -346,7 +346,7 @@ Only allowlisted relative paths (`format`, `policy`, `HEAD`, optional `horizon`,
 
 ## Atomicity and durability
 
-Sidecar directories are created with mode `0700` and files with `0600` (a stricter process umask can remove permissions). Git2 checks ownership against the effective user and rejects group/other access to v3 store entries. It checks file types and uses descriptor-relative opens that do not follow symlinks inside the store.
+Sidecar directories are created with mode `0700` and files with `0600` (a stricter process umask can remove permissions). Git2 checks ownership against the effective user and rejects group/other access to format-4 store entries. It checks file types and uses descriptor-relative opens that do not follow symlinks inside the store.
 
 Immutable records and mutable pointers follow this pattern:
 
@@ -521,7 +521,7 @@ Operator recovery guidance:
 - **Unknown Git lock (`*.lock` mismatch):** inspect or stop any concurrent Git/editor process holding `.git/*.lock` before re-running `git2 recover`; git2 never deletes an unattributed lock.
 - **Diverged live state:** `undo`/`redo` refuse and name the diverging scopes with an exact `git2 restore --view <12-hex>` hint; `restore --view` remains the supported explicit escape hatch.
 - **Collected history (horizon present):** `oplog` stops at the horizon; `undo`/`redo` refuse to cross it. Use `git2 restore --view <view>` for an older kept view. Never hand-edit or remove the `horizon` pointer.
-- **Corrupted or legacy sidecar:** do not hand-edit `.git/git2/`; preserve `.git/git2/` externally for diagnosis (format 1/2 stores are never auto-migrated or removed).
+- **Corrupted or legacy sidecar:** do not hand-edit `.git/git2/`; preserve `.git/git2/` externally for diagnosis (formats 1–3 are never auto-migrated or removed).
 
 ## Format-change checklist
 

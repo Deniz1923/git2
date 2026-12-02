@@ -57,7 +57,7 @@ The command refuses an already adopted repository. It also refuses unsupported r
 
 The selected size limit is stored in `.git/git2/policy`. Later checkpoints and automatic imports performed by `status` or `oplog` use that same limit.
 
-Format 1 and format 2 sidecars are refused, not upgraded or removed. To start a new format 3 store, first preserve the old directory separately; see the [format notes](recovery-format.md#status-and-compatibility).
+Formats 1–3 sidecars are refused, not upgraded or removed. To start a new format 4 store, first preserve the old directory separately; see the [format notes](recovery-format.md#status-and-compatibility).
 
 Captured baseline and checkpoint views can be previewed and applied with `git2 restore --view <id> [--dry-run]`. Eligible regular files are streamed through an incremental SHA-256 hasher and zlib encoder into create-only CAS temporaries before publication. Files above the persisted limit are refused before any sidecar bytes are written; a file that changes size, inode, or modification time during capture is refused rather than stored as torn content.
 
@@ -77,7 +77,7 @@ Requires an adopted repository. Explicitly captures the current supported state 
 checkpointed <file-count> files (<bytes> bytes) as view <64-hex-view-id>
 ```
 
-When `-m`/`--message <label>` is provided, the label is validated (non-empty, non-whitespace, no NUL bytes, at most 64 KiB) and recorded via additive format-3 `git2-operation\0\x02` metadata, always appending a new `git2:checkpoint` operation (printing `... as view <view-id> as operation <op-id>`) even when the state has not changed since the previous view. Without `-m`, an unchanged state returns the same view ID and appends no operation.
+When `-m`/`--message <label>` is provided, the label is validated (non-empty, non-whitespace, no NUL bytes, at most 64 KiB) and recorded via additive `git2-operation\0\x02` metadata, always appending a new `git2:checkpoint` operation (printing `... as view <view-id> as operation <op-id>`) even when the state has not changed since the previous view. Without `-m`, an unchanged state returns the same view ID and appends no operation.
 
 Session tags (`--tag`, `--force`, `--list-tags`, `--delete-tag`):
 
@@ -98,7 +98,7 @@ Like adoption and automatic imports, a checkpoint also retains the current Git o
 
 Scope and limits: checkpoint refuses indexes with resolve-undo (REUC) records; gitlink entries in indexes and retained trees are pinned but never followed or retained as objects. Each retained object payload is bounded to 128 MiB, the map to 1,000,000 distinct Git objects, packed delta chains to depth 64 with a 128 MiB aggregate instruction budget, and the whole view to 64 MiB. A required object that is missing or over a limit refuses the checkpoint before a new view is exposed. `.git/logs/refs/stash` is captured verbatim as a named view ref record, and every new OID in that reflog is retained as a Git-object root.
 
-Earlier format 1 and format 2 stores are refused untouched; format 3 keeps the version 2 view/operation layout and stores CAS entries zlib-compressed on disk. Saved views can be restored later with `git2 restore --view <id>`, which rehydrates missing objects from the private CAS and runs through the 4-phase pending-transaction journal.
+Earlier formats 1–3 are refused untouched; format 4 keeps the format-3 view/operation layout and stores CAS entries zlib-compressed on disk. Saved views can be restored later with `git2 restore --view <id>`, which rehydrates missing objects from the private CAS and runs through the 4-phase pending-transaction journal.
 
 ## `git2 status`
 
@@ -475,7 +475,7 @@ Human output is one line per key (`cas:`, `views:`, `operations:`, `retained obj
 git2 gc [--dry-run] [--keep-last <N> | --keep-days <days>] [--porcelain]
 ```
 
-Explicitly removes unreachable recovery records; it never prunes silently. It verifies every `cas/`, `views/`, and `operations/` record (decode, digest, and compressed CAS verification) before the first write and refuses with zero deletions on any failure. It also refuses before writing if `pending/` is non-empty (including debris), the store is not format 3, a horizon flag is invalid, or a horizon pointer names an operation outside the current chain.
+Explicitly removes unreachable recovery records; it never prunes silently. It verifies every `cas/`, `views/`, and `operations/` record (decode, digest, and compressed CAS verification) before the first write and refuses with zero deletions on any failure. It also refuses before writing if `pending/` is non-empty (including debris), the store is not format 4, a horizon flag is invalid, or a horizon pointer names an operation outside the current chain.
 
 Without a keep flag it deletes only unreachable operations, views, and CAS payloads. `--keep-last N` keeps the N most recent operations (minimum 1); `--keep-days D` keeps the contiguous prefix from HEAD whose timestamps are within D days. The selected HEAD is always kept. The oldest kept operation is recorded durably in the additive `.git/git2/horizon` file before deletion, and `oplog`, `undo`, and `redo` stop at or refuse to cross it. `--dry-run` computes the identical plan without taking the advisory lock or touching a byte. Deletion order (horizon, operations oldest-first, views, then unreferenced content) makes interrupted runs safely resumable; `GIT2_GC_FAILPOINT=io:<after_horizon|before_delete:N|after_delete:N|after_complete>` injects errors in debug builds.
 

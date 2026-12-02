@@ -16,7 +16,7 @@ The repository and status modules intentionally use Unix byte-path and permissio
 
 | Repository feature | Current behavior | Rationale / future gate |
 | --- | --- | --- |
-| SHA-1 objects | Supported | Current Git object implementation; format-3 recovery record layouts unchanged |
+| SHA-1 objects | Supported | Current Git object implementation; format-4 sidecar reuses the format-3 record layouts |
 | SHA-256 objects | Supported (`git init --object-format=sha256`) | 32-byte/64-hex IDs; versioned v3 view and v2 pending/plan/delegated records |
 | Mixed-hash repository (`extensions.compatObjectFormat`) | Refused before any write | Compatibility object format cannot be represented by one view format |
 | Non-bare main worktree | Supported | v0.1 target |
@@ -45,7 +45,7 @@ The repository and status modules intentionally use Unix byte-path and permissio
 
 Detection is conservative but not yet exhaustive. Unknown extensions or concurrent changes may still surface as lower-level errors. Expanding support requires restore and failure tests, not merely removing a refusal.
 
-Linked worktrees keep independent sidecars, locks, pending journals, and operation logs; shared branches, tags, and objects are resolved through the common directory. `git worktree remove` deletes that worktree's sidecar — archive it first with `git2 sidecar export <archive>` (and restore later with `git2 sidecar import <archive>`) if its local views are still needed. A planned ref/HEAD change that would move or delete a branch checked out in another worktree is refused before mutation (`unsupported repository: branch <name> is checked out in another worktree`). Hook paths resolve in the common dir; per-worktree refs and in-progress Git state stay in the worktree git dir.
+Linked worktrees keep independent sidecars, locks, pending journals, and operation logs; shared branches, tags, and objects are resolved through the common directory. Format 4 captures only the current worktree's own `refs/worktree/*`, `refs/bisect/*`, and `refs/rewritten/*`; earlier formats are refused. `git worktree remove` deletes that worktree's sidecar — archive it first with `git2 sidecar export <archive>` (and restore later with `git2 sidecar import <archive>`) if its local views are still needed. A planned ref/HEAD change that would move or delete a branch checked out in another worktree is refused before mutation (`unsupported repository: branch <name> is checked out in another worktree`). Hook paths resolve in the common dir; per-worktree refs and in-progress Git state stay in the worktree git dir.
 
 ## Object compatibility
 
@@ -106,7 +106,7 @@ and the index semantics validated at discovery are validated again on the bytes 
 - Whole recovery views are bounded to 64 MiB, operations to 1 MiB, and CAS payloads to 1 GiB.
 - Each retained Git object payload is bounded to 128 MiB; packed delta chains are limited to depth 64 with a 128 MiB aggregate inflated-instruction budget. Decoding can also use two object-sized working buffers.
 - Retention keeps at most 1,000,000 distinct Git objects, further bounded by the 64 MiB whole-view limit.
-- New format 3 sidecars are owner-private and store CAS payloads zlib-compressed; format 1 and format 2 sidecars are refused without migration.
+- New format 4 sidecars are owner-private and store CAS payloads zlib-compressed; formats 1–3 sidecars are refused without migration.
 - There is no automatic garbage collection or pruning. `git2 storage` reports the footprint and `git2 gc` prunes only under an explicit `--keep-last`/`--keep-days` policy; a successful collection publishes `.git/git2/horizon`, which `oplog`/`undo`/`redo` honor.
 - Eligible regular-file capture, restore, and rehydration stream through incremental SHA-256/zlib with bounded memory (a 512 MiB file test asserts < 128 MiB resident set). Retention of Git object payloads during *capture* still materializes individual objects up to 128 MiB.
 - A file that changes size, inode, or mtime between classification and streaming capture is refused instead of being stored as torn content.

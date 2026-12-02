@@ -39,6 +39,9 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D031 | Rebuildable stat cache with bounded-retry consistency checks | Accepted |
 | D032 | Amendment to D007: expanded repository support | Accepted |
 | D033 | Additive operation labels, surgical view-path restore, read-only `verify`, and SHA-256 sidecar archives | Accepted |
+| D034 | Canonical byte-safe `--json`, checkpoint tags, and structured exit codes | Accepted |
+| D035 | TLA+ protocol specifications, runtime trace validation, and codec fuzzing | Accepted |
+| D036 | Format 4 isolates linked-worktree private refs and refuses formats 1–3 | Accepted |
 
 ## D001 — ordinary Git remains the repository format
 
@@ -320,13 +323,21 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Consequences:** Stable `cargo check`/`test` builds remain completely isolated from `libfuzzer-sys`, runtime CLI execution pays zero trace allocations, every protocol transition and binary/JSON decoder is verified continuously on every PR and push to `main`, and new storage formats in later milestones extend existing TLA+ specs and fuzz targets incrementally.
 
+## D036 — format 4 isolates linked-worktree private refs and refuses formats 1–3
+
+**Context:** Format 3 captured shared refs from the common directory and per-worktree refs from the worktree Git directory. In a linked worktree, the common directory also contains the main worktree's per-worktree refs, so a format-3 view could include another worktree's `refs/worktree/*`, `refs/bisect/*`, or `refs/rewritten/*`. Restoring such a view could recreate those refs in the linked worktree. The project has no released users or compatibility obligation, so the safest choice is a clean break rather than a heuristic migration.
+
+**Decision:** Bump the top-level recovery marker to `4\n`. Format 4 captures only the current worktree's own private refs (shared refs from the common directory exclude Git's per-worktree prefixes) and keeps the format-3 record layouts, zlib-compressed CAS, and additive metadata unchanged. Refuse formats 1, 2, and 3 byte-for-byte untouched with archive instructions; do not migrate automatically. This supersedes the format-3 compatibility assumption in D034/D035.
+
+**Consequences:** Pre-format-4 sidecars and archives must be preserved separately and re-adopted; format 4 cannot silently restore a view containing another worktree's private refs. The planned packed-sidecar format in M28 becomes format `5\n`, and future format migrations still require an explicit verified `git2 sidecar migrate`.
+
 ## Open decisions
 
-Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), and D035 (TLA+ specs, runtime trace validation, and codec fuzzing). Remaining decisions for upcoming milestones:
+Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), and D036 (format 4 and linked-worktree private-ref isolation). Remaining decisions for upcoming milestones:
 
 - strict unambiguous `checkout` shim semantics amending D019, global `alias git=git2` config/flag behavior, and pathspec/revision parsing (`v0.6` M23);
-- additive format-3 recovery-view representation for reftable refs, sparse indexes, shallow boundaries, and external clean/smudge filters / Git LFS (`v0.7` M26–M27);
-- packed/delta sidecar storage format, verified `git2 sidecar migrate` (format `3 -> 4`), undo-safe `.git/` repacking, and `fsmonitor` / opt-in `watch` boundaries (`v0.7` M28–M29);
+- additive format-4 recovery-view representation for reftable refs, sparse indexes, shallow boundaries, and external clean/smudge filters / Git LFS (`v0.7` M26–M27);
+- packed/delta sidecar storage format, verified `git2 sidecar migrate` (format `4 -> 5`), undo-safe `.git/` repacking, and `fsmonitor` / opt-in `watch` boundaries (`v0.7` M28–M29);
 - native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M30–M32);
 - isolated `git2-kernel` verified subcrate boundary (D005) for Verus/Kani (`v0.9` M34);
 - power-loss filesystem durability testing harness under strict sidecar sync rules (`v1.0` M35);

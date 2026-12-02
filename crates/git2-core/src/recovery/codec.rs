@@ -1,4 +1,4 @@
-//! Pure binary codecs, identifiers, and bounds for the format-3 recovery store.
+//! Pure binary codecs, identifiers, and bounds for the format-4 recovery store.
 //!
 //! This module contains no filesystem or OS calls; it holds the content-addressed
 //! types, prefix resolution, and bounded encode/decode logic shared across the

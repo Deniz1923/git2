@@ -83,6 +83,7 @@ fn adoption_and_auto_import_leave_legacy_store_untouched() {
     for (marker, label) in [
         (b"1\n".as_slice(), "format 1"),
         (b"2\n".as_slice(), "format 2"),
+        (b"3\n".as_slice(), "format 3"),
     ] {
         let directory = tempfile::tempdir().unwrap();
         git(directory.path(), &["init", "--quiet"]);

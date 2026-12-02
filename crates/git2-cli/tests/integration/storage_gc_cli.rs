@@ -412,10 +412,12 @@ fn legacy_formats_are_refused_by_both_commands() {
     let directory = repository();
     let root = directory.path().join(".git/git2");
     fs::create_dir(&root).unwrap();
-    fs::write(root.join("format"), b"2\n").unwrap();
-    for command in ["storage", "gc"] {
-        let output = git2(directory.path(), &[command], &[]);
-        assert!(!output.status.success());
-        assert_eq!(fs::read(root.join("format")).unwrap(), b"2\n");
+    for marker in [b"2\n".as_slice(), b"3\n"] {
+        fs::write(root.join("format"), marker).unwrap();
+        for command in ["storage", "gc"] {
+            let output = git2(directory.path(), &[command], &[]);
+            assert!(!output.status.success());
+            assert_eq!(fs::read(root.join("format")).unwrap(), marker);
+        }
     }
 }

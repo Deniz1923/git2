@@ -78,6 +78,7 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Changed
 
+- Recovery store format bumped to 4; formats 1–3 are refused without migration, and linked-worktree views capture only their own private refs.
 - Consolidated 53 separate integration test binaries (`crates/*/tests/*.rs`) into one integration harness binary per crate (`tests/integration/main.rs`), cutting `target/` footprint from ~18 GiB to ~2.2 GiB across full debug, release, and doc builds.
 - Modularized `git2-core::recovery` (`codec.rs`, `cas.rs`, `disk.rs`), `git2-core::transaction` (`codec.rs`, `delegated.rs`), and `git2-cli` (`cli.rs`, `failpoints.rs`, `commands/{recovery,local,delegated,debug}.rs`) to separate pure codecs/types from I/O and keep CLI handlers maintainable; synced `docs/design.md` and `docs/development.md` with Milestones 15–19 and the new layout.
 
@@ -88,7 +89,7 @@ All notable project changes are recorded here. The project has not made a suppor
 - Replaced placeholder commands and ignored tests with implemented vertical slices.
 - Declared the tested target as Linux; supported repositories now include SHA-1 and SHA-256, linked worktrees, separate Git dirs, regular-index sparse checkouts, and opaque gitlinks.
 - Refuse bare repositories, shallow, split-index, sparse-index, partial/promisor, mixed-hash, alternate-object, reftable, symlinked-`.git`, and other unsupported layouts before recording recovery data.
-- Format 1 and format 2 sidecars are refused and left untouched; there is no automatic migration. SHA-256 stores use versioned record headers in the same format-3 sidecar.
+- Formats 1–3 sidecars are refused and left untouched; there is no automatic migration. SHA-256 stores use versioned record headers in the same format-4 sidecar.
 - Native ref mutations now append Git-compatible reflog entries instead of leaving reflogs unchanged; reflogs remain append-only and outside recovery views, except that the stash reflog is captured verbatim for undo.
 - Commit/amend signing and annotated-tag signing are supported instead of refused; amending drops stale signatures and adds a new one only when requested.
 - Active commit hooks are opt-in (`git2.runHooks` / `--run-hooks`) instead of always refused; `--no-verify` skips them.
