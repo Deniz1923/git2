@@ -58,6 +58,13 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Fixed
 
+- Delegated abort preserves branches checked out in other worktrees, and conflict recovery preserves the index checksum format, including repairing the older SHA-1 footer on a completed SHA-256 merge.
+- Linked checkpoints capture only their own private refs. Capture preserves eligible siblings of submodules and retries when absent tracked files or the eligible untracked path set change during a scan.
+- Undo, redo, path restore, and stash refuse a live view that drifted after selecting or building the restore target. Sparse switch preserves conflicting staged edits.
+- Diff and show accept valid shared Git trees. Diff compares opaque submodule pins and sparse paths using the index where appropriate. Diff and add honor `core.filemode`.
+- Literal diff filters paths before loading blob payloads. Bounded oplog queries stop after reading the requested number of matches.
+- A daily GitHub Actions workflow builds and runs all nine instrumented codec fuzz targets. JSON parsing normalizes negative zero so it round-trips through the canonical encoder.
+
 - Delegated rollback now normalizes an `REUC`-carrying, unmerged, split/sparse, or undecodable index back to the durable raw `before` index *before* removing Git state, so `merge`/`rebase`/`cherry-pick`/`revert --abort` after `git add` cannot get stuck; `REBASE_HEAD`, `MERGE_AUTOSTASH`, `SQUASH_MSG`, `MERGE_RR`, and rebase directories are cleaned, `rr-cache/` is preserved, and pre-command `ORIG_HEAD`/`FETCH_HEAD` bytes are restored (new pseudo-ref section in `pending/delegated` v2/v3).
 - Ignored directories are never removed by restore, undo, reset, switch, or clean, including empty, populated, explicitly named, nested, and non-UTF-8-named ignored directories; `clean -fd` now matches Git and untracked parents containing ignored entries keep their ignored contents.
 - Opt-in `post-commit` and `post-checkout` hooks that change the worktree or index are snapshotted as durable `git2:hooks` operations (including on non-zero hook exit), so `undo` no longer refuses with an `external-git` divergence; silent hooks append no history.

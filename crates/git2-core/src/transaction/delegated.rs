@@ -3,6 +3,8 @@
 use std::path::Path;
 
 use bstr::BString;
+use sha1::{Digest, Sha1};
+use sha2::Sha256;
 
 use super::codec::{DelegatedRecord, Failpoint, PseudoRefs, RecoveryOutcome};
 use super::{
@@ -13,11 +15,11 @@ use super::{
 use crate::object::ObjectFormat;
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::recovery::{
-    ContentId, FileKind, MAX_CAS_BYTES, MAX_OPERATION_BYTES, Operation, OperationKind,
-    RecoveryStore,
+    ContentId, FileKind, MAX_CAS_BYTES, MAX_FIELD_BYTES, MAX_OPERATION_BYTES, Operation,
+    OperationKind, RecoveryStore,
 };
 use crate::repository::{
-    GitLayout, LocalRepository, current_timestamp_seconds, decode_index, known_cas_for_view,
+    GitLayout, LocalRepository, current_timestamp_seconds, decode_index_in, known_cas_for_view,
     validate_index,
 };
 use crate::{Error, Result};
@@ -166,7 +168,7 @@ fn handle_delegated_failure(
     error: &Error,
 ) -> Result<DelegatedOutcome> {
     let policy = store.policy()?;
-    if !has_git_conflict_state(repo.git_dir())?
+    if !has_git_conflict_state(repo.git_dir(), record.object_format)?
         && let Ok(live) = LocalRepository::discover(repo.workdir())
     {
         if live
@@ -197,10 +199,12 @@ fn handle_delegated_failure(
         }
     }
     let cmd = String::from_utf8_lossy(record.command.as_slice());
-    if has_git_conflict_state(repo.git_dir())? {
+    if has_git_conflict_state(repo.git_dir(), record.object_format)? {
         emit_delegated("git_conflict", "Conflicted", true, true);
     }
-    if record.allow_conflict_rollback || has_git_conflict_state(repo.git_dir())? {
+    if record.allow_conflict_rollback
+        || has_git_conflict_state(repo.git_dir(), record.object_format)?
+    {
         Err(Error::UnsupportedRepository(format!(
             "{error}\n`{cmd}` modified or conflicted the working tree; finish resolving in Git and run `git2 recover`, or run `git2 recover --rollback` to restore view {}",
             record.before_view
@@ -265,7 +269,7 @@ pub(crate) fn run_delegated_continue_with_hook(
     // stops again. That is a normal partial result, not a failed continuation: keep the original
     // record active and report the new conflicts.
     let op_result = op();
-    if has_git_conflict_state(repo.git_dir())? {
+    if has_git_conflict_state(repo.git_dir(), record.object_format)? {
         emit_delegated("continue_conflict", "Conflicted", true, true);
         return Ok(DelegatedContinueOutcome {
             command: record.command,
@@ -338,8 +342,25 @@ const CONFLICT_GIT_FILES: [&[u8]; 3] = [b"MERGE_HEAD", b"CHERRY_PICK_HEAD", b"RE
 const TRANSIENT_GIT_DIRS: [&[u8]; 3] = [b"rebase-merge", b"rebase-apply", b"sequencer"];
 
 /// Report whether `.git/` currently holds in-progress merge/rebase state or unmerged index stages.
-pub(crate) fn has_git_conflict_state(git_dir: &Path) -> Result<bool> {
+pub(crate) fn has_git_conflict_state(git_dir: &Path, format: ObjectFormat) -> Result<bool> {
     let git_meta = CheckedRoot::open(git_dir)?;
+    if has_git_operation_markers(&git_meta)? {
+        return Ok(true);
+    }
+    if let Some(index_bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? {
+        match decode_index_in(&index_bytes, format) {
+            Ok(index) => {
+                if index.entries().iter().any(|entry| entry.stage_raw() != 0) {
+                    return Ok(true);
+                }
+            }
+            Err(_) => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+fn has_git_operation_markers(git_meta: &CheckedRoot) -> Result<bool> {
     for rel in CONFLICT_GIT_FILES {
         if git_meta.entry_kind(rel)?.is_some() {
             return Ok(true);
@@ -348,16 +369,6 @@ pub(crate) fn has_git_conflict_state(git_dir: &Path) -> Result<bool> {
     for rel in TRANSIENT_GIT_DIRS {
         if git_meta.entry_kind(rel)?.is_some() {
             return Ok(true);
-        }
-    }
-    if let Some(index_bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? {
-        match decode_index(&index_bytes) {
-            Ok(index) => {
-                if index.entries().iter().any(|entry| entry.stage_raw() != 0) {
-                    return Ok(true);
-                }
-            }
-            Err(_) => return Ok(true),
         }
     }
     Ok(false)
@@ -406,14 +417,15 @@ fn finish_delegated(
     record: &DelegatedRecord,
     hook: &mut impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<RecoveryOutcome> {
-    if has_git_conflict_state(repo.git_dir())? {
+    let git_meta = repo.meta_root()?;
+    if has_git_operation_markers(&git_meta)? {
         return Err(Error::UnsupportedRepository(format!(
             "repository has unresolved merge/rebase conflicts from `{}`; resolve them in Git and re-run `git2 recover`, or abort and restore view {} with `git2 recover --rollback`",
             String::from_utf8_lossy(record.command.as_slice()),
             record.before_view
         )));
     }
-    strip_reuc_extension_if_present(repo.git_dir(), record.tx_id)?;
+    normalize_delegated_index(&git_meta, record.tx_id, record.object_format)?;
     let live_repo = LocalRepository::discover(repo.workdir())?;
     let before = store.read_view(record.before_view)?;
     let known = known_cas_for_view(&before);
@@ -468,11 +480,34 @@ pub(super) fn rollback_delegated(
     ensure_no_git_lock_files(&repo.layout())?;
 
     let git_meta = repo.meta_root()?;
-    // Every check that can reject the rollback runs before Git state is touched. In particular a
-    // REUC extension left by `git add` after a conflict must be normalized back to the captured
-    // index *before* MERGE_HEAD/rebase state disappears, otherwise a refusal here would strand
-    // the repo with a pending record and no way to finish the operation in Git.
-    if index_needs_restore(&git_meta)? {
+    // Conflict state can prevent discovery, but ref checks must precede any rollback writes.
+    let live_metadata = crate::recovery::View {
+        object_format: record.object_format,
+        head: git_meta
+            .read_file_raw(b"HEAD", MAX_FIELD_BYTES as u64)?
+            .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?
+            .into(),
+        refs: crate::repository::capture_refs(&repo.layout())?,
+        index: None,
+        files: Vec::new(),
+        retained_objects: Vec::new(),
+    };
+    let mut metadata_actions = Vec::new();
+    crate::restore::append_metadata_actions(
+        &mut metadata_actions,
+        &live_metadata,
+        &before_view,
+        None,
+    )?;
+    super::ensure_no_other_worktree_branch(
+        &repo.layout(),
+        record.object_format,
+        &metadata_actions,
+    )?;
+
+    // Restore an uncapturable index before clearing conflict state so normal discovery can
+    // plan the rest of the rollback.
+    if index_needs_restore(&git_meta, record.object_format)? {
         restore_index_from_view(&git_meta, store, &before_view, record.tx_id)?;
     }
     clean_git_in_progress_state(&git_meta)?;
@@ -598,11 +633,11 @@ fn remove_checked_dir_recursive(root: &CheckedRoot, dir_rel: &[u8]) -> Result<()
 
 /// Return true when the live index cannot be captured: it is undecodable, has unsupported
 /// semantics, or still carries a resolve-undo (REUC) extension from a staged conflict resolution.
-fn index_needs_restore(git_meta: &CheckedRoot) -> Result<bool> {
+fn index_needs_restore(git_meta: &CheckedRoot, format: ObjectFormat) -> Result<bool> {
     let Some(bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
         return Ok(false);
     };
-    let Ok(index) = decode_index(&bytes) else {
+    let Ok(index) = decode_index_in(&bytes, format) else {
         return Ok(true);
     };
     Ok(validate_index(&index).is_err() || index.resolve_undo().is_some())
@@ -662,20 +697,41 @@ fn restore_pseudo_refs(git_meta: &CheckedRoot, record: &DelegatedRecord) -> Resu
     Ok(())
 }
 
-fn strip_reuc_extension_if_present(git_dir: &Path, tx_id: ContentId) -> Result<()> {
-    let git_meta = CheckedRoot::open(git_dir)?;
+fn normalize_delegated_index(
+    git_meta: &CheckedRoot,
+    tx_id: ContentId,
+    format: ObjectFormat,
+) -> Result<()> {
     let Some(bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
         return Ok(());
     };
-    let mut index = decode_index(&bytes)?;
+    let (mut index, old_body) = match decode_index_in(&bytes, format) {
+        Ok(index) => (index, None),
+        Err(error) if format == ObjectFormat::Sha256 => {
+            // Older git2 could finish Git's operation and write a SHA-1 footer on a SHA-256 index.
+            let (body, footer) =
+                bytes.split_at(bytes.len().saturating_sub(ObjectFormat::Sha1.raw_len()));
+            if footer != Sha1::digest(body).as_slice() {
+                return Err(error);
+            }
+            let repaired = [body, Sha256::digest(body).as_slice()].concat();
+            (decode_index_in(&repaired, format)?, Some(body))
+        }
+        Err(error) => return Err(error),
+    };
     validate_index(&index)?;
-    if index.resolve_undo().is_none() {
+    if old_body.is_none() && index.resolve_undo().is_none() {
         return Ok(());
     }
     if git_meta.entry_kind(b"index.lock")?.is_some() {
         return Err(foreign_lock_error(b"index.lock"));
     }
-    let clean_bytes = crate::reset::serialize_index(&mut index, ObjectFormat::Sha1)?;
+    let clean_bytes = crate::reset::serialize_index(&mut index, format)?;
+    if old_body.is_some_and(|body| body != &clean_bytes[..clean_bytes.len() - format.raw_len()]) {
+        return Err(Error::CorruptRecovery(
+            "index does not match the earlier git2 encoding".to_owned(),
+        ));
+    }
     let temp = worktree_temp_name(tx_id, usize::MAX);
     git_meta.write_entry_atomic(b"index", FileKind::Regular, &clean_bytes, &temp)
 }

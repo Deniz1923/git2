@@ -589,3 +589,69 @@ fn oplog_summaries_escape_byte_paths_and_truncate_long_lists() {
         "{truncated}"
     );
 }
+
+#[test]
+fn undo_and_redo_refuse_edits_after_operation_selection() {
+    let dir = init_repo();
+    let root = dir.path();
+    let repo = LocalRepository::discover(root).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    reset::apply(&repo, ResetMode::Hard, "HEAD").unwrap();
+    let path = root.join("a.txt");
+    for run_redo in [false, true] {
+        let before = fs::read(&path).unwrap();
+        let edit_after_selection = |point| {
+            if point == Failpoint::BeforeRestorePlan {
+                fs::write(&path, b"concurrent edit\n").unwrap();
+            }
+            Ok(())
+        };
+        let error = if run_redo {
+            redo::apply_with_hook(&repo, edit_after_selection).unwrap_err()
+        } else {
+            undo::apply_with_hook(&repo, edit_after_selection).unwrap_err()
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("repository changed during capture")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"concurrent edit\n");
+        assert!(
+            transaction::pending(&RecoveryRepository::open(root).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        fs::write(&path, before).unwrap();
+        if !run_redo {
+            undo::apply(&repo).unwrap();
+        }
+    }
+}
+
+#[test]
+fn capped_oplog_does_not_read_older_operations() {
+    let dir = init_repo();
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    let baseline = repo.adopt(AdoptOptions::default()).unwrap();
+    let tip = repo.checkpoint_with_message(Some(b"tip")).unwrap();
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+    let old = baseline.operation_id.to_hex();
+    fs::remove_file(
+        store
+            .root()
+            .join("operations")
+            .join(&old[..2])
+            .join(&old[2..]),
+    )
+    .unwrap();
+    let options = |count| OplogOptions {
+        max_count: count,
+        ..OplogOptions::default()
+    };
+    assert_eq!(
+        oplog::read(&store, &options(Some(1))).unwrap()[0].id,
+        tip.operation_id
+    );
+    assert!(oplog::read(&store, &options(None)).is_err());
+}

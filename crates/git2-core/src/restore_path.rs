@@ -60,6 +60,7 @@ struct IndexInfo {
 }
 
 struct PreparedPath {
+    live_view_id: ContentId,
     live_view: View,
     view: View,
     index: Option<gix::index::State>,
@@ -91,6 +92,7 @@ pub fn plan(
 ) -> Result<MutationPlan> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     reject_pending(&store)?;
+    let head = store.head()?;
     let prepared = prepare(repo, cwd, &store, options, paths)?;
     let target = prepared.view_id()?;
     restore::plan_prepared(
@@ -102,7 +104,8 @@ pub fn plan(
         prepared.command,
         Some(&prepared.bytes),
         None,
-    )
+    )?
+    .require_source(head, prepared.live_view_id)
 }
 
 /// Apply a literal path-scoped restore through the pending transaction journal.
@@ -126,12 +129,13 @@ pub fn apply_with_hook(
     cwd: &Path,
     options: &PathRestoreOptions,
     paths: &[OsString],
-    hook: impl FnMut(Failpoint) -> Result<()>,
+    mut hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<PathRestoreOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     reject_pending(&store)?;
     repo.import_external_changes_locked(&store, &lock)?;
+    let head = store.head()?;
     let prepared = prepare(repo, cwd, &store, options, paths)?;
 
     let objects = ObjectStore::open(repo.git_dir())?;
@@ -148,6 +152,7 @@ pub fn apply_with_hook(
     )?;
     debug_assert_eq!(target, prepared.view_id()?);
 
+    hook(Failpoint::BeforeRestorePlan)?;
     let plan = restore::plan_prepared(
         repo,
         &store,
@@ -157,7 +162,8 @@ pub fn apply_with_hook(
         prepared.command,
         Some(&prepared.bytes),
         None,
-    )?;
+    )?
+    .require_source(head, prepared.live_view_id)?;
     ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
     let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
     Ok(PathRestoreOutcome {
@@ -190,7 +196,7 @@ fn prepare(
         ));
     }
     let policy = store.policy()?;
-    let (_, live_view) = repo.capture_live_view_readonly(policy)?;
+    let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
     let base_index = live_index
         .clone()
@@ -427,6 +433,7 @@ fn prepare(
         object_format: repo.object_format(),
     };
     Ok(PreparedPath {
+        live_view_id,
         live_view,
         view,
         index: decoded_index,

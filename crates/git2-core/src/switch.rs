@@ -892,6 +892,9 @@ fn plan_two_tree_paths(
                 if let Some(idx_entry) = i {
                     if idx_entry.flags.contains(Flags::SKIP_WORKTREE) && !idx_entry.is_intent_to_add
                     {
+                        if (idx_entry.kind, idx_entry.oid) != new_entry {
+                            return Err(staged_switch_conflict(path));
+                        }
                         new_index_entries.insert(
                             path.clone(),
                             new_index_entry(new_entry.0, new_entry.1, idx_entry.flags),
@@ -950,6 +953,10 @@ fn plan_two_tree_paths(
                 if let Some(idx_entry) = i {
                     if idx_entry.flags.contains(Flags::SKIP_WORKTREE) && !idx_entry.is_intent_to_add
                     {
+                        let staged = (idx_entry.kind, idx_entry.oid);
+                        if staged != old_entry && staged != new_entry {
+                            return Err(staged_switch_conflict(path));
+                        }
                         new_index_entries.insert(
                             path.clone(),
                             new_index_entry(new_entry.0, new_entry.1, idx_entry.flags),
@@ -1019,6 +1026,13 @@ fn plan_two_tree_paths(
         write_targets,
         new_index_entries,
     })
+}
+
+fn staged_switch_conflict(path: &[u8]) -> Error {
+    Error::UnsupportedRepository(format!(
+        "local staged changes to {} would be overwritten by switch",
+        escape_path_bytes(path)
+    ))
 }
 
 fn optional_entry_kind(

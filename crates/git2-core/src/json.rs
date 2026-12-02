@@ -466,6 +466,9 @@ impl Parser<'_> {
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| Error::CorruptRecovery("invalid UTF-8 number".to_owned()))?;
+        if raw == "-0" {
+            return Ok(JsonValue::Uint(0));
+        }
         if raw.starts_with('-') {
             let val: i64 = raw
                 .parse()
@@ -523,6 +526,13 @@ mod tests {
         assert!(encoded.contains("\\u0000"));
         let decoded = parse(encoded.as_bytes()).unwrap();
         assert_eq!(decoded, doc);
+    }
+
+    #[test]
+    fn negative_zero_round_trips_as_canonical_zero() {
+        let value = parse(b"-0").unwrap();
+        assert_eq!(value, JsonValue::Uint(0));
+        assert_eq!(value.to_json_string(), "0");
     }
 
     #[test]

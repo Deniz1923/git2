@@ -206,7 +206,7 @@ Remaining hardening targets (TLA+ protocol specs, `Verus`/`Kani` verified safety
 
 ## Concurrency model
 
-The advisory lock under `.git/git2/lock` serializes cooperating `git2` writers. Ordinary `git` does not take this lock and uses `.git/*.lock` files instead, which `git2` detects and refuses untouched (via foreign-lock checks on capture and staged-inode attribution inside mutations). Captures use the owner-private, rebuildable `.git/git2/statcache` with whole-second racy-clean protection and multi-phase before/after fingerprinting of `HEAD`, refs, index, and file metadata—retrying up to three times on concurrent drift and re-capturing the full live view immediately before entering `Applying`.
+The advisory lock under `.git/git2/lock` serializes cooperating `git2` writers. Ordinary `git` does not take this lock and uses `.git/*.lock` files instead, which `git2` detects and refuses untouched (via foreign-lock checks on capture and staged-inode attribution inside mutations). Captures use the owner-private, rebuildable `.git/git2/statcache` with whole-second racy-clean protection. They recheck `HEAD`, refs, the index, file metadata, absent tracked paths, and the eligible untracked path set. Capture retries up to three times on detected drift. Mutations re-capture the live view immediately before entering `Applying`.
 
 ## Error policy
 

@@ -154,17 +154,18 @@ fn entry_fingerprint(root: &CheckedRoot, path: &[u8], limit: u64) -> Result<Entr
         return Ok(EntryFingerprint::Missing);
     };
     match kind {
-        PathEntryKind::Regular | PathEntryKind::Executable | PathEntryKind::Symlink => {
-            match root.classify_entry(path, limit) {
-                Ok(Some(capture)) => Ok(EntryFingerprint::from_capture(&capture)),
-                Ok(None) => Ok(EntryFingerprint::Missing),
-                Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => {
-                    Ok(EntryFingerprint::Missing)
-                }
-                Err(error) => Err(error),
+        PathEntryKind::Regular
+        | PathEntryKind::Executable
+        | PathEntryKind::Symlink
+        | PathEntryKind::Other => match root.classify_entry(path, limit) {
+            Ok(Some(capture)) => Ok(EntryFingerprint::from_capture(&capture)),
+            Ok(None) => Ok(EntryFingerprint::Missing),
+            Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => {
+                Ok(EntryFingerprint::Missing)
             }
-        }
-        PathEntryKind::Directory | PathEntryKind::Other => Ok(EntryFingerprint::Missing),
+            Err(error) => Err(error),
+        },
+        PathEntryKind::Directory => Ok(EntryFingerprint::Missing),
     }
 }
 

@@ -148,7 +148,7 @@ pub fn pending(repo: &RecoveryRepository) -> Result<Option<PendingSummary>> {
         }
         let record = DelegatedRecord::decode(&dir.read(DELEGATED_RECORD, MAX_OPERATION_BYTES)?)?;
         record.ensure_format(repo.object_format()?)?;
-        let conflict_state = has_git_conflict_state(repo.git_dir())?;
+        let conflict_state = has_git_conflict_state(repo.git_dir(), repo.object_format()?)?;
         return Ok(Some(PendingSummary {
             tx_id: record.tx_id,
             parent: record.parent,
@@ -366,7 +366,7 @@ pub(crate) fn run_locked_with_hook(
     let mut known_cas = known_cas_for_view(&before_view);
     known_cas.extend(known_cas_for_view(&target_view));
     validate_plan_inputs(store, &plan.actions)?;
-    ensure_no_other_worktree_branch(repo, &plan.actions)?;
+    ensure_no_other_worktree_branch(&repo.layout(), repo.object_format(), &plan.actions)?;
     let plan_bytes = encode_plan(&plan.actions, repo.object_format())?;
     let plan_id = ContentId::for_bytes(&plan_bytes);
 
@@ -771,7 +771,8 @@ pub(super) fn publish_external_if_needed(
 
 /// Refuse to move or delete a branch that `HEAD` holds in another worktree of this repository.
 pub(crate) fn ensure_no_other_worktree_branch(
-    repo: &LocalRepository,
+    layout: &GitLayout,
+    format: ObjectFormat,
     actions: &[Action],
 ) -> Result<()> {
     let mut targets: Vec<BString> = Vec::new();
@@ -799,19 +800,22 @@ pub(crate) fn ensure_no_other_worktree_branch(
                 targets.extend(crate::refs::packed_refs_changed_heads(
                     expected_before.as_deref().map(std::vec::Vec::as_slice),
                     target.as_deref().map(std::vec::Vec::as_slice),
-                    repo.object_format(),
+                    format,
                 )?);
             }
             _ => {}
         }
     }
-    for name in &targets {
-        if repo.branch_checked_out_elsewhere(name.as_slice())? {
-            return Err(Error::UnsupportedRepository(format!(
-                "branch {} is checked out in another worktree",
-                escape_path_bytes(name.as_slice())
-            )));
-        }
+    if !targets.is_empty()
+        && let Some(name) = layout
+            .other_worktree_heads()?
+            .iter()
+            .find(|head| targets.contains(head))
+    {
+        return Err(Error::UnsupportedRepository(format!(
+            "branch {} is checked out in another worktree",
+            escape_path_bytes(name.as_slice())
+        )));
     }
     Ok(())
 }

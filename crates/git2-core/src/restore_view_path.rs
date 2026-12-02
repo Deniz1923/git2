@@ -39,6 +39,7 @@ pub struct ViewPathRestoreOutcome {
 }
 
 struct PreparedViewPath {
+    live_view_id: ContentId,
     view: View,
     live_index: Option<gix::index::State>,
     target_bytes: BTreeMap<ContentId, Vec<u8>>,
@@ -68,6 +69,7 @@ pub fn plan(
 ) -> Result<MutationPlan> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     reject_pending(&store)?;
+    let head = store.head()?;
     let prepared = prepare(repo, cwd, &store, source_view, paths, true)?;
     let target = prepared.view_id()?;
     restore::plan_prepared(
@@ -79,7 +81,8 @@ pub fn plan(
         prepared.command,
         Some(&prepared.target_bytes),
         None,
-    )
+    )?
+    .require_source(head, prepared.live_view_id)
 }
 
 /// Apply a surgical path-scoped restore from `source_view` inside the 4-phase journal.
@@ -103,14 +106,16 @@ pub fn apply_with_hook(
     cwd: &Path,
     source_view: ContentId,
     paths: &[OsString],
-    hook: impl FnMut(Failpoint) -> Result<()>,
+    mut hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<ViewPathRestoreOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     reject_pending(&store)?;
     repo.import_external_changes_locked(&store, &lock)?;
+    let head = store.head()?;
     let prepared = prepare(repo, cwd, &store, source_view, paths, false)?;
     let target = store.put_view(&prepared.view)?;
+    hook(Failpoint::BeforeRestorePlan)?;
     let plan = restore::plan_prepared(
         repo,
         &store,
@@ -120,7 +125,8 @@ pub fn apply_with_hook(
         prepared.command,
         None,
         None,
-    )?;
+    )?
+    .require_source(head, prepared.live_view_id)?;
     ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
     let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
     Ok(ViewPathRestoreOutcome {
@@ -160,7 +166,7 @@ fn prepare(
         .min(MAX_CAS_BYTES);
     let matched = collect_matched_files(store, source_view_id, &source_view, &specs, max_bytes)?;
 
-    let (_, live_view) = repo.capture_live_view_readonly(policy)?;
+    let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
     check_live_conflicts(&matched, live_index.as_ref())?;
 
@@ -206,6 +212,7 @@ fn prepare(
         object_format: repo.object_format(),
     };
     Ok(PreparedViewPath {
+        live_view_id,
         view,
         live_index,
         target_bytes,

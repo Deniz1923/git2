@@ -249,9 +249,9 @@ pub fn push_with_hook(
         ));
     }
     repo.import_external_changes_locked(&store, &lock)?;
-    let _expected_head = store.head()?;
+    let expected_head = store.head()?;
     let policy = store.policy()?;
-    let (_, live_view) = repo.capture_live_view_readonly(policy)?;
+    let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
     let max_bytes = usize::try_from(policy.max_file_bytes)
         .unwrap_or(usize::MAX)
@@ -604,7 +604,8 @@ pub fn push_with_hook(
         command,
         None,
         None,
-    )?;
+    )?
+    .require_source(expected_head, live_view_id)?;
     ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
     let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
     Ok(Some(PushOutcome {
@@ -891,9 +892,9 @@ pub fn apply_with_hook(
         ));
     }
     repo.import_external_changes_locked(&store, &lock)?;
-    let _expected_head = store.head()?;
+    let expected_head = store.head()?;
     let policy = store.policy()?;
-    let (_, live_view) = repo.capture_live_view_readonly(policy)?;
+    let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let max_bytes = usize::try_from(policy.max_file_bytes)
         .unwrap_or(usize::MAX)
         .min(MAX_CAS_BYTES);
@@ -1187,7 +1188,8 @@ pub fn apply_with_hook(
         command,
         None,
         None,
-    )?;
+    )?
+    .require_source(expected_head, live_view_id)?;
     ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
     let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
     let message = if pop {
@@ -1231,9 +1233,9 @@ pub fn drop_with_hook(
         ));
     }
     repo.import_external_changes_locked(&store, &lock)?;
-    let _expected_head = store.head()?;
+    let expected_head = store.head()?;
     let policy = store.policy()?;
-    let (_, live_view) = repo.capture_live_view_readonly(policy)?;
+    let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let entries = reflog::parse_stash_log_in(
         live_view
             .refs
@@ -1273,7 +1275,8 @@ pub fn drop_with_hook(
         BString::from("stash drop"),
         None,
         None,
-    )?;
+    )?
+    .require_source(expected_head, live_view_id)?;
     ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
     let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
     let mut message = BString::from(b"Dropped stash@{".to_vec());

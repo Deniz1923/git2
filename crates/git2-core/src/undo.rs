@@ -15,7 +15,7 @@ use crate::recovery::{
 };
 use crate::repository::{LocalRepository, decode_index, validate_index};
 use crate::restore;
-use crate::transaction::{Failpoint, MutationPlan};
+use crate::transaction::{self, Failpoint, MutationPlan};
 use crate::{DivergedDetails, Error, HorizonDetails, PendingDetails, Result};
 
 /// Summary returned after a durable `git2 undo`.
@@ -33,7 +33,16 @@ pub struct UndoOutcome {
 /// not undoable (e.g. `adopt`, `checkpoint`, or an outside Git mutation), or the live
 /// state diverged semantically from that operation's recorded `after` view.
 pub fn plan(repo: &LocalRepository) -> Result<MutationPlan> {
+    plan_for(repo, false)
+}
+
+pub(crate) fn plan_for(repo: &LocalRepository, reapply: bool) -> Result<MutationPlan> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
+    reject_pending(&store)?;
+    plan_with_store(repo, &store, reapply, || Ok(()))
+}
+
+fn reject_pending(store: &RecoveryStore) -> Result<()> {
     if store.has_pending()? {
         return Err(Error::PendingTransaction(Box::new(PendingDetails {
             message: "a pending transaction exists; reconcile or inspect it with `recover` first"
@@ -44,27 +53,49 @@ pub fn plan(repo: &LocalRepository) -> Result<MutationPlan> {
             conflict_state: false,
         })));
     }
-    let policy = store.policy()?;
-    let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
+    Ok(())
+}
+
+fn plan_with_store(
+    repo: &LocalRepository,
+    store: &RecoveryStore,
+    reapply: bool,
+    before_plan: impl FnOnce() -> Result<()>,
+) -> Result<MutationPlan> {
+    let head = store.head()?;
+    let (live_view_id, live_view) = repo.capture_live_view_readonly(store.policy()?)?;
     let live_index_bytes = repo
         .meta_root()?
         .read_file_raw(b"index", MAX_CAS_BYTES as u64)?;
-    let (cursor, target_view) = resolve_undo_target(
-        &store,
+    if live_index_bytes.as_deref().map(ContentId::for_bytes) != live_view.index {
+        return Err(crate::consistency::retry_error());
+    }
+    let selected = select_eligible_operation(
+        store,
+        head,
         live_view_id,
         &live_view,
         live_index_bytes.as_deref(),
-    )?;
+    );
+    let (cursor, operation) = if reapply {
+        require_undo_for_redo(selected)?
+    } else {
+        selected?
+    };
+    let command = if reapply { "redo" } else { "undo" };
     let message = format!(
-        "git2: undo {}",
+        "git2: {command} {}",
         &cursor.to_hex()[..crate::reflog::REFLOG_ID_HEX_LEN]
     );
-    restore::plan_with_command_and_reflog(
+    before_plan()?;
+    restore::plan_with_store(
         repo,
-        target_view,
-        BString::from("undo"),
+        store,
+        operation.before,
+        BString::from(command),
         Some(message.as_bytes()),
-    )
+    )?
+    .require_source(head, live_view_id)
 }
 
 /// Undo the latest eligible completed `git2` operation cleanly without failure injection.
@@ -82,55 +113,26 @@ pub fn apply_with_hook(
     repo: &LocalRepository,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<UndoOutcome> {
-    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
-    if store.has_pending()? {
-        return Err(Error::PendingTransaction(Box::new(PendingDetails {
-            message: "a pending transaction exists; reconcile or inspect it with `recover` first"
-                .to_owned(),
-            tx_id: None,
-            phase: None,
-            before_view: None,
-            conflict_state: false,
-        })));
-    }
-    repo.import_external_changes()?;
-    let policy = store.policy()?;
-    let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
-    let live_index_bytes = repo
-        .meta_root()?
-        .read_file_raw(b"index", MAX_CAS_BYTES as u64)?;
-    let (cursor, restored_view) = resolve_undo_target(
-        &store,
-        live_view_id,
-        &live_view,
-        live_index_bytes.as_deref(),
-    )?;
-    let message = format!(
-        "git2: undo {}",
-        &cursor.to_hex()[..crate::reflog::REFLOG_ID_HEX_LEN]
-    );
-    let operation_id = restore::apply_with_command_and_reflog(
-        repo,
-        restored_view,
-        BString::from("undo"),
-        Some(message.as_bytes()),
-        hook,
-    )?;
+    let (operation_id, restored_view) = apply_for(repo, false, hook)?;
     Ok(UndoOutcome {
         operation_id,
         restored_view,
     })
 }
 
-fn resolve_undo_target(
-    store: &RecoveryStore,
-    live_view_id: ContentId,
-    live_view: &View,
-    live_index_bytes: Option<&[u8]>,
+pub(crate) fn apply_for(
+    repo: &LocalRepository,
+    reapply: bool,
+    mut hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<(ContentId, ContentId)> {
-    let (cursor, operation) =
-        select_eligible_operation(store, live_view_id, live_view, live_index_bytes)?;
-    Ok((cursor, operation.before))
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
+    let lock = store.try_lock()?;
+    reject_pending(&store)?;
+    repo.import_external_changes_locked(&store, &lock)?;
+    let plan = plan_with_store(repo, &store, reapply, || hook(Failpoint::BeforeRestorePlan))?;
+    restore::ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
+    let operation = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
+    Ok((operation, plan.target_view))
 }
 
 /// Pick the operation an `undo`-family command acts on.
@@ -138,14 +140,14 @@ fn resolve_undo_target(
 /// Both `undo` and `redo` use the same cursor rule: semantically empty
 /// `external-git` imports are skipped, while adoption, checkpoints, pushes,
 /// and substantive outside changes are refused before any mutation.
-pub(crate) fn select_eligible_operation(
+fn select_eligible_operation(
     store: &RecoveryStore,
+    mut cursor: ContentId,
     live_view_id: ContentId,
     live_view: &View,
     live_index_bytes: Option<&[u8]>,
 ) -> Result<(ContentId, Operation)> {
     let horizon = store.horizon()?;
-    let mut cursor = store.head()?;
     loop {
         let operation = store.read_operation(cursor)?;
         match &operation.kind {
@@ -241,6 +243,34 @@ pub(crate) fn select_eligible_operation(
             }
         }
     }
+}
+
+fn require_undo_for_redo(
+    selected: Result<(ContentId, Operation)>,
+) -> Result<(ContentId, Operation)> {
+    let (cursor, operation) = selected.map_err(|error| match error {
+        Error::PendingTransaction(mut details) => {
+            details.message = format!("nothing to redo: {}", details.message);
+            Error::PendingTransaction(details)
+        }
+        Error::Diverged(mut details) => {
+            details.message = format!("nothing to redo: {}", details.message);
+            Error::Diverged(details)
+        }
+        Error::HorizonReached(mut details) => {
+            details.message = format!("nothing to redo: {}", details.message);
+            Error::HorizonReached(details)
+        }
+        other => Error::UnsupportedRepository(format!("nothing to redo: {other}")),
+    })?;
+    if matches!(&operation.kind, OperationKind::Git2(command) if command.as_slice() == b"undo") {
+        return Ok((cursor, operation));
+    }
+    Err(Error::UnsupportedRepository(format!(
+        "nothing to redo: latest eligible operation {} is {}; redo requires a `git2:undo` at recovery HEAD",
+        cursor,
+        crate::oplog::kind_label(&operation.kind)
+    )))
 }
 
 fn diverged_operation_error(

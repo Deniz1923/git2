@@ -84,6 +84,7 @@ pub(crate) fn test_failpoint_hook() -> impl FnMut(Failpoint) -> git2_core::Resul
 #[cfg(all(unix, debug_assertions))]
 fn failpoint_matches(tag: &str, fp: Failpoint) -> bool {
     match fp {
+        Failpoint::BeforeRestorePlan => tag == "before_restore_plan",
         Failpoint::BeforePendingWrite => tag == "before_pending_write",
         Failpoint::AfterPrepare => tag == "after_prepare",
         Failpoint::BeforeLockPublish(idx) => {

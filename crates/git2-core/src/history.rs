@@ -445,7 +445,7 @@ fn start(
     mut hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<HistoryOutcome> {
     ensure_adopted(repo)?;
-    if transaction::has_git_conflict_state(repo.git_dir())? {
+    if transaction::has_git_conflict_state(repo.git_dir(), repo.object_format())? {
         return Err(Error::UnsupportedRepository(format!(
             "a Git merge, rebase, cherry-pick, revert, or sequencer is already in progress; finish or abort it in Git before running `git2 {kind}`"
         )));
@@ -498,7 +498,7 @@ fn start(
             let pending = transaction::pending(&recovery)?;
             if pending.as_ref().is_some_and(|summary| {
                 summary.phase == PendingPhase::Delegated && kind.matches_command(&summary.command)
-            }) && transaction::has_git_conflict_state(repo.git_dir())?
+            }) && transaction::has_git_conflict_state(repo.git_dir(), repo.object_format())?
             {
                 let before_view = pending.map_or_else(
                     || recovery.store().head(),

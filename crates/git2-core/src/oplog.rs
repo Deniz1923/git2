@@ -204,19 +204,22 @@ pub fn normalize_paths(workdir: &Path, cwd: &Path, paths: &[OsString]) -> Result
 /// # Errors
 ///
 /// Returns an error if the recovery `HEAD`, an operation record, or a referenced
-/// before/after view is missing or corrupt. The walk uses the horizon-aware
-/// [`RecoveryStore::chain`], so a collected parent is never followed and never
-/// reported as corruption.
+/// before/after view visited by the query is missing or corrupt. The walk stops at the
+/// published collection horizon, so a pruned parent is never read.
 pub fn read(store: &RecoveryStore, options: &OplogOptions) -> Result<Vec<OplogEntry>> {
     let mut entries = Vec::new();
-    for id in store.chain()? {
-        if options
-            .max_count
-            .is_some_and(|limit| entries.len() >= limit)
-        {
-            break;
-        }
+    if options.max_count == Some(0) {
+        return Ok(entries);
+    }
+    let horizon = store.horizon()?;
+    let mut cursor = Some(store.head()?);
+    while let Some(id) = cursor {
         let operation = store.read_operation(id)?;
+        cursor = if horizon == Some(id) {
+            None
+        } else {
+            operation.parent
+        };
         if options
             .since
             .is_some_and(|since| operation.timestamp_seconds < since)
@@ -247,6 +250,9 @@ pub fn read(store: &RecoveryStore, options: &OplogOptions) -> Result<Vec<OplogEn
             kind,
             summary,
         });
+        if options.max_count == Some(entries.len()) {
+            break;
+        }
     }
     Ok(entries)
 }

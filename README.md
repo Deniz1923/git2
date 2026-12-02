@@ -34,7 +34,7 @@ The project uses ordinary Git repositories as its interchange format. It adds a 
 | Reflogs, signing & hooks | Implemented | Git reflog writes under `core.logAllRefUpdates`; GPG/SSH signing (`-S`, `tag -s/-u`, `gpg.format`); opt-in hooks (`git2.runHooks`, `--run-hooks`, `--no-verify`) with pre-hook snapshots |
 | Surgical view recovery & archiving | Implemented | `restore --view <id|prefix|tag> -- <path>...`, `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, read-only `verify`, and SHA-256-verified `sidecar export|import` |
 | Machine-readable CLI & tags | Implemented | Versioned `--json` output (`schema_version: 1`, lossless `{utf8, hex}` bytes), named `.git/git2/tags/<name>` checkpoint tags, and structured exit codes (`0`–`6`) |
-| Formal verification & fuzzing | Implemented | 4 TLC-checked TLA+ protocol specs, runtime trace validation (`scripts/verify-tla.sh`), 9 `cargo-fuzz` codec targets (`fuzz/`), and deterministic CI smoke fuzz tests |
+| Formal verification & fuzzing | Implemented | 4 TLC-checked TLA+ protocol specs, runtime trace validation (`scripts/verify-tla.sh`), 9 `cargo-fuzz` codec targets (`fuzz/`), deterministic CI smoke tests, and a scheduled instrumented fuzz run |
 
 See the [full roadmap](docs/roadmap.md) (`v0.1` through `v1.1+`) for completed work, upcoming milestones, and exit criteria.
 

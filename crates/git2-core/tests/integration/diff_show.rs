@@ -812,3 +812,114 @@ fn read_only_commands_never_create_recovery_metadata() {
     assert_eq!(objects.read(head).unwrap().kind, ObjectKind::Commit);
     assert_eq!(before, git_plain(dir.path(), &["show", "HEAD"]));
 }
+
+#[test]
+fn show_and_diff_expand_identical_subtrees_at_each_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    for folder in ["a", "b"] {
+        fs::create_dir(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("same"), b"same\n").unwrap();
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "shared tree"]);
+    let repo = LocalRepository::discover(root).unwrap();
+    let shown = show::show(&repo, Some("HEAD")).unwrap();
+    for header in [
+        b"diff --git a/a/same b/a/same",
+        b"diff --git a/b/same b/b/same",
+    ] {
+        assert!(shown.windows(header.len()).any(|window| window == header));
+    }
+    let options = DiffOptions {
+        staged: true,
+        stat: false,
+        commits: &[],
+        paths: &[],
+    };
+    assert!(diff::diff(&repo, root, &options).unwrap().is_empty());
+}
+
+#[test]
+fn literal_diff_reads_only_requested_blob_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    fs::create_dir(root.join("unrelated")).unwrap();
+    fs::write(root.join("unrelated/data"), b"unrelated\n").unwrap();
+    fs::write(root.join("wanted"), b"before\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", "base"]);
+    let oid = git(root, &["rev-parse", "HEAD:unrelated/data"]);
+    let oid = std::str::from_utf8(&oid).unwrap().trim();
+    fs::remove_file(root.join(".git/objects").join(&oid[..2]).join(&oid[2..])).unwrap();
+    fs::write(root.join("wanted"), b"after\n").unwrap();
+    let repo = LocalRepository::discover(root).unwrap();
+    let paths = [OsString::from("wanted")];
+    let options = DiffOptions {
+        staged: false,
+        stat: false,
+        commits: &[],
+        paths: &paths,
+    };
+    assert_eq!(
+        diff::diff(&repo, root, &options).unwrap(),
+        git(root, &["diff", "--", "wanted"])
+    );
+    let report = diff::diff_stat(&repo, root, &options).unwrap();
+    assert_eq!(report.files.len(), 1);
+    assert_eq!(report.files[0].path, "wanted");
+    assert!(
+        diff::diff(
+            &repo,
+            root,
+            &DiffOptions {
+                paths: &[],
+                ..options
+            }
+        )
+        .is_err()
+    );
+
+    git(root, &["add", "wanted"]);
+    let staged = DiffOptions {
+        staged: true,
+        ..options
+    };
+    assert_eq!(
+        diff::diff(&repo, root, &staged).unwrap(),
+        git(root, &["diff", "--cached", "--", "wanted"])
+    );
+}
+
+#[test]
+fn add_and_diff_honor_core_filemode() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    git(root, &["config", "core.filemode", "false"]);
+    let path = root.join("script");
+    fs::write(&path, b"script\n").unwrap();
+    git(root, &["add", "script"]);
+    git(root, &["commit", "-qm", "base"]);
+    let repo = LocalRepository::discover(root).unwrap();
+    repo.adopt(git2_core::repository::AdoptOptions::default())
+        .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let options = DiffOptions {
+        staged: false,
+        stat: false,
+        commits: &[],
+        paths: &[],
+    };
+    assert!(diff::diff(&repo, root, &options).unwrap().is_empty());
+    git2_core::stage::apply(&repo, root, false, &[OsString::from("script")]).unwrap();
+    assert!(git(root, &["diff", "--cached"]).is_empty());
+
+    git(root, &["update-index", "--chmod=+x", "script"]);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let staged = git(root, &["ls-files", "--stage", "script"]);
+    git2_core::stage::apply(&repo, root, false, &[OsString::from("script")]).unwrap();
+    assert_eq!(git(root, &["ls-files", "--stage", "script"]), staged);
+}

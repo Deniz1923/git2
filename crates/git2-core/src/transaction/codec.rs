@@ -190,6 +190,13 @@ impl MutationPlan {
         &self.changes
     }
 
+    pub(crate) fn require_source(self, head: ContentId, view: ContentId) -> Result<Self> {
+        if self.expected_head != head || self.before_view != view {
+            return Err(crate::consistency::retry_error());
+        }
+        Ok(self)
+    }
+
     /// Derive semantic preview changes from an ordered list of primitive actions.
     #[must_use]
     pub fn changes_for_actions(actions: &[Action]) -> Vec<Change> {
@@ -343,6 +350,8 @@ pub enum RecoveryOutcome {
 /// Deterministic failure-injection hooks used by crash-recovery tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failpoint {
+    /// A restore target is selected, before planning from the live repository.
+    BeforeRestorePlan,
     BeforePendingWrite,
     AfterPrepare,
     BeforeLockPublish(usize),

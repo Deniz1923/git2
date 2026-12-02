@@ -64,6 +64,7 @@ fn oplog_ids(store: &RecoveryStore) -> Vec<(ContentId, Operation)> {
 
 fn failpoint_tag(fp: Failpoint) -> String {
     match fp {
+        Failpoint::BeforeRestorePlan => "before-restore-plan".to_owned(),
         Failpoint::BeforePendingWrite => "before-pending-write".to_owned(),
         Failpoint::AfterPrepare => "after-prepare".to_owned(),
         Failpoint::BeforeLockPublish(i) => format!("before-lock-publish:{i}"),
@@ -91,6 +92,7 @@ fn parse_failpoint(tag: &str) -> Failpoint {
         }
     } else {
         match tag {
+            "before-restore-plan" => Failpoint::BeforeRestorePlan,
             "before-pending-write" => Failpoint::BeforePendingWrite,
             "after-prepare" => Failpoint::AfterPrepare,
             "before-finalize" => Failpoint::BeforeFinalize,

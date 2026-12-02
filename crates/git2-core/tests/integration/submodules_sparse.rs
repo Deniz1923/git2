@@ -1118,3 +1118,86 @@ fn switch_and_reset_mark_new_outside_cone_path_skip_worktree() {
     assert_eq!(git2_status(dir.path()), status_z(dir.path()));
     fsck(dir.path());
 }
+
+#[test]
+fn submodule_siblings_are_captured_and_clean_gitlinks_do_not_diff() {
+    let (_dir, submodule) = submodule_fixture();
+    let root = submodule.parent().unwrap();
+    git(
+        &submodule,
+        &["checkout", "--quiet", &rev_parse(root, "HEAD:sub")],
+    );
+    fs::write(root.join("sub-notes.txt"), b"keep these notes\n").unwrap();
+    let repo = LocalRepository::discover(root).unwrap();
+    let baseline = repo.adopt(AdoptOptions::default()).unwrap();
+    let store = git2_core::recovery::RecoveryStore::open(repo.git_dir()).unwrap();
+    let view = store.read_view(baseline.view_id).unwrap();
+    let notes = view
+        .files
+        .iter()
+        .find(|file| file.path == "sub-notes.txt")
+        .unwrap();
+    assert_eq!(
+        store.read_content(notes.content).unwrap(),
+        b"keep these notes\n"
+    );
+    assert!(!view.files.iter().any(|file| file.path.starts_with(b"sub/")));
+
+    let options = DiffOptions {
+        staged: false,
+        stat: false,
+        commits: &[],
+        paths: &[],
+    };
+    assert_eq!(
+        diff::diff(&repo, root, &options).unwrap(),
+        git_stdout(root, &["diff"])
+    );
+}
+
+#[test]
+fn sparse_diff_keeps_skipped_files_and_switch_preserves_staged_edits() {
+    let dir = sparse_fixture();
+    let root = dir.path();
+    let options = DiffOptions {
+        staged: false,
+        stat: false,
+        commits: &[],
+        paths: &[],
+    };
+    let repo = LocalRepository::discover(root).unwrap();
+    assert_eq!(
+        diff::diff(&repo, root, &options).unwrap(),
+        git_stdout(root, &["diff"])
+    );
+    assert!(
+        diff::diff_stat(&repo, root, &options)
+            .unwrap()
+            .files
+            .is_empty()
+    );
+
+    git(root, &["sparse-checkout", "disable"]);
+    git(root, &["switch", "-qc", "side"]);
+    let skipped = root.join("pruned/file.txt");
+    fs::write(&skipped, b"on side\n").unwrap();
+    git(root, &["commit", "-qam", "side"]);
+    git(root, &["switch", "-q", "main"]);
+    fs::write(&skipped, b"staged locally\n").unwrap();
+    git(root, &["add", "pruned/file.txt"]);
+    git(
+        root,
+        &["sparse-checkout", "set", "--no-sparse-index", "kept"],
+    );
+    assert!(flag(root, "pruned/file.txt"));
+    assert!(!skipped.exists());
+    let repo = LocalRepository::discover(root).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    let index = fs::read(repo.git_dir().join("index")).unwrap();
+    let before = rev_parse(root, "HEAD");
+    let error = switch::apply(&repo, &SwitchTarget::Branch("side".to_owned())).unwrap_err();
+    assert!(error.to_string().contains("local staged changes"));
+    assert_eq!(fs::read(repo.git_dir().join("index")).unwrap(), index);
+    assert_eq!(rev_parse(root, "HEAD"), before);
+    assert!(!skipped.exists());
+}

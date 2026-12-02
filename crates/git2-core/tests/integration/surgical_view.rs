@@ -1004,3 +1004,36 @@ fn verify_detects_missing_cas_and_truncated_operation() {
         trunc_report.issues
     );
 }
+
+#[test]
+fn surgical_restore_refuses_an_unrelated_edit_after_target_selection() {
+    let (dir, repo, baseline) = init_adopted();
+    let root = dir.path();
+    fs::write(root.join("tracked.txt"), b"current\n").unwrap();
+    let unrelated = root.join("sub/nested.txt");
+    let error = restore_view_path::apply_with_hook(
+        &repo,
+        root,
+        baseline,
+        &[OsString::from("tracked.txt")],
+        |point| {
+            if point == Failpoint::BeforeRestorePlan {
+                fs::write(&unrelated, b"concurrent edit\n").unwrap();
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("repository changed during capture")
+    );
+    assert_eq!(fs::read(unrelated).unwrap(), b"concurrent edit\n");
+    assert_eq!(fs::read(root.join("tracked.txt")).unwrap(), b"current\n");
+    assert!(
+        transaction::pending(&RecoveryRepository::open(root).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}

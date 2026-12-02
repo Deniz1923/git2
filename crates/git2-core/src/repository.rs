@@ -84,6 +84,36 @@ impl GitLayout {
         CheckedRoot::open_metadata(&self.git_dir, &self.common_dir)
     }
 
+    /// Collect the symbolic `HEAD` targets of every worktree except this one.
+    pub(crate) fn other_worktree_heads(&self) -> Result<Vec<BString>> {
+        let mut heads = Vec::new();
+        let common = CheckedRoot::open(&self.common_dir)?;
+        if self.is_linked()
+            && let Some(raw) = read_metadata(&common, b"HEAD", MAX_FIELD_BYTES)?
+            && let Some(target) = crate::refs::direct_head_symref(&raw)
+        {
+            heads.push(target);
+        }
+        let worktrees = common.list_dir_entries(b"worktrees")?;
+        for (name, kind) in worktrees {
+            if kind != PathEntryKind::Directory {
+                continue;
+            }
+            let mut path = self.common_dir.join("worktrees");
+            path.push(OsStr::from_bytes(name.as_slice()));
+            if fs::canonicalize(&path).ok().as_deref() == Some(self.git_dir.as_path()) {
+                continue;
+            }
+            let root = CheckedRoot::open(&path)?;
+            if let Some(raw) = read_metadata(&root, b"HEAD", MAX_FIELD_BYTES)?
+                && let Some(target) = crate::refs::direct_head_symref(&raw)
+            {
+                heads.push(target);
+            }
+        }
+        Ok(heads)
+    }
+
     /// Recover the layout of a worktree from its `.git` directory or `gitdir:` file.
     ///
     /// Returns `Ok(None)` when `workdir` has no `.git` entry. This deliberately avoids full
@@ -317,53 +347,6 @@ impl LocalRepository {
     /// Open a checked Git-metadata root that resolves shared paths in the common directory.
     pub(crate) fn meta_root(&self) -> Result<CheckedRoot> {
         self.layout().meta_root()
-    }
-
-    /// Return true when `full_ref` is checked out as `HEAD` in another worktree of this repo.
-    ///
-    /// Git refuses to move or delete a branch that is checked out elsewhere. Both the main
-    /// worktree's `HEAD` (stored in the common dir) and every registered linked worktree's
-    /// `HEAD` are considered; this worktree's own `HEAD` is deliberately excluded.
-    pub(crate) fn branch_checked_out_elsewhere(&self, full_ref: &[u8]) -> Result<bool> {
-        if !full_ref.starts_with(b"refs/heads/") {
-            return Ok(false);
-        }
-        for head in self.other_worktree_heads()? {
-            if head.as_slice() == full_ref {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// Collect the symbolic `HEAD` targets of every worktree except this one.
-    fn other_worktree_heads(&self) -> Result<Vec<BString>> {
-        let mut heads = Vec::new();
-        let common = CheckedRoot::open(&self.common_dir)?;
-        if self.layout().is_linked()
-            && let Some(raw) = read_metadata(&common, b"HEAD", MAX_FIELD_BYTES)?
-            && let Some(target) = crate::refs::direct_head_symref(&raw)
-        {
-            heads.push(target);
-        }
-        let worktrees = common.list_dir_entries(b"worktrees")?;
-        for (name, kind) in worktrees {
-            if kind != PathEntryKind::Directory {
-                continue;
-            }
-            let mut path = self.common_dir.join("worktrees");
-            path.push(OsStr::from_bytes(name.as_slice()));
-            if fs::canonicalize(&path).ok().as_deref() == Some(self.git_dir.as_path()) {
-                continue;
-            }
-            let root = CheckedRoot::open(&path)?;
-            if let Some(raw) = read_metadata(&root, b"HEAD", MAX_FIELD_BYTES)?
-                && let Some(target) = crate::refs::direct_head_symref(&raw)
-            {
-                heads.push(target);
-            }
-        }
-        Ok(heads)
     }
 
     /// Capture the repository's complete supported local state and establish its recovery store.
@@ -757,6 +740,10 @@ impl LocalRepository {
             .unwrap_or(false)
     }
 
+    pub(crate) fn trust_filemode(&self) -> bool {
+        self.inner.config_snapshot().boolean("core.filemode") != Some(false)
+    }
+
     /// Capture a draft with optimistic multi-phase consistency checks.
     ///
     /// Cheap Git-metadata fingerprints are read before and after the scan, and every captured
@@ -792,7 +779,7 @@ impl LocalRepository {
                 return Err(error);
             }
             let before = self.metadata_fingerprint()?;
-            match self.capture_draft_once(options, sink) {
+            match self.capture_draft_once(options, sink, || {}) {
                 Ok(draft) => {
                     if check_locks && let Err(error) = self.ensure_no_foreign_locks() {
                         crate::trace::emit(|| crate::trace::TraceEvent::Lock {
@@ -802,13 +789,9 @@ impl LocalRepository {
                         });
                         return Err(error);
                     }
-                    let after = self.metadata_fingerprint()?;
-                    let files_stable = consistency::fingerprints_match(
-                        &self.workdir,
-                        &draft.entry_fingerprints,
-                        options.max_file_bytes,
-                    )?;
-                    if before == after && files_stable {
+                    if let Some(draft) = draft
+                        && before == self.metadata_fingerprint()?
+                    {
                         if check_locks {
                             crate::trace::emit(|| crate::trace::TraceEvent::Lock {
                                 event: "capture_stable",
@@ -880,13 +863,17 @@ impl LocalRepository {
         &self,
         options: AdoptOptions,
         sink: CaptureSink<'_>,
-    ) -> Result<ViewDraft> {
+        after_capture: impl FnOnce(),
+    ) -> Result<Option<ViewDraft>> {
         let metadata = self.meta_root()?;
         let head = read_metadata(&metadata, b"HEAD", MAX_FIELD_BYTES)?
             .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
         let refs = capture_refs(&self.layout())?;
         let index_bytes = read_metadata(&metadata, b"index", MAX_CAS_BYTES)?;
-        let index = index_bytes.as_deref().map(decode_index).transpose()?;
+        let index = index_bytes
+            .as_deref()
+            .map(|bytes| decode_index_in(bytes, self.format))
+            .transpose()?;
         // Validate the same semantics that discovery checked, so the raw bytes about to
         // be persisted can only carry modeled index states even if Git changed them
         // after discovery.
@@ -898,13 +885,22 @@ impl LocalRepository {
                 tracked_paths.insert(entry.path(index).to_vec());
             }
         }
+        let untracked = self.untracked_paths(index.as_ref())?;
         let mut paths = tracked_paths.clone();
-        for path in self.untracked_paths(index.as_ref())? {
-            paths.insert(path);
-        }
+        paths.extend(untracked.iter().cloned());
 
         let (files, stat_cache, entry_fingerprints) =
             self.capture_files(&paths, &tracked_paths, options, sink)?;
+        after_capture();
+        if untracked != self.untracked_paths(index.as_ref())?
+            || !consistency::fingerprints_match(
+                &self.workdir,
+                &entry_fingerprints,
+                options.max_file_bytes,
+            )?
+        {
+            return Ok(None);
+        }
 
         check_view_size(
             head.len(),
@@ -913,16 +909,15 @@ impl LocalRepository {
             files.iter().map(|file| file.path.len()),
             0,
         )?;
-        Ok(ViewDraft {
+        Ok(Some(ViewDraft {
             head: head.into(),
             refs,
             index: index_bytes,
             files,
             roots,
             stat_cache,
-            entry_fingerprints,
             format: self.format,
-        })
+        }))
     }
 
     /// Classify and hash all eligible worktree paths, consulting and refreshing the stat cache.
@@ -935,43 +930,38 @@ impl LocalRepository {
     ) -> Result<CapturedFiles> {
         let use_cache = sink.store().is_some()
             && self.inner.config_snapshot().boolean("git2.statCache") != Some(false);
-        let cache = if use_cache {
-            sink.store().and_then(RecoveryStore::read_stat_cache)
-        } else {
-            None
-        };
-        let mut refreshed = if use_cache {
-            Some(StatCache::new())
-        } else {
-            None
-        };
+        let cache = use_cache
+            .then(|| sink.store().and_then(RecoveryStore::read_stat_cache))
+            .flatten();
+        let mut refreshed = use_cache.then(StatCache::new);
         let root = CheckedRoot::open(&self.workdir)?;
         let mut files = Vec::with_capacity(paths.len());
         let mut entry_fingerprints = Vec::with_capacity(paths.len());
         for path in paths {
-            // Kinds come from the worktree itself: an executable bit cleared on disk must
-            // be captured as regular, and a leaf symlink as its raw target. Regular file
-            // contents are streamed with a stamp check, never buffered in memory.
+            // Capture the disk kind rather than the staged mode. Missing paths also
+            // participate in the final comparison, including a tracked file replaced by a directory.
+            let draft_path = BString::from(path.as_slice());
             let capture = match root.classify_entry(path, options.max_file_bytes) {
-                Ok(Some(capture)) => capture,
-                Ok(None) => continue,
+                Ok(capture) => capture,
                 Err(Error::Io(error))
                     if tracked_paths.contains(path)
-                        && error.raw_os_error()
-                            == Some(rustix::io::Errno::NOTDIR.raw_os_error()) =>
+                        && error.kind() == std::io::ErrorKind::NotADirectory =>
                 {
-                    continue;
+                    None
                 }
                 Err(Error::UnsupportedRepository(_))
                     if tracked_paths.contains(path)
                         && matches!(root.entry_kind(path)?, Some(PathEntryKind::Directory)) =>
                 {
-                    continue;
+                    None
                 }
                 Err(error) => return Err(error),
             };
+            let Some(capture) = capture else {
+                entry_fingerprints.push((draft_path, EntryFingerprint::Missing));
+                continue;
+            };
             let fingerprint = EntryFingerprint::from_capture(&capture);
-            let draft_path = BString::from(path.as_slice());
             match capture {
                 EntryCapture::Symlink(target) => {
                     let content = ContentId::for_bytes(&target);
@@ -1109,6 +1099,7 @@ impl LocalRepository {
                  nested repositories and uninitialized submodules are out of recovery scope"
             )));
         }
+        collector.untracked.sort_unstable();
         Ok(collector.untracked)
     }
 }
@@ -1131,12 +1122,9 @@ impl gix::dir::walk::Delegate for UntrackedDelegate {
         if !matches!(entry.status, gix::dir::entry::Status::Untracked) {
             return gix::dir::walk::Action::Continue(());
         }
-        if self.gitlinks.contains(entry.rela_path.as_ref())
-            || self
-                .gitlinks
-                .iter()
-                .any(|gitlink| entry.rela_path.as_ref().starts_with(gitlink.as_slice()))
-        {
+        if self.gitlinks.iter().any(|gitlink| {
+            crate::restore::at_or_under(entry.rela_path.as_ref(), gitlink.as_slice())
+        }) {
             return gix::dir::walk::Action::Continue(());
         }
         if !matches!(
@@ -1169,8 +1157,6 @@ struct ViewDraft {
     roots: Vec<Root>,
     /// A rebuilt stat cache, present only for captures that may write recovery state.
     stat_cache: Option<StatCache>,
-    /// Post-capture change fingerprints for every included worktree path.
-    entry_fingerprints: Vec<(BString, EntryFingerprint)>,
     /// Git object format of the captured repository.
     format: ObjectFormat,
 }
@@ -1344,15 +1330,15 @@ fn read_metadata(root: &CheckedRoot, path: &[u8], limit: usize) -> Result<Option
     Ok(Some(entry.bytes))
 }
 
-fn capture_refs(layout: &GitLayout) -> Result<Vec<(BString, BString)>> {
+pub(crate) fn capture_refs(layout: &GitLayout) -> Result<Vec<(BString, BString)>> {
     // Shared refs live below the common dir; per-worktree refs live below the worktree git dir.
     // Both sets use the same view names (`refs/...`), exactly as Git's prefix rule expects.
     let common = CheckedRoot::open(layout.common_dir())?;
     let mut collected: BTreeMap<BString, BString> = BTreeMap::new();
-    capture_ref_directory(&common, b"refs", false, &mut collected)?;
+    capture_ref_directory(&common, layout.is_linked().then_some(true), &mut collected)?;
     if layout.is_linked() {
         let worktree = CheckedRoot::open(layout.git_dir())?;
-        capture_ref_directory(&worktree, b"refs", true, &mut collected)?;
+        capture_ref_directory(&worktree, Some(false), &mut collected)?;
     }
     if let Some(packed) = common.read_file_raw(b"packed-refs", MAX_FIELD_BYTES as u64)? {
         collected.insert(
@@ -1375,11 +1361,10 @@ fn capture_refs(layout: &GitLayout) -> Result<Vec<(BString, BString)>> {
 
 fn capture_ref_directory(
     root: &CheckedRoot,
-    directory: &[u8],
-    per_worktree_only: bool,
+    shared: Option<bool>,
     output: &mut BTreeMap<BString, BString>,
 ) -> Result<()> {
-    let mut pending = vec![BString::from(directory)];
+    let mut pending = vec![BString::from("refs")];
     while let Some(dir) = pending.pop() {
         for (name, kind) in root.list_dir_entries(dir.as_slice())? {
             let mut relative = dir.clone();
@@ -1392,11 +1377,7 @@ fn capture_ref_directory(
             if name.ends_with(b".lock") {
                 continue;
             }
-            if per_worktree_only
-                && !(relative.starts_with(b"refs/worktree/")
-                    || relative.starts_with(b"refs/bisect/")
-                    || relative.starts_with(b"refs/rewritten/"))
-            {
+            if shared.is_some_and(|shared| shared != crate::paths::metadata_is_shared(&relative)) {
                 continue;
             }
             let value = root
@@ -1560,4 +1541,38 @@ fn has_promisor_remote(config: &gix::config::Snapshot<'_>, inner: &gix::Reposito
         key.extend_from_slice(b".promisor");
         config.boolean(key.as_bstr()) == Some(true)
     })
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn capture_rejects_paths_created_after_enumeration() {
+        for filename in ["tracked", "untracked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let git = |args: &[&str]| {
+                assert!(
+                    std::process::Command::new("git")
+                        .current_dir(root)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            git(&["init", "-qb", "main"]);
+            fs::write(root.join("tracked"), b"staged\n").unwrap();
+            git(&["add", "tracked"]);
+            fs::remove_file(root.join("tracked")).unwrap();
+
+            let repo = LocalRepository::discover(root).unwrap();
+            let result =
+                repo.capture_draft_once(CapturePolicy::default(), CaptureSink::Hash, || {
+                    fs::write(root.join(filename), b"arrived during capture\n").unwrap();
+                });
+            assert!(matches!(result, Ok(None)), "{filename}");
+        }
+    }
 }

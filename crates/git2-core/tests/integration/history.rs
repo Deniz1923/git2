@@ -73,9 +73,22 @@ fn recovery(workdir: &Path) -> RecoveryRepository {
 }
 
 fn setup(root: &Path, name: &str) -> PathBuf {
+    setup_format(root, name, "sha1")
+}
+
+fn setup_format(root: &Path, name: &str, format: &str) -> PathBuf {
     let work = root.join(name);
     fs::create_dir_all(&work).unwrap();
-    git(&work, &["init", "--quiet", "-b", "main"]);
+    git(
+        &work,
+        &[
+            "init",
+            "--quiet",
+            "-b",
+            "main",
+            &format!("--object-format={format}"),
+        ],
+    );
     git(&work, &["config", "user.name", "History Test"]);
     git(&work, &["config", "user.email", "history@example.invalid"]);
     fs::write(work.join("base.txt"), b"base\n").unwrap();
@@ -1019,5 +1032,143 @@ fn pending_record_blocks_another_start_and_wrong_kind_continue_is_refused() {
 
     history::abort(&recovery(&work), HistoryKind::Merge).unwrap();
     assert!(!has_pending(&work));
+    git(&work, &["fsck", "--full", "--strict"]);
+}
+
+fn stop_conflicted_merge(work: &Path) {
+    git(work, &["switch", "-q", "-c", "side"]);
+    fs::write(work.join("base.txt"), b"side\n").unwrap();
+    git(work, &["commit", "-qam", "side"]);
+    git(work, &["switch", "-q", "main"]);
+    fs::write(work.join("base.txt"), b"main\n").unwrap();
+    git(work, &["commit", "-qam", "main"]);
+    adopt(work);
+    let stopped = history::merge(
+        &repo(work),
+        &MergeOptions {
+            commit: "side".to_owned(),
+            quiet: true,
+            ..MergeOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stopped.status, HistoryStatus::Stopped);
+}
+
+#[test]
+fn merge_abort_leaves_other_worktree_and_conflict_state_intact_on_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "main");
+    let sibling = root.path().join("sibling");
+    git(
+        &work,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "sibling",
+            sibling.to_str().unwrap(),
+        ],
+    );
+    stop_conflicted_merge(&work);
+    fs::write(sibling.join("sibling.txt"), b"other worktree\n").unwrap();
+    git(&sibling, &["add", "sibling.txt"]);
+    git(&sibling, &["commit", "-qm", "sibling"]);
+    let sibling_tip = head(&sibling);
+    let index = fs::read(work.join(".git/index")).unwrap();
+    let merge_head = fs::read(work.join(".git/MERGE_HEAD")).unwrap();
+
+    let error = history::abort(&recovery(&work), HistoryKind::Merge).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("checked out in another worktree")
+    );
+    assert_eq!(head(&sibling), sibling_tip);
+    assert_eq!(fs::read(work.join(".git/index")).unwrap(), index);
+    assert_eq!(fs::read(work.join(".git/MERGE_HEAD")).unwrap(), merge_head);
+    assert!(has_pending(&work));
+}
+
+#[test]
+fn merge_resolution_finalizes_with_the_repository_index_format() {
+    for format in ["sha1", "sha256"] {
+        for manually_finish in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let work = setup_format(root.path(), "repo", format);
+            stop_conflicted_merge(&work);
+            fs::write(work.join("base.txt"), b"resolved\n").unwrap();
+            git(&work, &["add", "base.txt"]);
+            assert!(
+                !git(&work, &["ls-files", "--resolve-undo"])
+                    .stdout
+                    .is_empty()
+            );
+            let pending = recovery(&work);
+            if manually_finish {
+                git(&work, &["commit", "--no-edit", "--quiet"]);
+                assert!(matches!(
+                    transaction::recover(&pending).unwrap(),
+                    RecoveryOutcome::Finalized { .. }
+                ));
+            } else {
+                let continued = history::continue_operation(&pending, HistoryKind::Merge).unwrap();
+                assert_eq!(continued.status, HistoryStatus::Applied);
+            }
+            assert!(!has_pending(&work));
+            repo(&work);
+            assert!(
+                git(&work, &["ls-files", "--resolve-undo"])
+                    .stdout
+                    .is_empty()
+            );
+            git(&work, &["fsck", "--full", "--strict"]);
+        }
+    }
+}
+
+#[test]
+fn recover_repairs_the_old_sha256_index_footer_after_a_merge() {
+    use sha1::{Digest, Sha1};
+
+    let root = tempfile::tempdir().unwrap();
+    let work = setup_format(root.path(), "older-index", "sha256");
+    stop_conflicted_merge(&work);
+    fs::write(work.join("base.txt"), b"resolved\n").unwrap();
+    git(&work, &["add", "base.txt"]);
+    git(&work, &["commit", "--no-edit", "--quiet"]);
+    let merge_tip = head(&work);
+    let index_path = work.join(".git/index");
+    let bytes = fs::read(&index_path).unwrap();
+    let (index, _) = gix::index::State::from_bytes(
+        &bytes,
+        std::time::SystemTime::UNIX_EPOCH.into(),
+        gix::hash::Kind::Sha256,
+        gix::index::decode::Options::default(),
+    )
+    .unwrap();
+    let mut previously_written = Vec::new();
+    index
+        .write_to(
+            &mut previously_written,
+            gix::index::write::Options {
+                extensions: gix::index::write::Extensions::None,
+                skip_hash: false,
+            },
+        )
+        .unwrap();
+    let old_checksum = Sha1::digest(&previously_written);
+    previously_written.extend_from_slice(&old_checksum);
+    fs::write(&index_path, previously_written).unwrap();
+
+    let pending = recovery(&work);
+    assert!(matches!(
+        transaction::recover(&pending).unwrap(),
+        RecoveryOutcome::Finalized { .. }
+    ));
+    assert_eq!(head(&work), merge_tip);
+    assert!(!has_pending(&work));
+    repo(&work);
+    assert_eq!(git(&work, &["show", ":base.txt"]).stdout, b"resolved\n");
     git(&work, &["fsck", "--full", "--strict"]);
 }

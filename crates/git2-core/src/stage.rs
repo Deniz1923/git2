@@ -95,6 +95,7 @@ pub fn apply_with_hook(
     let mut filter_ctx = RepoFilter::new_clean(repo, &base_index)?;
     let worktree = CheckedRoot::open(repo.workdir())?;
     let staged_entries = convert_and_prepare_blobs(
+        repo,
         &worktree,
         &mut reader,
         &base_index,
@@ -918,7 +919,9 @@ struct PreparedBlob {
     missing_from_objects: Option<Vec<u8>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn convert_and_prepare_blobs(
+    repo: &LocalRepository,
     worktree: &CheckedRoot,
     reader: &mut BoundedReader,
     index: &gix::index::State,
@@ -927,6 +930,7 @@ fn convert_and_prepare_blobs(
     gitlinks: &BTreeMap<BString, GitOid>,
     policy: CapturePolicy,
 ) -> Result<BTreeMap<BString, PreparedBlob>> {
+    let trust_filemode = repo.trust_filemode();
     let mut prepared = BTreeMap::new();
     for (path, oid) in gitlinks {
         prepared.insert(
@@ -969,7 +973,11 @@ fn convert_and_prepare_blobs(
         prepared.insert(
             path.clone(),
             PreparedBlob {
-                mode: blob_mode(captured.kind),
+                mode: worktree_mode(
+                    captured.kind,
+                    index.entry_by_path(path.as_bstr()).map(|entry| entry.mode),
+                    trust_filemode,
+                ),
                 oid,
                 missing_from_objects,
             },
@@ -978,11 +986,18 @@ fn convert_and_prepare_blobs(
     Ok(prepared)
 }
 
-const fn blob_mode(kind: FileKind) -> gix::index::entry::Mode {
+pub(crate) fn worktree_mode(
+    kind: FileKind,
+    staged: Option<gix::index::entry::Mode>,
+    trust_filemode: bool,
+) -> gix::index::entry::Mode {
+    use gix::index::entry::Mode;
+
     match kind {
-        FileKind::Regular => gix::index::entry::Mode::FILE,
-        FileKind::Executable => gix::index::entry::Mode::FILE_EXECUTABLE,
-        FileKind::Symlink => gix::index::entry::Mode::SYMLINK,
+        FileKind::Symlink => Mode::SYMLINK,
+        _ if !trust_filemode && staged == Some(Mode::FILE_EXECUTABLE) => Mode::FILE_EXECUTABLE,
+        FileKind::Executable if trust_filemode => Mode::FILE_EXECUTABLE,
+        _ => Mode::FILE,
     }
 }
 

@@ -950,3 +950,36 @@ fn path_restore_staged_honors_shared_info_exclude_in_linked_worktree() {
     assert!(!String::from_utf8_lossy(&ls_files_z(&fix.linked)).contains("secret.txt"));
     fsck(&fix.linked);
 }
+
+#[test]
+fn linked_views_capture_only_their_own_private_refs() {
+    let fixture = fixture();
+    git(
+        &fixture.main,
+        &["update-ref", "refs/worktree/main-only", "HEAD"],
+    );
+    git(
+        &fixture.linked,
+        &["update-ref", "refs/worktree/linked-only", "HEAD"],
+    );
+    for (workdir, own, foreign) in [
+        (
+            &fixture.main,
+            "refs/worktree/main-only",
+            "refs/worktree/linked-only",
+        ),
+        (
+            &fixture.linked,
+            "refs/worktree/linked-only",
+            "refs/worktree/main-only",
+        ),
+    ] {
+        let repo = LocalRepository::discover(workdir).unwrap();
+        let adoption = repo.adopt(AdoptOptions::default()).unwrap();
+        let store = RecoveryStore::open(repo.git_dir()).unwrap();
+        let view = store.read_view(adoption.view_id).unwrap();
+        assert!(view.refs.iter().any(|(name, _)| name == own));
+        assert!(!view.refs.iter().any(|(name, _)| name == foreign));
+        assert!(view.refs.iter().any(|(name, _)| name == "refs/heads/main"));
+    }
+}

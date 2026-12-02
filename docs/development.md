@@ -371,6 +371,8 @@ Environment-dependent tests:
 
 A parallel `tla` job downloads pinned `tla2tools.jar` `v1.8.0` (verified against its SHA-256 checksum inside `scripts/verify-tla.sh`) and runs TLC across all 4 protocol specifications (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`) plus runtime trace validation (`PendingTransactionTrace`). A parallel `fuzz-smoke` job runs `codec_fuzz_smoke`, and `audit` runs `rustsec/audit-check@v2` against `Cargo.lock` to flag RustSec security advisories automatically.
 
+The [Codec fuzzing workflow](../.github/workflows/fuzz.yml) runs daily and on manual dispatch. It uses nightly Rust and a pinned `cargo-fuzz` version to build and run each target for 30 seconds, with a five-second timeout per input.
+
 <a id="verification-baseline"></a>
 
 ## Verification baseline (`0.1.0-alpha.1`)
