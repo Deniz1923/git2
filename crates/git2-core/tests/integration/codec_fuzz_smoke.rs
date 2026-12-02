@@ -155,6 +155,8 @@ fn build_repo_golden_samples() -> RepoGoldenSamples {
         assert!(out.status.success());
     };
     git(&["init", "--quiet", "-b", "main"]);
+    git(&["config", "user.name", "Fuzz Test"]);
+    git(&["config", "user.email", "fuzz@example.invalid"]);
     fs::write(dir.path().join("base.txt"), b"base\n").unwrap();
     git(&["add", "base.txt"]);
     git(&["commit", "--quiet", "-m", "initial"]);
