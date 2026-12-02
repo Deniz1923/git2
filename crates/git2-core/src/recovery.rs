@@ -242,7 +242,13 @@ impl RecoveryStore {
         )?;
         parse_policy(&bytes)
     }
+}
 
+pub(crate) fn parse_policy_for_fuzz(bytes: &[u8]) -> Result<CapturePolicy> {
+    parse_policy(bytes)
+}
+
+impl RecoveryStore {
     /// Acquire the database's exclusive advisory lock.
     ///
     /// # Errors

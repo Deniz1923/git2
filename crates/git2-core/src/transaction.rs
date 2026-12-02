@@ -408,6 +408,7 @@ pub(crate) fn run_locked_with_hook(
     };
     hook(Failpoint::BeforePendingWrite)?;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
+    crate::trace::tx_prepare(plan.actions.len());
     hook(Failpoint::AfterPrepare)?;
 
     // Re-verify the worktree paths this plan is about to touch immediately before entering
@@ -423,6 +424,7 @@ pub(crate) fn run_locked_with_hook(
     ) {
         let _ = pending_dir.remove_if_exists(ACTIVE_RECORD);
         let _ = pending_dir.remove_if_exists(PLAN_RECORD);
+        crate::trace::tx_recover_abort_prepared(plan.actions.len());
         return Err(error);
     }
     // A plan may affect files that are not explicit worktree actions (for example the file
@@ -432,18 +434,42 @@ pub(crate) fn run_locked_with_hook(
     if rechecked != plan.before_view {
         let _ = pending_dir.remove_if_exists(ACTIVE_RECORD);
         let _ = pending_dir.remove_if_exists(PLAN_RECORD);
+        crate::trace::tx_recover_abort_prepared(plan.actions.len());
         return Err(consistency::retry_error());
     }
 
     let mut context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, tx_id)?;
     apply_actions(&mut context, &mut record, &plan.actions, &mut hook, false)?;
+    finalize_locked_transaction(
+        repo,
+        store,
+        &pending_dir,
+        &context,
+        &mut record,
+        plan,
+        &known_cas,
+        &mut hook,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_locked_transaction(
+    repo: &LocalRepository,
+    store: &RecoveryStore,
+    pending_dir: &crate::recovery::disk::Directory,
+    context: &TxContext<'_>,
+    record: &mut PendingRecord,
+    plan: &MutationPlan,
+    known_cas: &std::collections::BTreeSet<ContentId>,
+    hook: &mut impl FnMut(Failpoint) -> Result<()>,
+) -> Result<ContentId> {
     record.phase = PendingPhase::Finalizing;
     record.lock_owner = None;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
+    crate::trace::tx_enter_finalizing(plan.actions.len());
     hook(Failpoint::BeforeFinalize)?;
 
-    let actual_after = repo.capture_and_persist_view_with_known(store, &known_cas)?;
+    let actual_after = repo.capture_and_persist_view_with_known(store, known_cas)?;
     if actual_after != plan.target_view {
         return Err(Error::CorruptRecovery(format!(
             "post-mutation state hashes to view {actual_after}, expected {}",
@@ -452,14 +478,18 @@ pub(crate) fn run_locked_with_hook(
     }
     let operation = record.operation();
     let operation_id = store.put_operation(&operation)?;
+    crate::trace::tx_write_operation(plan.actions.len());
     hook(Failpoint::AfterOperationWrite)?;
     store.set_head(operation_id)?;
+    crate::trace::tx_publish_head(plan.actions.len());
     hook(Failpoint::AfterHeadSelection)?;
 
     record.phase = PendingPhase::Committed;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
+    crate::trace::tx_mark_committed(plan.actions.len());
     hook(Failpoint::BeforePendingCleanup)?;
-    cleanup_pending_state(&context, &plan.actions)?;
+    cleanup_pending_state(context, &plan.actions)?;
+    crate::trace::tx_cleanup_pending(plan.actions.len());
     Ok(operation_id)
 }
 
@@ -500,6 +530,7 @@ pub fn recover_with_hook(
             release_owned_lock(&context, owner)?;
         }
         cleanup_pending_state(&context, &actions)?;
+        crate::trace::tx_recover_cleanup_head(actions.len());
         return Ok(RecoveryOutcome::Finalized {
             operation_id: expected_op_id,
             after_view: record.target_view,
@@ -525,6 +556,7 @@ pub fn recover_with_hook(
             )));
         }
         cleanup_pending_state(&context, &actions)?;
+        crate::trace::tx_recover_abort_prepared(actions.len());
         return Ok(RecoveryOutcome::Aborted {
             before_view: record.before_view,
         });
@@ -542,6 +574,7 @@ pub fn recover_with_hook(
             let live_repo = LocalRepository::discover(repo.workdir())?;
             if live_repo.compute_live_view_readonly(policy)? == record.before_view {
                 cleanup_pending_state(&context, &actions)?;
+                crate::trace::tx_recover_abort_unapplied(actions.len());
                 return Ok(RecoveryOutcome::Aborted {
                     before_view: record.before_view,
                 });
@@ -550,6 +583,9 @@ pub fn recover_with_hook(
         return Err(error);
     }
 
+    if record.phase != PendingPhase::Finalizing {
+        crate::trace::tx_enter_finalizing(actions.len());
+    }
     record.phase = PendingPhase::Finalizing;
     record.lock_owner = None;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
@@ -563,13 +599,17 @@ pub fn recover_with_hook(
         )));
     }
     let operation_id = store.put_operation(&record.operation())?;
+    crate::trace::tx_write_operation(actions.len());
     hook(Failpoint::RecoverAfterOperationWrite)?;
     store.set_head(operation_id)?;
+    crate::trace::tx_publish_head(actions.len());
     hook(Failpoint::RecoverAfterHeadSelection)?;
 
     record.phase = PendingPhase::Committed;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
+    crate::trace::tx_mark_committed(actions.len());
     cleanup_pending_state(&context, &actions)?;
+    crate::trace::tx_cleanup_pending(actions.len());
     Ok(RecoveryOutcome::Finalized {
         operation_id,
         after_view: record.target_view,
@@ -620,6 +660,7 @@ pub fn rollback(repo: &RecoveryRepository) -> Result<RecoveryOutcome> {
             )));
         }
         cleanup_pending_state(&context, &actions)?;
+        crate::trace::tx_rollback_finish(actions.len());
         return Ok(RecoveryOutcome::RolledBack {
             before_view: record.before_view,
         });
@@ -629,6 +670,12 @@ pub fn rollback(repo: &RecoveryRepository) -> Result<RecoveryOutcome> {
     }
     cleanup_worktree_temps(&context, &actions)?;
 
+    let phase_str = match record.phase {
+        PendingPhase::Prepared => "Prepared",
+        PendingPhase::Applying => "Applying",
+        PendingPhase::Finalizing => "Finalizing",
+        PendingPhase::Committed | PendingPhase::Delegated => "Committed",
+    };
     if !actions.is_empty() {
         let last = record.next_action.min(actions.len() - 1);
         for (idx, action) in actions.iter().enumerate().take(last + 1).rev() {
@@ -636,6 +683,7 @@ pub fn rollback(repo: &RecoveryRepository) -> Result<RecoveryOutcome> {
                 continue;
             }
             rollback_action(&context, idx, action)?;
+            crate::trace::tx_rollback_reverse(phase_str, record.next_action, actions.len());
         }
     }
 
@@ -648,6 +696,7 @@ pub fn rollback(repo: &RecoveryRepository) -> Result<RecoveryOutcome> {
         )));
     }
     cleanup_pending_state(&context, &actions)?;
+    crate::trace::tx_rollback_finish(actions.len());
     Ok(RecoveryOutcome::RolledBack {
         before_view: record.before_view,
     })
@@ -903,6 +952,10 @@ fn apply_actions(
         record.next_action
     };
 
+    if !resuming && !actions.is_empty() && record.phase == PendingPhase::Prepared {
+        crate::trace::tx_enter_applying(actions.len());
+    }
+
     for (idx, action) in actions.iter().enumerate().skip(start) {
         if let Some(meta) = metadata_spec(ctx.store, action)? {
             apply_locked_metadata(ctx, record, &pending_dir, idx, &meta, hook)?;
@@ -921,6 +974,7 @@ fn apply_actions(
         record.next_action = idx + 1;
         record.lock_owner = None;
         pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
+        crate::trace::tx_apply_step(idx + 1, actions.len());
         hook(Failpoint::AfterAction(idx))?;
     }
     Ok(())

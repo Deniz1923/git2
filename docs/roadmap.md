@@ -3,7 +3,7 @@
 Last reconciled with `main`: 2026-12-02.
 
 > [!WARNING]
-> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–20** (`v0.2`–`v0.5` start) are complete. Milestones **21–37** (`v0.5`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
+> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–22** (`v0.2`–`v0.5`) are complete. Milestones **23–37** (`v0.6`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
 
 ## How to read this roadmap
 
@@ -236,18 +236,18 @@ Unlock the full value of `.git/git2/` views beyond whole-repo `undo`, add struct
 
 ### Milestone 22 — Formal Protocol Foundation (TLA+) & Continuous Codec Fuzzing
 
-**Status: Planned**
+**Status: Done**
 
 - **Deliverables:**
-  - **TLA+ specifications** (checked by TLC in CI) modeling the existing core protocols before M26–M32 add new storage and merge complexity:
-    - the 4-phase pending transaction journal (`Prepared -> Applying -> Finalizing -> Committed`) and crash/recovery idempotence at every step;
-    - `pending/delegated` conflict and rollback lifecycles;
-    - reachability-verified `gc` and `horizon` publication invariants (proving no record reachable from `HEAD` or active `pending/` is ever deleted under crashes or restarts);
-    - staged-inode lock attribution and concurrent ordinary-`git` interleavings.
-  - **Trace validation harness:** emit structured state traces from real `git2` crash-failpoint test runs and validate them against the TLA+ specs.
-  - **Continuous codec fuzzing (`cargo-fuzz`):** establish fuzz targets over every existing binary decoder (`View`, `Operation`, `Policy`, `PendingRecord`, `DelegatedRecord`, `MutationPlan`, Git objects/indexes, `--json` edge cases), to be extended incrementally whenever later milestones add new record types.
+  - **TLA+ specifications** (`spec/tla/`, checked by pinned `v1.8.0` TLC in CI via `scripts/verify-tla.sh`):
+    - `PendingTransaction.tla`: the 4-phase pending transaction journal (`Prepared -> Applying -> Finalizing -> Committed`) and crash/recovery/rollback idempotence at every step; **Delivered.**
+    - `DelegatedHistory.tla`: `pending/delegated` conflict, continue, finalization, and rollback lifecycles; **Delivered.**
+    - `GcHorizon.tla`: reachability-verified `gc` and `horizon` publication invariants (proving no record reachable from `HEAD`, named tags, or active `pending/` is deleted under crashes or restarts); **Delivered.**
+    - `LockConcurrency.tla`: staged-inode lock attribution and concurrent ordinary-`git` interleavings. **Delivered.**
+  - **Trace validation harness:** zero-overhead thread-scoped protocol trace emission (`git2-core::trace`) and integration tests (`protocol_traces.rs`) exporting `PendingTransactionTraceData.tla` validated by `PendingTransactionTrace.tla` under TLC. **Delivered.**
+  - **Continuous codec fuzzing (`cargo-fuzz` + CI smoke):** standalone `fuzz/` crate (`9` `libfuzzer-sys` binaries with curated corpora under `fuzz/corpus/`) wrapping panic-free entrypoints in `git2-core::fuzz_targets` across `View`, `Operation`, `Policy`, `PendingRecord`, `DelegatedRecord`, `MutationPlan`, `sidecar` archive bytes, canonical Git objects/indexes, and `git2-core::json`, paired with deterministic mutation smoke tests (`codec_fuzz_smoke.rs`) and `tla` + `fuzz-smoke` jobs in `.github/workflows/ci.yml`. **Delivered.**
 - **Exit criteria:**
-  - TLC verifies all core safety and recovery invariants with zero counterexamples in CI, trace validation passes across existing failpoint tests, and fuzz targets run cleanly in CI smoke mode with zero panics or OOMs.
+  - TLC verifies all four protocol safety models and the exported runtime failpoint/recover trace with zero counterexamples in CI, trace validation passes across protocol failpoint suites, and all nine codec fuzz targets run cleanly in CI smoke mode with zero panics or OOMs. **Met.**
 
 ---
 

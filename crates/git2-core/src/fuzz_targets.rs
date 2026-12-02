@@ -1,0 +1,113 @@
+//! Panic-free fuzzing entrypoints for every binary and text codec in `git2-core`.
+//!
+//! Used both by the standalone `fuzz/` crate (`cargo fuzz` / `libfuzzer-sys`)
+//! and by deterministic CI smoke tests (`codec_fuzz_smoke`).
+
+use crate::json::{self, JsonValue};
+use crate::object::{self, ObjectFormat};
+
+/// Fuzz target 1: decode and round-trip a serialized `View` record.
+pub fn fuzz_view_decode(data: &[u8]) {
+    #[cfg(unix)]
+    if let Ok(view) = crate::recovery::View::decode(data) {
+        let encoded = view.encode().expect("decoded View must encode cleanly");
+        let reparsed =
+            crate::recovery::View::decode(&encoded).expect("re-encoded View must decode cleanly");
+        assert_eq!(reparsed, view);
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+}
+
+/// Fuzz target 2: decode and round-trip a serialized `Operation` record.
+pub fn fuzz_operation_decode(data: &[u8]) {
+    #[cfg(unix)]
+    if let Ok(op) = crate::recovery::Operation::decode(data) {
+        let encoded = op.encode().expect("decoded Operation must encode cleanly");
+        let reparsed = crate::recovery::Operation::decode(&encoded)
+            .expect("re-encoded Operation must decode cleanly");
+        assert_eq!(reparsed, op);
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+}
+
+/// Fuzz target 3: parse a sidecar `policy` record.
+pub fn fuzz_policy_parse(data: &[u8]) {
+    #[cfg(unix)]
+    let _ = crate::recovery::parse_policy_for_fuzz(data);
+    #[cfg(not(unix))]
+    let _ = data;
+}
+
+/// Fuzz target 4: decode and round-trip a `PendingRecord`.
+pub fn fuzz_pending_record(data: &[u8]) {
+    #[cfg(unix)]
+    if let Ok(record) = crate::transaction::PendingRecord::decode(data) {
+        let encoded = record
+            .encode()
+            .expect("decoded PendingRecord must encode cleanly");
+        let reparsed = crate::transaction::PendingRecord::decode(&encoded)
+            .expect("re-encoded PendingRecord must decode cleanly");
+        assert_eq!(reparsed, record);
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+}
+
+/// Fuzz target 5: decode and round-trip a `DelegatedRecord`.
+pub fn fuzz_delegated_record(data: &[u8]) {
+    #[cfg(unix)]
+    if let Ok(record) = crate::transaction::DelegatedRecord::decode(data) {
+        let encoded = record
+            .encode()
+            .expect("decoded DelegatedRecord must encode cleanly");
+        let reparsed = crate::transaction::DelegatedRecord::decode(&encoded)
+            .expect("re-encoded DelegatedRecord must decode cleanly");
+        assert_eq!(reparsed, record);
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+}
+
+/// Fuzz target 6: decode a native `MutationPlan` action list.
+pub fn fuzz_mutation_plan(data: &[u8]) {
+    #[cfg(unix)]
+    let _ = crate::transaction::decode_plan(data);
+    #[cfg(not(unix))]
+    let _ = data;
+}
+
+/// Fuzz target 7: parse a sidecar binary archive in memory.
+pub fn fuzz_sidecar_archive(data: &[u8]) {
+    #[cfg(unix)]
+    let _ = crate::sidecar::decode_archive_bytes_for_fuzz(data);
+    #[cfg(not(unix))]
+    let _ = data;
+}
+
+/// Fuzz target 8: parse Git objects (`blob`/`tree`/`commit`/`tag`) and raw index bytes.
+pub fn fuzz_git_objects_and_index(data: &[u8]) {
+    let _ = object::parse_canonical_object(data);
+    let _ = object::Commit::parse(data);
+    let _ = object::Tag::parse(data);
+    let _ = object::Tree::parse(data);
+    let _ = object::Tree::parse_in(data, ObjectFormat::Sha256);
+    #[cfg(unix)]
+    {
+        let _ = crate::repository::decode_index(data);
+        let _ = crate::repository::decode_index_in(data, ObjectFormat::Sha256);
+    }
+}
+
+/// Fuzz target 9: parse JSON inputs, round-trip valid trees, and verify byte-field encoding.
+pub fn fuzz_json_codec(data: &[u8]) {
+    if let Ok(parsed) = json::parse(data) {
+        let encoded = parsed.to_json_string();
+        let reparsed =
+            json::parse(encoded.as_bytes()).expect("canonical JSON encoding must re-parse cleanly");
+        assert_eq!(reparsed, parsed);
+    }
+    let wrapped = JsonValue::bytes_field(data).to_json_string();
+    assert!(json::parse(wrapped.as_bytes()).is_ok());
+}

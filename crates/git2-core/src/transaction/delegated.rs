@@ -97,6 +97,7 @@ pub(crate) fn run_delegated_with_hook(
     };
     hook(Failpoint::BeforePendingWrite)?;
     pending_dir.write_pointer(DELEGATED_RECORD, &record.encode()?)?;
+    emit_delegated("prepare", "Running", true, false);
     hook(Failpoint::AfterPrepare)?;
 
     match op() {
@@ -128,6 +129,7 @@ fn finalize_delegated_success(
     let after_view = live_repo.capture_and_persist_view_with_known(store, known_cas)?;
     if after_view == record.before_view {
         store.pending_dir()?.remove_if_exists(DELEGATED_RECORD)?;
+        emit_delegated("noop_finish", "None", false, false);
         return Ok(DelegatedOutcome {
             operation_id: None,
             before_view: record.before_view,
@@ -145,9 +147,11 @@ fn finalize_delegated_success(
     let operation_id = store.put_operation(&operation)?;
     hook(Failpoint::AfterOperationWrite)?;
     store.set_head(operation_id)?;
+    emit_delegated("commit", "Committed", true, false);
     hook(Failpoint::AfterHeadSelection)?;
     hook(Failpoint::BeforePendingCleanup)?;
     store.pending_dir()?.remove_if_exists(DELEGATED_RECORD)?;
+    emit_delegated("cleanup", "None", false, false);
     Ok(DelegatedOutcome {
         operation_id: Some(operation_id),
         before_view: record.before_view,
@@ -170,6 +174,7 @@ fn handle_delegated_failure(
             .is_ok_and(|live_id| live_id == record.before_view)
         {
             store.pending_dir()?.remove_if_exists(DELEGATED_RECORD)?;
+            emit_delegated("abort_clean", "None", false, false);
             return Err(Error::UnsupportedRepository(error.to_string()));
         }
         if !record.allow_conflict_rollback && record.command.starts_with(b"pull --ff-only") {
@@ -187,10 +192,14 @@ fn handle_delegated_failure(
             let ext_id = store.put_operation(&ext)?;
             store.set_head(ext_id)?;
             store.pending_dir()?.remove_if_exists(DELEGATED_RECORD)?;
+            emit_delegated("abort_clean", "None", false, false);
             return Err(Error::UnsupportedRepository(error.to_string()));
         }
     }
     let cmd = String::from_utf8_lossy(record.command.as_slice());
+    if has_git_conflict_state(repo.git_dir())? {
+        emit_delegated("git_conflict", "Conflicted", true, true);
+    }
     if record.allow_conflict_rollback || has_git_conflict_state(repo.git_dir())? {
         Err(Error::UnsupportedRepository(format!(
             "{error}\n`{cmd}` modified or conflicted the working tree; finish resolving in Git and run `git2 recover`, or run `git2 recover --rollback` to restore view {}",
@@ -257,6 +266,7 @@ pub(crate) fn run_delegated_continue_with_hook(
     // record active and report the new conflicts.
     let op_result = op();
     if has_git_conflict_state(repo.git_dir())? {
+        emit_delegated("continue_conflict", "Conflicted", true, true);
         return Ok(DelegatedContinueOutcome {
             command: record.command,
             before_view: record.before_view,
@@ -371,6 +381,7 @@ pub(super) fn recover_delegated(
             && matches!(&head_op.kind, OperationKind::Git2(cmd) if cmd == &record.command)
         {
             pending_dir.remove_if_exists(DELEGATED_RECORD)?;
+            emit_delegated("recover_cleanup", "None", false, false);
             return Ok(RecoveryOutcome::Finalized {
                 operation_id: current_head,
                 after_view: head_op.after,
@@ -409,6 +420,7 @@ fn finish_delegated(
     let after_view = live_repo.capture_and_persist_view_with_known(store, &known)?;
     if after_view == record.before_view {
         pending_dir.remove_if_exists(DELEGATED_RECORD)?;
+        emit_delegated("noop_finish", "None", false, false);
         return Ok(RecoveryOutcome::Aborted {
             before_view: record.before_view,
         });
@@ -424,8 +436,10 @@ fn finish_delegated(
     let operation_id = store.put_operation(&operation)?;
     hook(Failpoint::RecoverAfterOperationWrite)?;
     store.set_head(operation_id)?;
+    emit_delegated("commit", "Committed", true, false);
     hook(Failpoint::RecoverAfterHeadSelection)?;
     pending_dir.remove_if_exists(DELEGATED_RECORD)?;
+    emit_delegated("cleanup", "None", false, false);
     Ok(RecoveryOutcome::Finalized {
         operation_id,
         after_view,
@@ -491,9 +505,24 @@ pub(super) fn rollback_delegated(
         )));
     }
     pending_dir.remove_if_exists(DELEGATED_RECORD)?;
+    emit_delegated("rollback_cleanup", "None", false, false);
     Ok(RecoveryOutcome::RolledBack {
         before_view: record.before_view,
     })
+}
+
+fn emit_delegated(
+    event: &'static str,
+    state: &'static str,
+    delegated_present: bool,
+    conflict_state: bool,
+) {
+    crate::trace::emit(|| crate::trace::TraceEvent::Delegated {
+        event,
+        state,
+        delegated_present,
+        conflict_state,
+    });
 }
 
 pub(super) fn ensure_no_git_lock_files(layout: &GitLayout) -> Result<()> {

@@ -312,11 +312,18 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Consequences:** Format `3\n` stays compatible; conflicts preserve their existing exit code `1`; automation tools never corrupt non-UTF-8 paths and receive exact `recovery_commands` arrays; and named checkpoints survive retention pruning until deleted.
 
+## D035 — TLA+ formal protocol specifications, zero-overhead trace validation, and standalone codec fuzzing
+
+**Context:** Before later milestones add reftables, packed sidecar storage, and native merge/conflict representations, the existing core recovery protocols (`PendingTransaction`, `Pending/Delegated`, `GC/Horizon`, and lock concurrency) and all binary/JSON codecs needed formal machine-checked invariants and continuous fuzz coverage without adding dependencies or runtime overhead to `git2-core` and `git2-cli`, and without breaking stable-Rust `1.98.0` workspace builds with nightly-only `cargo-fuzz` crates.
+
+**Decision:** Place four TLA+ protocol specifications (`PendingTransaction.tla`, `DelegatedHistory.tla`, `GcHorizon.tla`, `LockConcurrency.tla`) plus runtime trace validator `PendingTransactionTrace.tla` under [`spec/tla/`](../spec/tla/README.md), checked against pinned `tla2tools.jar` `v1.8.0` (SHA-256 verified by `scripts/verify-tla.sh`). Add zero-overhead, thread-scoped runtime trace capture (`git2-core::trace`, gated on an `AtomicBool` + `thread_local!`) across transaction, delegated history, GC, and capture-lock boundaries so parallel integration tests (`protocol_traces.rs`) validate real failpoint/recovery traces directly with TLC. Keep all 9 `libfuzzer-sys` harnesses in an excluded standalone `fuzz/` crate (`exclude = ["fuzz"]` in workspace `Cargo.toml`) calling panic-free entrypoints in `git2-core::fuzz_targets`, paired with deterministic curated-corpus + mutation smoke tests (`codec_fuzz_smoke.rs`) and parallel `tla` and `fuzz-smoke` CI jobs.
+
+**Consequences:** Stable `cargo check`/`test` builds remain completely isolated from `libfuzzer-sys`, runtime CLI execution pays zero trace allocations, every protocol transition and binary/JSON decoder is verified continuously on every PR and push to `main`, and new storage formats in later milestones extend existing TLA+ specs and fuzz targets incrementally.
+
 ## Open decisions
 
-Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), and D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes). Remaining decisions for upcoming milestones:
+Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), and D035 (TLA+ specs, runtime trace validation, and codec fuzzing). Remaining decisions for upcoming milestones:
 
-- TLA+ trace-validation harness and continuous `cargo-fuzz` corpus design (`v0.5` M22);
 - strict unambiguous `checkout` shim semantics amending D019, global `alias git=git2` config/flag behavior, and pathspec/revision parsing (`v0.6` M23);
 - additive format-3 recovery-view representation for reftable refs, sparse indexes, shallow boundaries, and external clean/smudge filters / Git LFS (`v0.7` M26–M27);
 - packed/delta sidecar storage format, verified `git2 sidecar migrate` (format `3 -> 4`), undo-safe `.git/` repacking, and `fsmonitor` / opt-in `watch` boundaries (`v0.7` M28–M29);

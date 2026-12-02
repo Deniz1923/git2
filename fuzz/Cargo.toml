@@ -1,0 +1,75 @@
+[package]
+name = "git2-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+git2-core = { path = "../crates/git2-core" }
+
+[[bin]]
+name = "fuzz_view_decode"
+path = "fuzz_targets/fuzz_view_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_operation_decode"
+path = "fuzz_targets/fuzz_operation_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_policy_parse"
+path = "fuzz_targets/fuzz_policy_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pending_record"
+path = "fuzz_targets/fuzz_pending_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_delegated_record"
+path = "fuzz_targets/fuzz_delegated_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mutation_plan"
+path = "fuzz_targets/fuzz_mutation_plan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sidecar_archive"
+path = "fuzz_targets/fuzz_sidecar_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_git_objects_and_index"
+path = "fuzz_targets/fuzz_git_objects_and_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_json_codec"
+path = "fuzz_targets/fuzz_json_codec.rs"
+test = false
+doc = false
+bench = false

@@ -31,9 +31,11 @@ git --version
 │   │   │   ├── commit.rs
 │   │   │   ├── consistency.rs
 │   │   │   ├── diff.rs
+│   │   │   ├── fuzz_targets.rs
 │   │   │   ├── gc.rs
 │   │   │   ├── history.rs
 │   │   │   ├── hooks.rs
+│   │   │   ├── json.rs
 │   │   │   ├── log.rs
 │   │   │   ├── network.rs
 │   │   │   ├── object.rs
@@ -65,6 +67,7 @@ git --version
 │   │   │   ├── store/packed.rs
 │   │   │   ├── switch.rs
 │   │   │   ├── tag.rs
+│   │   │   ├── trace.rs
 │   │   │   ├── transaction.rs
 │   │   │   ├── transaction/
 │   │   │   │   ├── codec.rs
@@ -76,12 +79,13 @@ git --version
 │   │       ├── fixtures/
 │   │       └── integration/
 │   │           ├── main.rs
-│   │           └── ... (29 test modules in one harness binary)
+│   │           └── ... (32 test modules in one harness binary)
 │   └── git2-cli/
 │       ├── src/
 │       │   ├── main.rs
 │       │   ├── cli.rs
 │       │   ├── failpoints.rs
+│       │   ├── json_out.rs
 │       │   └── commands/
 │       │       ├── mod.rs
 │       │       ├── debug.rs
@@ -91,12 +95,19 @@ git --version
 │       └── tests/
 │           └── integration/
 │               ├── main.rs
-│               └── ... (26 test modules in one harness binary)
+│               └── ... (27 test modules in one harness binary)
 ├── docs/
-└── scripts/
-    ├── benchmark.sh
-    ├── demo.sh
-    └── package-release.sh
+├── fuzz/
+│   ├── Cargo.toml
+│   ├── corpus/
+│   └── fuzz_targets/
+├── scripts/
+│   ├── benchmark.sh
+│   ├── demo.sh
+│   ├── package-release.sh
+│   └── verify-tla.sh
+└── spec/
+    └── tla/
 ```
 
 Module responsibilities:
@@ -107,9 +118,11 @@ Module responsibilities:
 - `commit`: native `commit -m` tree/commit/ref construction over the 4-phase journal, with signing and hook options;
 - `consistency`: foreign-lock refusal, cheap pre/post fingerprints, bounded-retry helpers, and pre-`Applying` worktree re-verification;
 - `diff`: read-only tree/index/worktree unified diff and `--stat` rendering, plus Git-style revision/path disambiguation;
+- `fuzz_targets`: panic-free decoding entrypoints for the 9 binary and JSON codecs used by `fuzz/` and `codec_fuzz_smoke`;
 - `gc`: storage reporting, reachability scan, horizon selection, verified deletion planning, and crash-safe collection;
 - `history`: delegated `merge` / `rebase` / `cherry-pick` / `revert`, conflict reporting, and continue/abort;
 - `hooks`: opt-in hook resolution, strict-argv execution with Git's hook environment, and pre/post-hook snapshots;
+- `json`: zero-dependency RFC 8259 canonical JSON encoder and bounded parser (`schema_version = 1`, byte-safe `{utf8, hex}` fields);
 - `log`: bounded first-parent history traversal from `HEAD`;
 - `network`: `clone`, `fetch`, `pull`, and `push` via strict `git` argv delegation, credential redaction, and `pending/delegated` transactions;
 - `object`: byte-safe Git object model and codecs (blob, tree, commit, annotated tag) with format-aware OIDs/hashing for SHA-1 and SHA-256;
@@ -135,6 +148,7 @@ Module responsibilities:
 - `store` / `store::packed`: loose object I/O, bounded packed-object reads, and incremental loose-object rehydration;
 - `switch`: native 2-tree `switch` (`-c` / `-C` / `--detach`) with dirty-worktree overwrite protection and `post-checkout`;
 - `tag`: native lightweight and annotated `tag` listing, creation (optionally signed), and deletion;
+- `trace`: zero-overhead, thread-scoped runtime trace capture for exporting TLA+ protocol sequences from failpoint/recovery suites;
 - `transaction` (`codec`, `delegated`): pure pending/plan/delegated binary codecs, 4-phase pending journal, crash recovery, 13 checked primitive actions including reflog appends, and delegated conflict/rollback lifecycle;
 - `undo`: semantic-index `undo` / redo over completed operations with actionable divergence refusals;
 - `verify`: strictly read-only integrity audit of `.git/git2/` records, chains, horizons, pending state, and retained Git object closures;
@@ -169,11 +183,19 @@ cargo run -p git2-cli -- --help
 cargo run -p git2-cli -- status -z
 ```
 
-Demo and local release packaging:
+Demo, TLA+ formal checks, deterministic codec fuzz smoke tests, and local release packaging:
 
 ```sh
 bash scripts/demo.sh
+TLA2TOOLS_JAR=/tmp/tla2tools.jar bash scripts/verify-tla.sh
+cargo test -p git2-core --test integration codec_fuzz_smoke -- --nocapture
 bash scripts/package-release.sh
+```
+
+To run continuous `libFuzzer` campaigns on nightly Rust against the standalone `fuzz/` crate (for example `fuzz_view_decode`, `fuzz_operation_decode`, `fuzz_policy_parse`, `fuzz_pending_record`, `fuzz_delegated_record`, `fuzz_mutation_plan`, `fuzz_sidecar_archive`, `fuzz_git_objects_and_index`, or `fuzz_json_codec`):
+
+```sh
+cargo +nightly fuzz run fuzz_view_decode -- -max_total_time=60
 ```
 
 Generated build output can be large. `cargo clean` removes `target/`; it does not touch source or repository fixtures.
@@ -312,10 +334,13 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `submodules_sparse.rs`: gitlink adoption/status/add/commit/diff/switch/reset/clean/undo, sparse cone/non-cone policy, retention survival, and failpoints.
   - `sha256.rs`: 32-byte OIDs, twin-repo differential parity, golden v3 view fixtures and corruption refusals, compat-format refusal, and retained-object rehydration.
   - `surgical_view.rs`: Operation v2 labels and `checkpoint -m`, `oplog --path`, `show --view`, `diff --view`, surgical `restore --view -- <path>` (including D/F, ignore-profile, failpoint recovery/rollback, and undo/redo), lock-free `verify`, and `sidecar export`/`import` (SHA-1, SHA-256, linked worktrees, and tamper refusals).
+  - `machine_cli.rs`: `--json` payloads (`schema_version: 1`, `{utf8, hex}` bytes), `.git/git2/tags/<name>` persistence/GC pinning/verify/sidecar archiving, and `diff --view --stat` reports.
+  - `protocol_traces.rs`: runtime protocol trace export and invariant verification across `PendingTransaction`, `DelegatedHistory`, `GcHorizon`, and `LockConcurrency`.
+  - `codec_fuzz_smoke.rs`: deterministic corpus, golden-record, and mutation fuzz smoke tests across all 9 codecs.
 - **CLI (`crates/git2-cli/tests/integration/`):**
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
   - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.
-  - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`, `surgical_view_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, SHA-256 64-hex output with failpoint recovery, and Milestone 20 surgical recovery/`verify`/`sidecar` workflows.
+  - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`, `surgical_view_cli.rs`, `json_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, SHA-256 64-hex output with failpoint recovery, Milestone 20 surgical recovery/`verify`/`sidecar` workflows, and Milestone 21 `--json`/tags/structured exit codes (`0`–`6`).
   - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, surgical `restore --view -- <path>`, `verify`, `sidecar export`/`import`, `clean`, `stash`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
 
 ### Testing rules
@@ -344,7 +369,7 @@ Environment-dependent tests:
 6. `cargo build --release --workspace`;
 7. `GIT2_BIN="$PWD/target/release/git2" bash scripts/demo.sh`.
 
-A parallel `audit` job runs `rustsec/audit-check@v2` against `Cargo.lock` to flag RustSec security advisories automatically.
+A parallel `tla` job downloads pinned `tla2tools.jar` `v1.8.0` (verified against its SHA-256 checksum inside `scripts/verify-tla.sh`) and runs TLC across all 4 protocol specifications (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`) plus runtime trace validation (`PendingTransactionTrace`). A parallel `fuzz-smoke` job runs `codec_fuzz_smoke`, and `audit` runs `rustsec/audit-check@v2` against `Cargo.lock` to flag RustSec security advisories automatically.
 
 <a id="verification-baseline"></a>
 

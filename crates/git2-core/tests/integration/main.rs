@@ -4,6 +4,7 @@ mod adoption;
 mod branch_switch_tag;
 #[cfg(unix)]
 mod clean;
+mod codec_fuzz_smoke;
 #[cfg(unix)]
 mod commit_amend;
 #[cfg(unix)]
@@ -21,6 +22,8 @@ mod machine_cli;
 #[cfg(unix)]
 mod network;
 mod object_interop;
+#[cfg(unix)]
+mod protocol_traces;
 #[cfg(unix)]
 mod recovery_format;
 #[cfg(unix)]

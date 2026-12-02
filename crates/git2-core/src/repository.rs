@@ -783,14 +783,24 @@ impl LocalRepository {
         check_locks: bool,
     ) -> Result<ViewDraft> {
         for attempt in 0..consistency::CAPTURE_RETRIES {
-            if check_locks {
-                self.ensure_no_foreign_locks()?;
+            if check_locks && let Err(error) = self.ensure_no_foreign_locks() {
+                crate::trace::emit(|| crate::trace::TraceEvent::Lock {
+                    event: "foreign_lock_refused",
+                    lock_owner: "Foreign",
+                    retries: attempt,
+                });
+                return Err(error);
             }
             let before = self.metadata_fingerprint()?;
             match self.capture_draft_once(options, sink) {
                 Ok(draft) => {
-                    if check_locks {
-                        self.ensure_no_foreign_locks()?;
+                    if check_locks && let Err(error) = self.ensure_no_foreign_locks() {
+                        crate::trace::emit(|| crate::trace::TraceEvent::Lock {
+                            event: "foreign_lock_refused",
+                            lock_owner: "Foreign",
+                            retries: attempt,
+                        });
+                        return Err(error);
                     }
                     let after = self.metadata_fingerprint()?;
                     let files_stable = consistency::fingerprints_match(
@@ -799,12 +809,33 @@ impl LocalRepository {
                         options.max_file_bytes,
                     )?;
                     if before == after && files_stable {
+                        if check_locks {
+                            crate::trace::emit(|| crate::trace::TraceEvent::Lock {
+                                event: "capture_stable",
+                                lock_owner: "Git2",
+                                retries: attempt,
+                            });
+                        }
                         return Ok(draft);
+                    }
+                    if check_locks {
+                        crate::trace::emit(|| crate::trace::TraceEvent::Lock {
+                            event: "capture_retry",
+                            lock_owner: "None",
+                            retries: attempt + 1,
+                        });
                     }
                 }
                 Err(error) if consistency::is_race_error(&error) => {
                     if attempt + 1 == consistency::CAPTURE_RETRIES {
                         return Err(consistency::retry_error());
+                    }
+                    if check_locks {
+                        crate::trace::emit(|| crate::trace::TraceEvent::Lock {
+                            event: "capture_retry",
+                            lock_owner: "None",
+                            retries: attempt + 1,
+                        });
                     }
                     continue;
                 }

@@ -17,6 +17,8 @@ pub mod commit;
 pub mod consistency;
 #[cfg(unix)]
 pub mod diff;
+#[doc(hidden)]
+pub mod fuzz_targets;
 pub mod gc;
 #[cfg(unix)]
 pub mod history;
@@ -75,6 +77,7 @@ pub mod store;
 pub mod switch;
 #[cfg(unix)]
 pub mod tag;
+pub mod trace;
 #[cfg(unix)]
 pub mod transaction;
 #[cfg(unix)]

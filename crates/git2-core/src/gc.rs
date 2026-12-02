@@ -279,12 +279,30 @@ pub fn apply_with_hook(
         store.write_horizon(id)?;
     }
     hook(CollectionFailpoint::AfterHorizon)?;
+    crate::trace::emit(|| crate::trace::TraceEvent::Gc {
+        event: "after_horizon",
+        phase: "HorizonPublished",
+        horizon_set: prepared.horizon.is_some(),
+        target_namespace: prepared.horizon.map(|_| "current"),
+    });
     for (index, deletion) in prepared.deletions.iter().enumerate() {
         hook(CollectionFailpoint::BeforeDelete(index))?;
+        crate::trace::emit(|| crate::trace::TraceEvent::Gc {
+            event: "before_delete",
+            phase: "Deleting",
+            horizon_set: prepared.horizon.is_some(),
+            target_namespace: prepared.horizon.map(|_| "current"),
+        });
         remove(deletion, store)?;
         hook(CollectionFailpoint::AfterDelete(index))?;
     }
     hook(CollectionFailpoint::AfterComplete)?;
+    crate::trace::emit(|| crate::trace::TraceEvent::Gc {
+        event: "after_complete",
+        phase: "Idle",
+        horizon_set: prepared.horizon.is_some(),
+        target_namespace: prepared.horizon.map(|_| "current"),
+    });
     Ok(Report {
         horizon: prepared.horizon,
         deletions: prepared.deletions,

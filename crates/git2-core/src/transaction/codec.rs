@@ -463,7 +463,7 @@ impl DelegatedRecord {
         Ok(())
     }
 
-    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let mut total = DELEGATED_MAGIC_V2.len()
             + DIGEST_LEN * 3
             + usize::from(self.object_format == ObjectFormat::Sha256)
@@ -604,7 +604,7 @@ impl PendingRecord {
         Ok(ContentId::for_bytes(&self.operation().encode()?))
     }
 
-    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         let mut total = PENDING_MAGIC.len()
             + DIGEST_LEN * 5
             + usize::from(self.object_format == ObjectFormat::Sha256)

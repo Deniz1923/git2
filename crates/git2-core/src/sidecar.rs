@@ -769,3 +769,100 @@ fn read_u64_le(reader: &mut impl Read, noun: &str) -> Result<u64> {
 fn io_result<T>(result: rustix::io::Result<T>) -> Result<T> {
     result.map_err(|error| io::Error::from(error).into())
 }
+
+pub(crate) fn decode_archive_bytes_for_fuzz(bytes: &[u8]) -> Result<()> {
+    let mut cursor = io::Cursor::new(bytes);
+    let mut magic = [0_u8; ARCHIVE_MAGIC.len()];
+    read_exact_or_corrupt(&mut cursor, &mut magic, "sidecar archive header")?;
+    if magic != ARCHIVE_MAGIC {
+        return Err(Error::CorruptRecovery(
+            "invalid sidecar archive header".to_owned(),
+        ));
+    }
+    let mut fmt_buf = [0_u8; 1];
+    read_exact_or_corrupt(&mut cursor, &mut fmt_buf, "sidecar archive object format")?;
+    let _ = ObjectFormat::from_code(fmt_buf[0])?;
+
+    let count_u64 = read_u64_le(&mut cursor, "sidecar archive entry count")?;
+    let entry_count = usize::try_from(count_u64).map_err(|_| {
+        Error::CorruptRecovery("sidecar archive entry count does not fit this platform".to_owned())
+    })?;
+    if entry_count > MAX_ARCHIVE_RECORDS {
+        return Err(Error::CorruptRecovery(format!(
+            "sidecar archive entry count {entry_count} exceeds safety limit"
+        )));
+    }
+
+    let mut prev_path: Option<String> = None;
+    let mut saw_format = false;
+    let mut saw_policy = false;
+    let mut saw_head = false;
+    for _ in 0..entry_count {
+        let path_len_u64 = read_u64_le(&mut cursor, "sidecar entry path length")?;
+        let path_len = usize::try_from(path_len_u64)
+            .map_err(|_| Error::CorruptRecovery("sidecar entry path length overflow".to_owned()))?;
+        if path_len == 0 || path_len > MAX_ARCHIVE_PATH_BYTES {
+            return Err(Error::CorruptRecovery(
+                "sidecar entry path length out of bounds".to_owned(),
+            ));
+        }
+        let mut path_bytes = vec![0_u8; path_len];
+        read_exact_or_corrupt(&mut cursor, &mut path_bytes, "sidecar entry path")?;
+        let rel = String::from_utf8(path_bytes)
+            .map_err(|_| Error::CorruptRecovery("sidecar entry path invalid UTF-8".to_owned()))?;
+        if let Some(prev) = &prev_path
+            && prev >= &rel
+        {
+            return Err(Error::CorruptRecovery(
+                "unsorted or duplicate archive entry".to_owned(),
+            ));
+        }
+        let kind = validate_archive_entry_path(&rel)?;
+        prev_path = Some(rel.clone());
+        match kind {
+            EntryKind::Format => saw_format = true,
+            EntryKind::Policy => saw_policy = true,
+            EntryKind::Pointer if rel == "HEAD" => saw_head = true,
+            _ => {}
+        }
+
+        let data_len = read_u64_le(&mut cursor, "sidecar entry data length")?;
+        if data_len > kind.max_bytes() as u64 {
+            return Err(Error::CorruptRecovery(
+                "sidecar entry length exceeds limit".to_owned(),
+            ));
+        }
+        let payload_len = usize::try_from(data_len)
+            .map_err(|_| Error::CorruptRecovery("sidecar entry data length overflow".to_owned()))?;
+        let pos = usize::try_from(cursor.position())
+            .map_err(|_| Error::CorruptRecovery("cursor overflow".to_owned()))?;
+        let end = pos
+            .checked_add(payload_len)
+            .filter(|e| *e <= bytes.len())
+            .ok_or_else(|| Error::CorruptRecovery("truncated sidecar entry payload".to_owned()))?;
+        cursor.set_position(end as u64);
+    }
+
+    if !saw_format || !saw_policy || !saw_head {
+        return Err(Error::CorruptRecovery(
+            "missing required format, policy, or HEAD entry".to_owned(),
+        ));
+    }
+    let body_end = usize::try_from(cursor.position())
+        .map_err(|_| Error::CorruptRecovery("cursor overflow".to_owned()))?;
+    let expected_end = body_end
+        .checked_add(32)
+        .ok_or_else(|| Error::CorruptRecovery("checksum overflow".to_owned()))?;
+    if bytes.len() != expected_end {
+        return Err(Error::CorruptRecovery(
+            "truncated or trailing bytes in archive checksum".to_owned(),
+        ));
+    }
+    let digest = Sha256::digest(&bytes[..body_end]);
+    if digest.as_slice() != &bytes[body_end..] {
+        return Err(Error::CorruptRecovery(
+            "sidecar archive checksum mismatch".to_owned(),
+        ));
+    }
+    Ok(())
+}

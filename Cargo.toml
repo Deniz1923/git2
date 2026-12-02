@@ -4,6 +4,7 @@ members = [
     "crates/git2-core",
     "crates/git2-cli",
 ]
+exclude = ["fuzz"]
 
 [workspace.dependencies]
 git2-core = { path = "crates/git2-core" }

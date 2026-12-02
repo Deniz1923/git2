@@ -167,6 +167,11 @@ If ordinary `git` left a stale `.git/index.lock` or ref `.lock`, or edited files
   git2 verify
   git2 verify --json
   ```
+- Verify the formal TLA+ protocol safety models (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`) and runtime failpoint/recovery trace validation locally (requires Java 21+ and pinned `tla2tools.jar` `v1.8.0`):
+  ```sh
+  TLA2TOOLS_JAR=/tmp/tla2tools.jar bash scripts/verify-tla.sh
+  ```
+  See [spec/tla/README.md](../spec/tla/README.md) for the pinned checksum, state invariants, and trace schema.
 - Export or import a verified sidecar archive (for example, before removing a linked worktree):
   ```sh
   git2 sidecar export ../worktree-sidecar.g2s
