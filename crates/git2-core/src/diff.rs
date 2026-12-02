@@ -42,6 +42,34 @@ pub struct DiffOptions<'a> {
     pub paths: &'a [OsString],
 }
 
+/// Machine-readable diffstat line for one changed path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffStatEntry {
+    /// Byte-safe repository-relative path.
+    pub path: BString,
+    /// Lines added (0 for binary files).
+    pub added: u32,
+    /// Lines removed (0 for binary files).
+    pub deleted: u32,
+    /// Whether either side was treated as binary.
+    pub binary: bool,
+    /// Git mode before the change (`None` when newly added).
+    pub old_mode: Option<u32>,
+    /// Git mode after the change (`None` when deleted).
+    pub new_mode: Option<u32>,
+}
+
+/// Machine-readable diffstat summary across all changed files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffStatReport {
+    /// Per-file diffstat entries in deterministic byte-sorted order.
+    pub files: Vec<DiffStatEntry>,
+    /// Total added lines across text files.
+    pub total_added: u64,
+    /// Total removed lines across text files.
+    pub total_deleted: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SideFile {
     pub(crate) mode: u32,
@@ -230,6 +258,63 @@ pub fn diff(repo: &LocalRepository, cwd: &Path, options: &DiffOptions<'_>) -> Re
         Ok(render_stat(&prepared))
     } else {
         Ok(render_unified(&prepared))
+    }
+}
+
+/// Compute a structured machine-readable diffstat report without touching Git state.
+///
+/// # Errors
+///
+/// Returns the same validation or object-reading errors as [`diff`].
+pub fn diff_stat(
+    repo: &LocalRepository,
+    cwd: &Path,
+    options: &DiffOptions<'_>,
+) -> Result<DiffStatReport> {
+    if options.commits.len() > 2 {
+        return Err(Error::UnsupportedRepository(
+            "git2 diff accepts at most two commits".to_owned(),
+        ));
+    }
+    if options.staged && options.commits.len() > 1 {
+        return Err(Error::UnsupportedRepository(
+            "--staged accepts at most one commit".to_owned(),
+        ));
+    }
+
+    let meta = repo.meta_root()?;
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let (old, new) = collect_sides(repo, options, &meta, &mut reader)?;
+    let specs = if options.paths.is_empty() {
+        Vec::new()
+    } else {
+        resolve_literal_args(repo.workdir(), cwd, options.paths)?
+    };
+    let prepared = prepare_patches(&old, &new, &specs)?;
+    Ok(report_from_patches(&prepared))
+}
+
+pub(crate) fn report_from_patches(patches: &[PreparedPatch<'_>]) -> DiffStatReport {
+    let mut files = Vec::with_capacity(patches.len());
+    let mut total_added = 0_u64;
+    let mut total_deleted = 0_u64;
+    for patch in patches {
+        total_added += u64::from(patch.added);
+        total_deleted += u64::from(patch.deleted);
+        files.push(DiffStatEntry {
+            path: patch.path.clone(),
+            added: patch.added,
+            deleted: patch.deleted,
+            binary: patch.binary,
+            old_mode: patch.old.map(|f| f.mode),
+            new_mode: patch.new.map(|f| f.mode),
+        });
+    }
+    DiffStatReport {
+        files,
+        total_added,
+        total_deleted,
     }
 }
 

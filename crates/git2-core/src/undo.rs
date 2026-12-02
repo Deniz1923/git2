@@ -16,7 +16,7 @@ use crate::recovery::{
 use crate::repository::{LocalRepository, decode_index, validate_index};
 use crate::restore;
 use crate::transaction::{Failpoint, MutationPlan};
-use crate::{Error, Result};
+use crate::{DivergedDetails, Error, HorizonDetails, PendingDetails, Result};
 
 /// Summary returned after a durable `git2 undo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +35,14 @@ pub struct UndoOutcome {
 pub fn plan(repo: &LocalRepository) -> Result<MutationPlan> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     if store.has_pending()? {
-        return Err(Error::UnsupportedRepository(
-            "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
-        ));
+        return Err(Error::PendingTransaction(Box::new(PendingDetails {
+            message: "a pending transaction exists; reconcile or inspect it with `recover` first"
+                .to_owned(),
+            tx_id: None,
+            phase: None,
+            before_view: None,
+            conflict_state: false,
+        })));
     }
     let policy = store.policy()?;
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
@@ -79,9 +84,14 @@ pub fn apply_with_hook(
 ) -> Result<UndoOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     if store.has_pending()? {
-        return Err(Error::UnsupportedRepository(
-            "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
-        ));
+        return Err(Error::PendingTransaction(Box::new(PendingDetails {
+            message: "a pending transaction exists; reconcile or inspect it with `recover` first"
+                .to_owned(),
+            tx_id: None,
+            phase: None,
+            before_view: None,
+            conflict_state: false,
+        })));
     }
     repo.import_external_changes()?;
     let policy = store.policy()?;
@@ -158,22 +168,33 @@ pub(crate) fn select_eligible_operation(
                         )));
                     };
                     if horizon == Some(cursor) {
-                        return Err(Error::UnsupportedRepository(format!(
-                            "operation {cursor} is the retention horizon written by `git2 gc`; undo cannot cross removed history (use `git2 restore --view {}` instead)",
-                            operation.before
-                        )));
+                        return Err(Error::HorizonReached(Box::new(HorizonDetails {
+                            message: format!(
+                                "operation {cursor} is the retention horizon written by `git2 gc`; undo cannot cross removed history (use `git2 restore --view {}` instead)",
+                                operation.before
+                            ),
+                            operation_id: cursor.to_hex(),
+                            restore_view: operation.before.to_hex(),
+                        })));
                     }
                     cursor = parent;
                     continue;
                 }
                 let scopes = diverged_scopes(store, &before_view, None, &after_view, None)?;
-                return Err(Error::UnsupportedRepository(format!(
-                    "latest history entry {} is an outside change (`external-git`) that changed {}; restore the state before it with `git2 restore --view {}` (full view id {})",
-                    cursor,
-                    describe_scopes(&scopes),
-                    short_prefix(operation.before),
-                    operation.before
-                )));
+                return Err(Error::Diverged(Box::new(DivergedDetails {
+                    message: format!(
+                        "latest history entry {} is an outside change (`external-git`) that changed {}; restore the state before it with `git2 restore --view {}` (full view id {})",
+                        cursor,
+                        describe_scopes(&scopes),
+                        short_prefix(operation.before),
+                        operation.before
+                    ),
+                    operation_id: cursor.to_hex(),
+                    expected_view: None,
+                    restore_view: operation.before.to_hex(),
+                    scopes: scopes.into_iter().map(str::to_owned).collect(),
+                    external_git: true,
+                })));
             }
             OperationKind::Adopt => {
                 return Err(Error::UnsupportedRepository(
@@ -207,21 +228,45 @@ pub(crate) fn select_eligible_operation(
                     &expected_after,
                     None,
                 )? {
-                    let scopes =
-                        diverged_scopes(store, live_view, live_index_bytes, &expected_after, None)?;
-                    return Err(Error::UnsupportedRepository(format!(
-                        "current repository state diverged from operation {}'s recorded after-view {} (diverging scope: {}); restore the target state explicitly with `git2 restore --view {}` (full view id {})",
+                    return Err(diverged_operation_error(
+                        store,
                         cursor,
-                        operation.after,
-                        describe_scopes(&scopes),
-                        short_prefix(operation.before),
-                        operation.before
-                    )));
+                        &operation,
+                        live_view,
+                        live_index_bytes,
+                        &expected_after,
+                    )?);
                 }
                 return Ok((cursor, operation));
             }
         }
     }
+}
+
+fn diverged_operation_error(
+    store: &RecoveryStore,
+    cursor: ContentId,
+    operation: &Operation,
+    live_view: &View,
+    live_index_bytes: Option<&[u8]>,
+    expected_after: &View,
+) -> Result<Error> {
+    let scopes = diverged_scopes(store, live_view, live_index_bytes, expected_after, None)?;
+    Ok(Error::Diverged(Box::new(DivergedDetails {
+        message: format!(
+            "current repository state diverged from operation {}'s recorded after-view {} (diverging scope: {}); restore the target state explicitly with `git2 restore --view {}` (full view id {})",
+            cursor,
+            operation.after,
+            describe_scopes(&scopes),
+            short_prefix(operation.before),
+            operation.before
+        ),
+        operation_id: cursor.to_hex(),
+        expected_view: Some(operation.after.to_hex()),
+        restore_view: operation.before.to_hex(),
+        scopes: scopes.into_iter().map(str::to_owned).collect(),
+        external_git: false,
+    })))
 }
 
 fn short_prefix(id: ContentId) -> String {

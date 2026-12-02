@@ -104,6 +104,8 @@ pub struct MergeOptions {
     pub message: Option<String>,
     /// Commit, branch, tag, or revision to merge.
     pub commit: String,
+    /// Capture delegated Git stdout/stderr rather than inheriting stdio (used by `--json`).
+    pub quiet: bool,
 }
 
 /// Options for [`rebase`].
@@ -113,6 +115,8 @@ pub struct RebaseOptions {
     pub onto: Option<String>,
     /// Upstream revision to rebase onto.
     pub upstream: String,
+    /// Capture delegated Git stdout/stderr rather than inheriting stdio (used by `--json`).
+    pub quiet: bool,
 }
 
 /// Options for [`cherry_pick`] and [`revert`].
@@ -120,6 +124,8 @@ pub struct RebaseOptions {
 pub struct PickOptions {
     /// Commits (or commit ranges) to apply or revert, in order.
     pub commits: Vec<String>,
+    /// Capture delegated Git stdout/stderr rather than inheriting stdio (used by `--json`).
+    pub quiet: bool,
 }
 
 const NON_INTERACTIVE_ENV: [(&str, &str); 3] = [
@@ -166,6 +172,7 @@ pub fn merge_with_hook(
         std::slice::from_ref(&options.commit),
         std::slice::from_ref(&options.commit),
         "git merge",
+        options.quiet,
         hook,
     )
 }
@@ -204,6 +211,7 @@ pub fn rebase_with_hook(
         std::slice::from_ref(&options.upstream),
         &verify,
         "git rebase",
+        options.quiet,
         hook,
     )
 }
@@ -270,7 +278,16 @@ fn start_pick(
         HistoryKind::Revert => "git revert",
         _ => unreachable!("start_pick is only used by cherry-pick and revert"),
     };
-    start(repo, kind, &[], &revisions, &revisions, label, hook)
+    start(
+        repo,
+        kind,
+        &[],
+        &revisions,
+        &revisions,
+        label,
+        options.quiet,
+        hook,
+    )
 }
 
 /// Continue a stopped `merge`, `rebase`, `cherry-pick`, or `revert`.
@@ -287,13 +304,36 @@ pub fn continue_operation(
     recovery: &RecoveryRepository,
     kind: HistoryKind,
 ) -> Result<HistoryOutcome> {
-    continue_operation_with_hook(recovery, kind, |_| Ok(()))
+    continue_operation_quiet(recovery, kind, false)
+}
+
+/// Continue a stopped history command while optionally capturing Git output (`--json`).
+///
+/// # Errors
+///
+/// Returns the same errors as [`continue_operation`].
+pub fn continue_operation_quiet(
+    recovery: &RecoveryRepository,
+    kind: HistoryKind,
+    quiet: bool,
+) -> Result<HistoryOutcome> {
+    continue_operation_with_quiet_and_hook(recovery, kind, quiet, |_| Ok(()))
 }
 
 #[doc(hidden)]
 pub fn continue_operation_with_hook(
     recovery: &RecoveryRepository,
     kind: HistoryKind,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<HistoryOutcome> {
+    continue_operation_with_quiet_and_hook(recovery, kind, false, hook)
+}
+
+#[doc(hidden)]
+pub fn continue_operation_with_quiet_and_hook(
+    recovery: &RecoveryRepository,
+    kind: HistoryKind,
+    quiet: bool,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<HistoryOutcome> {
     let summary = pending_for(recovery, kind, "continue")?;
@@ -311,7 +351,7 @@ pub fn continue_operation_with_hook(
             let output = run_git_command_with_env(
                 Some(recovery.workdir()),
                 &argv,
-                false,
+                quiet,
                 &NON_INTERACTIVE_ENV,
             )?;
             if output.status.success() {
@@ -393,6 +433,7 @@ fn pending_for(
     Ok(summary)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start(
     repo: &LocalRepository,
     kind: HistoryKind,
@@ -400,6 +441,7 @@ fn start(
     revisions: &[String],
     verify: &[String],
     label: &str,
+    quiet: bool,
     mut hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<HistoryOutcome> {
     ensure_adopted(repo)?;
@@ -427,7 +469,7 @@ fn start(
     let delegated =
         transaction::run_delegated_with_hook(repo, command.clone(), true, &mut hook, move || {
             let output =
-                run_git_command_with_env(Some(&workdir), &argv, false, &NON_INTERACTIVE_ENV)?;
+                run_git_command_with_env(Some(&workdir), &argv, quiet, &NON_INTERACTIVE_ENV)?;
             if output.status.success() {
                 Ok(DelegatedExit::Success)
             } else {

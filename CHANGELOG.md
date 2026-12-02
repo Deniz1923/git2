@@ -47,6 +47,10 @@ All notable project changes are recorded here. The project has not made a suppor
   - Additive `git2-operation\0\x02` operation labels (`git2 checkpoint [-m|--message <label>]`), `git2 oplog --path <path>...` worktree/index filtering, and label rendering in default and `--oneline` `oplog` output.
   - Lock-free `git2 verify` integrity auditor (`verify.rs`) checking top-level control files, all `operations/`/`views/`/`cas/` records, `HEAD` and `horizon` reachability with cycle detection, `pending/` records, retained object closures, and dangling references.
   - Verified binary sidecar archiving via `git2 sidecar export <archive> | import <archive>` (`sidecar.rs`, `git2-sidecar-archive\0\x01`) with path allowlisting, streaming SHA-256 verification, pre-publication `verify_store`, and atomic `NOREPLACE` publishing for SHA-1, SHA-256, and linked worktrees.
+- Milestone 21 (machine-readable CLI `--json`, checkpoint tags, and structured exit codes):
+  - Zero-dependency canonical RFC 8259 JSON engine (`git2-core::json`) emitting `schema_version: 1` and lossless byte-safe `{"utf8": string|null, "hex": "<lowercase hex>"}` path/content objects across `status --json`, `oplog --json`, `storage --json`, `gc --json`, `recover [--status | --rollback] --json`, `verify --json`, `diff [--view] --stat --json`, `show --view ... --json`, `checkpoint --json`, `undo --json`, `redo --json`, `restore --json`, and `merge`/`rebase`/`cherry-pick`/`revert --json`.
+  - Named checkpoint tags under `.git/git2/tags/<name>` (`checkpoint --tag <name> [--force]`, `--list-tags`, `--delete-tag <name>`), resolved wherever `--view <id|prefix|tag>` is accepted (`restore --view`, `show --view`, `diff --view`), pinned as GC reachability roots (`gc.rs`), verified by `verify`, and included in `sidecar export|import`.
+  - Typed core refusal errors (`PendingTransaction`, `Diverged`, `HorizonReached`) mapped to structured CLI exit codes (`0` ok, `1` conflict/general error, `2` usage, `3` pending transaction, `4` diverged state, `5` corrupt store / `verify` failure, `6` GC horizon boundary) and JSON error envelopes with explicit `recovery_commands`.
 
 ### Fixed
 

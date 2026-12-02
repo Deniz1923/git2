@@ -20,6 +20,7 @@ The format is private to one clone. It is stored below the Git directory and nev
   horizon        (optional; written by `git2 gc`)
   lock
   statcache      (optional; derived, rebuildable — see below)
+  tags/<name>    (optional; named checkpoint session tags, added in M21)
   cas/<2 hex>/<62 hex>
   views/<2 hex>/<62 hex>
   operations/<2 hex>/<62 hex>
@@ -122,6 +123,10 @@ An optional additive pointer, created only by a successful `git2 gc` with a keep
 That is 64 lowercase hexadecimal characters naming an operation on the current parent chain, followed by one LF (65 bytes total) — the same layout as `HEAD`, using the same create-new/fsync/rename/fsync publication discipline. It names the **oldest kept** operation. A store that has never been collected has no `horizon` file and `horizon()` returns `None`.
 
 A missing file means "no collection"; a present but malformed file is corruption, never silently ignored: a missing trailing newline is reported as `git2 horizon has no newline`, and a non-hex body is reported by `ContentId::from_hex`. `RecoveryStore::chain()` walks from `HEAD` toward the root but stops after reading the horizon operation, never reading its parent; `oplog` uses that chain, while `undo`/`redo` refuse to cross the horizon with gc's "undo cannot cross removed history" message. Because a collected parent may have been deleted, readers that ignore `horizon` can mistake it for corruption.
+
+### Named checkpoint tags (`tags/<name>`)
+
+Created lazily on `git2 checkpoint --tag <name>` using owner-private modes (`0700` directory, `0600` files) and atomic `HEAD`-style 65-byte `<64 hex>\n` pointer publication. Valid names are `1..=128` ASCII characters matching `[A-Za-z0-9._-]`, excluding `.`, `..`, leading `-`, `tmp_git2_`, and any `8..=64` ASCII hex string so tags never collide with `IdPrefix` resolution. Tagged views (and their transitive CAS/object closures) are reachability roots for `git2 gc`, audited by `git2 verify`, and included in `git2 sidecar export|import`.
 
 ### `lock`
 

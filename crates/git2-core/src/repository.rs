@@ -21,7 +21,7 @@ use crate::recovery::{
 use crate::retention::{self, Root};
 use crate::statcache::StatCache;
 use crate::store::ObjectStore;
-use crate::{Error, Result};
+use crate::{Error, PendingDetails, Result};
 
 /// Safety limits persisted when adopting an existing repository.
 pub type AdoptOptions = CapturePolicy;
@@ -439,7 +439,7 @@ impl LocalRepository {
     /// Returns an error if a complete object graph cannot be captured, the store is
     /// unavailable, or another git2 process holds the lock.
     pub fn checkpoint(&self) -> Result<ExternalImport> {
-        self.checkpoint_with_message(None)
+        self.checkpoint_with_options(None, None, false)
     }
 
     /// Record an explicit checkpoint with an optional human or script label.
@@ -454,6 +454,25 @@ impl LocalRepository {
     /// the label limit, or if the repository is unadopted, has a pending transaction, cannot be
     /// captured safely, or another `git2` writer holds the lock.
     pub fn checkpoint_with_message(&self, message: Option<&[u8]>) -> Result<ExternalImport> {
+        self.checkpoint_with_options(message, None, false)
+    }
+
+    /// Record an explicit checkpoint with an optional label and/or named session tag.
+    ///
+    /// Validation of `message`, `tag`, and existing-tag collisions completes before any
+    /// operation is appended so refusals leave `.git/git2/` untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `message` or `tag` is invalid, `tag` already exists without
+    /// `force_tag`, the repository is unadopted or has a pending transaction, capture fails,
+    /// or another `git2` writer holds the lock.
+    pub fn checkpoint_with_options(
+        &self,
+        message: Option<&[u8]>,
+        tag: Option<&str>,
+        force_tag: bool,
+    ) -> Result<ExternalImport> {
         let label = match message {
             Some(bytes) => {
                 validate_operation_message(bytes)?;
@@ -461,6 +480,9 @@ impl LocalRepository {
             }
             None => None,
         };
+        if let Some(name) = tag {
+            crate::recovery::validate_tag_name(name)?;
+        }
         if !RecoveryStore::exists(&self.git_dir)? {
             return Err(Error::UnsupportedRepository(
                 "run `git2 adopt` before saving a checkpoint".to_owned(),
@@ -468,15 +490,37 @@ impl LocalRepository {
         }
         let store = RecoveryStore::open(&self.git_dir)?.with_format(self.format);
         let lock = store.try_lock()?;
-        if let Some(label) = label {
-            self.record_labeled_checkpoint_locked(&store, &lock, label)
+        if store.has_pending()? {
+            return Err(Error::PendingTransaction(Box::new(PendingDetails {
+                message: "a pending transaction exists; recover it before recording new history"
+                    .to_owned(),
+                tx_id: None,
+                phase: None,
+                before_view: None,
+                conflict_state: false,
+            })));
+        }
+        if let Some(name) = tag
+            && !force_tag
+            && store.read_tag(name)?.is_some()
+        {
+            return Err(Error::UnsupportedRepository(format!(
+                "checkpoint tag {name:?} already exists; pass `--force` to overwrite"
+            )));
+        }
+        let outcome = if let Some(label) = label {
+            self.record_labeled_checkpoint_locked(&store, &lock, label)?
         } else {
             self.record_view_locked(
                 &store,
                 &lock,
                 OperationKind::Git2(BString::from("checkpoint")),
-            )
+            )?
+        };
+        if let Some(name) = tag {
+            store.write_tag(name, outcome.view_id, force_tag)?;
         }
+        Ok(outcome)
     }
 
     fn record_labeled_checkpoint_locked(
@@ -486,9 +530,14 @@ impl LocalRepository {
         label: BString,
     ) -> Result<ExternalImport> {
         if store.has_pending()? {
-            return Err(Error::UnsupportedRepository(
-                "a pending transaction exists; recover it before recording new history".to_owned(),
-            ));
+            return Err(Error::PendingTransaction(Box::new(PendingDetails {
+                message: "a pending transaction exists; recover it before recording new history"
+                    .to_owned(),
+                tx_id: None,
+                phase: None,
+                before_view: None,
+                conflict_state: false,
+            })));
         }
         let parent = store.head()?;
         let before = store.current_view()?;

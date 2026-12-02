@@ -25,7 +25,7 @@ use crate::recovery::{
     Operation, OperationKind, RecoveryLock, RecoveryStore,
 };
 use crate::repository::{
-    GitLayout, LocalRepository, current_timestamp_seconds, known_cas_for_view,
+    GitLayout, LocalRepository, current_timestamp_seconds, decode_index_in, known_cas_for_view,
 };
 use crate::retention::MAX_OBJECT_BYTES;
 use crate::store::{BoundedReader, ObjectStore};
@@ -196,6 +196,28 @@ pub fn pending(repo: &RecoveryRepository) -> Result<Option<PendingSummary>> {
         operation_id,
         conflict_state: false,
     }))
+}
+
+/// Read currently unmerged conflict paths directly from `.git/index` without invoking `git`.
+///
+/// # Errors
+///
+/// Returns an error if `.git/index` is unsafe or corrupt.
+pub fn unmerged_paths(repo: &RecoveryRepository) -> Result<Vec<BString>> {
+    let Some(bytes) = repo
+        .meta_root()?
+        .read_file_raw(b"index", MAX_CAS_BYTES as u64)?
+    else {
+        return Ok(Vec::new());
+    };
+    let state = decode_index_in(&bytes, repo.object_format()?)?;
+    let mut paths = std::collections::BTreeSet::new();
+    for entry in state.entries() {
+        if entry.stage_raw() != 0 {
+            paths.insert(BString::from(entry.path(&state).to_vec()));
+        }
+    }
+    Ok(paths.into_iter().collect())
 }
 
 /// Return the recovery views referenced by any active pending record.

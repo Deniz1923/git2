@@ -29,9 +29,14 @@ use crate::cli::{
     BranchArgs, HookCliFlags, RenameThreshold, StashArgs, StashCommand, SwitchArgs, TagArgs,
 };
 use crate::failpoints::test_failpoint_hook;
+use crate::json_out;
 
 #[cfg(unix)]
-pub(crate) fn run_status(nul: bool, find_renames: Option<RenameThreshold>) -> anyhow::Result<()> {
+pub(crate) fn run_status(
+    nul: bool,
+    find_renames: Option<RenameThreshold>,
+    json: bool,
+) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
@@ -47,6 +52,10 @@ pub(crate) fn run_status(nul: bool, find_renames: Option<RenameThreshold>) -> an
     let status = repository
         .status_with_options(options)
         .context("could not calculate status")?;
+    if json {
+        json_out::print_json(&json_out::status_json(&status));
+        return Ok(());
+    }
     io::stdout()
         .lock()
         .write_all(&status.porcelain_v1(nul))
@@ -58,6 +67,7 @@ pub(crate) fn run_diff(
     staged: bool,
     view: Option<&str>,
     stat: bool,
+    json: bool,
     args: &[OsString],
     paths: &[OsString],
 ) -> anyhow::Result<()> {
@@ -74,17 +84,20 @@ pub(crate) fn run_diff(
             &recovery, &cwd, base_view, args, paths, separator,
         )
         .context("could not resolve view diff arguments")?;
-        let output = view_inspect::diff_views(
-            &recovery,
-            &cwd,
-            &ViewDiffOptions {
-                base_view,
-                target_view,
-                stat,
-                paths: &resolved_paths,
-            },
-        )
-        .context("could not calculate view diff")?;
+        let options = ViewDiffOptions {
+            base_view,
+            target_view,
+            stat,
+            paths: &resolved_paths,
+        };
+        if json {
+            let report = view_inspect::diff_views_stat(&recovery, &cwd, &options)
+                .context("could not calculate view diff")?;
+            json_out::print_json(&json_out::diff_view_stat_json(&report));
+            return Ok(());
+        }
+        let output = view_inspect::diff_views(&recovery, &cwd, &options)
+            .context("could not calculate view diff")?;
         return io::stdout()
             .lock()
             .write_all(&output)
@@ -94,17 +107,19 @@ pub(crate) fn run_diff(
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let (commits, paths) = diff::resolve_diff_args(&repository, &cwd, args, paths, separator)
         .context("could not resolve diff arguments")?;
-    let output = diff::diff(
-        &repository,
-        &cwd,
-        &DiffOptions {
-            staged,
-            stat,
-            commits: &commits,
-            paths: &paths,
-        },
-    )
-    .context("could not calculate diff")?;
+    let options = DiffOptions {
+        staged,
+        stat,
+        commits: &commits,
+        paths: &paths,
+    };
+    if json {
+        let report =
+            diff::diff_stat(&repository, &cwd, &options).context("could not calculate diff")?;
+        json_out::print_json(&json_out::diff_git_stat_json(&report));
+        return Ok(());
+    }
+    let output = diff::diff(&repository, &cwd, &options).context("could not calculate diff")?;
     io::stdout()
         .lock()
         .write_all(&output)
@@ -112,12 +127,36 @@ pub(crate) fn run_diff(
 }
 
 #[cfg(unix)]
-pub(crate) fn run_show(view: Option<&str>, object: Option<&OsStr>) -> anyhow::Result<()> {
+pub(crate) fn run_show(
+    view: Option<&str>,
+    json: bool,
+    object: Option<&OsStr>,
+) -> anyhow::Result<()> {
     if let Some(raw_view) = view {
         let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
         let store = view_inspect::bound_store(&recovery);
         let view_id = view_inspect::resolve_view_id(&store, raw_view)
             .with_context(|| format!("could not resolve --view {raw_view}"))?;
+        if json {
+            if let Some(path) = object {
+                let cwd = std::env::current_dir()
+                    .context("could not determine current working directory")?;
+                let report = view_inspect::inspect_view_path(
+                    &store,
+                    recovery.workdir(),
+                    &cwd,
+                    view_id,
+                    path,
+                )
+                .with_context(|| format!("could not show path from view {view_id}"))?;
+                json_out::print_json(&json_out::show_view_path_json(&report));
+            } else {
+                let report = view_inspect::inspect_view_metadata(&store, view_id)
+                    .with_context(|| format!("could not inspect view {view_id}"))?;
+                json_out::print_json(&json_out::show_view_metadata_json(&report));
+            }
+            return Ok(());
+        }
         let mut stdout = io::stdout().lock();
         if let Some(path) = object {
             let cwd =

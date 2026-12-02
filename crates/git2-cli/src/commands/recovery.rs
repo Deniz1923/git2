@@ -3,10 +3,10 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use git2_core::gc::{self, Options as GcOptions};
 use git2_core::oplog::{self, OplogOptions};
-use git2_core::recovery::{ContentId, IdPrefix, RecordKind, RecoveryStore};
+use git2_core::recovery::{ContentId, RecoveryStore};
 use git2_core::redo::{self, RedoOutcome};
 use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::restore;
@@ -17,11 +17,12 @@ use git2_core::transaction::{self, RecoveryOutcome, RecoveryRepository};
 use git2_core::undo::{self, UndoOutcome};
 use git2_core::verify::{self, PendingAudit};
 
-use super::{ensure_no_pending, phase_label, print_preview_changes};
-use crate::cli::{OplogArgs, RestoreArgs, SidecarArgs, SidecarCommand};
+use super::{CliHandledError, EXIT_CORRUPT, ensure_no_pending, phase_label, print_preview_changes};
+use crate::cli::{CheckpointArgs, OplogArgs, RestoreArgs, SidecarArgs, SidecarCommand};
 use crate::failpoints::gc_failpoint_hook;
 #[cfg(debug_assertions)]
 use crate::failpoints::test_failpoint_hook;
+use crate::json_out;
 
 const WARN_STORE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
@@ -49,14 +50,64 @@ pub(crate) fn run_adopt(max_file_mib: u64) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn run_checkpoint(message: Option<&str>) -> anyhow::Result<()> {
+pub(crate) fn run_checkpoint(args: &CheckpointArgs) -> anyhow::Result<()> {
+    if args.list_tags {
+        let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
+        let tags = recovery
+            .store()
+            .list_tags()
+            .context("could not list checkpoint tags")?;
+        if args.json {
+            json_out::print_json(&json_out::checkpoint_list_tags_json(&tags));
+        } else if tags.is_empty() {
+            println!("no checkpoint tags");
+        } else {
+            for (name, view_id) in tags {
+                println!("{name} -> {view_id}");
+            }
+        }
+        return Ok(());
+    }
+    if let Some(tag_name) = &args.delete_tag {
+        ensure_no_pending()?;
+        let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
+        let _lock = recovery
+            .store()
+            .try_lock()
+            .context("could not lock recovery store")?;
+        let view_id = recovery
+            .store()
+            .delete_tag(tag_name)
+            .with_context(|| format!("could not delete checkpoint tag {tag_name:?}"))?;
+        if args.json {
+            json_out::print_json(&json_out::checkpoint_delete_tag_json(tag_name, view_id));
+        } else {
+            println!("deleted checkpoint tag {tag_name} (was view {view_id})");
+        }
+        return Ok(());
+    }
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let imported = repository
-        .checkpoint_with_message(message.map(str::as_bytes))
+        .checkpoint_with_options(
+            args.message.as_deref().map(str::as_bytes),
+            args.tag.as_deref(),
+            args.force,
+        )
         .context("could not save a checkpoint")?;
-    if message.is_some() {
+    if args.json {
+        json_out::print_json(&json_out::checkpoint_json(
+            &imported,
+            args.message.as_deref().map(str::as_bytes),
+            args.tag.as_deref(),
+        ));
+    } else if let Some(tag_name) = &args.tag {
+        println!(
+            "checkpointed {} files ({} bytes) as view {} as operation {} (tag {tag_name})",
+            imported.file_count, imported.content_bytes, imported.view_id, imported.operation_id
+        );
+    } else if args.message.is_some() {
         println!(
             "checkpointed {} files ({} bytes) as view {} as operation {}",
             imported.file_count, imported.content_bytes, imported.view_id, imported.operation_id
@@ -70,12 +121,11 @@ pub(crate) fn run_checkpoint(message: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolve the one user-supplied view ID argument, full or abbreviated.
+/// Resolve the user-supplied `--view` argument: checkpoint tag name or 8–64 hex prefix.
 #[cfg(unix)]
 fn resolve_view_argument(store: &RecoveryStore, raw: &str) -> anyhow::Result<ContentId> {
-    let prefix = IdPrefix::parse(raw.as_bytes()).context("invalid --view identifier")?;
     store
-        .resolve_prefix(RecordKind::View, &prefix)
+        .resolve_view_ref(raw)
         .with_context(|| format!("could not resolve --view {raw}"))
 }
 
@@ -89,38 +139,11 @@ pub(crate) fn run_restore(args: &RestoreArgs) -> anyhow::Result<()> {
             .context("repository is not adopted")?
             .with_format(repository.object_format());
         let view = resolve_view_argument(&store, raw_view)?;
-        if !args.paths.is_empty() {
-            let cwd =
-                std::env::current_dir().context("could not determine current working directory")?;
-            if args.dry_run {
-                let plan = restore_view_path::plan(&repository, &cwd, view, &args.paths)
-                    .with_context(|| format!("could not plan path restore from view {view}"))?;
-                print_preview_changes(plan.changes());
-                return Ok(());
-            }
-            let outcome = run_restore_view_path_apply(&repository, &cwd, view, &args.paths)
-                .with_context(|| format!("could not restore paths from view {view}"))?;
-            println!(
-                "restored {} path(s) from view {} at view {} as operation {}",
-                outcome.matched_paths, view, outcome.after_view, outcome.operation_id
-            );
-            return Ok(());
-        }
-        if args.dry_run {
-            let plan = restore::plan(&repository, view)
-                .with_context(|| format!("could not plan restore to view {view}"))?;
-            print_preview_changes(plan.changes());
-            return Ok(());
-        }
-
-        let operation_id = run_restore_apply(&repository, view)
-            .with_context(|| format!("could not restore view {view}"))?;
-        println!("restored view {view} as operation {operation_id}");
-        return Ok(());
+        return run_restore_view(&repository, args, view);
     }
 
     if args.paths.is_empty() {
-        bail!(
+        anyhow::bail!(
             "usage: git2 restore [--staged] [--worktree] [-s <source>] [--] <path>... (or --view <id>)"
         );
     }
@@ -133,52 +156,128 @@ pub(crate) fn run_restore(args: &RestoreArgs) -> anyhow::Result<()> {
     if args.dry_run {
         let plan = restore_path::plan(&repository, &cwd, &options, &args.paths)
             .context("could not plan path restore")?;
-        print_preview_changes(plan.changes());
+        if args.json {
+            json_out::print_json(&json_out::preview_changes_json("restore", plan.changes()));
+        } else {
+            print_preview_changes(plan.changes());
+        }
         return Ok(());
     }
 
     let outcome = run_restore_path_apply(&repository, &cwd, &options, &args.paths)
         .context("could not restore paths")?;
-    println!(
-        "restored {} path(s) at view {} as operation {}",
-        outcome.matched_paths, outcome.after_view, outcome.operation_id
-    );
+    if args.json {
+        json_out::print_json(&json_out::restore_paths_json(&outcome));
+    } else {
+        println!(
+            "restored {} path(s) at view {} as operation {}",
+            outcome.matched_paths, outcome.after_view, outcome.operation_id
+        );
+    }
     Ok(())
 }
 
 #[cfg(unix)]
-pub(crate) fn run_undo(dry_run: bool) -> anyhow::Result<()> {
+fn run_restore_view(
+    repository: &LocalRepository,
+    args: &RestoreArgs,
+    view: ContentId,
+) -> anyhow::Result<()> {
+    if !args.paths.is_empty() {
+        let cwd =
+            std::env::current_dir().context("could not determine current working directory")?;
+        if args.dry_run {
+            let plan = restore_view_path::plan(repository, &cwd, view, &args.paths)
+                .with_context(|| format!("could not plan path restore from view {view}"))?;
+            if args.json {
+                json_out::print_json(&json_out::preview_changes_json("restore", plan.changes()));
+            } else {
+                print_preview_changes(plan.changes());
+            }
+            return Ok(());
+        }
+        let outcome = run_restore_view_path_apply(repository, &cwd, view, &args.paths)
+            .with_context(|| format!("could not restore paths from view {view}"))?;
+        if args.json {
+            json_out::print_json(&json_out::restore_view_paths_json(view, &outcome));
+        } else {
+            println!(
+                "restored {} path(s) from view {} at view {} as operation {}",
+                outcome.matched_paths, view, outcome.after_view, outcome.operation_id
+            );
+        }
+        return Ok(());
+    }
+    if args.dry_run {
+        let plan = restore::plan(repository, view)
+            .with_context(|| format!("could not plan restore to view {view}"))?;
+        if args.json {
+            json_out::print_json(&json_out::preview_changes_json("restore", plan.changes()));
+        } else {
+            print_preview_changes(plan.changes());
+        }
+        return Ok(());
+    }
+
+    let operation_id = run_restore_apply(repository, view)
+        .with_context(|| format!("could not restore view {view}"))?;
+    if args.json {
+        json_out::print_json(&json_out::restore_view_json(view, operation_id));
+    } else {
+        println!("restored view {view} as operation {operation_id}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_undo(dry_run: bool, json: bool) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     if dry_run {
         let plan = undo::plan(&repository).context("could not plan undo")?;
-        print_preview_changes(plan.changes());
+        if json {
+            json_out::print_json(&json_out::preview_changes_json("undo", plan.changes()));
+        } else {
+            print_preview_changes(plan.changes());
+        }
         return Ok(());
     }
     let outcome = run_undo_apply(&repository).context("could not undo latest operation")?;
-    println!(
-        "undid operation to view {} as operation {}",
-        outcome.restored_view, outcome.operation_id
-    );
+    if json {
+        json_out::print_json(&json_out::undo_json(&outcome));
+    } else {
+        println!(
+            "undid operation to view {} as operation {}",
+            outcome.restored_view, outcome.operation_id
+        );
+    }
     Ok(())
 }
 
 #[cfg(unix)]
-pub(crate) fn run_redo(dry_run: bool) -> anyhow::Result<()> {
+pub(crate) fn run_redo(dry_run: bool, json: bool) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     if dry_run {
         let plan = redo::plan(&repository).context("could not plan redo")?;
-        print_preview_changes(plan.changes());
+        if json {
+            json_out::print_json(&json_out::preview_changes_json("redo", plan.changes()));
+        } else {
+            print_preview_changes(plan.changes());
+        }
         return Ok(());
     }
     let outcome = run_redo_apply(&repository).context("could not redo latest operation")?;
-    println!(
-        "redid operation to view {} as operation {}",
-        outcome.restored_view, outcome.operation_id
-    );
+    if json {
+        json_out::print_json(&json_out::redo_json(&outcome));
+    } else {
+        println!(
+            "redid operation to view {} as operation {}",
+            outcome.restored_view, outcome.operation_id
+        );
+    }
     Ok(())
 }
 
@@ -259,12 +358,21 @@ fn run_redo_apply(repository: &LocalRepository) -> git2_core::Result<RedoOutcome
 }
 
 #[cfg(unix)]
-pub(crate) fn run_recover(status: bool, rollback: bool) -> anyhow::Result<()> {
+pub(crate) fn run_recover(status: bool, rollback: bool, json: bool) -> anyhow::Result<()> {
     let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
     if status {
-        let Some(summary) =
-            transaction::pending(&recovery).context("could not inspect pending transaction")?
-        else {
+        let summary =
+            transaction::pending(&recovery).context("could not inspect pending transaction")?;
+        if json {
+            let conflicts = match &summary {
+                Some(item) if item.conflict_state => transaction::unmerged_paths(&recovery)
+                    .context("could not inspect conflicted paths")?,
+                _ => Vec::new(),
+            };
+            json_out::print_json(&json_out::recover_status_json(summary.as_ref(), &conflicts));
+            return Ok(());
+        }
+        let Some(summary) = summary else {
             println!("no pending transaction");
             return Ok(());
         };
@@ -294,6 +402,10 @@ pub(crate) fn run_recover(status: bool, rollback: bool) -> anyhow::Result<()> {
     } else {
         run_transaction_recover(&recovery).context("could not recover pending transaction")?
     };
+    if json {
+        json_out::print_json(&json_out::recover_outcome_json(&outcome));
+        return Ok(());
+    }
     match outcome {
         RecoveryOutcome::Clean => println!("no pending transaction"),
         RecoveryOutcome::Aborted { before_view } => {
@@ -344,14 +456,16 @@ pub(crate) fn run_oplog(args: &OplogArgs) -> anyhow::Result<()> {
         since,
         paths,
     };
-    let store = if let Some(summary) =
-        transaction::pending(&recovery).context("could not inspect pending transaction")?
-    {
-        eprintln!(
-            "warning: pending transaction {} ({}); showing last durable history",
-            summary.tx_id,
-            phase_label(summary.phase)
-        );
+    let pending_summary =
+        transaction::pending(&recovery).context("could not inspect pending transaction")?;
+    let store = if let Some(summary) = &pending_summary {
+        if !args.json {
+            eprintln!(
+                "warning: pending transaction {} ({}); showing last durable history",
+                summary.tx_id,
+                phase_label(summary.phase)
+            );
+        }
         recovery.store().clone()
     } else {
         let repository = LocalRepository::discover(".")
@@ -362,6 +476,21 @@ pub(crate) fn run_oplog(args: &OplogArgs) -> anyhow::Result<()> {
         RecoveryStore::open(repository.git_dir()).context("repository is not adopted")?
     };
     let entries = oplog::read(&store, &options).context("could not read operation history")?;
+    if args.json {
+        let horizon = store
+            .horizon()
+            .context("could not inspect collection horizon")?;
+        let tags = store
+            .list_tags()
+            .context("could not inspect checkpoint tags")?;
+        json_out::print_json(&json_out::oplog_json(
+            &entries,
+            pending_summary.as_ref(),
+            horizon,
+            &tags,
+        ));
+        return Ok(());
+    }
     let mut stdout = io::stdout().lock();
     for entry in &entries {
         if args.oneline {
@@ -378,10 +507,14 @@ pub(crate) fn run_oplog(args: &OplogArgs) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn run_storage(porcelain: bool) -> anyhow::Result<()> {
+pub(crate) fn run_storage(porcelain: bool, json: bool) -> anyhow::Result<()> {
     let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
     let store = recovery.store();
     let report = gc::storage(store).context("could not inspect the recovery store")?;
+    if json {
+        json_out::print_json(&json_out::storage_json(&report));
+        return Ok(());
+    }
     if porcelain {
         println!("cas_count {}", report.cas_count);
         println!("cas_bytes {}", report.cas_bytes);
@@ -420,6 +553,12 @@ pub(crate) fn run_storage(porcelain: bool) -> anyhow::Result<()> {
             "pending: {} files, {} bytes",
             report.pending_count, report.pending_bytes
         );
+        if report.tags_count > 0 {
+            println!(
+                "tags: {} files, {} bytes",
+                report.tags_count, report.tags_bytes
+            );
+        }
         println!(
             "top-level: {} files, {} bytes",
             report.top_count, report.top_bytes
@@ -440,6 +579,7 @@ pub(crate) fn run_gc(
     keep_last: Option<usize>,
     keep_days: Option<u64>,
     porcelain: bool,
+    json: bool,
 ) -> anyhow::Result<()> {
     let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
     let store = recovery.store();
@@ -473,6 +613,17 @@ pub(crate) fn run_gc(
         .total_bytes
         .saturating_sub(bytes)
         .saturating_add(if horizon_added { 65 } else { 0 });
+    if json {
+        json_out::print_json(&json_out::gc_json(
+            dry_run,
+            &before,
+            &deletions,
+            horizon,
+            after_count,
+            after_bytes,
+        ));
+        return Ok(());
+    }
     let horizon_text = horizon.map_or_else(|| "-".to_owned(), |id| id.to_string());
     if porcelain {
         println!("dry_run {dry_run}");
@@ -512,9 +663,21 @@ pub(crate) fn run_gc(
 }
 
 #[cfg(unix)]
-pub(crate) fn run_verify() -> anyhow::Result<()> {
+pub(crate) fn run_verify(json: bool) -> anyhow::Result<()> {
     let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
     let report = verify::verify(&recovery).context("could not verify the recovery store")?;
+    if json {
+        json_out::print_json(&json_out::verify_json(&report));
+        if !report.is_ok() {
+            return Err(CliHandledError {
+                code: EXIT_CORRUPT,
+                message: format!("verification failed with {} issue(s)", report.issues.len()),
+                already_printed: true,
+            }
+            .into());
+        }
+        return Ok(());
+    }
     for warning in &report.warnings {
         eprintln!("warning: {warning}");
     }
@@ -522,7 +685,12 @@ pub(crate) fn run_verify() -> anyhow::Result<()> {
         for issue in &report.issues {
             eprintln!("error [{}]: {}", issue.scope, issue.message);
         }
-        bail!("verification failed with {} issue(s)", report.issues.len());
+        return Err(CliHandledError {
+            code: EXIT_CORRUPT,
+            message: format!("verification failed with {} issue(s)", report.issues.len()),
+            already_printed: false,
+        }
+        .into());
     }
     let format_label = report
         .object_format

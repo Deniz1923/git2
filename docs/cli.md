@@ -10,7 +10,21 @@ git2 --help
 git2 --version
 ```
 
-Errors are written to standard error and return a non-zero exit status. Successful data/output is written to standard output. Repository discovery starts at the current directory and walks upward. The delegated `merge`, `rebase`, `cherry-pick`, and `revert` commands additionally exit `1` on an unresolved conflict, after printing the conflict paths and the `--continue` / `--abort` next steps on standard error; the pending transaction stays active.
+Errors are written to standard error (or stdout as structured JSON when `--json` is passed) and return a structured non-zero exit status. Successful data/output is written to standard output. Repository discovery starts at the current directory and walks upward.
+
+Structured exit codes across `git2`:
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success (or clean `--dry-run`) |
+| `1` | Conflict stop (with active `pending/delegated` conflict state) or general error |
+| `2` | CLI argument / usage error |
+| `3` | Active pending transaction refused mutation (`PendingTransaction`) |
+| `4` | Live state diverged or outside change blocks `undo`/`redo` (`Diverged`) |
+| `5` | Sidecar or object corruption, or `git2 verify` found issues (`CorruptRecovery` / `CorruptObject`) |
+| `6` | Requested `undo`/`redo` crossed a published `git2 gc` horizon (`HorizonReached`) |
+
+Commands supporting `--json` (`schema_version: 1`, single-line canonical RFC 8259 JSON): `status`, `oplog`, `storage`, `gc`, `recover`, `verify`, `diff --stat` (with or without `--view`), `show --view`, `checkpoint`, `undo`, `redo`, `restore`, `merge`, `rebase`, `cherry-pick`, and `revert`. Every raw byte-oriented field (`path`, `source_path`, `command`, `head`, ref names/values, message labels, conflict paths, file content in `show --view --json`) encodes losslessly as `{"utf8": string | null, "hex": "<lowercase hex>"}`. Failures in `--json` mode emit `{"schema_version":1,"command":"...","ok":false,"error":{"code":"...","exit_code":<n>,"message":"...","recovery_commands":[...]}}` cleanly on stdout (plus `diverged_scopes`, `conflicts`, `tx_id`, or `restore_view` as applicable), with delegated Git stdio captured rather than leaking onto stdout.
 
 The supported repository commands are available on Unix builds. Linux is the tested target. Local commands need no installed `git` binary at runtime; delegated history/network commands do. Opt-in signing programs (`gpg`, `ssh-keygen`) and opt-in client hooks are the only other external programs local commands may run.
 
@@ -52,16 +66,24 @@ Adoption accepts both SHA-1 and SHA-256 object formats (full Git IDs print as 40
 ## `git2 checkpoint`
 
 ```text
-git2 checkpoint [-m|--message <label>]
+git2 checkpoint [-m|--message <label>] [--tag <name> [--force]] [--json]
+git2 checkpoint --list-tags [--json]
+git2 checkpoint --delete-tag <name> [--json]
 ```
 
-Requires an adopted repository. Explicitly captures the current supported state and prints the full 64-character lowercase-hex recovery view ID:
+Requires an adopted repository. Explicitly captures the current supported state and prints the full 64-character lowercase-hex recovery view ID (or manages named session tags under `.git/git2/tags/`):
 
 ```text
 checkpointed <file-count> files (<bytes> bytes) as view <64-hex-view-id>
 ```
 
 When `-m`/`--message <label>` is provided, the label is validated (non-empty, non-whitespace, no NUL bytes, at most 64 KiB) and recorded via additive format-3 `git2-operation\0\x02` metadata, always appending a new `git2:checkpoint` operation (printing `... as view <view-id> as operation <op-id>`) even when the state has not changed since the previous view. Without `-m`, an unchanged state returns the same view ID and appends no operation.
+
+Session tags (`--tag`, `--force`, `--list-tags`, `--delete-tag`):
+
+- `--tag <name>` validates `<name>` (`1..=128` ASCII `[A-Za-z0-9._-]`, not `.`/`..`/leading `-`/`tmp_git2_*`, and not 8–64 hex characters so tags never collide with view IDs) and writes `.git/git2/tags/<name>` atomically pointing to the checkpointed view ID. Duplicate tags fail before recording any operation unless `--force` is given;
+- `--list-tags` reads tags without acquiring the writer lock; `--delete-tag <name>` removes only the tag pointer while keeping underlying views/operations intact;
+- Tagged views act as reachability roots for `git2 gc`, are audited by `git2 verify`, are preserved by `git2 sidecar export|import`, and are accepted anywhere `--view <id|prefix|tag>` is accepted (`restore --view`, `show --view`, `diff --view`).
 
 Behavior:
 
@@ -462,10 +484,10 @@ Human output reports removed counts and bytes saved, before/after totals matchin
 ## `git2 verify`
 
 ```text
-git2 verify
+git2 verify [--json]
 ```
 
-Runs a strictly read-only integrity audit of the private `.git/git2/` recovery store without acquiring or creating `.git/git2/lock` and without modifying or pruning any record. It validates top-level control files, decodes and SHA-256-verifies every operation and view, streams and verifies every CAS payload (detecting single-bit flips, truncation, and trailing bytes), checks `HEAD` and `horizon` reachability with parent-cycle detection, audits any active `pending/active` or `pending/delegated` record and referenced payloads, checks retained Git object closures, flags dangling view/CAS references on unreachable records, and emits warnings (rather than failure) for corrupt rebuildable `statcache` files or temporary debris. Exits `0` with a summary on a clean store and non-zero with scoped diagnostics on any integrity error.
+Runs a strictly read-only integrity audit of the private `.git/git2/` recovery store without acquiring or creating `.git/git2/lock` and without modifying or pruning any record. It validates top-level control files, decodes and SHA-256-verifies every operation and view, streams and verifies every CAS payload (detecting single-bit flips, truncation, and trailing bytes), checks `HEAD` and `horizon` reachability with parent-cycle detection, audits active `pending/active` or `pending/delegated` records and `.git/git2/tags/*` checkpoint pointers, checks retained Git object closures, flags dangling view/CAS references on unreachable records, and emits warnings (rather than failure) for corrupt rebuildable `statcache` files or temporary debris. Exits `0` with a summary on a clean store and exits `5` (`EXIT_CORRUPT`) on any integrity error (`ok: false` with `issues` in `--json` mode).
 
 ## `git2 sidecar`
 

@@ -22,6 +22,7 @@ pub mod gc;
 pub mod history;
 #[cfg(unix)]
 pub mod hooks;
+pub mod json;
 #[cfg(unix)]
 pub mod log;
 #[cfg(unix)]
@@ -86,6 +87,35 @@ pub mod view_inspect;
 #[cfg(unix)]
 pub use commit::CommitOptions;
 
+/// Structured details carried by [`Error::PendingTransaction`].
+#[derive(Debug)]
+pub struct PendingDetails {
+    pub message: String,
+    pub tx_id: Option<String>,
+    pub phase: Option<String>,
+    pub before_view: Option<String>,
+    pub conflict_state: bool,
+}
+
+/// Structured details carried by [`Error::Diverged`].
+#[derive(Debug)]
+pub struct DivergedDetails {
+    pub message: String,
+    pub operation_id: String,
+    pub expected_view: Option<String>,
+    pub restore_view: String,
+    pub scopes: Vec<String>,
+    pub external_git: bool,
+}
+
+/// Structured details carried by [`Error::HorizonReached`].
+#[derive(Debug)]
+pub struct HorizonDetails {
+    pub message: String,
+    pub operation_id: String,
+    pub restore_view: String,
+}
+
 /// Errors returned by the local repository core.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -103,6 +133,15 @@ pub enum Error {
 
     #[error("corrupt git2 recovery data: {0}")]
     CorruptRecovery(String),
+
+    #[error("{}", .0.message)]
+    PendingTransaction(Box<PendingDetails>),
+
+    #[error("{}", .0.message)]
+    Diverged(Box<DivergedDetails>),
+
+    #[error("{}", .0.message)]
+    HorizonReached(Box<HorizonDetails>),
 
     #[error("gix error: {0}")]
     Gix(String),

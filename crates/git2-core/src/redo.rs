@@ -12,7 +12,7 @@ use crate::repository::LocalRepository;
 use crate::restore;
 use crate::transaction::{Failpoint, MutationPlan};
 use crate::undo;
-use crate::{Error, Result};
+use crate::{Error, PendingDetails, Result};
 
 /// Summary returned after a durable `git2 redo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,9 +33,14 @@ pub struct RedoOutcome {
 pub fn plan(repo: &LocalRepository) -> Result<MutationPlan> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     if store.has_pending()? {
-        return Err(Error::UnsupportedRepository(
-            "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
-        ));
+        return Err(Error::PendingTransaction(Box::new(PendingDetails {
+            message: "a pending transaction exists; reconcile or inspect it with `recover` first"
+                .to_owned(),
+            tx_id: None,
+            phase: None,
+            before_view: None,
+            conflict_state: false,
+        })));
     }
     let policy = store.policy()?;
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
@@ -77,9 +82,14 @@ pub fn apply_with_hook(
 ) -> Result<RedoOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     if store.has_pending()? {
-        return Err(Error::UnsupportedRepository(
-            "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
-        ));
+        return Err(Error::PendingTransaction(Box::new(PendingDetails {
+            message: "a pending transaction exists; reconcile or inspect it with `recover` first"
+                .to_owned(),
+            tx_id: None,
+            phase: None,
+            before_view: None,
+            conflict_state: false,
+        })));
     }
     repo.import_external_changes()?;
     let policy = store.policy()?;
@@ -117,8 +127,23 @@ fn resolve_redo_target(
     live_index_bytes: Option<&[u8]>,
 ) -> Result<(ContentId, ContentId)> {
     let (cursor, operation) =
-        undo::select_eligible_operation(store, live_view_id, live_view, live_index_bytes)
-            .map_err(|error| Error::UnsupportedRepository(format!("nothing to redo: {error}")))?;
+        undo::select_eligible_operation(store, live_view_id, live_view, live_index_bytes).map_err(
+            |error| match error {
+                Error::PendingTransaction(mut details) => {
+                    details.message = format!("nothing to redo: {}", details.message);
+                    Error::PendingTransaction(details)
+                }
+                Error::Diverged(mut details) => {
+                    details.message = format!("nothing to redo: {}", details.message);
+                    Error::Diverged(details)
+                }
+                Error::HorizonReached(mut details) => {
+                    details.message = format!("nothing to redo: {}", details.message);
+                    Error::HorizonReached(details)
+                }
+                other => Error::UnsupportedRepository(format!("nothing to redo: {other}")),
+            },
+        )?;
     if matches!(&operation.kind, OperationKind::Git2(command) if command.as_slice() == b"undo") {
         return Ok((cursor, operation.before));
     }

@@ -15,13 +15,14 @@ use git2_core::remote::{self, RemoteAction, RemoteOutput};
 use git2_core::repository::LocalRepository;
 use git2_core::transaction::RecoveryRepository;
 
-use super::ensure_no_pending;
+use super::{CliHandledError, EXIT_CONFLICT, ensure_no_pending};
 use crate::cli::{
     ContinueAbortArgs, MergeArgs, PickArgs, PullArgs, PushArgs, RebaseArgs, RemoteArgs,
     RemoteCommand,
 };
 #[cfg(debug_assertions)]
 use crate::failpoints::test_failpoint_hook;
+use crate::json_out;
 
 #[cfg(unix)]
 pub(crate) fn run_remote(args: RemoteArgs) -> anyhow::Result<()> {
@@ -203,8 +204,8 @@ pub(crate) fn run_push(args: PushArgs) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn run_merge(args: MergeArgs) -> anyhow::Result<()> {
-    if let Some(outcome) = history_action(&args.action, HistoryKind::Merge)? {
-        return report_history(&outcome, &args.commit.unwrap_or_default());
+    if let Some(outcome) = history_action(&args.action, HistoryKind::Merge, args.json)? {
+        return report_history(&outcome, &args.commit.unwrap_or_default(), args.json);
     }
     ensure_no_pending()?;
     let repository =
@@ -217,16 +218,21 @@ pub(crate) fn run_merge(args: MergeArgs) -> anyhow::Result<()> {
             no_ff: args.no_ff,
             message: args.message.clone(),
             commit: commit.clone(),
+            quiet: args.json,
         },
     )
     .context("could not merge through Git")?;
-    report_history(&outcome, &commit)
+    report_history(&outcome, &commit, args.json)
 }
 
 #[cfg(unix)]
 pub(crate) fn run_rebase(args: &RebaseArgs) -> anyhow::Result<()> {
-    if let Some(outcome) = history_action(&args.action, HistoryKind::Rebase)? {
-        return report_history(&outcome, args.upstream.as_deref().unwrap_or_default());
+    if let Some(outcome) = history_action(&args.action, HistoryKind::Rebase, args.json)? {
+        return report_history(
+            &outcome,
+            args.upstream.as_deref().unwrap_or_default(),
+            args.json,
+        );
     }
     ensure_no_pending()?;
     let repository =
@@ -241,16 +247,17 @@ pub(crate) fn run_rebase(args: &RebaseArgs) -> anyhow::Result<()> {
         &RebaseOptions {
             onto: args.onto.clone(),
             upstream,
+            quiet: args.json,
         },
     )
     .context("could not rebase through Git")?;
-    report_history(&outcome, &detail)
+    report_history(&outcome, &detail, args.json)
 }
 
 #[cfg(unix)]
 pub(crate) fn run_cherry_pick(args: &PickArgs) -> anyhow::Result<()> {
-    if let Some(outcome) = history_action(&args.action, HistoryKind::CherryPick)? {
-        return report_history(&outcome, &args.commits.join(" "));
+    if let Some(outcome) = history_action(&args.action, HistoryKind::CherryPick, args.json)? {
+        return report_history(&outcome, &args.commits.join(" "), args.json);
     }
     ensure_no_pending()?;
     let repository =
@@ -261,16 +268,17 @@ pub(crate) fn run_cherry_pick(args: &PickArgs) -> anyhow::Result<()> {
         HistoryKind::CherryPick,
         &PickOptions {
             commits: args.commits.clone(),
+            quiet: args.json,
         },
     )
     .context("could not cherry-pick through Git")?;
-    report_history(&outcome, &detail)
+    report_history(&outcome, &detail, args.json)
 }
 
 #[cfg(unix)]
 pub(crate) fn run_revert(args: &PickArgs) -> anyhow::Result<()> {
-    if let Some(outcome) = history_action(&args.action, HistoryKind::Revert)? {
-        return report_history(&outcome, &args.commits.join(" "));
+    if let Some(outcome) = history_action(&args.action, HistoryKind::Revert, args.json)? {
+        return report_history(&outcome, &args.commits.join(" "), args.json);
     }
     ensure_no_pending()?;
     let repository =
@@ -281,16 +289,18 @@ pub(crate) fn run_revert(args: &PickArgs) -> anyhow::Result<()> {
         HistoryKind::Revert,
         &PickOptions {
             commits: args.commits.clone(),
+            quiet: args.json,
         },
     )
     .context("could not revert through Git")?;
-    report_history(&outcome, &detail)
+    report_history(&outcome, &detail, args.json)
 }
 
 #[cfg(unix)]
 fn history_action(
     action: &ContinueAbortArgs,
     kind: HistoryKind,
+    json: bool,
 ) -> anyhow::Result<Option<HistoryOutcome>> {
     if !action.continue_op && !action.abort {
         return Ok(None);
@@ -298,7 +308,7 @@ fn history_action(
     let recovery =
         RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
     let outcome = if action.continue_op {
-        run_history_continue_apply(&recovery, kind)
+        run_history_continue_apply(&recovery, kind, json)
             .with_context(|| format!("could not continue {kind} through Git"))?
     } else {
         history::abort(&recovery, kind).with_context(|| format!("could not abort {kind}"))?
@@ -307,7 +317,19 @@ fn history_action(
 }
 
 #[cfg(unix)]
-fn report_history(outcome: &HistoryOutcome, detail: &str) -> anyhow::Result<()> {
+fn report_history(outcome: &HistoryOutcome, detail: &str, json: bool) -> anyhow::Result<()> {
+    if json {
+        json_out::print_json(&json_out::history_json(outcome));
+        if outcome.status == HistoryStatus::Stopped {
+            return Err(CliHandledError {
+                code: EXIT_CONFLICT,
+                message: format!("{} stopped with conflicts", outcome.kind),
+                already_printed: true,
+            }
+            .into());
+        }
+        return Ok(());
+    }
     let label = if detail.is_empty() {
         outcome.kind.to_string()
     } else {
@@ -425,16 +447,18 @@ fn run_pick_apply(
 fn run_history_continue_apply(
     recovery: &RecoveryRepository,
     kind: HistoryKind,
+    quiet: bool,
 ) -> git2_core::Result<HistoryOutcome> {
-    history::continue_operation_with_hook(recovery, kind, test_failpoint_hook())
+    history::continue_operation_with_quiet_and_hook(recovery, kind, quiet, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_history_continue_apply(
     recovery: &RecoveryRepository,
     kind: HistoryKind,
+    quiet: bool,
 ) -> git2_core::Result<HistoryOutcome> {
-    history::continue_operation(recovery, kind)
+    history::continue_operation_quiet(recovery, kind, quiet)
 }
 
 #[cfg(all(unix, debug_assertions))]

@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::object::GitOid;
 use crate::recovery::{ContentId, MAX_CAS_BYTES, Operation, RecoveryStore, View};
 use crate::transaction;
-use crate::{Error, Result};
+use crate::{Error, PendingDetails, Result};
 
 const CAS: &str = "cas";
 const VIEWS: &str = "views";
@@ -60,6 +60,10 @@ pub struct StorageReport {
     pub pending_count: u64,
     /// On-disk bytes of regular files under `pending/`.
     pub pending_bytes: u64,
+    /// Number of named checkpoint tags under `tags/`.
+    pub tags_count: u64,
+    /// On-disk bytes of named checkpoint tags under `tags/`.
+    pub tags_bytes: u64,
     /// Number of top-level control files such as `format`, `policy`, and `HEAD`.
     pub top_count: u64,
     /// On-disk bytes of top-level control files.
@@ -177,6 +181,7 @@ struct Scan {
     entries: Vec<Entry>,
     top: Vec<(String, u64)>,
     pending: Vec<(String, u64)>,
+    tags: Vec<(String, u64, ContentId)>,
     operations: BTreeMap<ContentId, Operation>,
     views: BTreeMap<ContentId, View>,
     content: BTreeSet<ContentId>,
@@ -297,10 +302,15 @@ struct Prepared {
 
 fn prepare(store: &RecoveryStore, options: Options) -> Result<Prepared> {
     if !store.pending_is_empty()? {
-        return Err(Error::UnsupportedRepository(
-            "a pending transaction exists; reconcile it with `git2 recover` before running `git2 gc`"
-                .to_owned(),
-        ));
+        return Err(Error::PendingTransaction(Box::new(PendingDetails {
+            message:
+                "a pending transaction exists; reconcile it with `git2 recover` before running `git2 gc`"
+                    .to_owned(),
+            tx_id: None,
+            phase: None,
+            before_view: None,
+            conflict_state: false,
+        })));
     }
     if options.keep_last.is_some() && options.keep_days.is_some() {
         return Err(Error::UnsupportedRepository(
@@ -385,14 +395,29 @@ fn scan(store: &RecoveryStore) -> Result<Scan> {
     }
     let top = scan_files(&store.root_dir())?;
     let pending = scan_files(&store.pending_dir()?)?;
+    let tags = scan_tags(store)?;
     Ok(Scan {
         entries,
         top,
         pending,
+        tags,
         operations,
         views,
         content,
     })
+}
+
+fn scan_tags(store: &RecoveryStore) -> Result<Vec<(String, u64, ContentId)>> {
+    let Some(dir) = store.tags_dir_optional()? else {
+        return Ok(Vec::new());
+    };
+    let parsed = store.list_tags()?;
+    let mut out = Vec::with_capacity(parsed.len());
+    for (name, view_id) in parsed {
+        let bytes = dir.file_size(&name)?;
+        out.push((name, bytes, view_id));
+    }
+    Ok(out)
 }
 
 fn scan_fanout(
@@ -491,6 +516,14 @@ fn reachable_from(
         }
         reachable.views.insert(id);
     }
+    for (tag_name, _, id) in &scan.tags {
+        if !scan.views.contains_key(id) {
+            return Err(Error::CorruptRecovery(format!(
+                "view {id} referenced by checkpoint tag {tag_name:?} is missing"
+            )));
+        }
+        reachable.views.insert(*id);
+    }
     for id in transaction::pending_content_ids(store)? {
         if !scan.content.contains(&id) {
             return Err(Error::CorruptRecovery(format!(
@@ -583,6 +616,8 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
         retained_objects_bytes: 0,
         pending_count: 0,
         pending_bytes: 0,
+        tags_count: 0,
+        tags_bytes: 0,
         top_count: 0,
         top_bytes: 0,
         total_count: 0,
@@ -632,15 +667,22 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
         report.pending_bytes += bytes;
         report.reachable_bytes += bytes;
     }
+    for (_, bytes, _) in &scan.tags {
+        report.tags_count += 1;
+        report.tags_bytes += bytes;
+        report.reachable_bytes += bytes;
+    }
     report.total_count = report.cas_count
         + report.views_count
         + report.operations_count
         + report.pending_count
+        + report.tags_count
         + report.top_count;
     report.total_bytes = report.cas_bytes
         + report.views_bytes
         + report.operations_bytes
         + report.pending_bytes
+        + report.tags_bytes
         + report.top_bytes;
     report.unreachable_bytes = report.total_bytes.saturating_sub(report.reachable_bytes);
     report

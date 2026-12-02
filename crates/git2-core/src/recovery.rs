@@ -53,6 +53,48 @@ const FORMAT: &[u8] = b"3\n";
 /// where no collection has happened; horizon-aware readers stop their parent
 /// walk at the named operation instead of following a pruned parent.
 const HORIZON_RECORD: &str = "horizon";
+const TAGS_DIR: &str = "tags";
+
+/// Maximum byte length of a named checkpoint tag under `.git/git2/tags/`.
+pub const MAX_TAG_NAME_BYTES: usize = 128;
+
+/// Validate a checkpoint session tag name.
+///
+/// Tag names must be 1..=[`MAX_TAG_NAME_BYTES`] ASCII characters from `[A-Za-z0-9._-]`,
+/// must not be `.` or `..`, must not start with `-` or `tmp_git2_`, and must not be
+/// indistinguishable from an 8..=64 hex recovery ID/prefix.
+///
+/// # Errors
+///
+/// Returns [`Error::UnsupportedRepository`] if the tag name violates any rule.
+pub fn validate_tag_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > MAX_TAG_NAME_BYTES {
+        return Err(Error::UnsupportedRepository(format!(
+            "checkpoint tag name must be between 1 and {MAX_TAG_NAME_BYTES} bytes"
+        )));
+    }
+    if name == "." || name == ".." || name.starts_with('-') || name.starts_with("tmp_git2_") {
+        return Err(Error::UnsupportedRepository(format!(
+            "invalid checkpoint tag name {name:?}"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+    {
+        return Err(Error::UnsupportedRepository(format!(
+            "checkpoint tag name {name:?} may only use ASCII [A-Za-z0-9._-]"
+        )));
+    }
+    if (MIN_PREFIX_HEX_LEN..=DIGEST_HEX_LEN).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(Error::UnsupportedRepository(format!(
+            "checkpoint tag name {name:?} collides with hexadecimal view ID syntax"
+        )));
+    }
+    Ok(())
+}
 
 /// The private recovery database rooted at `.git/git2`.
 #[derive(Debug, Clone)]
@@ -689,6 +731,118 @@ impl RecoveryStore {
             id,
         ))
     }
+
+    /// Write or update a named checkpoint tag pointing at `view_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tag name is invalid, `view_id` does not exist or is
+    /// corrupt, the tag already exists without `force`, or durable I/O fails.
+    pub fn write_tag(&self, name: &str, view_id: ContentId, force: bool) -> Result<()> {
+        validate_tag_name(name)?;
+        self.read_view(view_id)?;
+        let tags = self.directory.create_child(TAGS_DIR, false)?;
+        if !force && tags.exists(name)? {
+            return Err(Error::UnsupportedRepository(format!(
+                "checkpoint tag {name:?} already exists; pass `--force` to overwrite"
+            )));
+        }
+        let mut value = view_id.to_hex().into_bytes();
+        value.push(b'\n');
+        tags.write_pointer(name, &value)
+    }
+
+    /// Read one named checkpoint tag if present.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the tag name is invalid or the stored tag pointer is corrupt.
+    pub fn read_tag(&self, name: &str) -> Result<Option<ContentId>> {
+        validate_tag_name(name)?;
+        let Some(tags) = self.tags_dir_optional()? else {
+            return Ok(None);
+        };
+        let bytes = match tags.read(name, DIGEST_HEX_LEN + 1) {
+            Ok(bytes) => bytes,
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        parse_pointer_id(&bytes, &format!("tag {name:?}")).map(Some)
+    }
+
+    /// List all named checkpoint tags sorted lexicographically by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `tags/` or any tag record is unreadable or corrupt.
+    pub fn list_tags(&self) -> Result<Vec<(String, ContentId)>> {
+        let Some(tags) = self.tags_dir_optional()? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (name, kind) in tags.entries()? {
+            if name.starts_with("tmp_git2_") {
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(Error::CorruptRecovery(format!(
+                    "unexpected non-file tag entry {name:?}"
+                )));
+            }
+            validate_tag_name(&name)?;
+            let bytes = tags.read(&name, DIGEST_HEX_LEN + 1)?;
+            let view_id = parse_pointer_id(&bytes, &format!("tag {name:?}"))?;
+            out.push((name, view_id));
+        }
+        Ok(out)
+    }
+
+    /// Delete a named checkpoint tag and return the view ID it pointed to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is invalid, absent, or corrupt, or unlinking fails.
+    pub fn delete_tag(&self, name: &str) -> Result<ContentId> {
+        validate_tag_name(name)?;
+        let Some(view_id) = self.read_tag(name)? else {
+            return Err(Error::UnsupportedRepository(format!(
+                "checkpoint tag {name:?} does not exist"
+            )));
+        };
+        let tags = self.directory.open_child(TAGS_DIR, true)?;
+        tags.remove_if_exists(name)?;
+        Ok(view_id)
+    }
+
+    /// Resolve either a named checkpoint tag or a full/abbreviated view ID prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `raw` does not match an existing tag or unique stored view ID.
+    pub fn resolve_view_ref(&self, raw: &str) -> Result<ContentId> {
+        if validate_tag_name(raw).is_ok()
+            && let Some(view_id) = self.read_tag(raw)?
+        {
+            return Ok(view_id);
+        }
+        let prefix = IdPrefix::parse(raw.as_bytes())?;
+        self.resolve_prefix(RecordKind::View, &prefix)
+    }
+
+    pub(crate) fn tags_dir_optional(&self) -> Result<Option<Directory>> {
+        match self.directory.open_child(TAGS_DIR, true) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+fn parse_pointer_id(bytes: &[u8], label: &str) -> Result<ContentId> {
+    let hex = bytes
+        .strip_suffix(b"\n")
+        .ok_or_else(|| Error::CorruptRecovery(format!("git2 {label} has no newline")))?;
+    ContentId::from_hex(hex)
 }
 
 fn required_entry<T>(entry: Result<T>, name: &str) -> Result<T> {

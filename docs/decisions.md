@@ -304,11 +304,18 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Consequences:** Existing `v1` operations and identifiers stay immutable; `undo` remains strict and continues refusing checkpoints; `verify` works safely even on read-only or damaged stores; and `sidecar export`/`import` require zero external compression/archive crates while guaranteeing atomic, format-checked, corruption-rejecting restoration.
 
+## D034 — canonical byte-safe `--json` (`schema_version: 1`), checkpoint tags under `.git/git2/tags/`, and structured exit codes
+
+**Context:** Scripts and coding agents need deterministic machine-readable inspection, conflict/divergence reporting, and stable symbolic names for checkpoint snapshots without scraping human output or losing non-UTF-8 Unix byte paths, and without pulling heavy serialization frameworks or breaking existing exit-1 conflict behavior.
+
+**Decision:** Add a zero-dependency RFC 8259 JSON encoder and bounded parser (`git2-core::json`, `schema_version = 1`) representing byte-oriented fields losslessly as `{"utf8": string | null, "hex": "<lowercase hex>"}`. Expose `--json` across `status`, `oplog`, `storage`, `gc`, `recover`, `verify`, `diff --stat`, `show --view`, `checkpoint`, `undo`, `redo`, `restore`, and delegated history commands (capturing delegated `git` stdio when `--json` is active so stdout holds one clean JSON line). Store named checkpoint tags additively as owner-private `<64 hex>\n` pointer files in `.git/git2/tags/<name>`, rejecting 8–64 hex names to eliminate ID-prefix ambiguity, resolving tags anywhere `--view <id|prefix|tag>` is accepted, pinning tagged views as `gc` reachability roots, and archiving/auditing `tags/` in `verify` and `sidecar`. Map typed core refusals (`PendingTransaction`, `Diverged`, `HorizonReached`, `CorruptRecovery`) to distinct CLI exit codes (`0` ok, `1` conflict/general error, `2` usage, `3` pending transaction, `4` diverged, `5` corrupt/`verify` failure, `6` horizon boundary).
+
+**Consequences:** Format `3\n` stays compatible; conflicts preserve their existing exit code `1`; automation tools never corrupt non-UTF-8 paths and receive exact `recovery_commands` arrays; and named checkpoints survive retention pruning until deleted.
+
 ## Open decisions
 
-Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), and D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives). Remaining decisions for upcoming milestones:
+Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), and D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes). Remaining decisions for upcoming milestones:
 
-- `--json` schema versioning and named checkpoint sessions (`v0.5` M21);
 - TLA+ trace-validation harness and continuous `cargo-fuzz` corpus design (`v0.5` M22);
 - strict unambiguous `checkout` shim semantics amending D019, global `alias git=git2` config/flag behavior, and pathspec/revision parsing (`v0.6` M23);
 - additive format-3 recovery-view representation for reftable refs, sparse indexes, shallow boundaries, and external clean/smudge filters / Git LFS (`v0.7` M26–M27);

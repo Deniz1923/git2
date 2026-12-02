@@ -74,6 +74,8 @@ pub struct VerifyReport {
     pub cas_checked: usize,
     /// Distinct retained Git object IDs verified across reachable views.
     pub retained_objects_checked: usize,
+    /// Verified named checkpoint tags under `tags/`.
+    pub tags_checked: usize,
     /// Count of valid on-disk records not reachable from `HEAD` or `pending/`.
     pub unreachable_records: usize,
     /// Audit state of `.git/git2/pending/`.
@@ -127,6 +129,7 @@ pub(crate) fn verify_store(
         views_checked: 0,
         cas_checked: 0,
         retained_objects_checked: 0,
+        tags_checked: 0,
         unreachable_records: 0,
         pending: PendingAudit::Clean,
         warnings: Vec::new(),
@@ -168,6 +171,8 @@ pub(crate) fn verify_store(
         &mut reachable_cas,
         &mut report,
     )?;
+
+    audit_tags(store, &views, &mut reachable_views, &mut report)?;
 
     audit_views_and_objects(
         store,
@@ -230,7 +235,7 @@ fn audit_top_level(store: &RecoveryStore, report: &mut VerifyReport) -> Result<(
     let entries = root.entries()?;
     for (name, kind) in entries {
         match name.as_str() {
-            "cas" | "views" | "operations" | "pending" => {
+            "cas" | "views" | "operations" | "pending" | "tags" => {
                 if !kind.is_dir() {
                     push_issue(
                         report,
@@ -287,6 +292,67 @@ fn audit_top_level(store: &RecoveryStore, report: &mut VerifyReport) -> Result<(
     }
     if let Err(err) = store.policy() {
         push_issue(report, "policy", err.to_string());
+    }
+    Ok(())
+}
+
+fn audit_tags(
+    store: &RecoveryStore,
+    views: &BTreeMap<ContentId, View>,
+    reachable_views: &mut BTreeSet<ContentId>,
+    report: &mut VerifyReport,
+) -> Result<()> {
+    let Some(dir) = store.tags_dir_optional().or_else(|err| {
+        push_issue(report, "tags", err.to_string());
+        Ok::<_, Error>(None)
+    })?
+    else {
+        return Ok(());
+    };
+    let entries = match dir.entries() {
+        Ok(entries) => entries,
+        Err(err) => {
+            push_issue(report, "tags", err.to_string());
+            return Ok(());
+        }
+    };
+    for (name, kind) in entries {
+        if name.starts_with(TEMP_PREFIX) {
+            report.warnings.push(format!("temporary file tags/{name}"));
+            continue;
+        }
+        if !kind.is_file() {
+            push_issue(
+                report,
+                "tags",
+                format!("unexpected non-file entry {name:?} in tags/"),
+            );
+            continue;
+        }
+        report.tags_checked += 1;
+        if let Err(err) = crate::recovery::validate_tag_name(&name) {
+            push_issue(report, "tags", format!("tag {name:?}: {err}"));
+            continue;
+        }
+        match store.read_tag(&name) {
+            Ok(Some(view_id)) => {
+                if views.contains_key(&view_id) {
+                    reachable_views.insert(view_id);
+                } else {
+                    push_issue(
+                        report,
+                        "tags",
+                        format!("checkpoint tag {name:?} references missing view {view_id}"),
+                    );
+                }
+            }
+            Ok(None) => push_issue(
+                report,
+                "tags",
+                format!("checkpoint tag {name:?} disappeared during audit"),
+            ),
+            Err(err) => push_issue(report, "tags", format!("tag {name:?}: {err}")),
+        }
     }
     Ok(())
 }

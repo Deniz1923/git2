@@ -287,7 +287,7 @@ fn pending_record_refuses_gc_before_any_deletion() {
     let before = hash_tree(fixture.store.root());
     let error = gc::apply(&fixture.store, Options::default()).unwrap_err();
     assert!(
-        matches!(&error, Error::UnsupportedRepository(message) if message.contains("pending")),
+        matches!(&error, Error::PendingTransaction(details) if details.message.contains("pending")),
         "{error}"
     );
     assert_eq!(hash_tree(fixture.store.root()), before);
@@ -600,7 +600,7 @@ fn undo_refuses_to_cross_the_collection_horizon() {
     .unwrap();
     let error = git2_core::undo::plan(&repo).unwrap_err();
     assert!(
-        matches!(&error, Error::UnsupportedRepository(message) if message.contains("horizon")),
+        matches!(&error, Error::HorizonReached(details) if details.message.contains("horizon")),
         "{error}"
     );
 }

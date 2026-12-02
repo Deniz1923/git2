@@ -220,6 +220,7 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
 
     verify_offline_storage_and_gc(dir.path(), &no_path);
     verify_offline_milestone20(dir.path(), &no_path);
+    verify_offline_milestone21(dir.path(), &no_path);
 
     git(dir.path(), &["fsck", "--full", "--strict"]);
 }
@@ -607,4 +608,85 @@ fn verify_offline_milestone20(repo_dir: &Path, no_path: &[(&str, &str)]) {
         String::from_utf8_lossy(&import.stderr)
     );
     assert!(git2(repo_dir, &["verify"], no_path).status.success());
+}
+
+fn verify_offline_milestone21(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    fs::write(repo_dir.join("offline-m21.txt"), b"m21 json\n").unwrap();
+    let cp = git2(
+        repo_dir,
+        &[
+            "checkpoint",
+            "-m",
+            "m21 offline",
+            "--tag",
+            "offline-snap",
+            "--json",
+        ],
+        no_path,
+    );
+    assert!(
+        cp.status.success(),
+        "checkpoint --tag --json: {}",
+        String::from_utf8_lossy(&cp.stderr)
+    );
+    let cp_val = git2_core::json::parse(&cp.stdout[..cp.stdout.len().saturating_sub(1)]).unwrap();
+    assert_eq!(
+        cp_val
+            .get("tag")
+            .and_then(git2_core::json::JsonValue::as_str),
+        Some("offline-snap")
+    );
+
+    for args in [
+        vec!["status", "--json"],
+        vec!["oplog", "--json"],
+        vec!["storage", "--json"],
+        vec!["verify", "--json"],
+        vec!["recover", "--status", "--json"],
+        vec!["show", "--view", "offline-snap", "--json"],
+        vec!["diff", "--view", "offline-snap", "--stat", "--json"],
+    ] {
+        let out = git2(repo_dir, &args, no_path);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed =
+            git2_core::json::parse(&out.stdout[..out.stdout.len().saturating_sub(1)]).unwrap();
+        assert_eq!(
+            parsed
+                .get("schema_version")
+                .and_then(git2_core::json::JsonValue::as_u64),
+            Some(1)
+        );
+    }
+
+    fs::write(repo_dir.join("offline-m21.txt"), b"dirty\n").unwrap();
+    let restore = git2(
+        repo_dir,
+        &[
+            "restore",
+            "--view",
+            "offline-snap",
+            "--json",
+            "--",
+            "offline-m21.txt",
+        ],
+        no_path,
+    );
+    assert!(restore.status.success());
+    assert_eq!(
+        fs::read(repo_dir.join("offline-m21.txt")).unwrap(),
+        b"m21 json\n"
+    );
+    assert!(
+        git2(
+            repo_dir,
+            &["checkpoint", "--delete-tag", "offline-snap", "--json"],
+            no_path
+        )
+        .status
+        .success()
+    );
 }

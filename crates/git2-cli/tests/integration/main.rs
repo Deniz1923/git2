@@ -17,6 +17,8 @@ mod history_cli;
 #[cfg(unix)]
 mod hooks_cli;
 #[cfg(unix)]
+mod json_cli;
+#[cfg(unix)]
 mod linked_worktrees_cli;
 #[cfg(unix)]
 mod network_cli;

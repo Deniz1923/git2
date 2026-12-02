@@ -93,13 +93,9 @@ pub(crate) enum Command {
         max_file_mib: u64,
     },
 
-    /// Save an explicit checkpoint of an adopted repository.
+    /// Save an explicit checkpoint of an adopted repository, or manage checkpoint tags.
     #[cfg(unix)]
-    Checkpoint {
-        /// Optional human or script label recorded on the checkpoint operation.
-        #[arg(short = 'm', long = "message", value_name = "LABEL")]
-        message: Option<String>,
-    },
+    Checkpoint(CheckpointArgs),
 
     /// Stage literal file or directory paths (including deletions) or `--all` into the index.
     #[cfg(unix)]
@@ -229,6 +225,10 @@ pub(crate) enum Command {
         /// Preview changes without modifying Git state or recovery history.
         #[arg(long)]
         dry_run: bool,
+
+        /// Emit versioned RFC 8259 JSON instead of human-readable output.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Redo the latest undone operation by re-applying its view as a new operation.
@@ -237,6 +237,10 @@ pub(crate) enum Command {
         /// Preview changes without modifying Git state or recovery history.
         #[arg(long)]
         dry_run: bool,
+
+        /// Emit versioned RFC 8259 JSON instead of human-readable output.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Inspect, reconcile, or roll back an interrupted pending transaction.
@@ -249,6 +253,10 @@ pub(crate) enum Command {
         /// Roll back an un-selected pending transaction to its pre-operation view.
         #[arg(long, conflicts_with = "status")]
         rollback: bool,
+
+        /// Emit versioned RFC 8259 JSON instead of human-readable output.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Show the immutable local operation history, newest first.
@@ -259,13 +267,21 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Storage {
         /// Emit stable `key value` lines for scripts.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json")]
         porcelain: bool,
+
+        /// Emit versioned RFC 8259 JSON instead of human-readable output.
+        #[arg(long, conflicts_with = "porcelain")]
+        json: bool,
     },
 
     /// Audit the integrity of the private .git/git2/ recovery store read-only.
     #[cfg(unix)]
-    Verify,
+    Verify {
+        /// Emit versioned RFC 8259 JSON instead of human-readable output.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Export or import a verified `.git/git2/` recovery sidecar archive.
     #[cfg(unix)]
@@ -287,15 +303,19 @@ pub(crate) enum Command {
         keep_days: Option<u64>,
 
         /// Emit stable `key value` lines for scripts.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json")]
         porcelain: bool,
+
+        /// Emit versioned RFC 8259 JSON instead of human-readable output.
+        #[arg(long, conflicts_with = "porcelain")]
+        json: bool,
     },
 
     /// Show changes between HEAD, the index, and the working tree.
     #[cfg(unix)]
     Status {
         /// Terminate records with NUL for byte-safe scripting.
-        #[arg(short = 'z', long)]
+        #[arg(short = 'z', long, conflicts_with = "json")]
         nul: bool,
 
         /// Detect renames between HEAD and the index (default 50% similarity).
@@ -311,6 +331,10 @@ pub(crate) enum Command {
             value_name = "n"
         )]
         find_renames: Option<RenameThreshold>,
+
+        /// Emit versioned RFC 8259 JSON instead of porcelain output.
+        #[arg(long, conflicts_with = "nul")]
+        json: bool,
     },
 
     /// Show Git-style unified diffs or a compact change summary.
@@ -328,6 +352,10 @@ pub(crate) enum Command {
         #[arg(long)]
         stat: bool,
 
+        /// Emit versioned RFC 8259 JSON diffstat (`--stat` is required).
+        #[arg(long, requires = "stat")]
+        json: bool,
+
         /// Commit revisions, target view, or literal paths; disambiguation applies without `--`.
         #[arg(value_name = "ARG")]
         args: Vec<OsString>,
@@ -340,9 +368,13 @@ pub(crate) enum Command {
     /// Inspect a commit, tag, tree, or blob object (defaults to HEAD), or a recovery view.
     #[cfg(unix)]
     Show {
-        /// Inspect metadata or a captured file from a saved recovery view (full or 8+ hex prefix).
+        /// Inspect metadata or a captured file from a saved recovery view (tag, full ID, or 8+ hex prefix).
         #[arg(long, value_name = "VIEW")]
         view: Option<String>,
+
+        /// Emit versioned RFC 8259 JSON (`--view` is required).
+        #[arg(long, requires = "view")]
+        json: bool,
 
         /// Revision/object ID to inspect, or literal file path when `--view` is given.
         #[arg(value_name = "OBJECT")]
@@ -511,13 +543,42 @@ pub(crate) enum SidecarCommand {
 
 #[cfg(unix)]
 #[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct CheckpointArgs {
+    /// Optional human or script label recorded on the checkpoint operation.
+    #[arg(short = 'm', long = "message", value_name = "LABEL", conflicts_with_all = ["list_tags", "delete_tag"])]
+    pub(crate) message: Option<String>,
+
+    /// Assign a named session tag under `.git/git2/tags/<TAG>` pointing at this checkpoint view.
+    #[arg(long, value_name = "TAG", conflicts_with_all = ["list_tags", "delete_tag"])]
+    pub(crate) tag: Option<String>,
+
+    /// Overwrite an existing checkpoint tag with `--tag`.
+    #[arg(long, requires = "tag", conflicts_with_all = ["list_tags", "delete_tag"])]
+    pub(crate) force: bool,
+
+    /// List all named checkpoint tags in the recovery sidecar.
+    #[arg(long, conflicts_with_all = ["message", "tag", "force", "delete_tag"])]
+    pub(crate) list_tags: bool,
+
+    /// Delete one named checkpoint tag (keeps the underlying view and operations).
+    #[arg(long, value_name = "TAG", conflicts_with_all = ["message", "tag", "force", "list_tags"])]
+    pub(crate) delete_tag: Option<String>,
+
+    /// Emit versioned RFC 8259 JSON instead of human-readable output.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
 pub(crate) struct OplogArgs {
     /// Limit the number of matching operations shown (newest first).
     #[arg(short = 'n', long = "max-count", value_name = "N")]
     pub(crate) max_count: Option<usize>,
 
     /// Print one abbreviated line per operation.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "json")]
     pub(crate) oneline: bool,
 
     /// Show only this exact kind (`reset` also matches `git2:reset`).
@@ -531,6 +592,10 @@ pub(crate) struct OplogArgs {
     /// Show only operations touching these literal files or directories.
     #[arg(long = "path", value_name = "PATH", num_args = 1.., action = clap::ArgAction::Append)]
     pub(crate) paths: Vec<OsString>,
+
+    /// Emit versioned RFC 8259 JSON instead of human-readable text.
+    #[arg(long, conflicts_with = "oneline")]
+    pub(crate) json: bool,
 }
 
 #[cfg(unix)]
@@ -586,6 +651,10 @@ pub(crate) struct RestoreArgs {
     /// Preview changes without modifying Git state or recovery history.
     #[arg(long)]
     pub(crate) dry_run: bool,
+
+    /// Emit versioned RFC 8259 JSON instead of human-readable output.
+    #[arg(long)]
+    pub(crate) json: bool,
 
     /// Literal files or directories relative to the current directory (use `--` for leading `-`).
     #[arg(value_name = "PATH")]
@@ -795,6 +864,10 @@ pub(crate) struct MergeArgs {
     #[command(flatten)]
     pub(crate) action: ContinueAbortArgs,
 
+    /// Emit versioned RFC 8259 JSON instead of human-readable output.
+    #[arg(long)]
+    pub(crate) json: bool,
+
     /// Commit, branch, tag, or revision to merge.
     #[arg(value_name = "COMMIT", required_unless_present_any = ["continue_op", "abort"])]
     pub(crate) commit: Option<String>,
@@ -810,6 +883,10 @@ pub(crate) struct RebaseArgs {
     #[command(flatten)]
     pub(crate) action: ContinueAbortArgs,
 
+    /// Emit versioned RFC 8259 JSON instead of human-readable output.
+    #[arg(long)]
+    pub(crate) json: bool,
+
     /// Upstream revision to rebase onto.
     #[arg(value_name = "UPSTREAM", required_unless_present_any = ["continue_op", "abort"])]
     pub(crate) upstream: Option<String>,
@@ -820,6 +897,10 @@ pub(crate) struct RebaseArgs {
 pub(crate) struct PickArgs {
     #[command(flatten)]
     pub(crate) action: ContinueAbortArgs,
+
+    /// Emit versioned RFC 8259 JSON instead of human-readable output.
+    #[arg(long)]
+    pub(crate) json: bool,
 
     /// Commits or commit ranges to apply, in order.
     #[arg(value_name = "COMMIT", required_unless_present_any = ["continue_op", "abort"])]

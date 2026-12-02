@@ -652,6 +652,7 @@ fn rebase_onto_replays_onto_the_requested_newbase_and_is_undoable() {
         &RebaseOptions {
             onto: Some("alt".to_owned()),
             upstream: "main".to_owned(),
+            ..RebaseOptions::default()
         },
     )
     .unwrap();
@@ -694,6 +695,7 @@ fn cherry_pick_range_conflict_abort_and_resolve_continue() {
         &repo(&work),
         &PickOptions {
             commits: vec![range.clone()],
+            ..PickOptions::default()
         },
     )
     .unwrap();
@@ -717,6 +719,7 @@ fn cherry_pick_range_conflict_abort_and_resolve_continue() {
         &repo(&work),
         &PickOptions {
             commits: vec![range],
+            ..PickOptions::default()
         },
     )
     .unwrap();
@@ -748,6 +751,7 @@ fn revert_conflict_abort_then_continue_and_undo() {
 
     let options = PickOptions {
         commits: vec![victim.clone()],
+        ..PickOptions::default()
     };
     let stopped = history::revert(&repo(&work), &options).unwrap();
     assert_eq!(stopped.status, HistoryStatus::Stopped);

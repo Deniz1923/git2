@@ -76,7 +76,7 @@ pub struct ImportOutcome {
 }
 
 #[derive(Clone, Copy)]
-enum EntryKind {
+pub(crate) enum EntryKind {
     Format,
     Policy,
     Pointer,
@@ -248,7 +248,7 @@ pub fn import(repo: &LocalRepository, archive_path: &Path) -> Result<ImportOutco
         io_result(mkdirat(&staging_fd, namespace, DIR_MODE))?;
     }
 
-    let fanout_dirs = stage_import_entries(&mut reader, &staging_fd, entry_count)?;
+    let (fanout_dirs, staged_tags) = stage_import_entries(&mut reader, &staging_fd, entry_count)?;
 
     let (mut raw_file, computed_digest) = reader.finish();
     let mut expected_digest = [0_u8; 32];
@@ -277,6 +277,9 @@ pub fn import(repo: &LocalRepository, archive_path: &Path) -> Result<ImportOutco
     }
     for ns in ["cas", "operations", "pending", "views"] {
         open_child_dir(&staging_fd, ns)?.sync_all()?;
+    }
+    if staged_tags {
+        open_child_dir(&staging_fd, "tags")?.sync_all()?;
     }
     staging_fd.sync_all()?;
 
@@ -356,8 +359,9 @@ fn stage_import_entries(
     reader: &mut HashedReader,
     staging_fd: &File,
     entry_count: usize,
-) -> Result<BTreeSet<String>> {
+) -> Result<(BTreeSet<String>, bool)> {
     let mut fanout_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut staged_tags = false;
     let mut prev_path: Option<String> = None;
     let mut saw_format = false;
     let mut saw_policy = false;
@@ -419,6 +423,16 @@ fn stage_import_entries(
             let dir_fd = open_child_dir(&ns_fd, fanout)?;
             target_dir = Some(dir_fd);
             leaf
+        } else if let Some(tag_name) = rel.strip_prefix("tags/") {
+            if !staged_tags {
+                match mkdirat(staging_fd, "tags", DIR_MODE) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(err) => return Err(io::Error::from(err).into()),
+                }
+                staged_tags = true;
+            }
+            target_dir = Some(open_child_dir(staging_fd, "tags")?);
+            tag_name
         } else {
             rel.as_str()
         };
@@ -447,7 +461,7 @@ fn stage_import_entries(
             "sidecar archive is missing required format, policy, or HEAD entry".to_owned(),
         ));
     }
-    Ok(fanout_dirs)
+    Ok((fanout_dirs, staged_tags))
 }
 
 fn split_archive_target(archive_path: &Path) -> Result<(PathBuf, String)> {
@@ -498,16 +512,37 @@ fn collect_export_entries(root: &Path) -> Result<Vec<String>> {
             }
         }
     }
+    let tags_dir = root.join("tags");
+    if tags_dir.is_dir() {
+        for tag_entry in fs::read_dir(&tags_dir)? {
+            let tag_entry = tag_entry?;
+            let tag_name = tag_entry
+                .file_name()
+                .into_string()
+                .map_err(|_| Error::CorruptRecovery("non-UTF-8 checkpoint tag name".to_owned()))?;
+            if tag_name.starts_with(TEMP_PREFIX) {
+                continue;
+            }
+            let rel = format!("tags/{tag_name}");
+            validate_archive_entry_path(&rel)?;
+            entries.push(rel);
+        }
+    }
     entries.sort();
     Ok(entries)
 }
 
-fn validate_archive_entry_path(rel: &str) -> Result<EntryKind> {
+pub(crate) fn validate_archive_entry_path(rel: &str) -> Result<EntryKind> {
     match rel {
         "format" => return Ok(EntryKind::Format),
         "policy" => return Ok(EntryKind::Policy),
         "HEAD" | "horizon" => return Ok(EntryKind::Pointer),
         _ => {}
+    }
+    if let Some(tag_name) = rel.strip_prefix("tags/")
+        && crate::recovery::validate_tag_name(tag_name).is_ok()
+    {
+        return Ok(EntryKind::Pointer);
     }
     if let Some((ns, fanout, leaf)) = split_three(rel)
         && is_lower_hex(fanout, 2)

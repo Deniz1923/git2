@@ -162,14 +162,23 @@ If ordinary `git` left a stale `.git/index.lock` or ref `.lock`, or edited files
   git2 gc --keep-days 30
   ```
   `--keep-last` and `--keep-days` cannot be combined; `--keep-last` must be at least 1. The command verifies every record before deleting anything, refuses if `pending/` contains anything (including debris), and publishes the oldest kept operation in `.git/git2/horizon` before deletion. `oplog` then stops at that horizon and `undo`/`redo` refuse to cross it — use `git2 restore --view <view>` for an older kept view. In debug builds `GIT2_GC_FAILPOINT=io:after_horizon` (or `before_delete:N`, `after_delete:N`, `after_complete`) injects an error; re-running `git2 gc` finishes the interrupted job. Never hand-edit the `horizon` file.
-- Audit sidecar integrity read-only (never acquires `lock` or modifies records):
+- Audit sidecar integrity read-only (never acquires `lock` or modifies records; exits `5` on corruption):
   ```sh
   git2 verify
+  git2 verify --json
   ```
 - Export or import a verified sidecar archive (for example, before removing a linked worktree):
   ```sh
   git2 sidecar export ../worktree-sidecar.g2s
   git2 sidecar import ../worktree-sidecar.g2s
+  ```
+- Scripted / agent checkpoints & `--json` automation (`schema_version: 1`, lossless `{"utf8": ..., "hex": ...}` paths, exit codes `0`–`6`):
+  ```sh
+  git2 checkpoint -m "before agent pass" --tag agent-base --json
+  git2 status --json
+  git2 diff --view agent-base --stat --json
+  git2 restore --view agent-base -- path/to/file --json
+  git2 checkpoint --delete-tag agent-base --json
   ```
 - Retire `git2` cleanly from a repository (first export or archive `.git/git2/` if you might still want past local views):
   ```sh

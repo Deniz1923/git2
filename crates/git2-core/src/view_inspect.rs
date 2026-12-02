@@ -14,13 +14,13 @@ use std::path::Path;
 
 use bstr::BString;
 
-use crate::diff::{self, Side, SideFile};
-use crate::object::{ObjectKind, hash_object_in};
+use crate::diff::{self, DiffStatReport, Side, SideFile};
+use crate::object::{ObjectFormat, ObjectKind, hash_object_in};
 use crate::oplog::escape_message_bytes;
 use crate::paths::CheckedRoot;
 use crate::recovery::{
-    ContentId, FileKind, FileRecord, IdPrefix, MAX_CAS_BYTES, RecordKind, RecoveryStore,
-    SHORT_PREFIX_HEX_LEN, View,
+    ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, SHORT_PREFIX_HEX_LEN, View,
+    validate_tag_name,
 };
 use crate::repository::LocalRepository;
 use crate::stage::resolve_literal_args;
@@ -41,14 +41,154 @@ pub struct ViewDiffOptions<'a> {
     pub paths: &'a [OsString],
 }
 
-/// Resolve a full or abbreviated (8–64 hex) view identifier against `store`.
+/// Structured file entry inside [`ViewMetadataReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewFileEntry {
+    pub path: BString,
+    pub kind: FileKind,
+    pub mode: u32,
+    pub content: ContentId,
+}
+
+/// Structured metadata report for `git2 show --view <ref> --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewMetadataReport {
+    pub view_id: ContentId,
+    pub object_format: ObjectFormat,
+    pub head: BString,
+    pub index: Option<ContentId>,
+    pub refs: Vec<(BString, BString)>,
+    pub files: Vec<ViewFileEntry>,
+    pub retained_objects_count: usize,
+    pub tags: Vec<String>,
+}
+
+/// Structured file payload report for `git2 show --view <ref> <path> --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewPathReport {
+    pub view_id: ContentId,
+    pub path: BString,
+    pub kind: FileKind,
+    pub mode: u32,
+    pub content_id: ContentId,
+    pub content: Vec<u8>,
+}
+
+/// Changed reference entry inside [`ViewDiffStatReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewRefChange {
+    pub name: BString,
+    pub old: Option<BString>,
+    pub new: Option<BString>,
+}
+
+/// Structured diffstat + metadata summary for `git2 diff --view ... --stat --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDiffStatReport {
+    pub base_view: ContentId,
+    pub target_view: Option<ContentId>,
+    pub head_change: Option<(BString, BString)>,
+    pub index_change: Option<(Option<ContentId>, Option<ContentId>)>,
+    pub ref_changes: Vec<ViewRefChange>,
+    pub diff_stat: DiffStatReport,
+}
+
+/// Resolve a checkpoint tag or full/abbreviated (8–64 hex) view identifier against `store`.
 ///
 /// # Errors
 ///
-/// Returns an error if the prefix is malformed, unknown, or matches multiple views.
+/// Returns an error if the identifier is malformed, unknown, or matches multiple views.
 pub fn resolve_view_id(store: &RecoveryStore, raw: &str) -> Result<ContentId> {
-    let prefix = IdPrefix::parse(raw.as_bytes())?;
-    store.resolve_prefix(RecordKind::View, &prefix)
+    store.resolve_view_ref(raw)
+}
+
+/// Inspect structured metadata for one recovery view without acquiring `.git/git2/lock`.
+///
+/// # Errors
+///
+/// Returns an error if `view_id` or stored checkpoint tags are absent or corrupt.
+pub fn inspect_view_metadata(
+    store: &RecoveryStore,
+    view_id: ContentId,
+) -> Result<ViewMetadataReport> {
+    let view = store.read_view(view_id)?;
+    let tags = store
+        .list_tags()?
+        .into_iter()
+        .filter(|(_, id)| *id == view_id)
+        .map(|(name, _)| name)
+        .collect();
+    let files = view
+        .files
+        .iter()
+        .map(|file| ViewFileEntry {
+            path: file.path.clone(),
+            kind: file.kind,
+            mode: file_kind_mode(file.kind),
+            content: file.content,
+        })
+        .collect();
+    Ok(ViewMetadataReport {
+        view_id,
+        object_format: view.object_format,
+        head: view.head,
+        index: view.index,
+        refs: view.refs,
+        files,
+        retained_objects_count: view.retained_objects.len(),
+        tags,
+    })
+}
+
+/// Read one path's verified bytes and metadata from `view_id` for structured output.
+///
+/// # Errors
+///
+/// Returns an error if `raw_path` escapes the worktree, is absent or a directory, or if CAS
+/// decompression/digest verification fails.
+pub fn inspect_view_path(
+    store: &RecoveryStore,
+    workdir: &Path,
+    cwd: &Path,
+    view_id: ContentId,
+    raw_path: &OsStr,
+) -> Result<ViewPathReport> {
+    let normalized = resolve_literal_args(workdir, cwd, &[raw_path.to_os_string()])?;
+    let target = normalized
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::UnsupportedRepository("missing path".to_owned()))?;
+    if target.is_empty() {
+        return Err(Error::UnsupportedRepository(format!(
+            "path . is a directory in view {view_id}, not a file"
+        )));
+    }
+    let view = store.read_view(view_id)?;
+    if let Some(file) = view.files.iter().find(|entry| entry.path == target) {
+        let content = store.read_content_bounded(file.content, MAX_CAS_BYTES)?;
+        return Ok(ViewPathReport {
+            view_id,
+            path: file.path.clone(),
+            kind: file.kind,
+            mode: file_kind_mode(file.kind),
+            content_id: file.content,
+            content,
+        });
+    }
+    if view
+        .files
+        .iter()
+        .any(|entry| has_dir_prefix(entry.path.as_slice(), target.as_slice()))
+    {
+        return Err(Error::UnsupportedRepository(format!(
+            "path {} is a directory in view {view_id}, not a file",
+            escape_path_bytes(target.as_slice())
+        )));
+    }
+    Err(Error::UnsupportedRepository(format!(
+        "path {} does not exist in view {view_id}",
+        escape_path_bytes(target.as_slice())
+    )))
 }
 
 /// Open a read-only `RecoveryStore` bound to the repository's object format when discoverable.
@@ -209,14 +349,16 @@ pub fn resolve_view_diff_args(
     }
     let first = &args[0];
     let base = store.read_view(base_view)?;
-    let view_match = match first.to_str().map(|s| IdPrefix::parse(s.as_bytes())) {
-        Some(Ok(prefix)) => match store.resolve_prefix(RecordKind::View, &prefix) {
-            Ok(id) => Some(id),
-            Err(Error::UnsupportedRepository(msg)) if msg.starts_with("ambiguous ") => {
-                return Err(Error::UnsupportedRepository(msg));
+    let view_match = match first.to_str() {
+        Some(raw) if validate_tag_name(raw).is_ok() || raw.len() >= 8 => {
+            match store.resolve_view_ref(raw) {
+                Ok(id) => Some(id),
+                Err(Error::UnsupportedRepository(msg)) if msg.starts_with("ambiguous ") => {
+                    return Err(Error::UnsupportedRepository(msg));
+                }
+                Err(_) => None,
             }
-            Err(_) => None,
-        },
+        }
         _ => None,
     };
     let path_match = existing_in_workdir_or_view(recovery.workdir(), cwd, &base, first);
@@ -294,6 +436,108 @@ pub fn diff_views(
     }
     out.extend_from_slice(&rendered);
     Ok(out)
+}
+
+/// Compute a structured view diffstat and metadata delta without acquiring `.git/git2/lock`.
+///
+/// # Errors
+///
+/// Returns the same view/worktree validation or CAS errors as [`diff_views`].
+pub fn diff_views_stat(
+    recovery: &RecoveryRepository,
+    cwd: &Path,
+    options: &ViewDiffOptions<'_>,
+) -> Result<ViewDiffStatReport> {
+    let store = bound_store(recovery);
+    let base = store.read_view(options.base_view)?;
+    let specs = if options.paths.is_empty() {
+        Vec::new()
+    } else {
+        resolve_literal_args(recovery.workdir(), cwd, options.paths)?
+    };
+    let (target_view, live_workdir) = if let Some(target_id) = options.target_view {
+        (store.read_view(target_id)?, None)
+    } else {
+        let repo = LocalRepository::discover(recovery.workdir())?;
+        let policy = store.policy()?;
+        let (_, live) = repo.capture_live_view_readonly(policy)?;
+        (live, Some((repo, policy.max_file_bytes)))
+    };
+
+    let (old_side, new_side) = build_sides(
+        &store,
+        &base,
+        &target_view,
+        live_workdir
+            .as_ref()
+            .map(|(repo, max)| (repo.workdir(), *max)),
+        &specs,
+    )?;
+    let prepared = diff::prepare_patches(&old_side, &new_side, &[])?;
+    let diff_stat = diff::report_from_patches(&prepared);
+    let meta = if specs.is_empty() {
+        collect_metadata_changes(&base, &target_view)
+    } else {
+        ViewMetadataChanges::default()
+    };
+    Ok(ViewDiffStatReport {
+        base_view: options.base_view,
+        target_view: options.target_view,
+        head_change: meta.head_change,
+        index_change: meta.index_change,
+        ref_changes: meta.ref_changes,
+        diff_stat,
+    })
+}
+
+#[derive(Default)]
+struct ViewMetadataChanges {
+    head_change: Option<(BString, BString)>,
+    index_change: Option<(Option<ContentId>, Option<ContentId>)>,
+    ref_changes: Vec<ViewRefChange>,
+}
+
+fn collect_metadata_changes(base: &View, target: &View) -> ViewMetadataChanges {
+    let head_change = if base.head == target.head {
+        None
+    } else {
+        Some((base.head.clone(), target.head.clone()))
+    };
+    let index_change = if base.index == target.index {
+        None
+    } else {
+        Some((base.index, target.index))
+    };
+    let old_refs: BTreeMap<&[u8], &[u8]> = base
+        .refs
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    let new_refs: BTreeMap<&[u8], &[u8]> = target
+        .refs
+        .iter()
+        .map(|(k, v)| (k.as_slice(), v.as_slice()))
+        .collect();
+    let mut ref_names = BTreeSet::new();
+    ref_names.extend(old_refs.keys().copied());
+    ref_names.extend(new_refs.keys().copied());
+    let mut ref_changes = Vec::new();
+    for name in ref_names {
+        let old = old_refs.get(name).copied().map(BString::from);
+        let new = new_refs.get(name).copied().map(BString::from);
+        if old != new {
+            ref_changes.push(ViewRefChange {
+                name: BString::from(name),
+                old,
+                new,
+            });
+        }
+    }
+    ViewMetadataChanges {
+        head_change,
+        index_change,
+        ref_changes,
+    }
 }
 
 fn build_sides(

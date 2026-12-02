@@ -221,17 +221,18 @@ Unlock the full value of `.git/git2/` views beyond whole-repo `undo`, add struct
 
 ### Milestone 21 — Machine-Readable CLI & Automation Workflows
 
-**Status: Planned**
+**Status: Done**
 
 - **Commands & flags:**
-  - `--json` (versioned, stable JSON schema) across `status`, `oplog`, `storage`, `gc`, `recover --status`, `verify`, `diff --stat`, `show --view`, and `checkpoint`
-  - Named checkpoint sessions / tags (`git2 checkpoint -m <label> --tag <name>` and `restore --view <name>`) stored additively under `.git/git2/` for grouping multi-step script or AI-agent edits cleanly
-  - Structured exit codes and machine-readable conflict/divergence payloads (naming diverging scopes, conflicted raw/encoded paths, and exact recovery commands)
+  - `--json` (`schema_version: 1`, canonical single-line RFC 8259 JSON) across `status`, `oplog`, `storage`, `gc`, `recover [--status | --rollback]`, `verify`, `diff [--view] --stat`, `show --view`, `checkpoint`, `undo`, `redo`, `restore`, `merge`, `rebase`, `cherry-pick`, and `revert`.
+  - Named checkpoint sessions / tags (`git2 checkpoint -m <label> --tag <name> [--force]`, `--list-tags`, `--delete-tag <name>`, plus `<tag>` resolution wherever `--view <id|prefix|tag>` is accepted) stored additively under `.git/git2/tags/`, pinned by `gc`, audited by `verify`, and preserved by `sidecar export|import`.
+  - Structured exit codes (`0` success, `1` conflict/general error, `2` usage error, `3` pending transaction, `4` diverged state, `5` corrupt sidecar / `verify` failure, `6` horizon boundary) and machine-readable error/conflict/divergence payloads naming diverging scopes, raw+hex paths, and runnable `recovery_commands`.
 - **Deliverables:**
-  - Byte-safe JSON encoding convention (lossless handling for non-UTF-8 Unix paths alongside UTF-8 convenience fields) and explicit `schema_version` field in every `--json` response.
-  - Non-interactive safety contract so scripts and coding agents can checkpoint, inspect, detect divergence/conflicts, and roll back deterministically without scraping human text.
+  - Zero-dependency canonical JSON engine and bounded parser (`git2-core::json`) using lossless `{"utf8": string|null, "hex": "<hex>"}` fields for arbitrary Unix bytes. **Delivered.**
+  - Typed core refusal variants (`Error::PendingTransaction`, `Error::Diverged`, `Error::HorizonReached`) and deterministic CLI JSON error envelopes. **Delivered.**
+  - Quiet subprocess capture in `--json` mode on delegated history commands so child Git diagnostics never pollute stdout JSON. **Delivered.**
 - **Exit criteria:**
-  - JSON schemas are snapshot-tested against valid, conflicted, diverged, horizon-bounded, and non-UTF-8-path repositories with zero unescaped/lossy path corruption.
+  - JSON schemas and structured exit codes are verified across clean, conflicted, diverged, pending, horizon-bounded, corrupted, non-UTF-8-path, and `PATH=""` offline fixtures. **Met.**
 
 ### Milestone 22 — Formal Protocol Foundation (TLA+) & Continuous Codec Fuzzing
 
