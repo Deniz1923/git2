@@ -1,9 +1,9 @@
 # Roadmap
 
-Last reconciled with `main`: 2026-12-01.
+Last reconciled with `main`: 2026-12-02.
 
 > [!WARNING]
-> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–19** (`v0.2`–`v0.4`) are complete. Milestones **20–37** (`v0.5`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
+> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–20** (`v0.2`–`v0.5` start) are complete. Milestones **21–37** (`v0.5`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
 
 ## How to read this roadmap
 
@@ -199,25 +199,25 @@ Unlock the full value of `.git/git2/` views beyond whole-repo `undo`, add struct
 
 ### Milestone 20 — Surgical View Recovery, Inspection & Test Harness Hygiene
 
-**Status: Planned**
+**Status: Done**
 
 - **Commands & flags:**
-  - `git2 restore --view <id|prefix> [--dry-run] -- <path>...` (path-scoped recovery from any saved view, including uncommitted and non-ignored untracked files, without rewinding unrelated worktree/index/ref state)
+  - `git2 restore --view <id|prefix> [--dry-run] -- <path>...` (path-scoped recovery from any saved view, including uncommitted and non-ignored untracked files, without rewinding unrelated worktree/index/ref state or removing newer unrelated files)
   - `git2 diff --view <id|prefix> [<id|prefix>] [--stat] [--] [<path>...]` (compare two recovery views, or a view against live worktree/index/refs)
   - `git2 show --view <id|prefix> [<path>]` (inspect view metadata, refs, and captured file bytes directly from `.git/git2/`)
-  - `git2 checkpoint [-m|--message <label>]` (optional human/script label recorded via additive format-3 metadata)
+  - `git2 checkpoint [-m|--message <label>]` (optional human/script label recorded via additive format-3 `git2-operation\0\x02` metadata)
   - `git2 oplog --path <path>...` (filter operation history to transitions touching specific paths)
-  - `git2 verify` (read-only full integrity audit of `.git/git2/` CAS, views, operations, horizon, and pending state without running `gc`)
-  - `git2 sidecar export <archive> | import <archive>` (archive/restore a worktree's `.git/git2/` sidecar cleanly, closing the manual-archive gap around `git worktree remove`)
+  - `git2 verify` (read-only full integrity audit of `.git/git2/` CAS, views, operations, horizon, and pending state without running `gc` or creating `lock`)
+  - `git2 sidecar export <archive> | import <archive>` (verified, SHA-256-checksummed binary archive/restore of a worktree's `.git/git2/` sidecar, closing the manual-archive gap around `git worktree remove`)
 - **Deliverables:**
-  - Path-scoped view restore inside the 4-phase pending journal (rehydrating/verifying only target CAS payloads, respecting symlink/path-escape/ignore guards, and recording an undoable operation).
-  - Read-only view diff/show engines reusing `git2-core::diff` over verified CAS streams without materializing a temporary worktree.
-  - Additive operation-label support within format `3\n` (documented in [recovery-format.md](recovery-format.md)) and verified standalone sidecar archive/check commands.
+  - Path-scoped view restore inside the 4-phase pending journal (`restore_view_path.rs`, rehydrating/verifying only target CAS payloads, respecting symlink/path-escape/ignore/D-F/gitlink/skip-worktree guards, and recording an undoable operation). **Delivered.**
+  - Read-only view diff/show engines (`view_inspect.rs`) reusing `git2-core::diff` over verified CAS streams without materializing a temporary worktree. **Delivered.**
+  - Additive operation-label support within format `3\n` (`git2-operation\0\x02` documented in [recovery-format.md](recovery-format.md)) and verified standalone sidecar archive/check commands (`verify.rs`, `sidecar.rs`). **Delivered.**
   - **Workspace test-binary hygiene:** consolidate per-file integration test crates (`crates/*/tests/*.rs`) into one integration harness binary per crate (`tests/integration/main.rs` with submodules) so `target/debug/` stays fast and compact instead of growing linearly with every milestone. **Delivered.**
 - **Exit criteria:**
-  - A deleted or overwritten untracked or uncommitted file from any pre-horizon view is inspectable with `diff --view` / `show --view` and recoverable byte-for-byte via `restore --view <id> -- <path>` without disturbing other modified files.
-  - `git2 verify` detects single-bit corruption, truncation, dangling view/CAS references, and invalid horizons across fixtures; interrupted surgical restores reconcile cleanly via `git2 recover`.
-  - Consolidated integration tests run the full existing suite with zero dropped coverage and substantially smaller `target/debug/` footprint.
+  - A deleted or overwritten untracked or uncommitted file from any pre-horizon view is inspectable with `diff --view` / `show --view` and recoverable byte-for-byte via `restore --view <id> -- <path>` without disturbing other modified files. **Met.**
+  - `git2 verify` detects single-bit corruption, truncation, dangling view/CAS references, and invalid horizons across fixtures; interrupted surgical restores reconcile cleanly via `git2 recover`. **Met.**
+  - Consolidated integration tests run the full existing suite with zero dropped coverage and substantially smaller `target/debug/` footprint. **Met.**
 
 ### Milestone 21 — Machine-Readable CLI & Automation Workflows
 

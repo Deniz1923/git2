@@ -43,16 +43,16 @@ pub struct DiffOptions<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SideFile {
-    mode: u32,
-    oid: GitOid,
-    data: Vec<u8>,
+pub(crate) struct SideFile {
+    pub(crate) mode: u32,
+    pub(crate) oid: GitOid,
+    pub(crate) data: Vec<u8>,
 }
 
-type Side = BTreeMap<BString, SideFile>;
+pub(crate) type Side = BTreeMap<BString, SideFile>;
 
 #[derive(Debug)]
-struct PreparedPatch<'a> {
+pub(crate) struct PreparedPatch<'a> {
     path: &'a BString,
     old: Option<&'a SideFile>,
     new: Option<&'a SideFile>,
@@ -468,7 +468,7 @@ const fn mode_bits(mode: TreeMode) -> u32 {
     }
 }
 
-fn prepare_patches<'a>(
+pub(crate) fn prepare_patches<'a>(
     old: &'a Side,
     new: &'a Side,
     specs: &[BString],
@@ -590,7 +590,7 @@ fn hunk_range(start: u32, len: u32) -> String {
     }
 }
 
-fn render_unified(patches: &[PreparedPatch<'_>]) -> Vec<u8> {
+pub(crate) fn render_unified(patches: &[PreparedPatch<'_>]) -> Vec<u8> {
     let mut out = Vec::new();
     for patch in patches {
         out.extend_from_slice(b"diff --git ");
@@ -898,7 +898,7 @@ fn append_stat_line(
     (added, deleted)
 }
 
-fn render_stat(patches: &[PreparedPatch<'_>]) -> Vec<u8> {
+pub(crate) fn render_stat(patches: &[PreparedPatch<'_>]) -> Vec<u8> {
     if patches.is_empty() {
         return Vec::new();
     }

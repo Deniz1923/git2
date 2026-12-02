@@ -251,6 +251,7 @@ fn oversized_operation_cannot_be_published() {
         after: id,
         kind: OperationKind::Git2(vec![b'x'; 1024 * 1024].into()),
         timestamp_seconds: 0,
+        message: None,
     };
     assert!(store.put_operation(&operation).is_err());
     assert_eq!(
@@ -290,6 +291,7 @@ fn missing_view_prevents_head_publication() {
             after: missing,
             kind: OperationKind::Adopt,
             timestamp_seconds: 0,
+            message: None,
         })
         .unwrap();
     assert!(store.set_head(operation_id).is_err());
@@ -308,6 +310,7 @@ fn damaged_view_cannot_be_selected() {
             after: view_id,
             kind: OperationKind::Adopt,
             timestamp_seconds: 0,
+            message: None,
         })
         .unwrap();
     fs::write(record_path(&store, "views", view_id), b"damaged bytes").unwrap();
@@ -330,6 +333,7 @@ fn missing_parent_prevents_head_publication() {
             after: view,
             kind: OperationKind::ExternalGit,
             timestamp_seconds: 0,
+            message: None,
         })
         .unwrap();
     assert!(store.set_head(operation_id).is_err());
@@ -356,4 +360,58 @@ fn incomplete_store_has_preservation_instructions() {
         "{error}"
     );
     assert!(!store.root().join("HEAD").exists());
+}
+
+#[test]
+fn operation_v1_and_v2_golden_encodings_and_refusals() {
+    use bstr::BString;
+    use git2_core::recovery::MAX_OPERATION_MESSAGE_BYTES;
+
+    let parent = ContentId::from_hex(&[b'1'; 64]).unwrap();
+    let before = ContentId::from_hex(&[b'2'; 64]).unwrap();
+    let after = ContentId::from_hex(&[b'3'; 64]).unwrap();
+    let v1_op = Operation {
+        parent: Some(parent),
+        before,
+        after,
+        kind: OperationKind::Git2(BString::from("checkpoint")),
+        timestamp_seconds: 1_700_000_000,
+        message: None,
+    };
+    let v1_bytes = v1_op.encode().unwrap();
+    assert!(v1_bytes.starts_with(b"git2-operation\0\x01"));
+    assert_eq!(Operation::decode(&v1_bytes).unwrap(), v1_op);
+
+    let mut v2_op = v1_op.clone();
+    v2_op.message = Some(BString::from(b"before refactor".to_vec()));
+    let v2_bytes = v2_op.encode().unwrap();
+    assert!(v2_bytes.starts_with(b"git2-operation\0\x02"));
+    // v2 body equals v1 body except header byte + trailing length-prefixed label.
+    assert_eq!(&v2_bytes[16..v1_bytes.len()], &v1_bytes[16..]);
+    let expected_tail_len = 8 + b"before refactor".len();
+    assert_eq!(v2_bytes.len(), v1_bytes.len() + expected_tail_len);
+    assert_eq!(Operation::decode(&v2_bytes).unwrap(), v2_op);
+
+    for end in 0..v2_bytes.len() {
+        assert!(
+            Operation::decode(&v2_bytes[..end]).is_err(),
+            "truncation at {end} must fail"
+        );
+    }
+    let mut trailing = v2_bytes;
+    trailing.push(0);
+    assert!(Operation::decode(&trailing).is_err());
+
+    for invalid in [
+        b"".as_slice(),
+        b"   \t\n".as_slice(),
+        b"bad\0label".as_slice(),
+    ] {
+        let mut bad = v1_op.clone();
+        bad.message = Some(BString::from(invalid));
+        assert!(bad.encode().is_err());
+    }
+    let mut too_big = v1_op;
+    too_big.message = Some(BString::from(vec![b'x'; MAX_OPERATION_MESSAGE_BYTES + 1]));
+    assert!(too_big.encode().is_err());
 }

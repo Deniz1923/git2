@@ -192,7 +192,11 @@ fn cli_restore_argument_errors_and_unmatched_path() {
         .1
         .to_owned();
 
-    let combined = git2(dir.path(), &["restore", "--view", &view, "base.txt"], None);
+    let combined = git2(
+        dir.path(),
+        &["restore", "--view", &view, "--source", "HEAD", "base.txt"],
+        None,
+    );
     assert!(!combined.status.success());
     let stderr = String::from_utf8_lossy(&combined.stderr);
     assert!(
@@ -202,6 +206,13 @@ fn cli_restore_argument_errors_and_unmatched_path() {
 
     let with_flag = git2(dir.path(), &["restore", "--view", &view, "--staged"], None);
     assert!(!with_flag.status.success());
+
+    let with_worktree = git2(
+        dir.path(),
+        &["restore", "--view", &view, "--worktree", "base.txt"],
+        None,
+    );
+    assert!(!with_worktree.status.success());
 
     let no_paths = git2(dir.path(), &["restore"], None);
     assert!(!no_paths.status.success());

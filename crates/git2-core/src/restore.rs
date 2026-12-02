@@ -359,7 +359,7 @@ pub(crate) fn gitlink_set(index: Option<&gix::index::State>) -> BTreeSet<BString
     })
 }
 
-fn at_or_under(path: &[u8], directory: &[u8]) -> bool {
+pub(crate) fn at_or_under(path: &[u8], directory: &[u8]) -> bool {
     path == directory
         || path
             .strip_prefix(directory)

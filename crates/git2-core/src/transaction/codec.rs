@@ -358,19 +358,19 @@ pub enum Failpoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct LockOwner {
-    pub(super) action_index: usize,
-    pub(super) dev: u64,
-    pub(super) ino: u64,
-    pub(super) lock_rel_path: BString,
-    pub(super) stage_name: BString,
+pub(crate) struct LockOwner {
+    pub(crate) action_index: usize,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) lock_rel_path: BString,
+    pub(crate) stage_name: BString,
 }
 
 /// Exact pre-command bytes of Git pseudo-refs that recovery views do not capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PseudoRefs {
-    pub(super) orig_head: Option<BString>,
-    pub(super) fetch_head: Option<BString>,
+pub(crate) struct PseudoRefs {
+    pub(crate) orig_head: Option<BString>,
+    pub(crate) fetch_head: Option<BString>,
 }
 
 fn write_record_header(out: &mut Vec<u8>, v1: &[u8], v2: &[u8], format: ObjectFormat) {
@@ -435,16 +435,16 @@ fn read_delegated_header(input: &mut &[u8]) -> Result<(ObjectFormat, bool)> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DelegatedRecord {
-    pub(super) tx_id: ContentId,
-    pub(super) parent: ContentId,
-    pub(super) before_view: ContentId,
-    pub(super) timestamp_seconds: i64,
-    pub(super) command: BString,
-    pub(super) allow_conflict_rollback: bool,
+pub(crate) struct DelegatedRecord {
+    pub(crate) tx_id: ContentId,
+    pub(crate) parent: ContentId,
+    pub(crate) before_view: ContentId,
+    pub(crate) timestamp_seconds: i64,
+    pub(crate) command: BString,
+    pub(crate) allow_conflict_rollback: bool,
     /// `None` in a legacy v1 record, whose pseudo-ref state is unknown and must be left alone.
-    pub(super) pseudo_refs: Option<PseudoRefs>,
-    pub(super) object_format: ObjectFormat,
+    pub(crate) pseudo_refs: Option<PseudoRefs>,
+    pub(crate) object_format: ObjectFormat,
 }
 
 impl DelegatedRecord {
@@ -453,7 +453,7 @@ impl DelegatedRecord {
     /// # Errors
     ///
     /// Returns [`Error::CorruptRecovery`] when the formats differ.
-    pub(super) fn ensure_format(&self, expected: ObjectFormat) -> Result<()> {
+    pub(crate) fn ensure_format(&self, expected: ObjectFormat) -> Result<()> {
         if self.object_format != expected {
             return Err(Error::CorruptRecovery(format!(
                 "delegated pending record uses {} but the repository uses {expected}",
@@ -515,7 +515,7 @@ impl DelegatedRecord {
         Ok(out)
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_OPERATION_BYTES {
             return Err(Error::CorruptRecovery(format!(
                 "delegated pending record of {} bytes exceeds the {MAX_OPERATION_BYTES} byte limit",
@@ -574,18 +574,18 @@ impl DelegatedRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PendingRecord {
-    pub(super) tx_id: ContentId,
-    pub(super) parent: ContentId,
-    pub(super) before_view: ContentId,
-    pub(super) target_view: ContentId,
-    pub(super) plan_id: ContentId,
-    pub(super) timestamp_seconds: i64,
-    pub(super) command: BString,
-    pub(super) phase: PendingPhase,
-    pub(super) next_action: usize,
-    pub(super) lock_owner: Option<LockOwner>,
-    pub(super) object_format: ObjectFormat,
+pub(crate) struct PendingRecord {
+    pub(crate) tx_id: ContentId,
+    pub(crate) parent: ContentId,
+    pub(crate) before_view: ContentId,
+    pub(crate) target_view: ContentId,
+    pub(crate) plan_id: ContentId,
+    pub(crate) timestamp_seconds: i64,
+    pub(crate) command: BString,
+    pub(crate) phase: PendingPhase,
+    pub(crate) next_action: usize,
+    pub(crate) lock_owner: Option<LockOwner>,
+    pub(crate) object_format: ObjectFormat,
 }
 
 impl PendingRecord {
@@ -596,6 +596,7 @@ impl PendingRecord {
             after: self.target_view,
             kind: OperationKind::Git2(self.command.clone()),
             timestamp_seconds: self.timestamp_seconds,
+            message: None,
         }
     }
 
@@ -659,7 +660,7 @@ impl PendingRecord {
         Ok(out)
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_OPERATION_BYTES {
             return Err(Error::CorruptRecovery(format!(
                 "pending record of {} bytes exceeds the {MAX_OPERATION_BYTES} byte limit",
@@ -987,7 +988,7 @@ fn encode_opt_bytes(out: &mut Vec<u8>, value: Option<&BString>) {
     }
 }
 
-pub(super) fn decode_plan(bytes: &[u8]) -> Result<Vec<Action>> {
+pub(crate) fn decode_plan(bytes: &[u8]) -> Result<Vec<Action>> {
     if bytes.len() > MAX_VIEW_BYTES {
         return Err(Error::CorruptRecovery(format!(
             "plan record of {} bytes exceeds the {MAX_VIEW_BYTES} byte limit",

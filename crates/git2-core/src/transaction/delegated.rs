@@ -140,6 +140,7 @@ fn finalize_delegated_success(
         after: after_view,
         kind: OperationKind::Git2(record.command.clone()),
         timestamp_seconds: record.timestamp_seconds,
+        message: None,
     };
     let operation_id = store.put_operation(&operation)?;
     hook(Failpoint::AfterOperationWrite)?;
@@ -181,6 +182,7 @@ fn handle_delegated_failure(
                 after: after_view,
                 kind: OperationKind::ExternalGit,
                 timestamp_seconds: current_timestamp_seconds(),
+                message: None,
             };
             let ext_id = store.put_operation(&ext)?;
             store.set_head(ext_id)?;
@@ -417,6 +419,7 @@ fn finish_delegated(
         after: after_view,
         kind: OperationKind::Git2(record.command.clone()),
         timestamp_seconds: record.timestamp_seconds,
+        message: None,
     };
     let operation_id = store.put_operation(&operation)?;
     hook(Failpoint::RecoverAfterOperationWrite)?;

@@ -2,11 +2,11 @@
 
 ## Status and compatibility
 
-The recovery sidecar format is currently version 3 and is experimental. Format 1 and format 2 stores are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All recovery, local mutation, inspection, storage-management, and delegated commands (`adopt`, `checkpoint`, `status`, `oplog`, `restore --view <id|prefix> [--dry-run]`, path-scoped `restore`, `recover [--status | --rollback]`, `reset`, `undo`, `redo`, `add`, `clean`, `stash`, `commit`, `commit --amend`, `log`, `branch`, `switch`, `tag`, `diff`, `show`, `storage`, `gc`, `merge`, `rebase`, `cherry-pick`, `revert`, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 3 stores. `diff` and `show` are read-only and do not open the store.
+The recovery sidecar format is currently version 3 and is experimental. Format 1 and format 2 stores are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All recovery, local mutation, inspection, storage-management, verification, archiving, and delegated commands (`adopt`, `checkpoint [-m <label>]`, `status`, `oplog [--path]`, `restore --view <id|prefix> [--dry-run] [-- <path>...]`, path-scoped `restore`, `recover [--status | --rollback]`, `reset`, `undo`, `redo`, `add`, `clean`, `stash`, `commit`, `commit --amend`, `log`, `branch`, `switch`, `tag`, `diff [--view]`, `show [--view]`, `storage`, `gc`, `verify`, `sidecar export|import`, `merge`, `rebase`, `cherry-pick`, `revert`, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 3 stores. Plain `diff` and `show` (without `--view`) are read-only and do not open the store.
 
-The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 3 keeps the format 2 binary view, operation, and policy record layouts intact and adds RFC 1950 zlib compression to on-disk `cas/` entries. The additive `.git/git2/horizon` pointer and the two reflog action tags below do not change the format marker or existing record layouts; tags 1–11 decode unchanged. Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
+The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 3 keeps the format 2 binary view, operation, and policy record layouts intact and adds RFC 1950 zlib compression to on-disk `cas/` entries. The additive `.git/git2/horizon` pointer, the two reflog action tags below, and the additive `git2-operation\0\x02` labeled operation header do not change the format marker or existing record layouts; `v1` operations and tags 1–11 decode unchanged. Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
 
-SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x01`, delegated `git2-delegated\0\x01`/`\x02`, operation `git2-operation\0\x01`. SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x02` + `0x02`, delegated `git2-delegated\0\x03` + `0x02`, and the unchanged operation v1 record. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
+SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x01`, delegated `git2-delegated\0\x01`/`\x02`, operation `git2-operation\0\x01` (or `\x02` when a label message is attached). SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x02` + `0x02`, delegated `git2-delegated\0\x03` + `0x02`, and operation v1/v2 records. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
 
 If initialization or adoption is interrupted and the store has no format, policy, or HEAD, git2 reports the missing entry. Preserve the incomplete directory separately before trying adoption again; git2 does not automatically remove it.
 
@@ -277,19 +277,19 @@ An operation is an immutable edge between views and forms a singly linked histor
 
 ### Magic and version
 
-Every operation starts with these 16 bytes:
+Every unlabeled operation (`v1`) starts with these 16 bytes:
 
 ```text
 67 69 74 32 2d 6f 70 65 72 61 74 69 6f 6e 00 01
  g  i  t  2  -  o  p  e  r  a  t  i  o  n NUL v1
 ```
 
-In source notation the magic is `b"git2-operation\0\x01"`.
+In source notation the `v1` magic is `b"git2-operation\0\x01"`. Operations carrying an optional label message (such as `git2 checkpoint -m <label>`) use `v2` magic `b"git2-operation\0\x02"`, appending a length-prefixed `message` byte field after `kind`. Existing unlabeled operations keep `v1` verbatim so all `v1` identifiers remain unchanged.
 
 ### Layout
 
 ```text
-magic:                  16 bytes
+magic:                  16 bytes ("git2-operation\0\x01" or "git2-operation\0\x02")
 parent_marker:          u8
 parent_operation_id:    32 bytes, only when marker = 1
 before_view_id:         32 bytes
@@ -297,8 +297,11 @@ after_view_id:          32 bytes
 timestamp_seconds:      i64
 kind:                   u8
 command:                bytes, only when kind = 3
+message:                bytes, only when magic is v2 (\x02)
 end of record
 ```
+
+Valid `v2` `message` fields must be non-empty, contain non-whitespace bytes, contain no NUL bytes, and be at most 65,536 bytes (`MAX_OPERATION_MESSAGE_BYTES`).
 
 Valid parent markers:
 
@@ -317,7 +320,24 @@ Operation kind codes:
 
 Timestamps are whole seconds relative to the Unix epoch. They are descriptive, not part of ordering; parent links define order. Times before the epoch are represented as negative values.
 
-An adoption operation has no parent and currently uses the same view ID for `before` and `after`. An external import points to the previous selected operation, uses its current view as `before`, and the newly captured view as `after`. An explicit checkpoint uses kind 3 with the command byte string `checkpoint`; when the state changed it points to the previous selected operation with the current view as `before` and the new view as `after`, while an unchanged checkpoint appends no operation and reuses the current operation and view. Embedded remote URL credentials (`scheme://user:secret@host`) are redacted (`https://***@host`) before persisting delegated command strings, and `git2 undo` explicitly refuses operations whose command is `push` or begins with `push `.
+An adoption operation has no parent and currently uses the same view ID for `before` and `after`. An external import points to the previous selected operation, uses its current view as `before`, and the newly captured view as `after`. An explicit checkpoint uses kind 3 with the command byte string `checkpoint`; when unlabeled (`v1`) and the state changed it points to the previous selected operation with the current view as `before` and the new view as `after`, while an unchanged unlabeled checkpoint appends no operation and reuses the current operation and view. A labeled checkpoint (`-m <label>`, `v2`) always appends an operation even when `before == after` so the label is never silently dropped. Embedded remote URL credentials (`scheme://user:secret@host`) are redacted (`https://***@host`) before persisting delegated command strings, and `git2 undo` explicitly refuses operations whose command is `push` or begins with `push `.
+
+## Sidecar archives (`git2 sidecar export | import`)
+
+`git2 sidecar export <archive>` writes a standalone, SHA-256-verified binary archive of a verified format-3 sidecar (after acquiring the advisory lock, refusing non-empty `pending/`, and passing a full read-only `verify` audit):
+
+```text
+magic:                  22 bytes ("git2-sidecar-archive\0\x01")
+object_format:          u8 (0x01 = SHA-1, 0x02 = SHA-256)
+entry_count:            u64
+entries[entry_count]:   strictly sorted by UTF-8 relative path
+  path:                 bytes (<= 4096 bytes)
+  data:                 bytes (raw on-disk bytes; CAS entries stay zlib-compressed)
+archive_sha256:         32 bytes (SHA-256 over all preceding bytes)
+end of archive
+```
+
+Only allowlisted relative paths (`format`, `policy`, `HEAD`, optional `horizon`, and lowercase-hex `operations/<2>/<62>`, `views/<2>/<62>`, `cas/<2>/<62>` entries within per-kind size caps) are accepted; `lock`, `statcache`, `pending/`, temporary files, traversal components, unsorted/duplicate paths, format mismatches, and trailing bytes are refused. `git2 sidecar import <archive>` refuses existing sidecars, verifies the full archive digest inside a private staging directory, runs full `verify_store` validation before atomic `renameat_with(..., NOREPLACE)` publication into `<git_dir>/git2`, and cleans up any staging directory on failure.
 
 ## Atomicity and durability
 

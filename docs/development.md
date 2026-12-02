@@ -52,8 +52,10 @@ git --version
 │   │   │   ├── reset.rs
 │   │   │   ├── restore.rs
 │   │   │   ├── restore_path.rs
+│   │   │   ├── restore_view_path.rs
 │   │   │   ├── retention.rs
 │   │   │   ├── show.rs
+│   │   │   ├── sidecar.rs
 │   │   │   ├── signing.rs
 │   │   │   ├── stage.rs
 │   │   │   ├── stash.rs
@@ -67,12 +69,14 @@ git --version
 │   │   │   ├── transaction/
 │   │   │   │   ├── codec.rs
 │   │   │   │   └── delegated.rs
-│   │   │   └── undo.rs
+│   │   │   ├── undo.rs
+│   │   │   ├── verify.rs
+│   │   │   └── view_inspect.rs
 │   │   └── tests/
 │   │       ├── fixtures/
 │   │       └── integration/
 │   │           ├── main.rs
-│   │           └── ... (28 test modules in one harness binary)
+│   │           └── ... (29 test modules in one harness binary)
 │   └── git2-cli/
 │       ├── src/
 │       │   ├── main.rs
@@ -87,7 +91,7 @@ git --version
 │       └── tests/
 │           └── integration/
 │               ├── main.rs
-│               └── ... (25 test modules in one harness binary)
+│               └── ... (26 test modules in one harness binary)
 ├── docs/
 └── scripts/
     ├── benchmark.sh
@@ -119,8 +123,10 @@ Module responsibilities:
 - `repository`: discovery (`.git` files, `commondir`, separate Git dirs), SHA-256/compatibility validation, refusal policy, stat-cached streaming capture, and external import;
 - `restore`: verified `restore --view` planning and execution (streaming CAS verification);
 - `restore_path`: path-scoped index/worktree restore planning and application;
+- `restore_view_path`: surgical worktree-only path restore from any saved view over the pending journal;
 - `retention`: reachable Git object closure verification and retention;
 - `show`: read-only commit/tag/tree/blob inspection and first-parent patches;
+- `sidecar`: verified SHA-256-checksummed binary sidecar archiving and atomic restoration (`sidecar export` / `import`);
 - `signing`: `gpg.format` signer resolution, strict-argv `gpg`/`ssh-keygen` invocation, and signature embedding;
 - `stage`: native `add` literal staging with built-in EOL conversion;
 - `stash`: `stash push`/`list`/`show`/`apply`/`pop`/`drop`, Git-compatible stash commits, three-way apply, stash reflog parsing/rewrite, and journaled execution;
@@ -131,6 +137,8 @@ Module responsibilities:
 - `tag`: native lightweight and annotated `tag` listing, creation (optionally signed), and deletion;
 - `transaction` (`codec`, `delegated`): pure pending/plan/delegated binary codecs, 4-phase pending journal, crash recovery, 13 checked primitive actions including reflog appends, and delegated conflict/rollback lifecycle;
 - `undo`: semantic-index `undo` / redo over completed operations with actionable divergence refusals;
+- `verify`: strictly read-only integrity audit of `.git/git2/` records, chains, horizons, pending state, and retained Git object closures;
+- `view_inspect`: read-only `show --view` and `diff --view` inspection directly over `.git/git2/` CAS payloads;
 - CLI `main`: parsing, output, and orchestration only.
 
 ## Common commands
@@ -303,11 +311,12 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `linked_worktrees.rs`: `.git`-file/common-dir discovery, per-worktree sidecars, shared-ref routing, checked-out-elsewhere refusals, separate Git dirs, and crash matrices.
   - `submodules_sparse.rs`: gitlink adoption/status/add/commit/diff/switch/reset/clean/undo, sparse cone/non-cone policy, retention survival, and failpoints.
   - `sha256.rs`: 32-byte OIDs, twin-repo differential parity, golden v3 view fixtures and corruption refusals, compat-format refusal, and retained-object rehydration.
+  - `surgical_view.rs`: Operation v2 labels and `checkpoint -m`, `oplog --path`, `show --view`, `diff --view`, surgical `restore --view -- <path>` (including D/F, ignore-profile, failpoint recovery/rollback, and undo/redo), lock-free `verify`, and `sidecar export`/`import` (SHA-1, SHA-256, linked worktrees, and tamper refusals).
 - **CLI (`crates/git2-cli/tests/integration/`):**
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
   - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.
-  - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, and SHA-256 64-hex output with failpoint recovery.
-  - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `diff`, `show`, `clean`, `stash`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
+  - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`, `surgical_view_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, SHA-256 64-hex output with failpoint recovery, and Milestone 20 surgical recovery/`verify`/`sidecar` workflows.
+  - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, surgical `restore --view -- <path>`, `verify`, `sidecar export`/`import`, `clean`, `stash`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
 
 ### Testing rules
 

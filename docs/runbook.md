@@ -5,7 +5,7 @@
 
 ## 1. What `git2` protects (and what it refuses)
 
-`git2` manages non-bare SHA-1 and SHA-256 Git repositories on Linux. Linked worktrees and `git init --separate-git-dir` layouts are supported: each worktree keeps its own sidecar at `<git_dir>/git2/` (`.git/worktrees/<id>/git2/` for a linked one) while shared refs and objects resolve through the common dir. **`git worktree remove` deletes that worktree's sidecar** — archive it first if its local operation history is still needed.
+`git2` manages non-bare SHA-1 and SHA-256 Git repositories on Linux. Linked worktrees and `git init --separate-git-dir` layouts are supported: each worktree keeps its own sidecar at `<git_dir>/git2/` (`.git/worktrees/<id>/git2/` for a linked one) while shared refs and objects resolve through the common dir. **`git worktree remove` deletes that worktree's sidecar** — export it first with `git2 sidecar export <archive>` (and restore later with `git2 sidecar import <archive>`) if its local operation history is still needed.
 
 Before any mutation, `git2` validates supported repository invariants and **refuses before touching Git state or creating pending records** when it sees:
 
@@ -106,20 +106,29 @@ If ordinary `git` left a stale `.git/index.lock` or ref `.lock`, or edited files
 
 ## 3. Restoring an earlier state manually
 
-1. List immutable operations newest-first:
+1. List immutable operations newest-first (optionally filtering by path):
    ```sh
    git2 oplog
    git2 oplog -n 20 --oneline
    git2 oplog --kind undo --since 2026-11-01
+   git2 oplog --path src/main.rs
    ```
-   Each record has `<operation-id> <unix-seconds> <kind> <before-view-id> -> <after-view-id>` followed by a `  summary:` line describing added/modified/removed files, index changes, ref changes, and HEAD movement. `--oneline` prints a 12-hex ID plus a compact summary. `--kind` matches exactly with or without the `git2:` prefix; `--since` accepts Unix seconds, `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ`.
-2. Preview changes without modifying anything (`--view` accepts a unique prefix of at least 8 hex characters):
+   Each record has `<operation-id> <unix-seconds> <kind> <before-view-id> -> <after-view-id>` followed by a `  summary:` line (and `  message:` when labeled via `git2 checkpoint -m <label>`). `--oneline` prints a 12-hex ID plus a compact summary (plus ` # <label>` when present). `--kind` matches exactly with or without the `git2:` prefix; `--since` accepts Unix seconds, `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ`.
+2. Inspect a saved view or compare views before restoring:
+   ```sh
+   git2 show --view <id|prefix>
+   git2 show --view <id|prefix> path/to/file
+   git2 diff --view <id|prefix> [<other-id|prefix>] [--stat] [-- <path>...]
+   ```
+3. Preview changes without modifying anything (`--view` accepts a unique prefix of at least 8 hex characters):
    ```sh
    git2 restore --view <id|prefix> --dry-run
+   git2 restore --view <id|prefix> --dry-run -- path/to/file
    ```
-3. Apply the restore:
+4. Apply either a whole-view restore or a surgical path-scoped restore (which recovers deleted/overwritten untracked or uncommitted files without touching other edits, `.git/index`, `HEAD`, or refs):
    ```sh
    git2 restore --view <id|prefix>
+   git2 restore --view <id|prefix> -- path/to/file
    ```
    Or undo/redo the latest eligible `git2` mutation directly:
    ```sh
@@ -153,7 +162,16 @@ If ordinary `git` left a stale `.git/index.lock` or ref `.lock`, or edited files
   git2 gc --keep-days 30
   ```
   `--keep-last` and `--keep-days` cannot be combined; `--keep-last` must be at least 1. The command verifies every record before deleting anything, refuses if `pending/` contains anything (including debris), and publishes the oldest kept operation in `.git/git2/horizon` before deletion. `oplog` then stops at that horizon and `undo`/`redo` refuse to cross it — use `git2 restore --view <view>` for an older kept view. In debug builds `GIT2_GC_FAILPOINT=io:after_horizon` (or `before_delete:N`, `after_delete:N`, `after_complete`) injects an error; re-running `git2 gc` finishes the interrupted job. Never hand-edit the `horizon` file.
-- Retire `git2` cleanly from a repository (first archive `.git/git2/` if you might still want past local views):
+- Audit sidecar integrity read-only (never acquires `lock` or modifies records):
+  ```sh
+  git2 verify
+  ```
+- Export or import a verified sidecar archive (for example, before removing a linked worktree):
+  ```sh
+  git2 sidecar export ../worktree-sidecar.g2s
+  git2 sidecar import ../worktree-sidecar.g2s
+  ```
+- Retire `git2` cleanly from a repository (first export or archive `.git/git2/` if you might still want past local views):
   ```sh
   tar -czf git2-sidecar-backup.tar.gz -C .git git2
   rm -rf .git/git2

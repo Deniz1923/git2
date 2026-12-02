@@ -219,6 +219,7 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     );
 
     verify_offline_storage_and_gc(dir.path(), &no_path);
+    verify_offline_milestone20(dir.path(), &no_path);
 
     git(dir.path(), &["fsck", "--full", "--strict"]);
 }
@@ -509,4 +510,101 @@ fn verify_offline_branch_switch_tag(repo_dir: &Path, no_path: &[(&str, &str)]) {
             .success()
     );
     assert!(git2(repo_dir, &["undo"], no_path).status.success());
+}
+
+fn verify_offline_milestone20(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    fs::write(repo_dir.join("offline-m20.txt"), b"m20 v1\n").unwrap();
+    let cp = git2(repo_dir, &["checkpoint", "-m", "offline m20"], no_path);
+    assert!(
+        cp.status.success(),
+        "checkpoint -m: {}",
+        String::from_utf8_lossy(&cp.stderr)
+    );
+    let cp_stdout = String::from_utf8(cp.stdout).unwrap();
+    let view_id = cp_stdout
+        .split("as view ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let oplog_path = git2(repo_dir, &["oplog", "--path", "offline-m20.txt"], no_path);
+    assert!(oplog_path.status.success());
+    assert!(
+        String::from_utf8(oplog_path.stdout)
+            .unwrap()
+            .contains("offline m20")
+    );
+
+    let show_meta = git2(repo_dir, &["show", "--view", &view_id[..10]], no_path);
+    assert!(show_meta.status.success());
+    let show_file = git2(
+        repo_dir,
+        &["show", "--view", &view_id[..10], "offline-m20.txt"],
+        no_path,
+    );
+    assert!(show_file.status.success());
+    assert_eq!(show_file.stdout, b"m20 v1\n");
+
+    fs::write(repo_dir.join("offline-m20.txt"), b"m20 dirty\n").unwrap();
+    let diff_view = git2(
+        repo_dir,
+        &["diff", "--view", &view_id[..10], "--", "offline-m20.txt"],
+        no_path,
+    );
+    assert!(diff_view.status.success());
+    assert!(
+        String::from_utf8(diff_view.stdout)
+            .unwrap()
+            .contains("-m20 v1")
+    );
+
+    let restore_view_path = git2(
+        repo_dir,
+        &["restore", "--view", &view_id[..10], "--", "offline-m20.txt"],
+        no_path,
+    );
+    assert!(
+        restore_view_path.status.success(),
+        "restore --view -- path: {}",
+        String::from_utf8_lossy(&restore_view_path.stderr)
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("offline-m20.txt")).unwrap(),
+        b"m20 v1\n"
+    );
+
+    let verify = git2(repo_dir, &["verify"], no_path);
+    assert!(
+        verify.status.success(),
+        "verify: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    let archive_dir = tempfile::tempdir().unwrap();
+    let archive = archive_dir.path().join("offline-sidecar.g2s");
+    let export = git2(
+        repo_dir,
+        &["sidecar", "export", archive.to_str().unwrap()],
+        no_path,
+    );
+    assert!(
+        export.status.success(),
+        "sidecar export: {}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    fs::remove_dir_all(repo_dir.join(".git/git2")).unwrap();
+    let import = git2(
+        repo_dir,
+        &["sidecar", "import", archive.to_str().unwrap()],
+        no_path,
+    );
+    assert!(
+        import.status.success(),
+        "sidecar import: {}",
+        String::from_utf8_lossy(&import.stderr)
+    );
+    assert!(git2(repo_dir, &["verify"], no_path).status.success());
 }

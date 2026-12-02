@@ -52,7 +52,7 @@ Adoption accepts both SHA-1 and SHA-256 object formats (full Git IDs print as 40
 ## `git2 checkpoint`
 
 ```text
-git2 checkpoint
+git2 checkpoint [-m|--message <label>]
 ```
 
 Requires an adopted repository. Explicitly captures the current supported state and prints the full 64-character lowercase-hex recovery view ID:
@@ -60,6 +60,8 @@ Requires an adopted repository. Explicitly captures the current supported state 
 ```text
 checkpointed <file-count> files (<bytes> bytes) as view <64-hex-view-id>
 ```
+
+When `-m`/`--message <label>` is provided, the label is validated (non-empty, non-whitespace, no NUL bytes, at most 64 KiB) and recorded via additive format-3 `git2-operation\0\x02` metadata, always appending a new `git2:checkpoint` operation (printing `... as view <view-id> as operation <op-id>`) even when the state has not changed since the previous view. Without `-m`, an unchanged state returns the same view ID and appends no operation.
 
 Behavior:
 
@@ -114,38 +116,40 @@ On an adopted repository, `status` first imports a changed current state as one 
 
 ```text
 git2 diff [--staged | --cached] [--stat] [<commit> [<commit>]] [--] [<path>...]
+git2 diff --view <id|prefix> [<id|prefix>] [--stat] [--] [<path>...]
 ```
 
-Prints a read-only Git-compatible unified diff to standard output. With no commit it compares the index to the working tree; `--staged`/`--cached` compares HEAD (empty tree when unborn) to the index. One commit compares that commit to the working tree (or to the index with `--staged`); two commits compare commit to commit. Untracked files are never shown, and worktree content is cleaned exactly as `git2 add` would clean it, so EOL-only changes under `core.autocrlf` do not appear.
+Prints a read-only Git-compatible unified diff to standard output. With `--view <id|prefix>` (mutually exclusive with `--staged`), it compares the given recovery view against another view (or against the live repository worktree/index/refs when no second view is given), reading only differing CAS payloads directly without materializing a temporary worktree or taking the advisory lock. Without `--path` filters, differences in `HEAD`, `index`, or `refs` are printed in a deterministic metadata header before file patches or `--stat`. Without `--view`, with no commit it compares the index to the working tree; `--staged`/`--cached` compares HEAD (empty tree when unborn) to the index. One commit compares that commit to the working tree (or to the index with `--staged`); two commits compare commit to commit. Untracked files are never shown in standard Git mode, and worktree content is cleaned exactly as `git2 add` would clean it, so EOL-only changes under `core.autocrlf` do not appear.
 
-Arguments before `--` are disambiguated as Git does: a value that resolves as a revision and does not exist as a path is a revision, the first non-revision starts the literal path list, and a value that is both (or neither) is refused. After `--`, every value is a literal CWD-relative file or directory. Revisions accept `HEAD`, branches, tags, full or unique abbreviated object IDs (at least four hex digits, loose or packed), and optional `~N`.
+Arguments before `--` are disambiguated as Git does: a value that resolves as a revision (or stored view under `--view`) and does not exist as a path (or captured path in the base view) is a revision/view, the first non-revision starts the literal path list, and a value that is both (or neither) is refused. After `--`, every value is a literal CWD-relative file or directory. Revisions accept `HEAD`, branches, tags, full or unique abbreviated object IDs (at least four hex digits, loose or packed), and optional `~N`.
 
-Output matches Git's unified format byte-for-byte: `diff --git a/<p> b/<p>`, mode changes, `index <7hex>..<7hex>[ <mode>]`, `---`/`+++`, three context lines, `\ No newline at end of file`, binary notices (NUL in the first 8000 bytes), and C-quoted paths with default `core.quotePath=true`. `--stat` emits Git's 80-column non-tty diffstat with insertion/deletion counts and byte sizes for binary files. It writes no files, opens no recovery store, and runs no installed `git`.
+Output matches Git's unified format byte-for-byte: `diff --git a/<p> b/<p>`, mode changes, `index <7hex>..<7hex>[ <mode>]`, `---`/`+++`, three context lines, `\ No newline at end of file`, binary notices (NUL in the first 8000 bytes), and C-quoted paths with default `core.quotePath=true`. `--stat` emits Git's 80-column non-tty diffstat with insertion/deletion counts and byte sizes for binary files. It writes no files, never acquires `.git/git2/lock`, and runs no installed `git`.
 
-Refusals include more than two commits, `--staged` with two commits, ambiguous object-ID prefixes, unsupported revision syntax, conflicted/split indexes, and pathspecs escaping the worktree. Gitlink changes render byte-identically to Git as mode `160000` with `-Subproject commit <old>` / `+Subproject commit <new>` lines, without reading the submodule's object store; worktree-side dirty submodule decoration is not emitted.
+Refusals include more than two commits (or more than one target view), `--staged` with two commits or `--view`, ambiguous object-ID or view prefixes, unsupported revision syntax, conflicted/split indexes, and pathspecs escaping the worktree. Gitlink changes render byte-identically to Git as mode `160000` with `-Subproject commit <old>` / `+Subproject commit <new>` lines, without reading the submodule's object store; worktree-side dirty submodule decoration is not emitted.
 
 ## `git2 show`
 
 ```text
 git2 show [<object>]
+git2 show --view <id|prefix> [<path>]
 ```
 
-Prints a read-only inspection of the object named by `<object>` (default `HEAD`). A commit prints the canonical header (including `Merge:` for merges), author and date, four-space-indented message, then the patch against its first parent (empty tree for a root commit); **merge commits print the header and message only, with no combined diff**. An annotated tag prints its own header, tagger/date, and message before the peeled target; trees list immediate entry names with a trailing `/` for subtrees; blobs print raw bytes.
+Prints a read-only inspection of the object named by `<object>` (default `HEAD`), or—with `--view <id|prefix>`—inspects a saved recovery view directly from `.git/git2/`. With `--view` and no `<path>`, it prints the view's `HEAD`, index ID, refs, captured file list (`<mode> <12-hex-cas> <path>`), and retained-object count; with `--view <id|prefix> <path>`, it streams the verified raw captured file bytes (or symlink target) to standard output, refusing directories and missing paths. Without `--view`, a commit prints the canonical header (including `Merge:` for merges), author and date, four-space-indented message, then the patch against its first parent (empty tree for a root commit); **merge commits print the header and message only, with no combined diff**. An annotated tag prints its own header, tagger/date, and message before the peeled target; trees list immediate entry names with a trailing `/` for subtrees; blobs print raw bytes.
 
 The argument accepts `HEAD`, branches, tags, full or abbreviated object IDs, `~N`, `HEAD^{tree}`, and `HEAD:path`. Output is raw bytes on standard output; the command never mutates Git state and works in repositories that were never adopted.
 
 ## `git2 restore`
 
 ```text
-git2 restore --view <id|prefix> [--dry-run]
+git2 restore --view <id|prefix> [--dry-run] [-- <path>...]
 git2 restore [--staged] [--worktree] [-s|--source <rev>] [--dry-run] [--] <path>...
 ```
 
-The two forms are mutually exclusive. The whole-view form requires a recovery view ID from `adopt`, `checkpoint`, or `oplog`; the path form restores literal CWD-relative files or directories from the index, `HEAD`, or a revision.
+`--view` selects either whole-view recovery (when `<path>...` is omitted) or surgical worktree recovery of specific captured paths from `<id|prefix>` (when `-- <path>...` is given); `--view` is mutually exclusive with `--staged`, `--worktree`, and `--source`. The non-`--view` path form restores literal CWD-relative files or directories from the index, `HEAD`, or a revision.
 
 Options:
 
-- `--view <id|prefix>`: target recovery view to preview or apply. Accepts the full 64-character lowercase-hex ID or a unique prefix of at least 8 hexadecimal characters (uppercase is normalized). Unknown, non-hex, too-short, and ambiguous prefixes are refused before any change; output still reports the resolved full ID.
+- `--view <id|prefix>`: target recovery view to preview or apply. Accepts the full 64-character lowercase-hex ID or a unique prefix of at least 8 hexadecimal characters (uppercase is normalized). Unknown, non-hex, too-short, and ambiguous prefixes are refused before any change; output still reports the resolved full ID. When combined with `-- <path>...`, only files present in `<id|prefix>` matching those literal paths or directory prefixes are restored into the working tree (including uncommitted and non-ignored untracked files), leaving unrelated modified files, newer files under a directory pathspec, `.git/index`, `HEAD`, and refs untouched while verifying only the target CAS payloads and recording an undoable `git2:restore --view <id> -- <paths>` operation (`restored <N> path(s) from view <source> at view <after> as operation <op>`). Unmatched pathspecs, D/F collisions with live files, skip-worktree entries, gitlink collisions, and live-ignored targets are refused before writes.
 - `--staged`: restore index entries for the matched paths (source defaults to `HEAD`).
 - `--worktree`: restore worktree files for the matched paths (source defaults to the index). With neither flag, `--worktree` is implied.
 - `-s`, `--source <rev>`: revision whose tree supplies restored blobs (commit, annotated tag, tree, optional `~N`).
@@ -187,7 +191,7 @@ A delegated rollback (including `--abort` on history conflicts) first normalizes
 ## `git2 oplog`
 
 ```text
-git2 oplog [-n|--max-count <n>] [--oneline] [--kind <kind>] [--since <time>]
+git2 oplog [-n|--max-count <n>] [--oneline] [--kind <kind>] [--since <time>] [--path <path>...]
 ```
 
 Requires an adopted repository. When no transaction is pending, it imports external changes if needed (retaining the current Git object closure, like `status` and `checkpoint`), then prints immutable operations newest first. When a pending transaction exists, it prints a warning to standard error, skips external-change import, and displays the last durable history read-only. The walk is horizon-aware: a `git2 gc` collection stops the parent chain at the oldest kept operation rather than reporting a pruned parent as corruption.
@@ -197,9 +201,10 @@ Options:
 - `-n`, `--max-count <n>`: limit the number of *matching* entries (newest first); `0` prints nothing.
 - `--kind <kind>`: match the rendered kind exactly after stripping an optional `git2:` prefix, so `--kind undo` equals `--kind git2:undo` and `--kind 'reset --hard HEAD'` matches that full command; `--kind reset` does not match `git2:reset --hard HEAD`.
 - `--since <time>`: inclusive lower bound as Unix seconds (including negative values), `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ` (UTC). Invalid dates and overflowing numbers are refused.
-- `--oneline`: print `<12-hex-id> <unix-seconds> <kind> <summary>` for scripting.
+- `--path <path>...`: filter to operations whose before/after transitions added, modified, or removed a worktree file or semantic index entry matching any literal CWD-relative file or directory pathspec.
+- `--oneline`: print `<12-hex-id> <unix-seconds> <kind> <summary>` (plus ` # <message>` when an operation carries a `v2` label) for scripting.
 
-Default output keeps the immutable record line and adds exactly one summary line after it:
+Default output keeps the immutable record line and adds the summary line (plus `  message: <label>` when a `v2` label is present):
 
 ```text
 <64-char-operation-id> <unix-seconds> <kind> <64-char-before-view> -> <64-char-after-view>
@@ -453,6 +458,26 @@ Explicitly removes unreachable recovery records; it never prunes silently. It ve
 Without a keep flag it deletes only unreachable operations, views, and CAS payloads. `--keep-last N` keeps the N most recent operations (minimum 1); `--keep-days D` keeps the contiguous prefix from HEAD whose timestamps are within D days. The selected HEAD is always kept. The oldest kept operation is recorded durably in the additive `.git/git2/horizon` file before deletion, and `oplog`, `undo`, and `redo` stop at or refuse to cross it. `--dry-run` computes the identical plan without taking the advisory lock or touching a byte. Deletion order (horizon, operations oldest-first, views, then unreferenced content) makes interrupted runs safely resumable; `GIT2_GC_FAILPOINT=io:<after_horizon|before_delete:N|after_delete:N|after_complete>` injects errors in debug builds.
 
 Human output reports removed counts and bytes saved, before/after totals matching `git2 storage`, and `horizon: <64-hex | ->`. Porcelain keys are `dry_run`, `operations_removed`, `views_removed`, `cas_removed`, `bytes_removed`, `before_files`, `before_bytes`, `after_files`, `after_bytes`, `horizon` (`-` when none).
+
+## `git2 verify`
+
+```text
+git2 verify
+```
+
+Runs a strictly read-only integrity audit of the private `.git/git2/` recovery store without acquiring or creating `.git/git2/lock` and without modifying or pruning any record. It validates top-level control files, decodes and SHA-256-verifies every operation and view, streams and verifies every CAS payload (detecting single-bit flips, truncation, and trailing bytes), checks `HEAD` and `horizon` reachability with parent-cycle detection, audits any active `pending/active` or `pending/delegated` record and referenced payloads, checks retained Git object closures, flags dangling view/CAS references on unreachable records, and emits warnings (rather than failure) for corrupt rebuildable `statcache` files or temporary debris. Exits `0` with a summary on a clean store and non-zero with scoped diagnostics on any integrity error.
+
+## `git2 sidecar`
+
+```text
+git2 sidecar export <archive>
+git2 sidecar import <archive>
+```
+
+Archives and restores a worktree's `.git/git2/` sidecar in a verified, SHA-256-checksummed binary archive (`git2-sidecar-archive\0\x01`).
+
+- `export <archive>`: acquires the advisory lock, refuses active `pending/` records or existing `<archive>` paths, runs a full `git2 verify` audit first, and streams allowlisted sidecar files (`format`, `policy`, `HEAD`, optional `horizon`, `operations/`, `views/`, `cas/`) to `<archive>` without replacing an existing file.
+- `import <archive>`: requires an unadopted repository (`<git_dir>/git2` absent), verifies the archive header, repository object format, path allowlist, per-record size bounds, and full archive SHA-256 inside a private staging directory, runs full `verify_store` validation, and atomically publishes `<git_dir>/git2` with `NOREPLACE` (leaving `<git_dir>` completely clean on any refusal). Use `export` before `git worktree remove` to preserve a linked worktree's recovery history.
 
 ## `git2 debug hash-object`
 

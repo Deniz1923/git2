@@ -50,9 +50,13 @@ pub mod restore;
 #[cfg(unix)]
 pub mod restore_path;
 #[cfg(unix)]
+pub mod restore_view_path;
+#[cfg(unix)]
 pub mod retention;
 #[cfg(unix)]
 pub mod show;
+#[cfg(unix)]
+pub mod sidecar;
 #[cfg(unix)]
 pub mod signing;
 #[cfg(unix)]
@@ -74,6 +78,10 @@ pub mod tag;
 pub mod transaction;
 #[cfg(unix)]
 pub mod undo;
+#[cfg(unix)]
+pub mod verify;
+#[cfg(unix)]
+pub mod view_inspect;
 
 #[cfg(unix)]
 pub use commit::CommitOptions;

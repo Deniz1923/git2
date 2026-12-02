@@ -261,6 +261,7 @@ fn captures_a_new_checkpoint_without_rewriting_earlier_v2_views() {
             after: old_view_id,
             kind: OperationKind::Adopt,
             timestamp_seconds: 0,
+            message: None,
         })
         .unwrap();
     store.set_head(old_operation_id).unwrap();

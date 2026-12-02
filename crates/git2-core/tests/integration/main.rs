@@ -52,4 +52,6 @@ mod streaming;
 #[cfg(unix)]
 mod submodules_sparse;
 #[cfg(unix)]
+mod surgical_view;
+#[cfg(unix)]
 mod transaction;

@@ -48,3 +48,5 @@ mod storage_gc_cli;
 mod streaming_cli;
 #[cfg(all(unix, debug_assertions))]
 mod submodules_sparse_cli;
+#[cfg(unix)]
+mod surgical_view_cli;

@@ -356,6 +356,7 @@ fn undo_refuses_to_cross_the_horizon_from_the_cli() {
             after: view,
             kind: OperationKind::ExternalGit,
             timestamp_seconds: 1,
+            message: None,
         })
         .unwrap();
     store.set_head(stat_only).unwrap();

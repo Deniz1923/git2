@@ -5,7 +5,7 @@
 The project uses ordinary Git repositories as its interchange format. It adds a private, clone-local operation history under `.git/git2/` and is being developed as a learning-first, portfolio-grade implementation of Git’s local mechanics.
 
 > [!WARNING]
-> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11–19 (`v0.2`–`v0.4` are complete); Milestones 20–37 (`v0.5`–`v1.1+`) remain Planned or Future. Always evaluate in disposable clones and keep external backups.
+> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11–20 (`v0.2`–`v0.5` start); Milestones 21–37 (`v0.5`–`v1.1+`) remain Planned or Future. Always evaluate in disposable clones and keep external backups.
 
 ## Current status
 
@@ -32,6 +32,7 @@ The project uses ordinary Git repositories as its interchange format. It adds a 
 | Expanded repository support | Implemented | Linked worktrees and `.git` files (per-worktree sidecars), sparse checkouts with a regular index, opaque submodule gitlinks, and SHA-256 object format |
 | Delegated history commands | Implemented | `merge`, `rebase`, `cherry-pick`, `revert` with `--continue`/`--abort` over `pending/delegated`; conflict stops exit 1 |
 | Reflogs, signing & hooks | Implemented | Git reflog writes under `core.logAllRefUpdates`; GPG/SSH signing (`-S`, `tag -s/-u`, `gpg.format`); opt-in hooks (`git2.runHooks`, `--run-hooks`, `--no-verify`) with pre-hook snapshots |
+| Surgical view recovery & archiving | Implemented | `restore --view <id|prefix> -- <path>...`, `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, read-only `verify`, and SHA-256-verified `sidecar export|import` |
 
 See the [full roadmap](docs/roadmap.md) (`v0.1` through `v1.1+`) for completed work, upcoming milestones, and exit criteria.
 
@@ -44,7 +45,7 @@ Git already has reflogs and recoverable objects, but recovery is fragmented acro
 3. Record the before/after transition in an immutable local operation log.
 4. Let the user restore an earlier view without rewriting or deleting that history.
 
-The current build implements all of `v0.1` plus Milestones 11–19: private format-3 storage, external-change import, the 4-phase pending-transaction journal, verified `restore --view`, `recover`, `reset`, `undo`/`redo`, `add`, `commit`/`commit --amend`, bounded `log`, `branch`, `switch`, `tag`, `diff`, `show`, path-scoped `restore`, `clean`, `stash`, `storage`, `gc`, `oplog` filters, delegated `merge`/`rebase`/`cherry-pick`/`revert`, plus delegated `remote`, `clone`, `fetch`, `pull`, and `push`. Git reflog writes, GPG/SSH signing, and opt-in client hooks are integrated with native mutations. M16 adds the stat cache and concurrent-Git consistency checks; M18 adds linked worktrees, submodule gitlinks/sparse checkouts, and SHA-256 repositories. Milestones 20–37 are not started.
+The current build implements all of `v0.1` plus Milestones 11–20: private format-3 storage, external-change import, the 4-phase pending-transaction journal, verified whole-view and surgical path `restore --view`, `recover`, `reset`, `undo`/`redo`, `add`, `commit`/`commit --amend`, bounded `log`, `branch`, `switch`, `tag`, `diff` (and `diff --view`), `show` (and `show --view`), path-scoped `restore`, `clean`, `stash`, `storage`, `gc`, `verify`, `sidecar export`/`import`, `checkpoint -m`, `oplog` filters (including `--path`), delegated `merge`/`rebase`/`cherry-pick`/`revert`, plus delegated `remote`, `clone`, `fetch`, `pull`, and `push`. Git reflog writes, GPG/SSH signing, and opt-in client hooks are integrated with native mutations. M16 adds the stat cache and concurrent-Git consistency checks; M18 adds linked worktrees, submodule gitlinks/sparse checkouts, and SHA-256 repositories. Milestones 21–37 remain Planned or Future.
 
 ## Supported environment
 
@@ -116,7 +117,7 @@ bash scripts/demo.sh
 
 ```text
 git2 adopt [--max-file-mib <MiB>]
-git2 checkpoint
+git2 checkpoint [-m|--message <label>]
 git2 add [--all] [--] [<path>...]
 git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]
 git2 stash [push [-u|--include-untracked] [-m <msg>]] | list | show [-p] [<stash>] | apply [<stash>] | pop [<stash>] | drop [<stash>]
@@ -128,15 +129,19 @@ git2 tag [-l] | <name> [<target>] | -a -m <message> [-s|-u <keyid>] <name> [<tar
 git2 reset [--soft | --mixed | --hard] [<commit>]
 git2 undo [--dry-run]
 git2 redo [--dry-run]
-git2 restore --view <id|prefix> [--dry-run]
+git2 restore --view <id|prefix> [--dry-run] [-- <path>...]
 git2 restore [--staged] [--worktree] [-s|--source <rev>] [--dry-run] [--] <path>...
 git2 recover [--status | --rollback]
 git2 status [-z|--nul] [-M|--find-renames[=<n>]]
-git2 oplog [-n|--max-count <n>] [--oneline] [--kind <kind>] [--since <time>]
+git2 oplog [-n|--max-count <n>] [--oneline] [--kind <kind>] [--since <time>] [--path <path>...]
 git2 storage [--porcelain]
 git2 gc [--dry-run] [--keep-last <N> | --keep-days <days>] [--porcelain]
+git2 verify
+git2 sidecar export <archive> | import <archive>
 git2 diff [--staged|--cached] [--stat] [<commit> [<commit>]] [--] [<path>...]
+git2 diff --view <id|prefix> [<id|prefix>] [--stat] [--] [<path>...]
 git2 show [<object>]
+git2 show --view <id|prefix> [<path>]
 git2 merge [--ff-only | --no-ff] [-m <msg>] <commit> | --continue | --abort
 git2 rebase [--onto <newbase>] <upstream> | --continue | --abort
 git2 cherry-pick <commit>... | --continue | --abort

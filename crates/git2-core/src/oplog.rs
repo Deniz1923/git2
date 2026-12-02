@@ -5,12 +5,18 @@
 //! text by comparing each operation's durable before/after views.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::Path;
 
 use bstr::BString;
+use gix::index::entry::Flags;
 
 use crate::recovery::{
-    ContentId, FileRecord, Operation, OperationKind, RecoveryStore, SHORT_PREFIX_HEX_LEN,
+    ContentId, FileRecord, MAX_CAS_BYTES, Operation, OperationKind, RecoveryStore,
+    SHORT_PREFIX_HEX_LEN, View,
 };
+use crate::repository::{decode_index_in, validate_index};
+use crate::stage::resolve_literal_args;
 use crate::transaction::escape_path_bytes;
 use crate::{Error, Result};
 
@@ -23,6 +29,8 @@ pub struct OplogOptions {
     pub kind: Option<BString>,
     /// Inclusive lower bound in Unix seconds.
     pub since: Option<i64>,
+    /// Normalized repository-relative literal paths or directories to filter by.
+    pub paths: Vec<BString>,
 }
 
 /// One durable operation together with its rendered kind and change summary.
@@ -71,7 +79,10 @@ impl ChangeSummary {
     pub fn between(store: &RecoveryStore, before: ContentId, after: ContentId) -> Result<Self> {
         let before_view = store.read_view(before)?;
         let after_view = store.read_view(after)?;
+        Ok(Self::between_views(&before_view, &after_view))
+    }
 
+    fn between_views(before_view: &View, after_view: &View) -> Self {
         let before_files: BTreeMap<Vec<u8>, &FileRecord> = before_view
             .files
             .iter()
@@ -131,7 +142,7 @@ impl ChangeSummary {
             }
         }
 
-        Ok(Self {
+        Self {
             files_added,
             files_modified,
             files_removed,
@@ -140,7 +151,7 @@ impl ChangeSummary {
             refs_updated,
             refs_deleted,
             head_moved: before_view.head != after_view.head,
-        })
+        }
     }
 
     /// Compact single-token-per-scope summary used by `--oneline`.
@@ -178,6 +189,16 @@ pub fn kind_label(kind: &OperationKind) -> String {
     }
 }
 
+/// Normalize literal CWD-relative CLI paths into repository-relative filter specs.
+///
+/// # Errors
+///
+/// Returns an error if any path is empty, contains NUL, escapes the worktree, or
+/// targets `.git` metadata.
+pub fn normalize_paths(workdir: &Path, cwd: &Path, paths: &[OsString]) -> Result<Vec<BString>> {
+    resolve_literal_args(workdir, cwd, paths)
+}
+
 /// Walk the durable history newest first, applying `options` before computing summaries.
 ///
 /// # Errors
@@ -207,8 +228,19 @@ pub fn read(store: &RecoveryStore, options: &OplogOptions) -> Result<Vec<OplogEn
         {
             continue;
         }
+        let before_view = store.read_view(operation.before)?;
+        let after_view = if operation.after == operation.before {
+            before_view.clone()
+        } else {
+            store.read_view(operation.after)?
+        };
+        let summary = ChangeSummary::between_views(&before_view, &after_view);
+        if !options.paths.is_empty()
+            && !operation_touches_paths(store, &before_view, &after_view, &summary, &options.paths)?
+        {
+            continue;
+        }
         let kind = BString::from(kind_label(&operation.kind).into_bytes());
-        let summary = ChangeSummary::between(store, operation.before, operation.after)?;
         entries.push(OplogEntry {
             id,
             operation,
@@ -217,6 +249,85 @@ pub fn read(store: &RecoveryStore, options: &OplogOptions) -> Result<Vec<OplogEn
         });
     }
     Ok(entries)
+}
+
+fn operation_touches_paths(
+    store: &RecoveryStore,
+    before_view: &View,
+    after_view: &View,
+    summary: &ChangeSummary,
+    specs: &[BString],
+) -> Result<bool> {
+    if summary
+        .files_added
+        .iter()
+        .chain(summary.files_modified.iter())
+        .chain(summary.files_removed.iter())
+        .any(|path| path_matches_any(specs, path.as_slice()))
+    {
+        return Ok(true);
+    }
+    if !summary.index_changed {
+        return Ok(false);
+    }
+    let touched = index_touched_paths(store, before_view, after_view)?;
+    Ok(touched
+        .iter()
+        .any(|path| path_matches_any(specs, path.as_slice())))
+}
+
+fn path_matches_any(specs: &[BString], path: &[u8]) -> bool {
+    specs.iter().any(|spec| {
+        let spec = spec.as_slice();
+        spec.is_empty()
+            || path == spec
+            || (path.starts_with(spec) && path.get(spec.len()).copied() == Some(b'/'))
+    })
+}
+
+type IndexEntryMap = BTreeMap<(BString, u32), (gix::index::entry::Mode, gix::ObjectId, Flags)>;
+
+fn index_touched_paths(
+    store: &RecoveryStore,
+    before_view: &View,
+    after_view: &View,
+) -> Result<Vec<BString>> {
+    let before = load_semantic_index_map(store, before_view)?;
+    let after = load_semantic_index_map(store, after_view)?;
+    let mut touched = Vec::new();
+    for (key, after_val) in &after {
+        if before.get(key) != Some(after_val) {
+            touched.push(key.0.clone());
+        }
+    }
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            touched.push(key.0.clone());
+        }
+    }
+    Ok(touched)
+}
+
+fn load_semantic_index_map(store: &RecoveryStore, view: &View) -> Result<IndexEntryMap> {
+    let Some(index_id) = view.index else {
+        return Ok(IndexEntryMap::new());
+    };
+    let bytes = store.read_content_bounded(index_id, MAX_CAS_BYTES)?;
+    let state = decode_index_in(&bytes, view.object_format)?;
+    validate_index(&state)?;
+    let mask =
+        Flags::STAGE_MASK | Flags::ASSUME_VALID | Flags::INTENT_TO_ADD | Flags::SKIP_WORKTREE;
+    let mut map = IndexEntryMap::new();
+    for entry in state.entries() {
+        map.insert(
+            (
+                BString::from(entry.path(&state).to_vec()),
+                entry.stage_raw(),
+            ),
+            (entry.mode, entry.id, entry.flags & mask),
+        );
+    }
+    Ok(map)
 }
 
 /// Format the unchanged default `oplog` record line.
@@ -236,13 +347,50 @@ pub fn format_default_line(entry: &OplogEntry) -> String {
 #[must_use]
 pub fn format_oneline(entry: &OplogEntry) -> String {
     let hex = entry.id.to_hex();
-    format!(
+    let base = format!(
         "{} {} {} {}",
         &hex[..SHORT_PREFIX_HEX_LEN],
         entry.operation.timestamp_seconds,
         kind_label(&entry.operation.kind),
         entry.summary.oneline()
-    )
+    );
+    match &entry.operation.message {
+        Some(message) => format!("{base} # {}", escape_message_bytes(message.as_ref())),
+        None => base,
+    }
+}
+
+/// Format the optional human/script label line printed after the summary line.
+#[must_use]
+pub fn format_message_line(operation: &Operation) -> Option<String> {
+    operation
+        .message
+        .as_ref()
+        .map(|message| format!("  message: {}", escape_message_bytes(message.as_ref())))
+}
+
+pub(crate) fn escape_message_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            match ch {
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\\' => out.push_str("\\\\"),
+                c if c.is_control() => {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "\\x{:02x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        for &byte in chunk.invalid() {
+            use std::fmt::Write as _;
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    out
 }
 
 /// Format the additional human-readable summary line printed after each default record.

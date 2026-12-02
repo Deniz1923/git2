@@ -11,11 +11,14 @@ use git2_core::redo::{self, RedoOutcome};
 use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::restore;
 use git2_core::restore_path::{self, PathRestoreOptions, PathRestoreOutcome};
+use git2_core::restore_view_path::{self, ViewPathRestoreOutcome};
+use git2_core::sidecar;
 use git2_core::transaction::{self, RecoveryOutcome, RecoveryRepository};
 use git2_core::undo::{self, UndoOutcome};
+use git2_core::verify::{self, PendingAudit};
 
 use super::{ensure_no_pending, phase_label, print_preview_changes};
-use crate::cli::{OplogArgs, RestoreArgs};
+use crate::cli::{OplogArgs, RestoreArgs, SidecarArgs, SidecarCommand};
 use crate::failpoints::gc_failpoint_hook;
 #[cfg(debug_assertions)]
 use crate::failpoints::test_failpoint_hook;
@@ -46,17 +49,24 @@ pub(crate) fn run_adopt(max_file_mib: u64) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn run_checkpoint() -> anyhow::Result<()> {
+pub(crate) fn run_checkpoint(message: Option<&str>) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let imported = repository
-        .checkpoint()
+        .checkpoint_with_message(message.map(str::as_bytes))
         .context("could not save a checkpoint")?;
-    println!(
-        "checkpointed {} files ({} bytes) as view {}",
-        imported.file_count, imported.content_bytes, imported.view_id
-    );
+    if message.is_some() {
+        println!(
+            "checkpointed {} files ({} bytes) as view {} as operation {}",
+            imported.file_count, imported.content_bytes, imported.view_id, imported.operation_id
+        );
+    } else {
+        println!(
+            "checkpointed {} files ({} bytes) as view {}",
+            imported.file_count, imported.content_bytes, imported.view_id
+        );
+    }
     Ok(())
 }
 
@@ -75,9 +85,27 @@ pub(crate) fn run_restore(args: &RestoreArgs) -> anyhow::Result<()> {
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     if let Some(raw_view) = &args.view {
-        let store =
-            RecoveryStore::open(repository.git_dir()).context("repository is not adopted")?;
+        let store = RecoveryStore::open(repository.git_dir())
+            .context("repository is not adopted")?
+            .with_format(repository.object_format());
         let view = resolve_view_argument(&store, raw_view)?;
+        if !args.paths.is_empty() {
+            let cwd =
+                std::env::current_dir().context("could not determine current working directory")?;
+            if args.dry_run {
+                let plan = restore_view_path::plan(&repository, &cwd, view, &args.paths)
+                    .with_context(|| format!("could not plan path restore from view {view}"))?;
+                print_preview_changes(plan.changes());
+                return Ok(());
+            }
+            let outcome = run_restore_view_path_apply(&repository, &cwd, view, &args.paths)
+                .with_context(|| format!("could not restore paths from view {view}"))?;
+            println!(
+                "restored {} path(s) from view {} at view {} as operation {}",
+                outcome.matched_paths, view, outcome.after_view, outcome.operation_id
+            );
+            return Ok(());
+        }
         if args.dry_run {
             let plan = restore::plan(&repository, view)
                 .with_context(|| format!("could not plan restore to view {view}"))?;
@@ -168,6 +196,26 @@ fn run_restore_apply(
     view: ContentId,
 ) -> git2_core::Result<ContentId> {
     restore::apply(repository, view)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_restore_view_path_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    view: ContentId,
+    paths: &[OsString],
+) -> git2_core::Result<ViewPathRestoreOutcome> {
+    restore_view_path::apply_with_hook(repository, cwd, view, paths, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_restore_view_path_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    view: ContentId,
+    paths: &[OsString],
+) -> git2_core::Result<ViewPathRestoreOutcome> {
+    restore_view_path::apply(repository, cwd, view, paths)
 }
 
 #[cfg(all(unix, debug_assertions))]
@@ -281,12 +329,21 @@ pub(crate) fn run_oplog(args: &OplogArgs) -> anyhow::Result<()> {
         .as_deref()
         .map(|value| oplog::parse_since(value.as_bytes()).context("invalid --since"))
         .transpose()?;
+    let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
+    let paths = if args.paths.is_empty() {
+        Vec::new()
+    } else {
+        let cwd =
+            std::env::current_dir().context("could not determine current working directory")?;
+        oplog::normalize_paths(recovery.workdir(), &cwd, &args.paths)
+            .context("invalid --path filter")?
+    };
     let options = OplogOptions {
         max_count: args.max_count,
         kind: args.kind.as_deref().map(oplog::kind_filter),
         since,
+        paths,
     };
-    let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
     let store = if let Some(summary) =
         transaction::pending(&recovery).context("could not inspect pending transaction")?
     {
@@ -312,6 +369,9 @@ pub(crate) fn run_oplog(args: &OplogArgs) -> anyhow::Result<()> {
         } else {
             writeln!(stdout, "{}", oplog::format_default_line(entry))?;
             writeln!(stdout, "{}", oplog::format_summary_line(&entry.summary))?;
+            if let Some(line) = oplog::format_message_line(&entry.operation) {
+                writeln!(stdout, "{line}")?;
+            }
         }
     }
     Ok(())
@@ -447,6 +507,80 @@ pub(crate) fn run_gc(
         );
         println!("after: {after_count} files, {after_bytes} bytes");
         println!("horizon: {horizon_text}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_verify() -> anyhow::Result<()> {
+    let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
+    let report = verify::verify(&recovery).context("could not verify the recovery store")?;
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    if !report.is_ok() {
+        for issue in &report.issues {
+            eprintln!("error [{}]: {}", issue.scope, issue.message);
+        }
+        bail!("verification failed with {} issue(s)", report.issues.len());
+    }
+    let format_label = report
+        .object_format
+        .map_or_else(|| "unknown".to_owned(), |fmt| fmt.to_string());
+    let pending_label = match &report.pending {
+        PendingAudit::Clean => "clean".to_owned(),
+        PendingAudit::Active { phase, .. } => format!("active ({})", phase_label(*phase)),
+        PendingAudit::Delegated { .. } => "delegated".to_owned(),
+        PendingAudit::Corrupt => "corrupt".to_owned(),
+    };
+    println!(
+        "verified recovery store ({format_label}): {} operations, {} views, {} CAS payloads ({} retained objects), chain {}, pending: {pending_label}",
+        report.operations_checked,
+        report.views_checked,
+        report.cas_checked,
+        report.retained_objects_checked,
+        report.chain_length,
+    );
+    if let Some(horizon) = report.horizon {
+        println!("horizon: {horizon}");
+    }
+    if report.unreachable_records > 0 {
+        println!("unreachable: {} record(s)", report.unreachable_records);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_sidecar(args: &SidecarArgs) -> anyhow::Result<()> {
+    match &args.command {
+        SidecarCommand::Export { archive } => {
+            ensure_no_pending()?;
+            let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
+            let outcome =
+                sidecar::export(&recovery, archive).context("could not export sidecar archive")?;
+            let sha_prefix = &outcome.archive_sha256.to_hex()[..12];
+            println!(
+                "exported sidecar ({} files, {} bytes, sha256 {sha_prefix}) to {}",
+                outcome.entry_count,
+                outcome.archive_bytes,
+                archive.display()
+            );
+        }
+        SidecarCommand::Import { archive } => {
+            let repository = LocalRepository::discover(".")
+                .context("could not open this supported Git repository")?;
+            let outcome = sidecar::import(&repository, archive)
+                .context("could not import sidecar archive")?;
+            println!(
+                "imported sidecar ({} files: {} operations, {} views, {} CAS payloads, HEAD {}) from {}",
+                outcome.entry_count,
+                outcome.operations,
+                outcome.views,
+                outcome.cas,
+                outcome.head,
+                archive.display()
+            );
+        }
     }
     Ok(())
 }

@@ -15,6 +15,10 @@ use crate::{Error, Result};
 
 /// The operation record header, unchanged from format 1.
 pub(super) const OPERATION_MAGIC: &[u8] = b"git2-operation\0\x01";
+/// The versioned operation record header carrying an optional label message.
+pub(super) const OPERATION_MAGIC_V2: &[u8] = b"git2-operation\0\x02";
+/// Maximum byte length of an explicit operation label message.
+pub const MAX_OPERATION_MESSAGE_BYTES: usize = 64 * 1024;
 /// The view record header introduced with format 2 (SHA-1 repositories).
 pub(super) const VIEW_MAGIC: &[u8] = b"git2-view\0\x02";
 /// The versioned view header for SHA-256 repositories: a format byte follows.
@@ -606,10 +610,36 @@ pub struct Operation {
     pub after: ContentId,
     pub kind: OperationKind,
     pub timestamp_seconds: i64,
+    /// Optional human/script label (encodes using `git2-operation\0\x02` when present).
+    pub message: Option<BString>,
+}
+
+/// Validate an explicit operation label message.
+///
+/// Labels must be non-empty, contain non-whitespace content, contain no NUL bytes,
+/// and fit within [`MAX_OPERATION_MESSAGE_BYTES`].
+pub(crate) fn validate_operation_message(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(Error::UnsupportedRepository(
+            "checkpoint message must not be empty or whitespace only".to_owned(),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(Error::UnsupportedRepository(
+            "checkpoint message must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if bytes.len() > MAX_OPERATION_MESSAGE_BYTES {
+        return Err(Error::UnsupportedRepository(format!(
+            "checkpoint message of {} bytes exceeds the {MAX_OPERATION_MESSAGE_BYTES} byte limit",
+            bytes.len()
+        )));
+    }
+    Ok(())
 }
 
 impl Operation {
-    /// Encode this operation in the stable v1 binary format.
+    /// Encode this operation in its versioned binary format (`v1` without a message, `v2` with one).
     ///
     /// The exact encoded size is preflighted with checked arithmetic before any
     /// allocation, so an operation beyond the whole-record limit is refused without
@@ -618,18 +648,30 @@ impl Operation {
     /// # Errors
     ///
     /// Returns [`Error::CorruptRecovery`] if the encoded record would exceed the
-    /// whole-operation limit.
+    /// whole-operation limit or if an attached message is invalid.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let command: Option<&[u8]> = match &self.kind {
             OperationKind::Git2(command) => Some(command.as_ref()),
             OperationKind::Adopt | OperationKind::ExternalGit => None,
         };
-        let mut total = OPERATION_MAGIC.len() + 1 + DIGEST_LEN * 2 + size_of::<i64>() + 1;
+        let magic = if let Some(message) = &self.message {
+            validate_operation_message(message.as_ref()).map_err(|error| match error {
+                Error::UnsupportedRepository(msg) => Error::CorruptRecovery(msg),
+                other => other,
+            })?;
+            OPERATION_MAGIC_V2
+        } else {
+            OPERATION_MAGIC
+        };
+        let mut total = magic.len() + 1 + DIGEST_LEN * 2 + size_of::<i64>() + 1;
         if self.parent.is_some() {
             total += DIGEST_LEN;
         }
         if let Some(command) = command {
             total = add_sizes(total, add_sizes(size_of::<u64>(), command.len())?)?;
+        }
+        if let Some(message) = &self.message {
+            total = add_sizes(total, add_sizes(size_of::<u64>(), message.len())?)?;
         }
         if total > MAX_OPERATION_BYTES {
             return Err(Error::CorruptRecovery(format!(
@@ -637,7 +679,7 @@ impl Operation {
             )));
         }
         let mut output = Vec::with_capacity(total);
-        output.extend_from_slice(OPERATION_MAGIC);
+        output.extend_from_slice(magic);
         match self.parent {
             Some(parent) => {
                 output.push(1);
@@ -656,11 +698,14 @@ impl Operation {
                 write_bytes(&mut output, command.as_ref());
             }
         }
+        if let Some(message) = &self.message {
+            write_bytes(&mut output, message.as_ref());
+        }
         debug_assert_eq!(output.len(), total);
         Ok(output)
     }
 
-    /// Decode and validate an operation record.
+    /// Decode and validate a v1 or v2 operation record.
     ///
     /// # Errors
     ///
@@ -673,9 +718,17 @@ impl Operation {
             )));
         }
         let mut input = bytes;
-        take_exact(&mut input, OPERATION_MAGIC.len())
-            .filter(|magic| *magic == OPERATION_MAGIC)
+        let magic = take_exact(&mut input, OPERATION_MAGIC.len())
             .ok_or_else(|| Error::CorruptRecovery("invalid operation header".to_owned()))?;
+        let has_message = if magic == OPERATION_MAGIC {
+            false
+        } else if magic == OPERATION_MAGIC_V2 {
+            true
+        } else {
+            return Err(Error::CorruptRecovery(
+                "invalid operation header".to_owned(),
+            ));
+        };
         let parent = match take_byte(&mut input)? {
             0 => None,
             1 => Some(read_content_id(&mut input, "parent operation")?),
@@ -701,6 +754,16 @@ impl Operation {
                 )));
             }
         };
+        let message = if has_message {
+            let msg = read_bytes(&mut input)?;
+            validate_operation_message(msg.as_ref()).map_err(|error| match error {
+                Error::UnsupportedRepository(text) => Error::CorruptRecovery(text),
+                other => other,
+            })?;
+            Some(msg)
+        } else {
+            None
+        };
         if !input.is_empty() {
             return Err(Error::CorruptRecovery(
                 "operation has trailing bytes".to_owned(),
@@ -712,6 +775,7 @@ impl Operation {
             after,
             kind,
             timestamp_seconds,
+            message,
         })
     }
 }

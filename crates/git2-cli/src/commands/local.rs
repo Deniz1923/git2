@@ -21,6 +21,8 @@ use git2_core::stash::{self, StashOptions};
 use git2_core::status::StatusOptions;
 use git2_core::switch::{self, SwitchOutcome, SwitchTarget};
 use git2_core::tag::{self, TagOutcome};
+use git2_core::transaction::RecoveryRepository;
+use git2_core::view_inspect::{self, ViewDiffOptions};
 
 use super::ensure_no_pending;
 use crate::cli::{
@@ -54,16 +56,42 @@ pub(crate) fn run_status(nul: bool, find_renames: Option<RenameThreshold>) -> an
 #[cfg(unix)]
 pub(crate) fn run_diff(
     staged: bool,
+    view: Option<&str>,
     stat: bool,
     args: &[OsString],
     paths: &[OsString],
 ) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
-    let repository =
-        LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let separator = std::env::args_os()
         .skip(1)
         .any(|arg| arg == OsStr::new("--"));
+    if let Some(raw_view) = view {
+        let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
+        let store = view_inspect::bound_store(&recovery);
+        let base_view = view_inspect::resolve_view_id(&store, raw_view)
+            .with_context(|| format!("could not resolve --view {raw_view}"))?;
+        let (target_view, resolved_paths) = view_inspect::resolve_view_diff_args(
+            &recovery, &cwd, base_view, args, paths, separator,
+        )
+        .context("could not resolve view diff arguments")?;
+        let output = view_inspect::diff_views(
+            &recovery,
+            &cwd,
+            &ViewDiffOptions {
+                base_view,
+                target_view,
+                stat,
+                paths: &resolved_paths,
+            },
+        )
+        .context("could not calculate view diff")?;
+        return io::stdout()
+            .lock()
+            .write_all(&output)
+            .context("could not write diff to standard output");
+    }
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let (commits, paths) = diff::resolve_diff_args(&repository, &cwd, args, paths, separator)
         .context("could not resolve diff arguments")?;
     let output = diff::diff(
@@ -84,10 +112,43 @@ pub(crate) fn run_diff(
 }
 
 #[cfg(unix)]
-pub(crate) fn run_show(object: Option<&str>) -> anyhow::Result<()> {
+pub(crate) fn run_show(view: Option<&str>, object: Option<&OsStr>) -> anyhow::Result<()> {
+    if let Some(raw_view) = view {
+        let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
+        let store = view_inspect::bound_store(&recovery);
+        let view_id = view_inspect::resolve_view_id(&store, raw_view)
+            .with_context(|| format!("could not resolve --view {raw_view}"))?;
+        let mut stdout = io::stdout().lock();
+        if let Some(path) = object {
+            let cwd =
+                std::env::current_dir().context("could not determine current working directory")?;
+            view_inspect::show_view_path(
+                &store,
+                recovery.workdir(),
+                &cwd,
+                view_id,
+                path,
+                &mut stdout,
+            )
+            .with_context(|| format!("could not show path from view {view_id}"))?;
+        } else {
+            let output = view_inspect::show_view_metadata(&store, view_id)
+                .with_context(|| format!("could not inspect view {view_id}"))?;
+            stdout
+                .write_all(&output)
+                .context("could not write view metadata to standard output")?;
+        }
+        return Ok(());
+    }
+    let object_str = object
+        .map(|raw| {
+            raw.to_str()
+                .context("object or revision argument must be valid UTF-8")
+        })
+        .transpose()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    let output = show::show(&repository, object).context("could not show object")?;
+    let output = show::show(&repository, object_str).context("could not show object")?;
     io::stdout()
         .lock()
         .write_all(&output)

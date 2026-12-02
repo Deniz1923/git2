@@ -95,7 +95,11 @@ pub(crate) enum Command {
 
     /// Save an explicit checkpoint of an adopted repository.
     #[cfg(unix)]
-    Checkpoint,
+    Checkpoint {
+        /// Optional human or script label recorded on the checkpoint operation.
+        #[arg(short = 'm', long = "message", value_name = "LABEL")]
+        message: Option<String>,
+    },
 
     /// Stage literal file or directory paths (including deletions) or `--all` into the index.
     #[cfg(unix)]
@@ -259,6 +263,14 @@ pub(crate) enum Command {
         porcelain: bool,
     },
 
+    /// Audit the integrity of the private .git/git2/ recovery store read-only.
+    #[cfg(unix)]
+    Verify,
+
+    /// Export or import a verified `.git/git2/` recovery sidecar archive.
+    #[cfg(unix)]
+    Sidecar(SidecarArgs),
+
     /// Remove unreachable recovery records, optionally past a retention horizon.
     #[cfg(unix)]
     Gc {
@@ -305,14 +317,18 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Diff {
         /// Compare HEAD (or the given commit) with the index instead of the working tree.
-        #[arg(long, visible_alias = "cached")]
+        #[arg(long, visible_alias = "cached", conflicts_with = "view")]
         staged: bool,
+
+        /// Compare a saved recovery view against another view or the live repository.
+        #[arg(long, value_name = "VIEW", conflicts_with = "staged")]
+        view: Option<String>,
 
         /// Show a compact diffstat instead of the full patch.
         #[arg(long)]
         stat: bool,
 
-        /// Commit revisions or literal paths; Git-style disambiguation applies without `--`.
+        /// Commit revisions, target view, or literal paths; disambiguation applies without `--`.
         #[arg(value_name = "ARG")]
         args: Vec<OsString>,
 
@@ -321,12 +337,16 @@ pub(crate) enum Command {
         paths: Vec<OsString>,
     },
 
-    /// Inspect a commit, tag, tree, or blob object (defaults to HEAD).
+    /// Inspect a commit, tag, tree, or blob object (defaults to HEAD), or a recovery view.
     #[cfg(unix)]
     Show {
-        /// Revision or object ID to inspect.
+        /// Inspect metadata or a captured file from a saved recovery view (full or 8+ hex prefix).
+        #[arg(long, value_name = "VIEW")]
+        view: Option<String>,
+
+        /// Revision/object ID to inspect, or literal file path when `--view` is given.
         #[arg(value_name = "OBJECT")]
-        object: Option<String>,
+        object: Option<OsString>,
     },
 
     /// Manage configured remote repositories (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`).
@@ -469,6 +489,28 @@ pub(crate) enum StashCommand {
 
 #[cfg(unix)]
 #[derive(Args)]
+pub(crate) struct SidecarArgs {
+    #[command(subcommand)]
+    pub(crate) command: SidecarCommand,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+pub(crate) enum SidecarCommand {
+    /// Export the verified `.git/git2/` sidecar to a new SHA-256-checked archive file.
+    Export {
+        /// Destination archive file path (must not already exist).
+        archive: PathBuf,
+    },
+    /// Import and verify a sidecar archive into an unadopted repository.
+    Import {
+        /// Source archive file path created by `git2 sidecar export`.
+        archive: PathBuf,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Args)]
 pub(crate) struct OplogArgs {
     /// Limit the number of matching operations shown (newest first).
     #[arg(short = 'n', long = "max-count", value_name = "N")]
@@ -485,6 +527,10 @@ pub(crate) struct OplogArgs {
     /// Show operations at or after Unix seconds, YYYY-MM-DD, or YYYY-MM-DDTHH:MM:SSZ.
     #[arg(long, value_name = "TIME")]
     pub(crate) since: Option<String>,
+
+    /// Show only operations touching these literal files or directories.
+    #[arg(long = "path", value_name = "PATH", num_args = 1.., action = clap::ArgAction::Append)]
+    pub(crate) paths: Vec<OsString>,
 }
 
 #[cfg(unix)]
@@ -517,11 +563,11 @@ pub(crate) struct BranchArgs {
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct RestoreArgs {
     /// Recovery view identifier: full 64-character ID or a unique prefix of at least 8 hex
-    /// characters (mutually exclusive with paths and flags).
+    /// characters (whole view when `<PATH>...` is omitted, or surgical path recovery with `-- <PATH>...`).
     #[arg(
         long,
         value_name = "VIEW",
-        conflicts_with_all = ["staged", "worktree", "source", "paths"]
+        conflicts_with_all = ["staged", "worktree", "source"]
     )]
     pub(crate) view: Option<String>,
 

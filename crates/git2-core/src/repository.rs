@@ -16,7 +16,7 @@ use crate::object::ObjectFormat;
 use crate::paths::{CheckedRoot, EntryCapture, PathEntryKind};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_FIELD_BYTES, Operation,
-    OperationKind, RecoveryLock, RecoveryStore, View, check_view_size,
+    OperationKind, RecoveryLock, RecoveryStore, View, check_view_size, validate_operation_message,
 };
 use crate::retention::{self, Root};
 use crate::statcache::StatCache;
@@ -400,6 +400,7 @@ impl LocalRepository {
             after: persisted.view_id,
             kind: OperationKind::Adopt,
             timestamp_seconds: current_timestamp_seconds(),
+            message: None,
         };
         let operation_id = store.put_operation(&operation)?;
         store.set_head(operation_id)?;
@@ -438,6 +439,28 @@ impl LocalRepository {
     /// Returns an error if a complete object graph cannot be captured, the store is
     /// unavailable, or another git2 process holds the lock.
     pub fn checkpoint(&self) -> Result<ExternalImport> {
+        self.checkpoint_with_message(None)
+    }
+
+    /// Record an explicit checkpoint with an optional human or script label.
+    ///
+    /// When `message` is `None`, an unchanged repository reuses the current operation and
+    /// view without appending history. When `message` is `Some(label)`, a new labeled
+    /// `git2:checkpoint` operation is always recorded so explicit labels are never dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `message` is empty, whitespace-only, contains NUL bytes, or exceeds
+    /// the label limit, or if the repository is unadopted, has a pending transaction, cannot be
+    /// captured safely, or another `git2` writer holds the lock.
+    pub fn checkpoint_with_message(&self, message: Option<&[u8]>) -> Result<ExternalImport> {
+        let label = match message {
+            Some(bytes) => {
+                validate_operation_message(bytes)?;
+                Some(BString::from(bytes))
+            }
+            None => None,
+        };
         if !RecoveryStore::exists(&self.git_dir)? {
             return Err(Error::UnsupportedRepository(
                 "run `git2 adopt` before saving a checkpoint".to_owned(),
@@ -445,11 +468,51 @@ impl LocalRepository {
         }
         let store = RecoveryStore::open(&self.git_dir)?.with_format(self.format);
         let lock = store.try_lock()?;
-        self.record_view_locked(
-            &store,
-            &lock,
-            OperationKind::Git2(BString::from("checkpoint")),
-        )
+        if let Some(label) = label {
+            self.record_labeled_checkpoint_locked(&store, &lock, label)
+        } else {
+            self.record_view_locked(
+                &store,
+                &lock,
+                OperationKind::Git2(BString::from("checkpoint")),
+            )
+        }
+    }
+
+    fn record_labeled_checkpoint_locked(
+        &self,
+        store: &RecoveryStore,
+        _lock: &RecoveryLock,
+        label: BString,
+    ) -> Result<ExternalImport> {
+        if store.has_pending()? {
+            return Err(Error::UnsupportedRepository(
+                "a pending transaction exists; recover it before recording new history".to_owned(),
+            ));
+        }
+        let parent = store.head()?;
+        let before = store.current_view()?;
+        let before_view = store.read_view(before)?;
+        let known = known_cas_for_view(&before_view);
+        let draft = self.capture_draft(store.policy()?, CaptureSink::EnsureContent(store))?;
+        let persisted = self.persist_draft(store, draft, &known)?;
+        let operation = Operation {
+            parent: Some(parent),
+            before,
+            after: persisted.view_id,
+            kind: OperationKind::Git2(BString::from("checkpoint")),
+            timestamp_seconds: current_timestamp_seconds(),
+            message: Some(label),
+        };
+        let operation_id = store.put_operation(&operation)?;
+        store.set_head(operation_id)?;
+        Ok(ExternalImport {
+            changed: persisted.view_id != before,
+            operation_id,
+            view_id: persisted.view_id,
+            file_count: persisted.file_count,
+            content_bytes: persisted.content_bytes,
+        })
     }
 
     fn record_view_locked(
@@ -484,6 +547,7 @@ impl LocalRepository {
             after: persisted.view_id,
             kind,
             timestamp_seconds: current_timestamp_seconds(),
+            message: None,
         };
         let operation_id = store.put_operation(&operation)?;
         store.set_head(operation_id)?;
@@ -524,6 +588,7 @@ impl LocalRepository {
             after: persisted.view_id,
             kind,
             timestamp_seconds: current_timestamp_seconds(),
+            message: None,
         };
         let operation_id = store.put_operation(&operation)?;
         store.set_head(operation_id)?;

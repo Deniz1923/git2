@@ -38,6 +38,7 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D030 | Version recovery records by Git object format for SHA-256 repositories | Accepted |
 | D031 | Rebuildable stat cache with bounded-retry consistency checks | Accepted |
 | D032 | Amendment to D007: expanded repository support | Accepted |
+| D033 | Additive operation labels, surgical view-path restore, read-only `verify`, and SHA-256 sidecar archives | Accepted |
 
 ## D001 — ordinary Git remains the repository format
 
@@ -295,11 +296,19 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Consequences:** D007's historical statement is preserved as the v0.1 decision record; this entry is the current compatibility target. The compatibility matrix and CLI reference describe the supported layouts and the remaining refusals.
 
+## D033 — additive operation labels, surgical view-path restore, read-only `verify`, and SHA-256 sidecar archives
+
+**Context:** Milestone 20 needed optional human/script labels on checkpoints without invalidating existing format-3 operation IDs, surgical path recovery from saved views without disturbing unrelated live worktree/index/ref edits, a strictly lock-free integrity auditor, and a safe way to archive/restore per-worktree sidecars around `git worktree remove` without adding external archive dependencies.
+
+**Decision:** Keep format `3\n` intact and introduce `git2-operation\0\x02` (`v2`) only when an operation carries a validated non-empty, NUL-free label (`<= 64 KiB`); unlabeled operations continue writing `v1` byte-for-byte, while labeled checkpoints always record an operation even when `before == after`. Scope `git2 restore --view <id|prefix> -- <path>...` non-destructively to worktree paths matching `<path>` in the source view (leaving unrelated modified files, newer sibling files under a directory pathspec, `.git/index`, `HEAD`, and refs untouched, while enforcing D/F, ignore-profile, gitlink, and skip-worktree guards and verifying only target CAS payloads). Keep `git2 verify` strictly read-only without creating `.git/git2/lock`. Ship `git2 sidecar export|import` using a self-contained, path-allowlisted, SHA-256-checksummed binary archive (`git2-sidecar-archive\0\x01`) verified in a private staging directory before `renameat_with(..., NOREPLACE)` publication.
+
+**Consequences:** Existing `v1` operations and identifiers stay immutable; `undo` remains strict and continues refusing checkpoints; `verify` works safely even on read-only or damaged stores; and `sidecar export`/`import` require zero external compression/archive crates while guaranteeing atomic, format-checked, corruption-rejecting restoration.
+
 ## Open decisions
 
-Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), and D032 (current compatibility target). Remaining decisions for upcoming milestones:
+Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), and D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives). Remaining decisions for upcoming milestones:
 
-- operation-label / named-checkpoint additive format-3 metadata and `--json` schema versioning (`v0.5` M20–M21);
+- `--json` schema versioning and named checkpoint sessions (`v0.5` M21);
 - TLA+ trace-validation harness and continuous `cargo-fuzz` corpus design (`v0.5` M22);
 - strict unambiguous `checkout` shim semantics amending D019, global `alias git=git2` config/flag behavior, and pathspec/revision parsing (`v0.6` M23);
 - additive format-3 recovery-view representation for reftable refs, sparse indexes, shallow boundaries, and external clean/smudge filters / Git LFS (`v0.7` M26–M27);

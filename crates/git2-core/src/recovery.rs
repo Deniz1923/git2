@@ -30,15 +30,18 @@ use self::cas::{
     CAS_STREAM_CHUNK, CAS_ZLIB_OVERHEAD, compress_cas, read_cas_entry, stream_record_too_large,
     verify_cas_equal,
 };
+pub(crate) use self::codec::validate_operation_message;
 pub use self::codec::{
-    CapturePolicy, ContentId, FileKind, FileRecord, IdPrefix, MIN_PREFIX_HEX_LEN, Operation,
-    OperationKind, RecordKind, RetainedObject, SHORT_PREFIX_HEX_LEN, View, resolve_from_candidates,
+    CapturePolicy, ContentId, FileKind, FileRecord, IdPrefix, MAX_OPERATION_MESSAGE_BYTES,
+    MIN_PREFIX_HEX_LEN, Operation, OperationKind, RecordKind, RetainedObject, SHORT_PREFIX_HEX_LEN,
+    View, resolve_from_candidates,
 };
 use self::codec::{DIGEST_HEX_LEN, POLICY_MAGIC, parse_policy, policy_record, verify_id};
 pub(crate) use self::codec::{
     DIGEST_LEN, MAX_CAS_BYTES, MAX_FIELD_BYTES, MAX_OPERATION_BYTES, MAX_VIEW_BYTES, add_sizes,
-    check_count, check_view_size, checked_field, read_bytes, read_content_id, read_count,
-    read_fixed, read_fixed_bytes, read_u64, take_byte, take_exact, write_bytes, write_count,
+    check_count, check_view_size, check_view_size_for, checked_field, read_bytes, read_content_id,
+    read_count, read_fixed, read_fixed_bytes, read_u64, take_byte, take_exact, write_bytes,
+    write_count,
 };
 use self::disk::Directory;
 
@@ -133,6 +136,15 @@ impl RecoveryStore {
     pub fn open(git_dir: impl AsRef<Path>) -> Result<Self> {
         let handle = Directory::open_git_dir(git_dir.as_ref())?;
         let directory = handle.open_child("git2", false)?;
+        Self::open_validated(git_dir.as_ref().join("git2"), directory)
+    }
+
+    pub(crate) fn open_store_dir(store_dir: &Path) -> Result<Self> {
+        let directory = Directory::open_git_dir(store_dir)?;
+        Self::open_validated(store_dir.to_path_buf(), directory)
+    }
+
+    fn open_validated(root: PathBuf, directory: Directory) -> Result<Self> {
         let actual = required_entry(
             directory.read_with_permissions("format", 32, false),
             "format",
@@ -161,7 +173,7 @@ impl RecoveryStore {
             required_entry(directory.open_child(namespace, true), namespace)?;
         }
         let store = Self {
-            root: git_dir.as_ref().join("git2"),
+            root,
             directory,
             expected_format: None,
         };
@@ -745,6 +757,7 @@ mod tests {
             after: id,
             kind: OperationKind::Adopt,
             timestamp_seconds: 123,
+            message: None,
         };
         let operation_id = store.put_operation(&operation).unwrap();
         assert_eq!(store.read_operation(operation_id).unwrap(), operation);
@@ -833,6 +846,7 @@ mod tests {
             after: id,
             kind: OperationKind::Git2(vec![b'x'; MAX_OPERATION_BYTES].into()),
             timestamp_seconds: 0,
+            message: None,
         };
         assert!(operation.encode().is_err());
 
@@ -846,6 +860,7 @@ mod tests {
             after: id,
             kind: OperationKind::Adopt,
             timestamp_seconds: 0,
+            message: None,
         };
         let mut unknown = adopt.encode().unwrap();
         let kind_byte = unknown.len() - 1;
@@ -952,6 +967,7 @@ mod tests {
                 after: view,
                 kind: OperationKind::Adopt,
                 timestamp_seconds: 1,
+                message: None,
             })
             .unwrap();
         let child = store
@@ -961,6 +977,7 @@ mod tests {
                 after: view,
                 kind: OperationKind::Git2(BString::from(b"add".to_vec())),
                 timestamp_seconds: 2,
+                message: None,
             })
             .unwrap();
         store.set_head(child).unwrap();
@@ -992,6 +1009,7 @@ mod tests {
                 after: missing,
                 kind: OperationKind::Adopt,
                 timestamp_seconds: 0,
+                message: None,
             })
             .unwrap();
         assert!(store.set_head(operation_id).is_err());

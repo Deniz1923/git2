@@ -23,8 +23,8 @@ use self::commands::local::{
 };
 #[cfg(unix)]
 use self::commands::recovery::{
-    run_adopt, run_checkpoint, run_gc, run_oplog, run_recover, run_redo, run_restore, run_storage,
-    run_undo,
+    run_adopt, run_checkpoint, run_gc, run_oplog, run_recover, run_redo, run_restore, run_sidecar,
+    run_storage, run_undo, run_verify,
 };
 
 // One arm per subcommand: the dispatch table is long by nature.
@@ -35,7 +35,7 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Adopt { max_file_mib } => run_adopt(max_file_mib),
         #[cfg(unix)]
-        Command::Checkpoint => run_checkpoint(),
+        Command::Checkpoint { message } => run_checkpoint(message.as_deref()),
         #[cfg(unix)]
         Command::Add { all, paths } => run_add(all, &paths),
         #[cfg(unix)]
@@ -95,6 +95,10 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Storage { porcelain } => run_storage(porcelain),
         #[cfg(unix)]
+        Command::Verify => run_verify(),
+        #[cfg(unix)]
+        Command::Sidecar(args) => run_sidecar(&args),
+        #[cfg(unix)]
         Command::Gc {
             dry_run,
             keep_last,
@@ -106,12 +110,13 @@ fn main() -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Diff {
             staged,
+            view,
             stat,
             args,
             paths,
-        } => run_diff(staged, stat, &args, &paths),
+        } => run_diff(staged, view.as_deref(), stat, &args, &paths),
         #[cfg(unix)]
-        Command::Show { object } => run_show(object.as_deref()),
+        Command::Show { view, object } => run_show(view.as_deref(), object.as_deref()),
         other => run_remote_and_native(other),
     }
 }

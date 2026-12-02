@@ -38,7 +38,8 @@ pub use self::codec::{
     Action, Change, ChangeKind, ChangeScope, EntryState, Failpoint, MutationPlan, PendingPhase,
     PendingSummary, RecoveryOutcome, escape_path_bytes, format_change_line,
 };
-use self::codec::{DelegatedRecord, LockOwner, PendingRecord, decode_plan, encode_plan};
+pub(crate) use self::codec::{DelegatedRecord, PendingRecord, decode_plan};
+use self::codec::{LockOwner, encode_plan};
 pub(crate) use self::delegated::{
     DelegatedExit, has_git_conflict_state, run_delegated_continue_with_hook,
     run_delegated_with_hook,
@@ -690,6 +691,7 @@ pub(super) fn publish_external_if_needed(
         after: live_view,
         kind: OperationKind::ExternalGit,
         timestamp_seconds: current_timestamp_seconds(),
+        message: None,
     };
     let ext_id = store.put_operation(&ext)?;
     store.set_head(ext_id)?;

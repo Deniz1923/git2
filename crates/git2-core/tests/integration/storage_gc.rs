@@ -124,6 +124,7 @@ fn fixture() -> Fixture {
                     OperationKind::Git2(BString::from(b"add".to_vec()))
                 },
                 timestamp_seconds: i64::from(index),
+                message: None,
             })
             .unwrap();
         parent = Some(id);
@@ -140,6 +141,7 @@ fn fixture() -> Fixture {
             after: orphan_view,
             kind: OperationKind::Git2(BString::from(b"checkpoint".to_vec())),
             timestamp_seconds: 99,
+            message: None,
         })
         .unwrap();
     Fixture {
@@ -371,6 +373,7 @@ fn keep_days_keeps_the_contiguous_recent_prefix_and_never_drops_head() {
                     OperationKind::Git2(BString::from(b"add".to_vec()))
                 },
                 timestamp_seconds: now - age_days * 86_400,
+                message: None,
             })
             .unwrap();
         parent = Some(id);
@@ -583,6 +586,7 @@ fn undo_refuses_to_cross_the_collection_horizon() {
             after: view,
             kind: OperationKind::ExternalGit,
             timestamp_seconds: 1,
+            message: None,
         })
         .unwrap();
     store.set_head(stat_only).unwrap();
