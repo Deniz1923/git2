@@ -8,6 +8,8 @@
 #[cfg(unix)]
 pub mod amend;
 #[cfg(unix)]
+pub mod bisect;
+#[cfg(unix)]
 pub mod branch;
 #[cfg(unix)]
 pub mod checkout;

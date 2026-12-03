@@ -43,7 +43,7 @@ pub(crate) struct DelegatedOutcome {
 /// Git-dir files whose exact pre-command bytes recovery views do not capture.
 ///
 /// The list is bounded and fixed; a later delegation only restores what it captured here.
-const PSEUDO_STATE_FILES: [&[u8]; 11] = [
+const PSEUDO_STATE_FILES: [&[u8]; 12] = [
     b"ORIG_HEAD",
     b"FETCH_HEAD",
     b"BISECT_START",
@@ -55,6 +55,7 @@ const PSEUDO_STATE_FILES: [&[u8]; 11] = [
     b"BISECT_HEAD",
     b"BISECT_FIRST_PARENT",
     b"BISECT_RUN",
+    b"BISECT_RESET_WHEN_FOUND",
 ];
 
 /// Capture the exact bytes of Git pseudo-state files that are absent from recovery views.
@@ -522,6 +523,12 @@ pub(super) fn rollback_delegated(
     // plan the rest of the rollback.
     if index_needs_restore(&git_meta, record.object_format)? {
         restore_index_from_view(&git_meta, store, &before_view, record.tx_id)?;
+    }
+    // The planner verifies the live index by reading its content id from CAS. A clean index left
+    // by an interrupted delegated step (such as a bisect checkout) was never captured, so persist
+    // it before planning; `put_content` deduplicates and changes no Git state.
+    if let Some(bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? {
+        store.put_content(&bytes)?;
     }
     clean_git_in_progress_state(&git_meta)?;
     restore_pseudo_state(&git_meta, &record)?;

@@ -521,6 +521,10 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Revert(PickArgs),
 
+    /// Drive a binary-search session (delegated to Git, interruption-recoverable).
+    #[cfg(unix)]
+    Bisect(BisectArgs),
+
     /// Read or write Git config (delegated to installed git; changes are not undoable by `git2 undo`).
     #[cfg(unix)]
     #[command(disable_help_flag = true)]
@@ -1150,6 +1154,120 @@ pub(crate) struct PickArgs {
     /// Commits or commit ranges to apply, in order.
     #[arg(value_name = "COMMIT", required_unless_present_any = ["continue_op", "abort"])]
     pub(crate) commits: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectArgs {
+    #[command(subcommand)]
+    pub(crate) command: BisectCommand,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+pub(crate) enum BisectCommand {
+    /// Start a bisect session (`start [<bad> [<good>...]]`).
+    Start(BisectStartArgs),
+    /// Mark commits as good.
+    Good(BisectRevisionArgs),
+    /// Mark commits as bad.
+    Bad(BisectRevisionArgs),
+    /// Mark commits as old (custom term for good).
+    Old(BisectRevisionArgs),
+    /// Mark commits as new (custom term for bad).
+    New(BisectRevisionArgs),
+    /// Skip commits that cannot be tested.
+    Skip(BisectRevisionArgs),
+    /// End the session and return to the original branch.
+    Reset(BisectResetArgs),
+    /// Show the session log.
+    Log(BisectPassthroughArgs),
+    /// Show the current old/new terms.
+    Terms(BisectPassthroughArgs),
+    /// Show the remaining candidate commits through `git log`.
+    Visualize(BisectPassthroughArgs),
+    /// Alias for `visualize`.
+    View(BisectPassthroughArgs),
+    /// Replay a saved `bisect log` file.
+    Replay(BisectReplayArgs),
+    /// Run a command for every step of the session.
+    ///
+    /// Interrupting the run (Ctrl-C or kill) leaves `pending/delegated` active; `git2 recover
+    /// --rollback` restores the pre-run state.
+    Run(BisectRunArgs),
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectStartArgs {
+    /// Replacement for the `good`/`old` term.
+    #[arg(long = "term-old", alias = "term-good", value_name = "TERM")]
+    pub(crate) term_old: Option<String>,
+
+    /// Replacement for the `bad`/`new` term.
+    #[arg(long = "term-new", alias = "term-bad", value_name = "TERM")]
+    pub(crate) term_new: Option<String>,
+
+    /// Follow only the first parent when walking merge commits.
+    #[arg(long)]
+    pub(crate) first_parent: bool,
+
+    /// Prepare the bisect without checking out the next commit.
+    #[arg(long)]
+    pub(crate) no_checkout: bool,
+
+    /// `<bad> [<good>...]` revisions; empty starts a session without marks.
+    #[arg(value_name = "REV")]
+    pub(crate) revisions: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectRevisionArgs {
+    /// Revisions to mark; empty marks the current checkout.
+    #[arg(value_name = "REV")]
+    pub(crate) revisions: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectResetArgs {
+    /// Commit or branch to return to instead of the original branch.
+    #[arg(value_name = "COMMIT")]
+    pub(crate) commit: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectPassthroughArgs {
+    /// Arguments forwarded verbatim to `git bisect`.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARG"
+    )]
+    pub(crate) args: Vec<OsString>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectReplayArgs {
+    /// Saved `git bisect log` file.
+    #[arg(value_name = "LOGFILE", allow_hyphen_values = true)]
+    pub(crate) file: OsString,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectRunArgs {
+    /// Command and arguments to run for each step.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "CMD",
+        required = true
+    )]
+    pub(crate) command: Vec<OsString>,
 }
 
 /// Split an alias value using Git's `split_cmdline` rules.
