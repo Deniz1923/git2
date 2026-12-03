@@ -58,3 +58,5 @@ mod streaming_cli;
 mod submodules_sparse_cli;
 #[cfg(unix)]
 mod surgical_view_cli;
+#[cfg(unix)]
+mod worktree_cli;

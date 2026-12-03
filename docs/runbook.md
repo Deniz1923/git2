@@ -5,7 +5,7 @@
 
 ## 1. What `git2` protects (and what it refuses)
 
-`git2` manages non-bare SHA-1 and SHA-256 Git repositories on Linux. Linked worktrees and `git init --separate-git-dir` layouts are supported: each worktree keeps its own sidecar at `<git_dir>/git2/` (`.git/worktrees/<id>/git2/` for a linked one) while shared refs and objects resolve through the common dir. **`git worktree remove` deletes that worktree's sidecar** — export it first with `git2 sidecar export <archive>` (and restore later with `git2 sidecar import <archive>`) if its local operation history is still needed.
+`git2` manages non-bare SHA-1 and SHA-256 Git repositories on Linux. Linked worktrees and `git init --separate-git-dir` layouts are supported: each worktree keeps its own sidecar at `<git_dir>/git2/` (`.git/worktrees/<id>/git2/` for a linked one) while shared refs and objects resolve through the common dir. **Plain `git worktree remove` deletes that worktree's sidecar** — use `git2 worktree remove` / `git2 worktree prune` to archive it automatically, or export it first with `git2 sidecar export <archive>` (and restore later with `git2 sidecar import <archive>`) if its local operation history is still needed.
 
 Before any mutation, `git2` validates supported repository invariants and **refuses before touching Git state or creating pending records** when it sees:
 
@@ -177,6 +177,31 @@ If ordinary `git` left a stale `.git/index.lock` or ref `.lock`, or edited files
   git2 sidecar export ../worktree-sidecar.g2s
   git2 sidecar import ../worktree-sidecar.g2s
   ```
+- Add, inspect, move, or remove linked worktrees with recovery-safe delegation:
+  ```sh
+  git2 worktree add -b topic ../topic
+  git2 worktree list
+  git2 worktree lock ../topic
+  git2 worktree move ../topic ../moved-topic
+  git2 worktree remove ../moved-topic
+  git2 worktree prune
+  ```
+  `add` delegates to Git, then adopts each new worktree (unless `--no-adopt`) and prints its baseline view. The current worktree's before/after views are journaled, so a branch created with `-b`/`-B` is undoable from the invoking worktree afterwards. `list`, `lock`, `unlock`, and `move` are direct Git passthroughs; `move` leaves the sidecar in place because it lives in the admin directory `<common>/worktrees/<id>/`.
+
+  Before `remove` (the named worktree) or `prune` (the ids Git reports with `git worktree prune --dry-run -v`) deletes an admin directory, `git2` exports that worktree's sidecar with the verified `git2 sidecar export` format to:
+
+  ```text
+  <common>/git2-archives/worktree-<id>-<unix-seconds>.git2a
+  ```
+
+  The `git2-archives` directory is created with mode `0700`. `<id>` is the admin directory name; bytes that are not ASCII alphanumeric, `-`, `_`, `.`, or space are percent-encoded in the archive filename (the printed path is authoritative). The command prints the archive path and the exact restore command, for example:
+
+  ```text
+  archived recovery sidecar to /repo/.git/git2-archives/worktree-topic-1760000000.git2a
+  restore with: git2 sidecar import /repo/.git/git2-archives/worktree-topic-1760000000.git2a
+  ```
+
+  To restore, re-add the worktree (for example `git2 worktree add --no-adopt ../topic topic`), `cd` into it, and run the printed `git2 sidecar import <archive>`. `git2 verify` and `git2 oplog` then show the archived history. `--discard-recovery` skips archiving explicitly. Removal refuses before changing anything when the target is the current worktree, its sidecar contains a pending transaction, or archiving fails.
 - Scripted / agent checkpoints & `--json` automation (`schema_version: 1`, lossless `{"utf8": ..., "hex": ...}` paths, exit codes `0`–`6`):
   ```sh
   git2 checkpoint -m "before agent pass" --tag agent-base --json

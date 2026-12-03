@@ -25,7 +25,8 @@ use crate::recovery::{
     Operation, OperationKind, RecoveryLock, RecoveryStore,
 };
 use crate::repository::{
-    GitLayout, LocalRepository, current_timestamp_seconds, decode_index_in, known_cas_for_view,
+    GitLayout, LocalRepository, common_dir_from_git_dir, current_timestamp_seconds,
+    decode_index_in, known_cas_for_view,
 };
 use crate::retention::MAX_OBJECT_BYTES;
 use crate::store::{BoundedReader, ObjectStore};
@@ -99,6 +100,34 @@ impl RecoveryRepository {
         ))
     }
 
+    /// Open an adopted worktree directly from its Git directory.
+    ///
+    /// Unlike [`Self::open`], this succeeds when the worktree directory no longer
+    /// exists, which is the state `git2 worktree prune` archives before Git removes
+    /// the admin directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Git directory cannot be resolved, its common
+    /// directory is invalid, or the private recovery store is absent or corrupt.
+    pub(crate) fn open_git_dir(git_dir: impl AsRef<Path>) -> Result<Self> {
+        let git_dir = fs::canonicalize(git_dir.as_ref()).map_err(|_| {
+            Error::UnsupportedRepository(format!(
+                "Git metadata directory {} cannot be resolved",
+                git_dir.as_ref().display()
+            ))
+        })?;
+        let common_dir = common_dir_from_git_dir(&git_dir)?;
+        let store = RecoveryStore::open(&git_dir)?;
+        let workdir = worktree_path_from_git_dir(&git_dir);
+        Ok(Self {
+            git_dir,
+            common_dir,
+            workdir,
+            store,
+        })
+    }
+
     /// Return this worktree's Git directory (`$GIT_DIR`).
     #[must_use]
     pub fn git_dir(&self) -> &Path {
@@ -143,6 +172,21 @@ impl RecoveryRepository {
     pub fn store(&self) -> &RecoveryStore {
         &self.store
     }
+}
+
+/// Read the worktree path recorded by a linked worktree's `gitdir` file.
+fn worktree_path_from_git_dir(git_dir: &Path) -> PathBuf {
+    let Ok(bytes) = fs::read(git_dir.join("gitdir")) else {
+        return git_dir.to_path_buf();
+    };
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.is_empty() {
+        return git_dir.to_path_buf();
+    }
+    let path = PathBuf::from(OsStr::from_bytes(bytes));
+    path.parent()
+        .map_or_else(|| git_dir.to_path_buf(), Path::to_path_buf)
 }
 
 /// Inspect any pending transaction without taking the lock or modifying repository state.
