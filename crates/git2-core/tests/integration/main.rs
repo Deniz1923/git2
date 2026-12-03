@@ -45,6 +45,8 @@ mod retention;
 #[cfg(unix)]
 mod revparse;
 #[cfg(unix)]
+mod rm;
+#[cfg(unix)]
 mod scan_concurrency;
 #[cfg(unix)]
 mod sha256;

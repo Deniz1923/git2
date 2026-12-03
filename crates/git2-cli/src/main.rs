@@ -25,8 +25,8 @@ use self::commands::delegated::{
 use self::commands::init::run_init;
 #[cfg(unix)]
 use self::commands::local::{
-    run_add, run_branch, run_clean, run_commit, run_diff, run_log, run_reset, run_show, run_stash,
-    run_status, run_switch, run_tag,
+    run_add, run_branch, run_clean, run_commit, run_diff, run_log, run_reset, run_rm, run_show,
+    run_stash, run_status, run_switch, run_tag,
 };
 #[cfg(unix)]
 use self::commands::recovery::{
@@ -103,6 +103,7 @@ fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
         Command::Init(_) => ("init", false),
         Command::Checkpoint(args) => ("checkpoint", args.json),
         Command::Add { .. } => ("add", false),
+        Command::Rm { .. } => ("rm", false),
         Command::Clean { .. } => ("clean", false),
         Command::Stash(_) => ("stash", false),
         Command::Commit { .. } => ("commit", false),
@@ -148,6 +149,24 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Command::Checkpoint(args) => run_checkpoint(&args),
         #[cfg(unix)]
         Command::Add { all, paths } => run_add(all, &paths),
+        #[cfg(unix)]
+        Command::Rm {
+            recursive,
+            force,
+            cached,
+            dry_run,
+            quiet,
+            ignore_unmatch,
+            paths,
+        } => run_rm(
+            recursive,
+            force,
+            cached,
+            dry_run,
+            quiet,
+            ignore_unmatch,
+            &paths,
+        ),
         #[cfg(unix)]
         Command::Clean {
             dry_run,
