@@ -13,9 +13,13 @@ mod crash_recovery;
 #[cfg(unix)]
 mod diff_show_cli;
 #[cfg(unix)]
+mod global_options_cli;
+#[cfg(unix)]
 mod history_cli;
 #[cfg(unix)]
 mod hooks_cli;
+#[cfg(unix)]
+mod init_cli;
 #[cfg(unix)]
 mod json_cli;
 #[cfg(unix)]
@@ -24,6 +28,8 @@ mod linked_worktrees_cli;
 mod network_cli;
 #[cfg(unix)]
 mod plumbing_cli;
+#[cfg(unix)]
+mod range_diff_cli;
 #[cfg(all(unix, debug_assertions))]
 mod recovery_ux_cli;
 #[cfg(unix)]

@@ -96,10 +96,9 @@ pub fn create_lightweight_with_hook(
     refs::check_ref_df_conflict(&existing_names, full_ref.as_slice(), None)?;
 
     let rev = target.unwrap_or("HEAD");
-    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let target_oid = refs::resolve_revision_oid(&meta, &mut reader, rev, false)?;
+    let target_oid = refs::resolve_revision_oid_with_reader(repo, &mut reader, rev, false)?;
 
     let oid_line = BString::from(format!("{target_oid}\n"));
     let (packed, mut loose) = split_refs(&live_view.refs);
@@ -251,10 +250,9 @@ pub fn create_annotated_with_sign_and_hook(
     refs::check_ref_df_conflict(&existing_names, full_ref.as_slice(), None)?;
 
     let rev = target.unwrap_or("HEAD");
-    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let target_oid = refs::resolve_revision_oid(&meta, &mut reader, rev, false)?;
+    let target_oid = refs::resolve_revision_oid_with_reader(repo, &mut reader, rev, false)?;
     let target_obj = reader.read(target_oid)?;
 
     let mut tag = Tag {

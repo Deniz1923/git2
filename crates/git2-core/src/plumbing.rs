@@ -6,7 +6,6 @@
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
 
 use crate::network::{
     reject_ext_protocol_os, run_git_passthrough, run_git_passthrough_unrestricted,
@@ -87,19 +86,6 @@ impl PlumbingCommand {
     }
 }
 
-/// Global Git options forwarded to a delegated plumbing child.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PlumbingContext {
-    /// Working directory after global `-C` options have been applied.
-    pub cwd: PathBuf,
-    /// `-c name=value` overrides, in command-line order.
-    pub configs: Vec<OsString>,
-    /// Optional `--git-dir` value.
-    pub git_dir: Option<PathBuf>,
-    /// Optional `--work-tree` value.
-    pub work_tree: Option<PathBuf>,
-}
-
 /// Refuse destructive or program-executing plumbing forms before starting any `git` process.
 ///
 /// `reflog expire`/`delete`/`drop` destroy history, `ls-remote --upload-pack`/`-u` and `ext::`
@@ -134,33 +120,27 @@ pub fn validate(command: PlumbingCommand, args: &[OsString]) -> Result<()> {
 
 /// Run one validated plumbing command through installed `git` with inherited stdio.
 ///
+/// Global `-c`, `--git-dir`, and `--work-tree` context is forwarded by the shared passthrough
+/// helper; the working directory is the process directory after `initialize_globals` applied
+/// `-C`.
+///
 /// # Errors
 ///
 /// Returns an error if [`validate`] refuses the arguments, the Git executable cannot be started,
 /// or the working directory is missing. A non-zero child exit is returned as its exit code.
-pub fn run(context: &PlumbingContext, command: PlumbingCommand, args: &[OsString]) -> Result<i32> {
+pub fn run(command: PlumbingCommand, args: &[OsString]) -> Result<i32> {
     validate(command, args)?;
-    let mut git_args = Vec::with_capacity(args.len() + 8);
-    for config in &context.configs {
-        git_args.push(OsString::from("-c"));
-        git_args.push(config.clone());
-    }
-    if let Some(git_dir) = &context.git_dir {
-        git_args.push(OsString::from("--git-dir"));
-        git_args.push(git_dir.as_os_str().to_os_string());
-    }
-    if let Some(work_tree) = &context.work_tree {
-        git_args.push(OsString::from("--work-tree"));
-        git_args.push(work_tree.as_os_str().to_os_string());
-    }
+    let cwd = std::env::current_dir()?;
+    let mut git_args = Vec::with_capacity(args.len() + 1);
     git_args.push(OsString::from(command.name()));
     git_args.extend_from_slice(args);
     if command == PlumbingCommand::Config {
         // Config cannot execute a transport; skipping the internal override keeps `--list`
-        // output identical to Git while user-supplied `-c` values are still forwarded above.
-        run_git_passthrough_unrestricted(&context.cwd, &git_args)
+        // output identical to Git while user-supplied `-c` values are still forwarded by the
+        // passthrough helper.
+        run_git_passthrough_unrestricted(&cwd, &git_args)
     } else {
-        run_git_passthrough(&context.cwd, &git_args)
+        run_git_passthrough(&cwd, &git_args)
     }
 }
 

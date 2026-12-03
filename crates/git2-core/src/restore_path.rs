@@ -11,6 +11,7 @@ use gix::index::entry::{Flags, Mode, Stat};
 
 use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tag};
 use crate::paths::CheckedRoot;
+use crate::pathspec::Pathspec;
 use crate::recovery::{
     ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View, check_view_size,
 };
@@ -24,7 +25,7 @@ use crate::restore::{
     ensure_no_foreign_locks, file_map, tracked_set,
 };
 use crate::retention::{self, MAX_OBJECT_BYTES};
-use crate::stage::{RepoFilter, resolve_literal_args};
+use crate::stage::RepoFilter;
 use crate::store::{BoundedReader, ObjectStore};
 use crate::transaction::{self, Failpoint, MutationPlan, escape_path_bytes};
 use crate::{Error, Result};
@@ -192,7 +193,7 @@ fn prepare(
 ) -> Result<PreparedPath> {
     if paths.is_empty() {
         return Err(Error::UnsupportedRepository(
-            "nothing specified, nothing restored; provide literal paths".to_owned(),
+            "nothing specified, nothing restored; provide pathspecs".to_owned(),
         ));
     }
     let policy = store.policy()?;
@@ -201,7 +202,7 @@ fn prepare(
     let base_index = live_index
         .clone()
         .unwrap_or_else(|| gix::index::State::new(repo.object_format().to_gix()));
-    let specs = resolve_literal_args(repo.workdir(), cwd, paths)?;
+    let specs = Pathspec::parse(repo.workdir(), cwd, paths)?;
 
     let (staged, mut worktree) = (options.staged, options.worktree);
     if !staged && !worktree {
@@ -212,7 +213,7 @@ fn prepare(
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let meta = repo.meta_root()?;
     let source_tree = match options.source.as_deref() {
-        Some(rev) => resolve_source_tree(&meta, &mut reader, rev)?,
+        Some(rev) => resolve_source_tree(repo, &mut reader, rev)?,
         None if staged => head_tree(&meta, &mut reader, &live_view)?,
         None => index_tree(&base_index, repo.object_format())?,
     };
@@ -220,20 +221,16 @@ fn prepare(
     let tracked = tracked_set(Some(&base_index));
     let live_map = file_map(&live_view);
     let mut matched = BTreeSet::new();
-    for spec in &specs {
-        let mut found = false;
-        for path in source_tree.keys().chain(tracked.iter()) {
-            if path_matches(spec.as_slice(), path.as_slice()) {
-                matched.insert(path.clone());
-                found = true;
-            }
+    for path in source_tree.keys().chain(tracked.iter()) {
+        if specs.matches(path.as_slice(), false) {
+            matched.insert(path.clone());
         }
-        if !found {
-            return Err(Error::UnsupportedRepository(format!(
-                "pathspec {} did not match any files",
-                escape_path_bytes(spec.as_slice())
-            )));
-        }
+    }
+    if let Some(unmatched) = specs.unmatched().next() {
+        return Err(Error::UnsupportedRepository(format!(
+            "pathspec {} did not match any files",
+            escape_path_bytes(unmatched.as_slice())
+        )));
     }
 
     for path in &matched {
@@ -445,18 +442,6 @@ fn prepare(
     })
 }
 
-fn path_matches(spec: &[u8], path: &[u8]) -> bool {
-    if spec.is_empty() {
-        return true;
-    }
-    if path == spec {
-        return true;
-    }
-    let mut prefix = spec.to_vec();
-    prefix.push(b'/');
-    path.starts_with(&prefix)
-}
-
 fn dir_prefix(path: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(path.len() + 1);
     out.extend_from_slice(path);
@@ -652,11 +637,11 @@ fn commit_tree(
 }
 
 fn resolve_source_tree(
-    meta: &CheckedRoot,
+    repo: &LocalRepository,
     reader: &mut BoundedReader,
     revision: &str,
 ) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
-    let oid = refs::resolve_revision_oid(meta, reader, revision, false)?;
+    let oid = refs::resolve_revision_oid_with_reader(repo, reader, revision, false)?;
     let tree = peel_to_tree(reader, oid)?;
     let mut out = BTreeMap::new();
     let mut gitlinks = BTreeMap::new();

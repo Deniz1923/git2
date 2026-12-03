@@ -18,12 +18,16 @@ mod history;
 #[cfg(unix)]
 mod hooks;
 #[cfg(unix)]
+mod init;
+#[cfg(unix)]
 mod linked_worktrees;
 #[cfg(unix)]
 mod machine_cli;
 #[cfg(unix)]
 mod network;
 mod object_interop;
+#[cfg(unix)]
+mod pathspec;
 #[cfg(unix)]
 mod protocol_traces;
 #[cfg(unix)]
@@ -38,6 +42,8 @@ mod reset_undo;
 mod restore;
 #[cfg(unix)]
 mod retention;
+#[cfg(unix)]
+mod revparse;
 #[cfg(unix)]
 mod scan_concurrency;
 #[cfg(unix)]

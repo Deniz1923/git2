@@ -3,20 +3,15 @@
 use std::ffi::OsString;
 
 use anyhow::Context;
-use git2_core::plumbing::{self, PlumbingCommand, PlumbingContext};
+use git2_core::plumbing::{self, PlumbingCommand};
 
 use super::CliHandledError;
 use super::delegated::passthrough_exit;
-use crate::cli::GlobalArgs;
 
 /// Exit status used for a refusal that happens before any `git` process is started.
 pub(crate) const EXIT_REFUSED: u8 = 2;
 
-pub(crate) fn run_plumbing(
-    name: &str,
-    args: &[OsString],
-    global: &GlobalArgs,
-) -> anyhow::Result<()> {
+pub(crate) fn run_plumbing(name: &str, args: &[OsString]) -> anyhow::Result<()> {
     let command = PlumbingCommand::from_name(name)
         .with_context(|| format!("`{name}` is not a delegated plumbing command"))?;
     if let Err(error) = plumbing::validate(command, args) {
@@ -27,13 +22,7 @@ pub(crate) fn run_plumbing(
         }
         .into());
     }
-    let context = PlumbingContext {
-        cwd: std::env::current_dir().context("could not determine current working directory")?,
-        configs: global.configs.clone(),
-        git_dir: global.git_dir.clone(),
-        work_tree: global.work_tree.clone(),
-    };
-    let code = plumbing::run(&context, command, args)
-        .context("could not run delegated git plumbing command")?;
+    let code =
+        plumbing::run(command, args).context("could not run delegated git plumbing command")?;
     passthrough_exit(code)
 }

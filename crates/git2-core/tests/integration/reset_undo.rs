@@ -11,7 +11,7 @@ use git2_core::object::{
 };
 use git2_core::recovery::{ContentId, Operation, OperationKind, RecoveryStore};
 use git2_core::repository::{AdoptOptions, LocalRepository};
-use git2_core::reset::{self, MAX_FIRST_PARENT_STEPS, ResetMode};
+use git2_core::reset::{self, ResetMode};
 use git2_core::store::ObjectStore;
 use git2_core::transaction::{self, RecoveryRepository};
 use git2_core::undo;
@@ -379,18 +379,20 @@ fn reset_refuses_invalid_revisions_and_unborn_head() {
     init_history_repo(dir.path());
     let repo = LocalRepository::discover(dir.path()).unwrap();
     repo.adopt(AdoptOptions::default()).unwrap();
-    for bad in [
-        "",
-        "HEAD^",
-        "HEAD@{0}",
-        "side..main",
-        "HEAD~99",
-        "nonexistent-branch",
-        &format!("HEAD~{}", MAX_FIRST_PARENT_STEPS + 1),
-    ] {
+    for bad in ["", "side..main", "HEAD~99", "nonexistent-branch"] {
         assert!(
             reset::resolve_commit(&repo, bad).is_err(),
             "{bad:?} must be refused"
+        );
+    }
+    for good in ["HEAD^", "HEAD@{0}"] {
+        let expected = String::from_utf8(git(dir.path(), &["rev-parse", good]))
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert_eq!(
+            reset::resolve_commit(&repo, good).unwrap().to_hex(),
+            expected
         );
     }
     let blob_oid = String::from_utf8(git(dir.path(), &["rev-parse", "HEAD:a.txt"]))

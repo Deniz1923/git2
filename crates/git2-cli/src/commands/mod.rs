@@ -4,6 +4,8 @@ pub(crate) mod debug;
 #[cfg(unix)]
 pub(crate) mod delegated;
 #[cfg(unix)]
+pub(crate) mod init;
+#[cfg(unix)]
 pub(crate) mod local;
 #[cfg(unix)]
 pub(crate) mod plumbing;

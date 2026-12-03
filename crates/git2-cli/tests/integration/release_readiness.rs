@@ -147,6 +147,8 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     );
     assert_eq!(status.stdout, b" M v1.txt\0?? v2.txt\0");
 
+    verify_offline_pathspecs(dir.path(), &no_path);
+
     assert!(
         git2(dir.path(), &["add", "--all"], &no_path)
             .status
@@ -221,8 +223,56 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     verify_offline_storage_and_gc(dir.path(), &no_path);
     verify_offline_milestone20(dir.path(), &no_path);
     verify_offline_milestone21(dir.path(), &no_path);
+    verify_offline_init(dir.path(), &no_path);
 
     git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+// `init` must create and adopt a repository without any installed git on PATH.
+fn verify_offline_init(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let initialized = git2(
+        repo_dir,
+        &["init", "-q", "-b", "offline", "offline-init"],
+        no_path,
+    );
+    assert!(
+        initialized.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    let git_dir = repo_dir.join("offline-init/.git");
+    assert_eq!(
+        fs::read(git_dir.join("HEAD")).unwrap(),
+        b"ref: refs/heads/offline\n"
+    );
+    assert!(git_dir.join("git2/HEAD").is_file());
+    assert!(
+        fs::read_dir(git_dir.join("hooks"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "git2 init must not copy Git's sample hooks"
+    );
+}
+
+fn verify_offline_pathspecs(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let filtered = git2(repo_dir, &["status", "-z", "--", "v1.txt"], no_path);
+    assert!(
+        filtered.status.success(),
+        "status pathspec: {}",
+        String::from_utf8_lossy(&filtered.stderr)
+    );
+    assert_eq!(filtered.stdout, b" M v1.txt\0");
+    let excluded = git2(
+        repo_dir,
+        &["status", "-z", "--", ":(exclude)v1.txt"],
+        no_path,
+    );
+    assert!(excluded.status.success());
+    assert_eq!(excluded.stdout, b"?? v2.txt\0");
+    let diff_pathspec = git2(repo_dir, &["diff", "--stat", "--", "*.txt"], no_path);
+    assert!(diff_pathspec.status.success());
+    assert!(String::from_utf8_lossy(&diff_pathspec.stdout).contains("v1.txt"));
 }
 
 fn verify_offline_redo(repo_dir: &Path, no_path: &[(&str, &str)]) {
@@ -316,7 +366,7 @@ fn verify_offline_oplog_flags(repo_dir: &Path, no_path: &[(&str, &str)]) {
 // `clean` must also work with no installed git on PATH, in both preview and apply modes.
 fn verify_offline_clean(repo_dir: &Path, no_path: &[(&str, &str)]) {
     fs::write(repo_dir.join("offline-clean.txt"), b"offline clean\n").unwrap();
-    let clean_dry = git2(repo_dir, &["clean", "-n"], no_path);
+    let clean_dry = git2(repo_dir, &["clean", "-n", "--", "offline-*.txt"], no_path);
     assert!(
         clean_dry.status.success(),
         "clean -n: {}",

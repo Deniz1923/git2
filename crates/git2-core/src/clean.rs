@@ -15,13 +15,13 @@ use bstr::{BString, ByteSlice};
 use gix::ignore::glob::pattern::Case;
 
 use crate::paths::{CheckedRoot, PathEntryKind};
+use crate::pathspec::Pathspec;
 use crate::recovery::{ContentId, RecoveryStore, View};
 use crate::repository::LocalRepository;
 use crate::restore::{
     IgnoreProfile, component_count, decode_view_index_readonly, file_map, gitlink_set, join_rel,
     mark_ancestors, tracked_set,
 };
-use crate::stage::resolve_literal_args;
 use crate::transaction::{self, Action, Failpoint, MutationPlan};
 use crate::{Error, Result};
 
@@ -34,7 +34,7 @@ pub struct CleanOptions {
     pub force: bool,
     /// `-d`: include wholly-untracked directories.
     pub dirs: bool,
-    /// Literal CWD-relative paths restricting scope (empty means the current directory).
+    /// CWD-relative Git pathspecs restricting scope (empty means the current directory).
     pub paths: Vec<OsString>,
 }
 
@@ -195,16 +195,25 @@ pub fn apply_with_hook(
 }
 
 struct CleanScope {
-    dirs: Vec<BString>,
-    files: Vec<BString>,
+    cwd_rel: BString,
+    pathspec: Option<Pathspec>,
     recursive: bool,
     explicit: bool,
 }
 
 impl CleanScope {
     fn contains(&self, path: &[u8]) -> bool {
-        self.dirs.iter().any(|dir| is_under(path, dir.as_slice()))
-            || self.files.iter().any(|file| file.as_slice() == path)
+        match &self.pathspec {
+            Some(pathspec) => pathspec.matches(path, false),
+            None => is_under(path, self.cwd_rel.as_slice()),
+        }
+    }
+
+    fn contains_dir(&self, path: &[u8]) -> bool {
+        match &self.pathspec {
+            Some(pathspec) => pathspec.matches(path, true),
+            None => is_under(path, self.cwd_rel.as_slice()),
+        }
     }
 }
 
@@ -354,7 +363,7 @@ fn collect_dir_targets(
         if parent.is_some_and(|parent| classes.removable.contains(parent)) {
             continue;
         }
-        if !scope.dirs.iter().any(|root| is_under(dir, root.as_slice())) {
+        if !scope.contains_dir(dir) {
             continue;
         }
         if !scope.explicit && *dir == cwd_rel.as_slice() {
@@ -386,11 +395,7 @@ fn collect_removed_files(
             .wholly
             .iter()
             .any(|dir| is_under(path.as_slice(), dir));
-        if inside_wholly
-            && !covered
-            && !scope.recursive
-            && !scope.files.iter().any(|file| file == path)
-        {
+        if inside_wholly && !covered && !scope.recursive && !scope.explicit {
             continue;
         }
         out.push((path.clone(), *state));
@@ -484,38 +489,23 @@ fn resolve_scope(
     let cwd_rel = cwd_relative(repo, cwd)?;
     if options.paths.is_empty() {
         return Ok(CleanScope {
-            dirs: vec![cwd_rel],
-            files: Vec::new(),
+            cwd_rel,
+            pathspec: None,
             recursive: options.dirs,
             explicit: false,
         });
     }
-    let normalized = resolve_literal_args(repo.workdir(), cwd, &options.paths)?;
-    let mut dirs = Vec::new();
-    let mut files = Vec::new();
-    let mut has_dir = false;
-    for path in normalized {
-        if path.is_empty() || scan.existing_dirs.contains(&path) || worktree_dir(repo, &path)? {
-            dirs.push(path);
-            has_dir = true;
-        } else {
-            files.push(path);
-        }
-    }
+    let pathspec = Pathspec::parse(repo.workdir(), cwd, &options.paths)?;
+    let matches_directory = scan
+        .existing_dirs
+        .iter()
+        .any(|dir| pathspec.matches(dir.as_slice(), true));
     Ok(CleanScope {
-        dirs,
-        files,
-        recursive: options.dirs || has_dir,
+        cwd_rel,
+        pathspec: Some(pathspec),
+        recursive: options.dirs || matches_directory,
         explicit: true,
     })
-}
-
-fn worktree_dir(repo: &LocalRepository, path: &[u8]) -> Result<bool> {
-    let root = CheckedRoot::open(repo.workdir())?;
-    Ok(matches!(
-        root.entry_kind(path)?,
-        Some(PathEntryKind::Directory)
-    ))
 }
 
 fn scan_worktree(root: &CheckedRoot, gitlinks: &BTreeSet<BString>) -> Result<WorktreeScan> {

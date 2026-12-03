@@ -71,7 +71,17 @@ impl RecoveryRepository {
     /// Returns an error if no supported Git metadata is found or the private recovery store is
     /// absent, unsafe, legacy, or corrupt.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let start = fs::canonicalize(path.as_ref())?;
+        // With --git-dir/GIT_DIR in effect, locate the worktree the same way native commands do,
+        // but without their in-progress-state refusals: recovery must work mid-conflict.
+        let start = if crate::repository::discovery_override_active() {
+            let repository = crate::repository::discover_gix(path.as_ref())?;
+            let workdir = repository.workdir().ok_or_else(|| {
+                Error::UnsupportedRepository("bare repositories are not supported".to_owned())
+            })?;
+            fs::canonicalize(workdir)?
+        } else {
+            fs::canonicalize(path.as_ref())?
+        };
         for candidate_workdir in start.ancestors() {
             let Some(layout) = GitLayout::discover_from_workdir(candidate_workdir)? else {
                 continue;

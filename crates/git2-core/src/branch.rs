@@ -138,10 +138,9 @@ pub fn create_with_hook(
     refs::check_ref_df_conflict(&existing_names, full_ref.as_slice(), None)?;
 
     let rev = start_point.unwrap_or("HEAD");
-    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let target_commit = refs::resolve_revision_oid(&meta, &mut reader, rev, true)?;
+    let target_commit = refs::resolve_revision_oid_with_reader(repo, &mut reader, rev, true)?;
 
     let oid_line = BString::from(format!("{target_commit}\n"));
     let (packed, mut loose) = split_refs(&live_view.refs);
@@ -263,9 +262,8 @@ pub fn delete_with_hook(
     let (new_refs, mut actions, branch_oid) = (deleted.refs, deleted.actions, deleted.resolved_oid);
     let objects = ObjectStore::open(repo.git_dir())?;
     if !force {
-        let meta = repo.meta_root()?;
         let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-        let head_oid = refs::resolve_revision_oid(&meta, &mut reader, "HEAD", true)?;
+        let head_oid = refs::resolve_revision_oid_with_reader(repo, &mut reader, "HEAD", true)?;
         let branch_commit = refs::peel_to_commit(&mut reader, branch_oid)?;
         if !refs::is_ancestor(&mut reader, branch_commit, head_oid)? {
             return Err(Error::UnsupportedRepository(format!(

@@ -181,11 +181,13 @@ fn delegated_apply_conflict_keeps_pending_and_rollback_restores_bytes() {
     let err = delegate::run_delegated_command(&handle, &apply_command(None)).unwrap_err();
     assert!(err.to_string().contains("already in progress"), "{err}");
     assert!(has_pending(&work));
+    // Spelled with hex escapes so a source-wide conflict-marker grep stays clean.
+    let ours_marker = b"\x3c\x3c\x3c\x3c\x3c\x3c\x3c ours";
     assert!(
         fs::read(work.join("tracked.txt"))
             .unwrap()
-            .windows(b"<<<<<<< ours".len())
-            .any(|window| window == b"<<<<<<< ours")
+            .windows(ours_marker.len())
+            .any(|window| window == ours_marker)
     );
 
     let rolled = transaction::rollback(&recovery(&work)).unwrap();

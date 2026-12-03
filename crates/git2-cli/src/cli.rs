@@ -20,31 +20,32 @@ pub(crate) struct HookCliFlags {
 #[derive(Parser)]
 #[command(name = "git2", version, about)]
 pub(crate) struct Cli {
-    #[command(flatten)]
-    pub(crate) global: GlobalArgs,
+    /// Run as if git2 was started in <path>; may be repeated (each relative to the previous).
+    #[arg(short = 'C', value_name = "PATH", allow_hyphen_values = true)]
+    pub(crate) change_directory: Vec<OsString>,
 
-    #[command(subcommand)]
-    pub(crate) command: Command,
-}
+    /// Set a configuration value (`name=value`, or `name` meaning `name=true`).
+    #[arg(short = 'c', value_name = "NAME=VALUE", allow_hyphen_values = true)]
+    pub(crate) config: Vec<OsString>,
 
-/// Git-compatible global options accepted before a subcommand.
-#[derive(Args, Default)]
-pub(crate) struct GlobalArgs {
-    /// Run as if git2 was started in <PATH> (may be repeated).
-    #[arg(short = 'C', value_name = "PATH")]
-    pub(crate) chdir: Vec<PathBuf>,
-
-    /// Pass a `NAME=VALUE` config override to delegated plumbing commands (may be repeated).
-    #[arg(short = 'c', value_name = "NAME=VALUE")]
-    pub(crate) configs: Vec<OsString>,
-
-    /// Set the repository directory for delegated plumbing commands.
+    /// Use this Git directory instead of discovering one.
     #[arg(long = "git-dir", value_name = "PATH")]
     pub(crate) git_dir: Option<PathBuf>,
 
-    /// Set the working tree for delegated plumbing commands.
+    /// Use this working tree instead of the one inferred from the repository.
     #[arg(long = "work-tree", value_name = "PATH")]
     pub(crate) work_tree: Option<PathBuf>,
+
+    /// Do not pipe output into a pager (accepted now; paging is not implemented yet).
+    #[arg(long = "no-pager", conflicts_with = "paginate")]
+    pub(crate) no_pager: bool,
+
+    /// Pipe output into a pager (accepted now; paging is not implemented yet).
+    #[arg(short = 'p', long = "paginate", conflicts_with = "no_pager")]
+    pub(crate) paginate: bool,
+
+    #[command(subcommand)]
+    pub(crate) command: Command,
 }
 
 /// Similarity threshold accepted by `git2 status -M` / `--find-renames`.
@@ -116,19 +117,23 @@ pub(crate) enum Command {
         max_file_mib: u64,
     },
 
+    /// Create a repository and adopt it into local `.git/git2/` recovery storage.
+    #[cfg(unix)]
+    Init(InitArgs),
+
     /// Save an explicit checkpoint of an adopted repository, or manage checkpoint tags.
     #[cfg(unix)]
     Checkpoint(CheckpointArgs),
 
-    /// Stage literal file or directory paths (including deletions) or `--all` into the index.
+    /// Stage CWD-relative Git pathspecs (including deletions) or `--all` into the index.
     #[cfg(unix)]
     Add {
         /// Stage all non-ignored and tracked changes, including deletions, across the repository.
         #[arg(short = 'A', long, conflicts_with = "paths")]
         all: bool,
 
-        /// Literal files or directories relative to the current directory (use `--` for leading `-`).
-        #[arg(value_name = "PATH")]
+        /// Git pathspecs relative to the current directory (use `--` for leading `-`).
+        #[arg(value_name = "PATHSPEC")]
         paths: Vec<OsString>,
     },
 
@@ -147,8 +152,8 @@ pub(crate) enum Command {
         #[arg(short = 'd')]
         dirs: bool,
 
-        /// Literal files or directories relative to the current directory (use `--` for leading `-`).
-        #[arg(value_name = "PATH")]
+        /// Git pathspecs relative to the current directory (use `--` for leading `-`).
+        #[arg(value_name = "PATHSPEC")]
         paths: Vec<OsString>,
     },
 
@@ -218,7 +223,7 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Tag(TagArgs),
 
-    /// Restore literal paths from the index or a revision, or a recorded recovery view.
+    /// Restore pathspecs from the index or a revision, or a recorded recovery view.
     #[cfg(unix)]
     Restore(RestoreArgs),
 
@@ -358,6 +363,10 @@ pub(crate) enum Command {
         /// Emit versioned RFC 8259 JSON instead of porcelain output.
         #[arg(long, conflicts_with = "nul")]
         json: bool,
+
+        /// Git pathspecs limiting which changes are reported (use `--` for leading `-`).
+        #[arg(value_name = "PATHSPEC")]
+        paths: Vec<OsString>,
     },
 
     /// Show Git-style unified diffs or a compact change summary.
@@ -379,12 +388,12 @@ pub(crate) enum Command {
         #[arg(long, requires = "stat")]
         json: bool,
 
-        /// Commit revisions, target view, or literal paths; disambiguation applies without `--`.
+        /// Commit revisions, target view, or pathspecs; disambiguation applies without `--`.
         #[arg(value_name = "ARG")]
         args: Vec<OsString>,
 
-        /// Literal files or directories relative to the current directory (after `--`).
-        #[arg(last = true, value_name = "PATH")]
+        /// Git pathspecs relative to the current directory (after `--`).
+        #[arg(last = true, value_name = "PATHSPEC")]
         paths: Vec<OsString>,
     },
 
@@ -402,6 +411,30 @@ pub(crate) enum Command {
         /// Revision/object ID to inspect, or literal file path when `--view` is given.
         #[arg(value_name = "OBJECT")]
         object: Option<OsString>,
+    },
+
+    /// Compare two commit ranges, or the before/after of one git2 operation.
+    ///
+    /// Without `--op`, every argument is forwarded unchanged to read-only `git range-diff`.
+    /// With `--op <operation-id|prefix> [<ref>]`, the operation's before/after views supply
+    /// the two tips of `<ref>` (default: the ref `HEAD` pointed to before the operation).
+    ///
+    /// The native implementation is planned for Milestone 30; the diff itself is currently
+    /// delegated to installed Git. The operation's old commits must still exist in the object
+    /// database, which git2 retention normally guarantees because views keep their objects.
+    #[cfg(unix)]
+    RangeDiff {
+        /// Compare the before and after views of this operation (full ID or 8+ hex prefix).
+        #[arg(long, value_name = "OPERATION")]
+        op: Option<String>,
+
+        /// Git `range-diff` arguments, or the optional `<ref>` used with `--op`.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
     },
 
     /// Manage configured remote repositories (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`).
@@ -551,6 +584,10 @@ pub(crate) enum Command {
 
     /// Inspect the object layer while the user-facing commands are built.
     Debug(DebugArgs),
+
+    /// An unknown command, resolved through `[alias]` before reporting an error.
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 /// Arguments passed verbatim to an installed Git plumbing command.
@@ -713,13 +750,58 @@ pub(crate) struct OplogArgs {
     #[arg(long, value_name = "TIME")]
     pub(crate) since: Option<String>,
 
-    /// Show only operations touching these literal files or directories.
-    #[arg(long = "path", value_name = "PATH", num_args = 1.., action = clap::ArgAction::Append)]
+    /// Show only operations touching these Git pathspecs.
+    #[arg(long = "path", value_name = "PATHSPEC", num_args = 1.., action = clap::ArgAction::Append)]
     pub(crate) paths: Vec<OsString>,
 
     /// Emit versioned RFC 8259 JSON instead of human-readable text.
     #[arg(long, conflicts_with = "oneline")]
     pub(crate) json: bool,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct InitArgs {
+    /// Suppress the initialization and adoption output.
+    #[arg(short = 'q', long)]
+    pub(crate) quiet: bool,
+
+    /// Name for the initial branch (defaults to init.defaultBranch, then master).
+    #[arg(short = 'b', long = "initial-branch", value_name = "NAME")]
+    pub(crate) initial_branch: Option<String>,
+
+    /// Git object format (`sha1` or `sha256`).
+    #[arg(
+        long = "object-format",
+        value_name = "FORMAT",
+        value_parser = ["sha1", "sha256"]
+    )]
+    pub(crate) object_format: Option<String>,
+
+    /// Skip automatic `.git/git2/` recovery adoption after initialization.
+    #[arg(long)]
+    pub(crate) no_adopt: bool,
+
+    /// Bare repositories are not supported.
+    #[arg(long)]
+    pub(crate) bare: bool,
+
+    /// Template directories are not supported.
+    #[arg(long, value_name = "DIRECTORY")]
+    pub(crate) template: Option<OsString>,
+
+    /// Separate Git directories are not supported.
+    #[arg(long = "separate-git-dir", value_name = "DIRECTORY")]
+    pub(crate) separate_git_dir: Option<OsString>,
+
+    /// Shared repository permissions are not supported.
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "PERMISSIONS")]
+    pub(crate) shared: Option<String>,
+
+    /// Destination working directory (defaults to the current directory).
+    #[arg(value_name = "DIRECTORY")]
+    pub(crate) directory: Option<OsString>,
 }
 
 #[cfg(unix)]
@@ -780,8 +862,8 @@ pub(crate) struct RestoreArgs {
     #[arg(long)]
     pub(crate) json: bool,
 
-    /// Literal files or directories relative to the current directory (use `--` for leading `-`).
-    #[arg(value_name = "PATH")]
+    /// Git pathspecs relative to the current directory (use `--` for leading `-`).
+    #[arg(value_name = "PATHSPEC")]
     pub(crate) paths: Vec<OsString>,
 }
 
@@ -1029,6 +1111,71 @@ pub(crate) struct PickArgs {
     /// Commits or commit ranges to apply, in order.
     #[arg(value_name = "COMMIT", required_unless_present_any = ["continue_op", "abort"])]
     pub(crate) commits: Vec<String>,
+}
+
+/// Split an alias value using Git's `split_cmdline` rules.
+///
+/// Unquoted whitespace separates arguments, single quotes are literal, double quotes allow
+/// backslash escapes, and a backslash outside quotes escapes the next byte. Returns `None` for an
+/// unterminated quote or a trailing backslash, which Git also rejects.
+#[cfg(unix)]
+pub(crate) fn split_alias(value: &[u8]) -> Option<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut arguments = Vec::new();
+    let mut current = Vec::new();
+    let mut quoted: Option<u8> = None;
+    let mut started = false;
+    let mut index = 0;
+    while index < value.len() {
+        let byte = value[index];
+        match quoted {
+            Some(quote) => {
+                if byte == quote {
+                    quoted = None;
+                    index += 1;
+                } else if byte == b'\\' && quote != b'\'' {
+                    index += 1;
+                    let escaped = *value.get(index)?;
+                    current.push(escaped);
+                    index += 1;
+                } else {
+                    current.push(byte);
+                    index += 1;
+                }
+            }
+            None => {
+                if byte.is_ascii_whitespace() {
+                    if started {
+                        arguments.push(OsString::from_vec(std::mem::take(&mut current)));
+                        started = false;
+                    }
+                    index += 1;
+                } else if byte == b'\'' || byte == b'"' {
+                    quoted = Some(byte);
+                    started = true;
+                    index += 1;
+                } else if byte == b'\\' {
+                    index += 1;
+                    let escaped = *value.get(index)?;
+                    current.push(escaped);
+                    started = true;
+                    index += 1;
+                } else {
+                    current.push(byte);
+                    started = true;
+                    index += 1;
+                }
+            }
+        }
+    }
+    if quoted.is_some() {
+        return None;
+    }
+    if started {
+        arguments.push(OsString::from_vec(current));
+    }
+    Some(arguments)
 }
 
 #[derive(Args)]

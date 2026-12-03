@@ -34,6 +34,9 @@ impl ObjectStore {
     ///
     /// Returns an error if no repository is found or its object format is unsupported.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self> {
+        #[cfg(unix)]
+        let repository = crate::repository::discover_gix(path.as_ref())?;
+        #[cfg(not(unix))]
         let repository =
             gix::discover(path.as_ref()).map_err(|error| Error::Gix(error.to_string()))?;
         Self::from_repository(repository)
@@ -380,9 +383,8 @@ impl BoundedReader {
 
     /// Resolve a unique abbreviated hexadecimal object ID against loose and packed objects.
     ///
-    /// Prefixes shorter than four hexadecimal digits, or longer than 39, are ignored so the
-    /// shared revision resolver can fall back to ref names. A prefix matching more than one
-    /// object is refused instead of choosing one arbitrarily.
+    /// gix's own prefix lookup cannot represent a SHA-256 prefix shorter than a full object ID,
+    /// so git2 resolves prefixes using the repository's actual object format.
     ///
     /// # Errors
     ///
@@ -431,7 +433,7 @@ impl BoundedReader {
                 if full.len() == self.format.hex_len()
                     && full.starts_with(bytes)
                     && full.iter().all(u8::is_ascii_hexdigit)
-                    && let Ok(oid) = GitOid::from_hex(&full)
+                    && let Ok(oid) = GitOid::from_hex_for(&full, self.format)
                 {
                     candidates.insert(oid);
                 }

@@ -103,7 +103,7 @@ Earlier formats 1–3 are refused untouched; format 4 keeps the format-3 view/op
 ## `git2 status`
 
 ```text
-git2 status [-z|--nul] [-M|--find-renames[=<n>]]
+git2 status [-z|--nul] [-M|--find-renames[=<n>]] [--] [<pathspec>...]
 ```
 
 Shows a path-sorted two-column status derived from HEAD → index and index → worktree comparisons.
@@ -132,6 +132,8 @@ Options:
 
 With `-M`, porcelain v1 renders a rename as `R  <source> -> <destination>`; with `-z` it renders `R  <destination>\0<source>\0`, and combined states such as `RM` are preserved. Non-`-z` output applies Git's full C-style quoting to **every** path field (spaces, tabs, newlines, control bytes, `"`, `\`, and bytes ≥ 0x80 become octal escapes) instead of writing raw bytes. Without `-M`, rewrite tracking is explicitly disabled: delete/add pairs are shown even when `status.renames` or `diff.renames` is set in config. Only HEAD→index rewrites are detected; index→worktree and intent-to-add renames are not, and no copy detection is exposed.
 
+Optional pathspecs limit the report like `git status -- <pathspec>...`, using the shared Git-compatible pathspec rules described under `git2 add` (default shell globs, `:(top)`/`:/`, `:(exclude)`/`:!`/`:^`, `:(literal)`, `:(glob)`, `:(icase)`, and combinations). Rename detection runs before filtering: when both sides of a detected `-M` rename match, the rename is kept; matching only the source reports a staged deletion and matching only the destination reports a staged addition. Unmatched pathspecs are not an error. `--` separates options from pathspecs that begin with `-`.
+
 On an adopted repository, `status` first imports a changed current state as one `external-git` recovery operation, retaining the current Git object closure in the sidecar. On an unadopted supported repository, it only calculates status. External imports use the same stat-cached, multi-phase-consistent capture as checkpoints and refuse before recording anything if an ordinary Git lock is present. Submodule states match `git status --porcelain=v1` defaults (including ` M sub`, `M  sub`, and `diff.ignoreSubmodules` / per-submodule `ignore`), and skip-worktree entries are ignored as Git ignores them.
 
 ## `git2 diff`
@@ -141,9 +143,9 @@ git2 diff [--staged | --cached] [--stat] [<commit> [<commit>]] [--] [<path>...]
 git2 diff --view <id|prefix> [<id|prefix>] [--stat] [--] [<path>...]
 ```
 
-Prints a read-only Git-compatible unified diff to standard output. With `--view <id|prefix>` (mutually exclusive with `--staged`), it compares the given recovery view against another view (or against the live repository worktree/index/refs when no second view is given), reading only differing CAS payloads directly without materializing a temporary worktree or taking the advisory lock. Without `--path` filters, differences in `HEAD`, `index`, or `refs` are printed in a deterministic metadata header before file patches or `--stat`. Without `--view`, with no commit it compares the index to the working tree; `--staged`/`--cached` compares HEAD (empty tree when unborn) to the index. One commit compares that commit to the working tree (or to the index with `--staged`); two commits compare commit to commit. Standard Git mode uses the indexed files. Literal path filters are applied before file contents are read. Worktree content receives the same EOL conversion and `core.filemode` handling as `git2 add`.
+Prints a read-only Git-compatible unified diff to standard output. With `--view <id|prefix>` (mutually exclusive with `--staged`), it compares the given recovery view against another view (or against the live repository worktree/index/refs when no second view is given), reading only differing CAS payloads directly without materializing a temporary worktree or taking the advisory lock. Without `--path` filters, differences in `HEAD`, `index`, or `refs` are printed in a deterministic metadata header before file patches or `--stat`. Without `--view`, with no commit it compares the index to the working tree; `--staged`/`--cached` compares HEAD (empty tree when unborn) to the index. One commit compares that commit to the working tree (or to the index with `--staged`); two commits compare commit to commit. Standard Git mode uses the indexed files. Pathspec filters are parsed once and applied before file contents are read, supporting the shared Git-compatible pathspec syntax below. Worktree content receives the same EOL conversion and `core.filemode` handling as `git2 add`.
 
-Arguments before `--` are disambiguated as Git does: a value that resolves as a revision (or stored view under `--view`) and does not exist as a path (or captured path in the base view) is a revision/view, the first non-revision starts the literal path list, and a value that is both (or neither) is refused. After `--`, every value is a literal CWD-relative file or directory. Revisions accept `HEAD`, branches, tags, full or unique abbreviated object IDs (at least four hex digits, loose or packed), and optional `~N`.
+Arguments before `--` are disambiguated as Git does: a value that resolves as a revision (or stored view under `--view`) and does not exist as a path (or captured path in the base view) is a revision/view, a non-existing value with wildcard characters or pathspec magic starts the pathspec list, and a value that is both (or neither) is refused. After `--`, every value is a CWD-relative Git pathspec. Revisions accept `HEAD`, branches, tags, full or unique abbreviated object IDs (at least four hex digits, loose or packed), and optional `~N`.
 
 Output matches Git's unified format byte-for-byte: `diff --git a/<p> b/<p>`, mode changes, `index <7hex>..<7hex>[ <mode>]`, `---`/`+++`, three context lines, `\ No newline at end of file`, binary notices (NUL in the first 8000 bytes), and C-quoted paths with default `core.quotePath=true`. `--stat` emits Git's 80-column non-tty diffstat with insertion/deletion counts and byte sizes for binary files. It writes no files, never acquires `.git/git2/lock`, and runs no installed `git`.
 
@@ -167,11 +169,11 @@ git2 restore --view <id|prefix> [--dry-run] [-- <path>...]
 git2 restore [--staged] [--worktree] [-s|--source <rev>] [--dry-run] [--] <path>...
 ```
 
-`--view` selects either whole-view recovery (when `<path>...` is omitted) or surgical worktree recovery of specific captured paths from `<id|prefix>` (when `-- <path>...` is given); `--view` is mutually exclusive with `--staged`, `--worktree`, and `--source`. The non-`--view` path form restores literal CWD-relative files or directories from the index, `HEAD`, or a revision.
+`--view` selects either whole-view recovery (when `<path>...` is omitted) or surgical worktree recovery of specific captured paths from `<id|prefix>` (when `-- <path>...` is given); `--view` is mutually exclusive with `--staged`, `--worktree`, and `--source`. The non-`--view` path form restores CWD-relative pathspecs from the index, `HEAD`, or a revision.
 
 Options:
 
-- `--view <id|prefix>`: target recovery view to preview or apply. Accepts the full 64-character lowercase-hex ID or a unique prefix of at least 8 hexadecimal characters (uppercase is normalized). Unknown, non-hex, too-short, and ambiguous prefixes are refused before any change; output still reports the resolved full ID. When combined with `-- <path>...`, only files present in `<id|prefix>` matching those literal paths or directory prefixes are restored into the working tree (including uncommitted and non-ignored untracked files), leaving unrelated modified files, newer files under a directory pathspec, `.git/index`, `HEAD`, and refs untouched while verifying only the target CAS payloads and recording an undoable `git2:restore --view <id> -- <paths>` operation (`restored <N> path(s) from view <source> at view <after> as operation <op>`). Unmatched pathspecs, D/F collisions with live files, skip-worktree entries, gitlink collisions, and live-ignored targets are refused before writes.
+- `--view <id|prefix>`: target recovery view to preview or apply. Accepts the full 64-character lowercase-hex ID or a unique prefix of at least 8 hexadecimal characters (uppercase is normalized). Unknown, non-hex, too-short, and ambiguous prefixes are refused before any change; output still reports the resolved full ID. When combined with `-- <path>...`, only files present in `<id|prefix>` matching those pathspecs are restored into the working tree (including uncommitted and non-ignored untracked files), leaving unrelated modified files, newer files under a directory pathspec, `.git/index`, `HEAD`, and refs untouched while verifying only the target CAS payloads and recording an undoable `git2:restore --view <id> -- <paths>` operation (`restored <N> path(s) from view <source> at view <after> as operation <op>`). Unmatched pathspecs, D/F collisions with live files, skip-worktree entries, gitlink collisions, and live-ignored targets are refused before writes.
 - `--staged`: restore index entries for the matched paths (source defaults to `HEAD`).
 - `--worktree`: restore worktree files for the matched paths (source defaults to the index). With neither flag, `--worktree` is implied.
 - `-s`, `--source <rev>`: revision whose tree supplies restored blobs (commit, annotated tag, tree, optional `~N`).
@@ -187,7 +189,7 @@ Whole-view behavior:
 
 Path-form behavior:
 
-- a directory pathspec covers every tracked path below it; paths absent from the source are removed from the index or deleted from the worktree as Git does, while untracked and ignored files are never touched;
+- the shared Git-compatible pathspec syntax applies (`*.rs` matches across directories by default; `:(glob)` enables path-aware globs, `:(literal)` disables globbing, `:!`/`:(exclude)` subtracts, `:/`/`:(top)` anchors at the worktree root, and `:(icase)` folds case); a directory pathspec covers every tracked path below it; paths absent from the source are removed from the index or deleted from the worktree as Git does, while untracked and ignored files are never touched;
 - worktree writes reuse the `switch`/restore smudge conversion, executable bits, symlinks, and safe file↔directory swaps; index stat data is refreshed for rewritten paths in worktree-only mode (staged entries, modes, and OIDs stay unchanged);
 - the complete target view is built from the current view with only matched paths replaced, planned through the same restore planner and committed through the 4-phase journal as a `git2:restore ...` operation, reversible with `git2 undo` (including byte-exact dirty-file restoration);
 - apply prints `restored <N> path(s) at view <64-hex> as operation <64-hex>`; `--dry-run` writes nothing.
@@ -223,7 +225,7 @@ Options:
 - `-n`, `--max-count <n>`: limit the number of *matching* entries (newest first); `0` prints nothing.
 - `--kind <kind>`: match the rendered kind exactly after stripping an optional `git2:` prefix, so `--kind undo` equals `--kind git2:undo` and `--kind 'reset --hard HEAD'` matches that full command; `--kind reset` does not match `git2:reset --hard HEAD`.
 - `--since <time>`: inclusive lower bound as Unix seconds (including negative values), `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ` (UTC). Invalid dates and overflowing numbers are refused.
-- `--path <path>...`: filter to operations whose before/after transitions added, modified, or removed a worktree file or semantic index entry matching any literal CWD-relative file or directory pathspec.
+- `--path <pathspec>...`: filter to operations whose before/after transitions added, modified, or removed a worktree file or semantic index entry matching the shared CWD-relative Git pathspec syntax.
 - `--oneline`: print `<12-hex-id> <unix-seconds> <kind> <summary>` (plus ` # <message>` when an operation carries a `v2` label) for scripting.
 
 Default output keeps the immutable record line and adds the summary line (plus `  message: <label>` when a `v2` label is present):
@@ -266,11 +268,12 @@ Requires an adopted repository and stages changes to `.git/index` transactionall
 
 Behavior:
 
-- treats every `<path>` argument literally relative to the current directory (use `--` for leading `-` names; brackets, `*`, newlines, and non-UTF-8 bytes match verbatim with no pathspec globs);
+- treats every `<path>` argument as a CWD-relative Git pathspec (use `--` for leading `-` names): `*` and `?` glob across `/` by default, a literal name also matches everything below that directory, and `:(top)`/`:/`, `:(exclude)`/`:!`/`:^`, `:(literal)`, `:(glob)`, `:(icase)`, and their combinations are supported; non-UTF-8 bytes match verbatim and empty/NUL arguments are refused;
+- refuses a positive pathspec that matched nothing with Git's `pathspec '<x>' did not match any files`; exclude-only pathspecs select everything not excluded;
 - stages new, modified, and deleted entries (including directory trees and directory deletions), or pass `-A` / `--all` across the repository;
 - applies built-in `.gitattributes` / `core.autocrlf` / `core.eol` text-to-Git conversions via `gix`, preserves executable bits and raw symlink targets without filtering;
 - refuses active external `filter=` clean/process drivers, non-UTF-8 `working-tree-encoding`, ignored explicit targets (no `--force` in v0.1), nested `.git` directories, special entries, and pre-existing foreign `.git/index.lock` files without touching Git state;
-- a literal path naming a populated submodule stages its current `HEAD` as a gitlink (`160000`), like `git add <sub>`; `--all` stages gitlink bumps and never stages deletions for skip-worktree files, and paths outside the sparse-checkout cone are refused.
+- a pathspec naming a populated submodule stages its current `HEAD` as a gitlink (`160000`), like `git add <sub>`; `--all` stages gitlink bumps and never stages deletions for skip-worktree files, and paths outside the sparse-checkout cone are refused.
 
 ## `git2 clean`
 
@@ -280,7 +283,7 @@ git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]
 
 Requires an adopted repository and removes present non-ignored untracked worktree entries. Without `-f` (and with `-n` even together with `-f`) it is a read-only preview printing `Would remove <path>` / `Would remove <dir>/` and writes nothing; with `-f` it prints `Removing <path>` / `Removing <dir>/` and appends one undoable `git2:clean` operation after capturing every removed file in the pre-operation view.
 
-Paths are literal and relative to the current directory (use `--` for leading `-`). Without `-d`, files inside wholly-untracked directories are left alone; with `-d` those directories are removed recursively and reported as one line. Ignored files are never removed and `-x`/`-X` are rejected. Empty, populated, explicitly named, nested, and non-UTF-8-named ignored directories are never reported or removed, matching `git clean -fd`; where an untracked parent also contains ignored entries, only its non-ignored files are removed individually. Submodule directories are opaque and never scanned. Output uses Git's default quoted, CWD-relative paths with no summary line. `git2 undo` restores removed file bytes, executable bits, and symlinks; empty untracked directories removed by `-d` are not recreated.
+Paths use the shared CWD-relative Git pathspec syntax (use `--` for leading `-`). An explicit matching directory is recursive even without `-d`; a pathspec that matches no untracked entry simply produces no output. Without `-d`, files inside wholly-untracked directories matched only by a broader glob are left alone; with `-d` those directories are removed recursively and reported as one line. Ignored files are never removed and `-x`/`-X` are rejected. Empty, populated, explicitly named, nested, and non-UTF-8-named ignored directories are never reported or removed, matching `git clean -fd`; where an untracked parent also contains ignored entries, only its non-ignored files are removed individually. Submodule directories are opaque and never scanned. Output uses Git's default quoted, CWD-relative paths with no summary line. `git2 undo` restores removed file bytes, executable bits, and symlinks; empty untracked directories removed by `-d` are not recreated.
 
 Refusals before any mutation include unadopted repositories, pending transactions, foreign locks, nested Git repositories, special files, eligible files above the capture limit, and an attempt to remove the current working directory with `-d`.
 

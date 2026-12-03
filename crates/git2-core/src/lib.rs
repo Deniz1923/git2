@@ -15,6 +15,7 @@ pub mod clean;
 pub mod commit;
 #[cfg(unix)]
 pub mod consistency;
+pub mod context;
 #[cfg(unix)]
 pub mod delegate;
 #[cfg(unix)]
@@ -26,6 +27,8 @@ pub mod gc;
 pub mod history;
 #[cfg(unix)]
 pub mod hooks;
+#[cfg(unix)]
+pub mod init;
 pub mod json;
 #[cfg(unix)]
 pub mod log;
@@ -37,7 +40,11 @@ pub mod oplog;
 #[cfg(unix)]
 pub mod paths;
 #[cfg(unix)]
+pub mod pathspec;
+#[cfg(unix)]
 pub mod plumbing;
+#[cfg(unix)]
+pub mod range_diff;
 #[cfg(unix)]
 pub mod recovery;
 #[cfg(unix)]
@@ -93,6 +100,9 @@ pub mod view_inspect;
 
 #[cfg(unix)]
 pub use commit::CommitOptions;
+
+#[cfg(unix)]
+pub use refs::{RevisionSet, resolve_revision_oid, resolve_revision_set};
 
 /// Structured details carried by [`Error::PendingTransaction`].
 #[derive(Debug)]
