@@ -1,5 +1,6 @@
 //! Delegated remote/networking and multi-step history commands.
 
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -11,6 +12,7 @@ use git2_core::network::{
     self, CloneOptions, FetchOptions, FetchOutcome, PullMode, PullOptions, PullOutcome,
     PushOptions, PushOutcome,
 };
+use git2_core::range_diff;
 use git2_core::remote::{self, RemoteAction, RemoteOutput};
 use git2_core::repository::LocalRepository;
 use git2_core::transaction::RecoveryRepository;
@@ -29,7 +31,6 @@ use crate::json_out;
 /// The child inherited stdio and has already reported its own diagnostics; a non-zero status only
 /// needs to become this process's exit code.
 #[cfg(unix)]
-#[allow(dead_code)] // The CLI boundary for M25 read-only passthrough commands; exercised by core tests today.
 pub(crate) fn passthrough_exit(code: i32) -> anyhow::Result<()> {
     if code == 0 {
         return Ok(());
@@ -76,6 +77,29 @@ pub(crate) fn run_remote(args: RemoteArgs) -> anyhow::Result<()> {
             .context("could not write remote output to standard output")?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_range_diff(op: Option<&str>, args: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let code = if let Some(operation) = op {
+        if args.len() > 1 {
+            return Err(anyhow::anyhow!(
+                "range-diff --op accepts at most one <ref> argument"
+            ));
+        }
+        let recovery = RecoveryRepository::open(".")
+            .context("range-diff --op requires an adopted repository")?;
+        range_diff::run_operation(
+            &cwd,
+            &recovery,
+            operation,
+            args.first().map(OsString::as_os_str),
+        )?
+    } else {
+        range_diff::run_passthrough(&cwd, args)?
+    };
+    passthrough_exit(code)
 }
 
 #[cfg(unix)]

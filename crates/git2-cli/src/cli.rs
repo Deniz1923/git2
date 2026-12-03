@@ -385,6 +385,30 @@ pub(crate) enum Command {
         object: Option<OsString>,
     },
 
+    /// Compare two commit ranges, or the before/after of one git2 operation.
+    ///
+    /// Without `--op`, every argument is forwarded unchanged to read-only `git range-diff`.
+    /// With `--op <operation-id|prefix> [<ref>]`, the operation's before/after views supply
+    /// the two tips of `<ref>` (default: the ref `HEAD` pointed to before the operation).
+    ///
+    /// The native implementation is planned for Milestone 30; the diff itself is currently
+    /// delegated to installed Git. The operation's old commits must still exist in the object
+    /// database, which git2 retention normally guarantees because views keep their objects.
+    #[cfg(unix)]
+    RangeDiff {
+        /// Compare the before and after views of this operation (full ID or 8+ hex prefix).
+        #[arg(long, value_name = "OPERATION")]
+        op: Option<String>,
+
+        /// Git `range-diff` arguments, or the optional `<ref>` used with `--op`.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
     /// Manage configured remote repositories (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`).
     #[cfg(unix)]
     Remote(RemoteArgs),
