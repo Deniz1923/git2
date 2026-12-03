@@ -13,6 +13,8 @@ mod crash_recovery;
 #[cfg(unix)]
 mod diff_show_cli;
 #[cfg(unix)]
+mod editor_cli;
+#[cfg(unix)]
 mod history_cli;
 #[cfg(unix)]
 mod hooks_cli;

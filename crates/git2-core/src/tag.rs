@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 
 use bstr::BString;
 
-use crate::commit;
+use crate::commit::{self, CleanupMode};
+use crate::editor::{self, EditorEnv};
 use crate::object::{GitOid, ObjectKind, RawObject, Tag};
-use crate::recovery::{ContentId, RecoveryStore};
+use crate::recovery::{ContentId, MAX_CAS_BYTES, RecoveryStore};
 use crate::reflog;
 use crate::refs;
 use crate::repository::{LocalRepository, known_cas_for_view};
@@ -156,6 +157,95 @@ pub fn create_lightweight_with_hook(
     })
 }
 
+/// Prepare an annotated tag message from explicit input or an editor.
+///
+/// `initial` is `Some` for `-m`/`-F` messages and `None` when only `-a`/`-s` was given. With an
+/// editor, a missing initial message gets Git's `TAG_EDITMSG` help template; a supplied message is
+/// edited without comments, matching `git tag -m <msg> -e`. The default cleanup is `strip` when
+/// editing and `whitespace` otherwise.
+///
+/// # Errors
+///
+/// Returns an error if the message file cannot be written, editor resolution or execution fails,
+/// or no message was supplied and the edited result is empty.
+pub fn prepare_annotated_message(
+    repo: &LocalRepository,
+    name: &str,
+    initial: Option<&[u8]>,
+    open_editor: bool,
+    cleanup: Option<CleanupMode>,
+) -> Result<BString> {
+    prepare_annotated_message_with_env(
+        repo,
+        name,
+        initial,
+        open_editor,
+        cleanup,
+        &EditorEnv::from_process(),
+    )
+}
+
+/// [`prepare_annotated_message`] with an explicit editor environment.
+///
+/// # Errors
+///
+/// Returns the same errors as [`prepare_annotated_message`].
+pub fn prepare_annotated_message_with_env(
+    repo: &LocalRepository,
+    name: &str,
+    initial: Option<&[u8]>,
+    open_editor: bool,
+    cleanup: Option<CleanupMode>,
+    env: &EditorEnv,
+) -> Result<BString> {
+    let prefix = commit::comment_prefix(repo)?;
+    let raw = if open_editor {
+        let template = match initial {
+            Some(message) => {
+                let mut template = message.to_vec();
+                if !template.is_empty() && !template.ends_with(b"\n") {
+                    template.push(b'\n');
+                }
+                template
+            }
+            None => build_tag_template(name, prefix.as_slice()),
+        };
+        editor::write_and_edit(repo, b"TAG_EDITMSG", &template, env)?;
+        repo.meta_root()?
+            .read_file_raw(b"TAG_EDITMSG", MAX_CAS_BYTES as u64)?
+            .ok_or_else(|| Error::Io(std::io::Error::other("editor message file disappeared")))?
+    } else {
+        initial.unwrap_or_default().to_vec()
+    };
+    let mode = cleanup.unwrap_or(if open_editor {
+        CleanupMode::Strip
+    } else {
+        CleanupMode::Whitespace
+    });
+    let cleaned = commit::cleanup_message(&raw, mode, prefix.as_slice());
+    if initial.is_none() && cleaned.is_empty() {
+        return Err(Error::UnsupportedRepository("no tag message?".to_owned()));
+    }
+    Ok(cleaned)
+}
+
+fn build_tag_template(name: &str, prefix: &[u8]) -> Vec<u8> {
+    let mut out = vec![b'\n'];
+    out.extend_from_slice(prefix);
+    out.push(b'\n');
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(b" Write a message for tag:\n");
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(b"   ");
+    out.extend_from_slice(name.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(b" Lines starting with '");
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(b"' will be ignored.\n");
+    out
+}
+
 /// Create an unsigned annotated tag object and `refs/tags/<name>` ref targeting `target` (or `HEAD`).
 ///
 /// # Errors
@@ -212,8 +302,49 @@ pub fn create_annotated_with_sign_and_hook(
     sign: SignRequest<'_>,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<TagOutcome> {
-    let full_ref = refs::validate_short_ref_name("tag", name, "refs/tags/")?;
     let normalized_message = commit::normalize_message(message)?;
+    create_annotated_bytes_with_sign_and_hook(
+        repo,
+        name,
+        normalized_message.as_slice(),
+        target,
+        sign,
+        hook,
+    )
+}
+
+/// Create an annotated tag from already-cleaned message bytes (used by the editor flow).
+///
+/// # Errors
+///
+/// Returns the same errors as [`create_annotated`], plus a refusal for NUL message bytes.
+pub fn create_annotated_bytes_with_sign(
+    repo: &LocalRepository,
+    name: &str,
+    message: &[u8],
+    target: Option<&str>,
+    sign: SignRequest<'_>,
+) -> Result<TagOutcome> {
+    create_annotated_bytes_with_sign_and_hook(repo, name, message, target, sign, |_| Ok(()))
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_lines)]
+pub fn create_annotated_bytes_with_sign_and_hook(
+    repo: &LocalRepository,
+    name: &str,
+    message: &[u8],
+    target: Option<&str>,
+    sign: SignRequest<'_>,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<TagOutcome> {
+    if message.contains(&0) {
+        return Err(Error::UnsupportedRepository(
+            "tag message cannot contain NUL bytes".to_owned(),
+        ));
+    }
+    let normalized_message = BString::from(message);
+    let full_ref = refs::validate_short_ref_name("tag", name, "refs/tags/")?;
 
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;

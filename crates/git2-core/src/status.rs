@@ -120,7 +120,7 @@ impl RepositoryStatus {
 }
 
 /// Append a Git-style C-quoted path, leaving paths that need no quoting untouched.
-fn quote_c_style(path: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn quote_c_style(path: &[u8], out: &mut Vec<u8>) {
     let needs_quoting = path
         .iter()
         .any(|&byte| byte == b'"' || byte == b'\\' || byte <= 0x20 || byte == 0x7f || byte >= 0x80);

@@ -1,7 +1,7 @@
 //! Native local Git workflow commands.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 
 use anyhow::{Context, bail};
 use git2_core::amend::{self, AmendMessage};
@@ -341,10 +341,14 @@ pub(crate) fn run_stash(args: StashArgs) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 pub(crate) fn run_commit(
     amend: bool,
-    message: Option<&str>,
+    messages: &[String],
+    file: Option<&OsStr>,
+    edit: bool,
     no_edit: bool,
+    cleanup: Option<&str>,
     gpg_sign: Option<&Option<String>>,
     no_gpg_sign: bool,
     flags: HookCliFlags,
@@ -357,11 +361,37 @@ pub(crate) fn run_commit(
         hooks: HookOptions::resolve(&repository, flags.run_hooks, flags.no_verify)
             .context("could not resolve hook policy")?,
     };
+    if no_edit && !amend {
+        bail!("--no-edit requires --amend");
+    }
+    let cleanup = cleanup
+        .map(commit::CleanupMode::parse)
+        .transpose()
+        .context("invalid --cleanup mode")?;
+    let has_message = !messages.is_empty() || file.is_some();
+
     if amend {
-        let selection = match (message, no_edit) {
-            (Some(message), false) => AmendMessage::Message(message),
-            (None, true) => AmendMessage::NoEdit,
-            _ => bail!("--amend requires exactly one of -m <message> or --no-edit"),
+        let prepared = if no_edit && !has_message && !edit {
+            None
+        } else {
+            let initial = if !messages.is_empty() {
+                join_messages(messages)
+            } else if let Some(file) = file {
+                read_message_source(file)?
+            } else {
+                amend::head_message(&repository)
+                    .context("could not read the current commit message")?
+                    .to_vec()
+            };
+            let open_editor = edit || (!has_message && !no_edit);
+            let message =
+                commit::prepare_commit_message(&repository, &initial, true, open_editor, cleanup)
+                    .context("could not prepare the commit message")?;
+            Some(message)
+        };
+        let selection = match prepared.as_ref() {
+            Some(message) => AmendMessage::Bytes(message.as_slice()),
+            None => AmendMessage::NoEdit,
         };
         let outcome = run_commit_amend_apply(&repository, selection, options)
             .context("could not amend commit")?;
@@ -373,12 +403,19 @@ pub(crate) fn run_commit(
             eprintln!("{warning}");
         }
     } else {
-        if no_edit {
-            bail!("--no-edit requires --amend");
-        }
-        let message = message.ok_or_else(|| anyhow::anyhow!("commit requires -m <message>"))?;
-        let outcome =
-            run_commit_apply(&repository, message, options).context("could not create commit")?;
+        let initial = if !messages.is_empty() {
+            join_messages(messages)
+        } else if let Some(file) = file {
+            read_message_source(file)?
+        } else {
+            Vec::new()
+        };
+        let open_editor = edit || !has_message;
+        let message =
+            commit::prepare_commit_message(&repository, &initial, false, open_editor, cleanup)
+                .context("could not prepare the commit message")?;
+        let outcome = run_commit_apply(&repository, message.as_slice(), options)
+            .context("could not create commit")?;
         println!(
             "committed {} (tree {}) at view {} as operation {}",
             outcome.commit_oid, outcome.tree_oid, outcome.after_view, outcome.operation_id
@@ -388,6 +425,33 @@ pub(crate) fn run_commit(
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn join_messages(messages: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if index > 0 {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(message.as_bytes());
+        if !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn read_message_source(path: &OsStr) -> anyhow::Result<Vec<u8>> {
+    if path == OsStr::new("-") {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut bytes)
+            .context("could not read the commit message from standard input")?;
+        return Ok(bytes);
+    }
+    std::fs::read(path).with_context(|| format!("could not read message file {}", path.display()))
 }
 
 #[cfg(unix)]
@@ -580,7 +644,10 @@ pub(crate) fn run_tag(args: &TagArgs) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    if args.list || (args.args.is_empty() && !args.annotate && args.message.is_none()) {
+    let has_message = !args.message.is_empty() || args.file.is_some();
+    let annotated =
+        args.annotate || args.sign || args.local_user.is_some() || has_message || args.edit;
+    if args.list || (args.args.is_empty() && !annotated) {
         if !args.args.is_empty() {
             bail!("`git2 tag -l` does not accept pattern filters yet");
         }
@@ -598,10 +665,29 @@ pub(crate) fn run_tag(args: &TagArgs) -> anyhow::Result<()> {
         [name, target] => (name.as_str(), Some(target.as_str())),
         _ => bail!("usage: git2 tag [-a|-s|-u <keyid> -m <message>] <tag-name> [<commit>]"),
     };
-    if args.annotate || args.message.is_some() || args.sign || args.local_user.is_some() {
-        let Some(message) = args.message.as_deref() else {
-            bail!("annotated tag requires `-m <message>`");
+    if annotated {
+        let cleanup = args
+            .cleanup
+            .as_deref()
+            .map(commit::CleanupMode::parse)
+            .transpose()
+            .context("invalid --cleanup mode")?;
+        let initial = if !args.message.is_empty() {
+            Some(join_messages(&args.message))
+        } else if let Some(file) = args.file.as_deref() {
+            Some(read_message_source(file)?)
+        } else {
+            None
         };
+        let open_editor = args.edit || initial.is_none();
+        let message = tag::prepare_annotated_message(
+            &repository,
+            name,
+            initial.as_deref(),
+            open_editor,
+            cleanup,
+        )
+        .context("could not prepare the tag message")?;
         let sign = if let Some(key) = args.local_user.as_deref() {
             SignRequest::Sign(Some(key))
         } else if args.sign {
@@ -609,7 +695,7 @@ pub(crate) fn run_tag(args: &TagArgs) -> anyhow::Result<()> {
         } else {
             SignRequest::Configured
         };
-        let outcome = run_tag_create_annotated(&repository, name, message, target, sign)
+        let outcome = run_tag_create_annotated(&repository, name, &message, target, sign)
             .context("could not create annotated tag")?;
         println!(
             "created annotated tag {name} ({}) at view {} as operation {}",
@@ -720,11 +806,11 @@ fn run_tag_create_lightweight(
 fn run_tag_create_annotated(
     repository: &LocalRepository,
     name: &str,
-    message: &str,
+    message: &[u8],
     target: Option<&str>,
     sign: SignRequest<'_>,
 ) -> git2_core::Result<TagOutcome> {
-    tag::create_annotated_with_sign_and_hook(
+    tag::create_annotated_bytes_with_sign_and_hook(
         repository,
         name,
         message,
@@ -738,11 +824,11 @@ fn run_tag_create_annotated(
 fn run_tag_create_annotated(
     repository: &LocalRepository,
     name: &str,
-    message: &str,
+    message: &[u8],
     target: Option<&str>,
     sign: SignRequest<'_>,
 ) -> git2_core::Result<TagOutcome> {
-    tag::create_annotated_with_sign(repository, name, message, target, sign)
+    tag::create_annotated_bytes_with_sign(repository, name, message, target, sign)
 }
 
 #[cfg(all(unix, debug_assertions))]
@@ -796,19 +882,19 @@ fn run_clean_apply(
 #[cfg(all(unix, debug_assertions))]
 fn run_commit_apply(
     repository: &LocalRepository,
-    message: &str,
+    message: &[u8],
     options: CommitOptions<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    commit::apply_with_options_with_hook(repository, message, options, test_failpoint_hook())
+    commit::apply_bytes_with_options_with_hook(repository, message, options, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_commit_apply(
     repository: &LocalRepository,
-    message: &str,
+    message: &[u8],
     options: CommitOptions<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    commit::apply_with_options(repository, message, options)
+    commit::apply_bytes_with_options(repository, message, options)
 }
 
 #[cfg(all(unix, debug_assertions))]
