@@ -2,11 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind};
-use crate::paths::CheckedRoot;
-use crate::recovery::MAX_CAS_BYTES;
+use crate::object::{Commit, GitOid, ObjectKind};
 use crate::repository::LocalRepository;
-use crate::reset::{resolve_ref_chain, trim_newline};
 use crate::retention::MAX_OBJECT_BYTES;
 use crate::store::ObjectStore;
 use crate::{Error, Result};
@@ -99,14 +96,18 @@ pub fn walk(repo: &LocalRepository, options: LogOptions) -> Result<Vec<LogEntry>
             options.max_count
         )));
     }
-    let meta = repo.meta_root()?;
-    let mut current = resolve_head_commit(&meta, repo.object_format())?;
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let mut current = Some(crate::refs::resolve_revision_oid_with_reader(
+        repo,
+        &mut reader,
+        "HEAD",
+        true,
+    )?);
     if options.max_count == 0 {
         return Ok(Vec::new());
     }
 
-    let objects = ObjectStore::open(repo.git_dir())?;
-    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let mut seen = BTreeSet::new();
     let mut entries = Vec::new();
     while let Some(oid) = current {
@@ -130,22 +131,4 @@ pub fn walk(repo: &LocalRepository, options: LogOptions) -> Result<Vec<LogEntry>
         entries.push(LogEntry { oid, commit });
     }
     Ok(entries)
-}
-
-fn resolve_head_commit(meta: &CheckedRoot, format: ObjectFormat) -> Result<Option<GitOid>> {
-    let raw_head = meta
-        .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
-        .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
-    let trimmed = trim_newline(&raw_head);
-    if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-        let (leaf_ref, oid) = resolve_ref_chain(meta, target_ref, format)?;
-        let oid = oid.ok_or_else(|| {
-            Error::UnsupportedRepository(format!(
-                "current branch {} does not have any commits yet",
-                String::from_utf8_lossy(leaf_ref.as_slice())
-            ))
-        })?;
-        return Ok(Some(oid));
-    }
-    Ok(Some(GitOid::from_hex(trimmed)?))
 }

@@ -8,7 +8,8 @@ use bstr::{BString, ByteSlice};
 use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tag};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{MAX_CAS_BYTES, View};
-use crate::reset::{parse_tilde_suffix, resolve_ref_chain, trim_newline};
+use crate::repository::LocalRepository;
+use crate::reset::{resolve_ref_chain, trim_newline};
 use crate::restore::split_refs;
 use crate::store::BoundedReader;
 use crate::transaction::escape_path_bytes;
@@ -381,28 +382,317 @@ pub(crate) fn peel_to_commit(reader: &mut BoundedReader, mut oid: GitOid) -> Res
     ))
 }
 
-/// Resolve `HEAD`, full or unique abbreviated object IDs, local branches, or tags with optional
-/// `~N` parent steps.
-pub(crate) fn resolve_revision_oid(
-    meta: &CheckedRoot,
+/// A revision set expressed as positive and negative endpoints, like `git rev-parse` output.
+///
+/// `include` holds the objects to walk from and `exclude` holds the objects whose reachable
+/// history is removed, matching the `^`-prefixed entries Git prints for ranges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RevisionSet {
+    /// Objects whose history is included.
+    pub include: Vec<GitOid>,
+    /// Objects whose history is excluded.
+    pub exclude: Vec<GitOid>,
+}
+
+/// Resolve one revision expression to a single object.
+///
+/// This accepts Git's full single-object grammar, including `@`, full and remote-tracking ref
+/// names, `^`/`~` navigation, peel suffixes, reflog selectors, upstream/push tracking refs,
+/// `<rev>:<path>`, index lookups, and `:/<regex>` message search. A short name that names both a
+/// branch and a tag is refused instead of silently choosing one. Ranges are refused; use
+/// [`resolve_revision_set`] for them.
+///
+/// When `peel_commit` is true, annotated tags are peeled and the result must be a commit. When it
+/// is false, the object named by the expression is returned unchanged.
+///
+/// # Errors
+///
+/// Returns an error for an empty or unknown revision, a range passed to this single-object API, an
+/// unborn `HEAD`, a short name that is both a branch and a tag, or a `peel_commit` result that is
+/// not a commit.
+pub fn resolve_revision_oid(
+    repo: &LocalRepository,
+    rev: &str,
+    peel_commit: bool,
+) -> Result<GitOid> {
+    let objects = crate::store::ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(crate::retention::MAX_OBJECT_BYTES)?;
+    resolve_revision_oid_with_reader(repo, &mut reader, rev, peel_commit)
+}
+
+pub(crate) fn resolve_revision_oid_with_reader(
+    repo: &LocalRepository,
     reader: &mut BoundedReader,
     rev: &str,
     peel_commit: bool,
 ) -> Result<GitOid> {
-    if rev.is_empty() || rev.contains('^') || rev.contains("@{") || rev.contains("..") {
-        return Err(Error::UnsupportedRepository(format!(
-            "unsupported revision syntax {rev:?}; use commit ID, HEAD, branch/tag name, and optional ~N"
-        )));
+    let expanded = expand_abbreviated_anchor(repo, rev)?;
+    if expanded.is_none() {
+        refuse_ambiguous_short_name(repo, rev)?;
     }
-    let (base, steps) = parse_tilde_suffix(rev)?;
-    let base_oid = resolve_base_oid(meta, reader, base)?;
-    if !peel_commit && steps == 0 {
-        return Ok(base_oid);
+    let candidate = expanded.as_deref().unwrap_or(rev);
+    let normalized = insert_tag_peel_for_navigation(repo, candidate);
+    let spec_rev = normalized.as_deref().unwrap_or(candidate);
+    let spec = repo
+        .inner
+        .rev_parse(spec_rev.as_bytes().as_bstr())
+        .map_err(|error| revision_error(repo, rev, error))?;
+    let oid = spec.single().ok_or_else(|| {
+        Error::UnsupportedRepository(format!(
+            "revision {rev:?} names a range, not a single object; use the revision-set API"
+        ))
+    })?;
+    let oid = GitOid::from_raw(oid.detach().as_slice(), repo.object_format())?;
+    if peel_commit {
+        peel_to_commit(reader, oid)
+    } else {
+        Ok(oid)
     }
-    let commit_oid = peel_to_commit(reader, base_oid)?;
-    walk_first_parent(reader, commit_oid, steps)
 }
 
+/// Resolve one or more revision arguments into included and excluded endpoints.
+///
+/// Each argument may be a single revision, `^A`, `A^@`, `A^!`, `A..B`, `A...B`, or an omitted range
+/// side. For `A...B`, both endpoints are included and every merge base is excluded, matching Git.
+///
+/// # Errors
+///
+/// Returns an error if any argument is unknown, malformed, ambiguous between a branch and a tag,
+/// or does not describe commits when parents or merge bases are required.
+pub fn resolve_revision_set(repo: &LocalRepository, args: &[&str]) -> Result<RevisionSet> {
+    let mut set = RevisionSet::default();
+    for arg in args {
+        let expanded = expand_abbreviated_anchor(repo, arg)?;
+        if expanded.is_none() {
+            refuse_ambiguous_short_name(repo, arg)?;
+        }
+        let candidate = expanded.as_deref().unwrap_or(arg);
+        let normalized = insert_tag_peel_for_navigation(repo, candidate);
+        let spec_rev = normalized.as_deref().unwrap_or(candidate);
+        let spec = repo
+            .inner
+            .rev_parse(spec_rev.as_bytes().as_bstr())
+            .map_err(|error| revision_error(repo, arg, error))?
+            .detach();
+        match spec {
+            gix::revision::plumbing::Spec::Include(id) => push_unique(&mut set.include, repo, id)?,
+            gix::revision::plumbing::Spec::Exclude(id) => push_unique(&mut set.exclude, repo, id)?,
+            gix::revision::plumbing::Spec::Range { from, to } => {
+                push_unique(&mut set.include, repo, to)?;
+                push_unique(&mut set.exclude, repo, from)?;
+            }
+            gix::revision::plumbing::Spec::Merge { theirs, ours } => {
+                push_unique(&mut set.include, repo, theirs)?;
+                push_unique(&mut set.include, repo, ours)?;
+                let their_commit = peel_gix_object_to_commit(repo, theirs)?;
+                let our_commit = peel_gix_object_to_commit(repo, ours)?;
+                let bases = repo
+                    .inner
+                    .merge_bases_many(their_commit, &[our_commit])
+                    .map_err(|error| {
+                        Error::UnsupportedRepository(format!(
+                            "cannot compute merge base for {arg:?}: {error}"
+                        ))
+                    })?;
+                for base in bases {
+                    push_unique(&mut set.exclude, repo, base.detach())?;
+                }
+            }
+            gix::revision::plumbing::Spec::IncludeOnlyParents(id) => {
+                for parent in gix_commit_parents(repo, id)? {
+                    push_unique(&mut set.include, repo, parent)?;
+                }
+            }
+            gix::revision::plumbing::Spec::ExcludeParents(id) => {
+                push_unique(&mut set.include, repo, id)?;
+                for parent in gix_commit_parents(repo, id)? {
+                    push_unique(&mut set.exclude, repo, parent)?;
+                }
+            }
+        }
+    }
+    Ok(set)
+}
+
+fn push_unique(out: &mut Vec<GitOid>, repo: &LocalRepository, id: gix::ObjectId) -> Result<()> {
+    let oid = GitOid::from_raw(id.as_slice(), repo.object_format())?;
+    if !out.contains(&oid) {
+        out.push(oid);
+    }
+    Ok(())
+}
+
+fn gix_commit_parents(repo: &LocalRepository, id: gix::ObjectId) -> Result<Vec<gix::ObjectId>> {
+    let commit = peel_gix_object_to_commit(repo, id)?;
+    let commit = repo.inner.find_commit(commit).map_err(|error| {
+        Error::UnsupportedRepository(format!("cannot read commit {id}: {error}"))
+    })?;
+    Ok(commit.parent_ids().map(gix::Id::detach).collect())
+}
+
+fn peel_gix_object_to_commit(repo: &LocalRepository, id: gix::ObjectId) -> Result<gix::ObjectId> {
+    let object = repo.inner.find_object(id).map_err(|error| {
+        Error::UnsupportedRepository(format!("cannot read object {id}: {error}"))
+    })?;
+    let object = if object.kind == gix::object::Kind::Tag {
+        object.peel_tags_to_end().map_err(|error| {
+            Error::UnsupportedRepository(format!("cannot peel tag {id}: {error}"))
+        })?
+    } else {
+        object
+    };
+    if object.kind != gix::object::Kind::Commit {
+        return Err(Error::UnsupportedRepository(format!(
+            "object {id} is a {}, expected commit",
+            gix_kind_name(object.kind)
+        )));
+    }
+    Ok(object.id)
+}
+
+fn gix_kind_name(kind: gix::object::Kind) -> &'static str {
+    match kind {
+        gix::object::Kind::Blob => "blob",
+        gix::object::Kind::Tree => "tree",
+        gix::object::Kind::Commit => "commit",
+        gix::object::Kind::Tag => "tag",
+    }
+}
+
+fn revision_error(repo: &LocalRepository, rev: &str, error: impl std::fmt::Display) -> Error {
+    if looks_like_head(rev)
+        && let Ok(head) = repo.inner.head()
+        && head.is_unborn()
+        && let Some(name) = head.referent_name()
+    {
+        return Error::UnsupportedRepository(format!(
+            "current branch {} does not have any commits yet",
+            String::from_utf8_lossy(name.as_bstr().as_ref())
+        ));
+    }
+    Error::UnsupportedRepository(format!("unknown revision {rev:?}: {error}"))
+}
+
+fn looks_like_head(rev: &str) -> bool {
+    rev == "HEAD"
+        || rev == "@"
+        || rev.starts_with("HEAD~")
+        || rev.starts_with("HEAD^")
+        || rev.starts_with("HEAD@")
+}
+
+/// Refuse a short name that Git would silently disambiguate between a branch and a tag.
+fn refuse_ambiguous_short_name(repo: &LocalRepository, rev: &str) -> Result<()> {
+    let Some(anchor) = revision_anchor(rev) else {
+        return Ok(());
+    };
+    if anchor.starts_with("refs/") || is_full_oid(anchor, repo.object_format()) {
+        return Ok(());
+    }
+    let branch = format!("refs/heads/{anchor}");
+    let tag = format!("refs/tags/{anchor}");
+    let branch_exists = repo
+        .inner
+        .try_find_reference(branch.as_str())
+        .ok()
+        .flatten()
+        .is_some();
+    let tag_exists = repo
+        .inner
+        .try_find_reference(tag.as_str())
+        .ok()
+        .flatten()
+        .is_some();
+    if branch_exists && tag_exists {
+        return Err(Error::UnsupportedRepository(format!(
+            "ambiguous revision {anchor:?} matches both a branch and a tag"
+        )));
+    }
+    Ok(())
+}
+
+fn revision_anchor(rev: &str) -> Option<&str> {
+    let rest = rev.strip_prefix('^').unwrap_or(rev);
+    if rest.is_empty() || rest.starts_with('@') || rest.starts_with(':') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut end = bytes.len();
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'^' | b'~' | b':' => {
+                end = index;
+                break;
+            }
+            b'@' if bytes.get(index + 1) == Some(&b'{') => {
+                end = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let anchor = &rest[..end];
+    (!anchor.is_empty()).then_some(anchor)
+}
+
+fn is_full_oid(value: &str, format: ObjectFormat) -> bool {
+    value.len() == format.hex_len() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// gix infers an abbreviated OID's hash kind from its length, which cannot represent a SHA-256
+/// prefix. Expand a unique hex anchor ourselves before handing the expression to gix.
+fn expand_abbreviated_anchor(repo: &LocalRepository, rev: &str) -> Result<Option<String>> {
+    let Some(anchor) = revision_anchor(rev) else {
+        return Ok(None);
+    };
+    let format = repo.object_format();
+    if anchor.len() < 4
+        || anchor.len() >= format.hex_len()
+        || !anchor.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Ok(None);
+    }
+    let objects = crate::store::ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(crate::retention::MAX_OBJECT_BYTES)?;
+    match reader.lookup_abbreviated(anchor)? {
+        Some(oid) => Ok(Some(rev.replacen(anchor, &oid.to_hex(), 1))),
+        None => Ok(None),
+    }
+}
+
+/// gix does not peel an annotated tag before applying `^N`/`~N`, while Git does. Insert an
+/// explicit `^{commit}` so tag navigation matches Git without changing `^{...}` or `^@`/`^!`
+/// semantics (which keep the tag object itself in the revision set).
+fn insert_tag_peel_for_navigation(repo: &LocalRepository, rev: &str) -> Option<String> {
+    let anchor = revision_anchor(rev)?;
+    let position = rev.find(anchor)?;
+    let rest = &rev[position + anchor.len()..];
+    let needs_commit = rest.starts_with('~')
+        || rest.strip_prefix('^').is_some_and(|tail| {
+            !tail.starts_with('{') && !tail.starts_with('@') && !tail.starts_with('!')
+        });
+    if !needs_commit {
+        return None;
+    }
+    let id = repo
+        .inner
+        .rev_parse(anchor.as_bytes().as_bstr())
+        .ok()
+        .and_then(|spec| spec.single().map(gix::Id::detach))?;
+    let is_tag = repo
+        .inner
+        .find_object(id)
+        .is_ok_and(|object| object.kind == gix::object::Kind::Tag);
+    if !is_tag {
+        return None;
+    }
+    let mut out = String::with_capacity(rev.len() + "^{commit}".len());
+    out.push_str(&rev[..position]);
+    out.push_str(anchor);
+    out.push_str("^{commit}");
+    out.push_str(rest);
+    Some(out)
+}
 /// Return true when `ancestor` is reachable from `descendant` along any parent edge.
 pub(crate) fn is_ancestor(
     reader: &mut BoundedReader,
@@ -514,92 +804,4 @@ fn find_packed_ref_oid(
         }
     }
     Ok(None)
-}
-
-fn resolve_base_oid(meta: &CheckedRoot, reader: &mut BoundedReader, base: &str) -> Result<GitOid> {
-    if base == "HEAD" {
-        let raw_head = meta
-            .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
-            .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
-        let trimmed = trim_newline(&raw_head);
-        if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-            let (leaf_ref, oid) = resolve_ref_chain(meta, target_ref, reader.format())?;
-            return oid.ok_or_else(|| {
-                Error::UnsupportedRepository(format!(
-                    "unborn branch {}",
-                    escape_path_bytes(leaf_ref.as_slice())
-                ))
-            });
-        }
-        return GitOid::from_hex(trimmed);
-    }
-
-    if base.len() == reader.format().hex_len()
-        && let Ok(oid) = GitOid::from_hex(base.as_bytes())
-    {
-        reader.read(oid)?;
-        return Ok(oid);
-    }
-
-    // Unique abbreviated object IDs (minimum four hex digits) work for loose and packed
-    // objects; an ambiguous prefix is refused by the lookup itself.
-    if let Some(oid) = reader.lookup_abbreviated(base)? {
-        return Ok(oid);
-    }
-
-    let branch_ref = format!("refs/heads/{base}");
-    let tag_ref = format!("refs/tags/{base}");
-    let branch_valid = gix::validate::reference::name(branch_ref.as_bytes().as_bstr()).is_ok();
-    let tag_valid = gix::validate::reference::name(tag_ref.as_bytes().as_bstr()).is_ok();
-    if !branch_valid && !tag_valid {
-        return Err(Error::UnsupportedRepository(format!(
-            "unsupported revision or reference name {base:?}"
-        )));
-    }
-    let branch_oid = if branch_valid {
-        resolve_ref_chain(meta, branch_ref.as_bytes(), reader.format())?.1
-    } else {
-        None
-    };
-    let tag_oid = if tag_valid {
-        resolve_ref_chain(meta, tag_ref.as_bytes(), reader.format())?.1
-    } else {
-        None
-    };
-
-    match (branch_oid, tag_oid) {
-        (Some(oid), None) | (None, Some(oid)) => Ok(oid),
-        (Some(_), Some(_)) => Err(Error::UnsupportedRepository(format!(
-            "ambiguous revision {base:?} matches both a branch and a tag"
-        ))),
-        (None, None) => Err(Error::UnsupportedRepository(format!(
-            "unknown revision, branch, or tag {base:?}"
-        ))),
-    }
-}
-
-fn walk_first_parent(
-    reader: &mut BoundedReader,
-    mut current: GitOid,
-    steps: usize,
-) -> Result<GitOid> {
-    for step in 0..=steps {
-        let object = reader.read(current)?;
-        if object.kind != ObjectKind::Commit {
-            return Err(Error::UnsupportedRepository(format!(
-                "object {current} is a {}, expected commit",
-                object.kind
-            )));
-        }
-        if step == steps {
-            break;
-        }
-        let commit = Commit::parse(&object.data)?;
-        current = *commit.parents.first().ok_or_else(|| {
-            Error::UnsupportedRepository(format!(
-                "commit {current} has no first parent at step {step}"
-            ))
-        })?;
-    }
-    Ok(current)
 }

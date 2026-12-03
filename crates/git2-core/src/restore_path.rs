@@ -212,7 +212,7 @@ fn prepare(
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let meta = repo.meta_root()?;
     let source_tree = match options.source.as_deref() {
-        Some(rev) => resolve_source_tree(&meta, &mut reader, rev)?,
+        Some(rev) => resolve_source_tree(repo, &mut reader, rev)?,
         None if staged => head_tree(&meta, &mut reader, &live_view)?,
         None => index_tree(&base_index, repo.object_format())?,
     };
@@ -652,11 +652,11 @@ fn commit_tree(
 }
 
 fn resolve_source_tree(
-    meta: &CheckedRoot,
+    repo: &LocalRepository,
     reader: &mut BoundedReader,
     revision: &str,
 ) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
-    let oid = refs::resolve_revision_oid(meta, reader, revision, false)?;
+    let oid = refs::resolve_revision_oid_with_reader(repo, reader, revision, false)?;
     let tree = peel_to_tree(reader, oid)?;
     let mut out = BTreeMap::new();
     let mut gitlinks = BTreeMap::new();
