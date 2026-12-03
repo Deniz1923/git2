@@ -32,6 +32,8 @@ pub mod json;
 #[cfg(unix)]
 pub mod log;
 #[cfg(unix)]
+pub mod mv;
+#[cfg(unix)]
 pub mod network;
 pub mod object;
 #[cfg(unix)]

@@ -25,8 +25,8 @@ use self::commands::delegated::{
 use self::commands::init::run_init;
 #[cfg(unix)]
 use self::commands::local::{
-    run_add, run_branch, run_clean, run_commit, run_diff, run_log, run_reset, run_show, run_stash,
-    run_status, run_switch, run_tag,
+    run_add, run_branch, run_clean, run_commit, run_diff, run_log, run_mv, run_reset, run_show,
+    run_stash, run_status, run_switch, run_tag,
 };
 #[cfg(unix)]
 use self::commands::recovery::{
@@ -104,6 +104,7 @@ fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
         Command::Checkpoint(args) => ("checkpoint", args.json),
         Command::Add { .. } => ("add", false),
         Command::Clean { .. } => ("clean", false),
+        Command::Mv { .. } => ("mv", false),
         Command::Stash(_) => ("stash", false),
         Command::Commit { .. } => ("commit", false),
         Command::Log { .. } => ("log", false),
@@ -155,6 +156,22 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
             dirs,
             paths,
         } => run_clean(dry_run, force, dirs, &paths),
+        #[cfg(unix)]
+        Command::Mv {
+            force,
+            keep_going,
+            dry_run,
+            verbose,
+            paths,
+        } => run_mv(
+            &git2_core::mv::MvOptions {
+                force,
+                keep_going,
+                dry_run,
+                paths,
+            },
+            verbose,
+        ),
         #[cfg(unix)]
         Command::Stash(args) => run_stash(args),
         #[cfg(unix)]
