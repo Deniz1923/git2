@@ -3,6 +3,7 @@
 pub(crate) mod debug;
 #[cfg(unix)]
 pub(crate) mod delegated;
+pub(crate) mod docs;
 #[cfg(unix)]
 pub(crate) mod init;
 #[cfg(unix)]

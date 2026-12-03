@@ -10,6 +10,8 @@ pub mod amend;
 #[cfg(unix)]
 pub mod branch;
 #[cfg(unix)]
+pub mod checkout;
+#[cfg(unix)]
 pub mod clean;
 #[cfg(unix)]
 pub mod commit;

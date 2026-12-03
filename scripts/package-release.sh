@@ -29,13 +29,18 @@ if [[ ! -x "$BIN_PATH" ]]; then
 fi
 
 rm -rf "$STAGE_DIR"
-mkdir -p "$STAGE_DIR/docs"
+mkdir -p "$STAGE_DIR/docs" "$STAGE_DIR/completions" "$STAGE_DIR/man"
 
 install -m 0755 "$BIN_PATH" "$STAGE_DIR/git2"
 install -m 0644 "$ROOT_DIR/README.md" "$STAGE_DIR/README.md"
 install -m 0644 "$ROOT_DIR/LICENSE-MIT" "$STAGE_DIR/LICENSE-MIT"
 install -m 0644 "$ROOT_DIR/SECURITY.md" "$STAGE_DIR/SECURITY.md"
 install -m 0644 "$ROOT_DIR/docs/runbook.md" "$STAGE_DIR/docs/runbook.md"
+
+for shell in bash zsh fish elvish powershell; do
+  "$BIN_PATH" completion "$shell" > "$STAGE_DIR/completions/git2.$shell"
+done
+"$BIN_PATH" manpage "$STAGE_DIR/man"
 
 tar -C "$DIST_DIR" -czf "$ARCHIVE" "$PKG_NAME"
 (

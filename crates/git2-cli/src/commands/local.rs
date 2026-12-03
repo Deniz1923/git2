@@ -2,15 +2,19 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use git2_core::amend::{self, AmendMessage};
 use git2_core::branch::{self, BranchOutcome};
+use git2_core::checkout as checkout_core;
 use git2_core::clean::{self, CleanOptions};
 use git2_core::commit::{self, CommitOptions, CommitOutcome};
 use git2_core::diff::{self, DiffOptions};
 use git2_core::hooks::HookOptions;
 use git2_core::log::{self, LogOptions};
+use git2_core::pathspec::looks_like_pathspec;
 use git2_core::recovery::RecoveryStore;
 use git2_core::repository::LocalRepository;
 use git2_core::reset::{self, ResetMode, ResetOutcome};
@@ -24,9 +28,11 @@ use git2_core::tag::{self, TagOutcome};
 use git2_core::transaction::RecoveryRepository;
 use git2_core::view_inspect::{self, ViewDiffOptions};
 
-use super::ensure_no_pending;
+use super::recovery::run_restore;
+use super::{CliHandledError, ensure_no_pending};
 use crate::cli::{
-    BranchArgs, HookCliFlags, RenameThreshold, StashArgs, StashCommand, SwitchArgs, TagArgs,
+    BranchArgs, CheckoutArgs, HookCliFlags, RenameThreshold, RestoreArgs, StashArgs, StashCommand,
+    SwitchArgs, TagArgs,
 };
 use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
@@ -571,6 +577,376 @@ pub(crate) fn run_switch(args: SwitchArgs) -> anyhow::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// A strict, unambiguous `git2 checkout` compatibility shim.
+///
+/// Only forms with one obvious `switch`/`restore` equivalent are forwarded. Everything else is
+/// refused with exit code 2 and a runnable hint before any repository state is touched.
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_checkout(args: &CheckoutArgs) -> anyhow::Result<()> {
+    let mut tokens = args.args.clone();
+    let Some((split, separator_was_parsed)) = checkout_separator(&tokens) else {
+        strip_quiet(&mut tokens);
+        return run_checkout_arguments(&tokens);
+    };
+    if separator_was_parsed && tokens.get(split).is_some_and(|token| token == "--") {
+        tokens.remove(split);
+    }
+    let paths = tokens.split_off(split);
+    forward_checkout_paths(&tokens, &paths)
+}
+
+/// Locate the `--` barrier in the argument list clap produced and in the raw process arguments.
+///
+/// Clap sometimes consumes the first `--` and sometimes keeps it beside a variadic positional,
+/// so the raw process arguments provide the authoritative count of values after the barrier.
+#[cfg(unix)]
+fn checkout_separator(tokens: &[OsString]) -> Option<(usize, bool)> {
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let position = raw
+        .iter()
+        .position(|argument| argument == OsStr::new("--"))?;
+    let after = raw.len() - position - 1;
+    if let Some(separator) = tokens.iter().position(|token| token == OsStr::new("--"))
+        && tokens.len() - separator - 1 == after
+    {
+        return Some((separator, true));
+    }
+    Some((tokens.len().saturating_sub(after), false))
+}
+
+#[cfg(unix)]
+fn forward_checkout_paths(head: &[OsString], paths: &[OsString]) -> anyhow::Result<()> {
+    if paths.is_empty() {
+        return Err(checkout_refusal(
+            "usage: git2 checkout [<tree-ish>] -- <pathspec>... (nothing specified)",
+        ));
+    }
+    let mut head = head.to_vec();
+    strip_quiet(&mut head);
+    match head.as_slice() {
+        [] => run_restore(&RestoreArgs {
+            view: None,
+            staged: false,
+            worktree: true,
+            source: None,
+            dry_run: false,
+            json: false,
+            paths: paths.to_vec(),
+        }),
+        [source] => {
+            if source.as_bytes().starts_with(b"-") {
+                return Err(unsupported_checkout_option(source));
+            }
+            let Some(source) = source.to_str() else {
+                return Err(checkout_refusal(
+                    "checkout <tree-ish> must be valid UTF-8; use `git2 restore --source <tree-ish> --staged --worktree -- <path>...`",
+                ));
+            };
+            run_restore(&RestoreArgs {
+                view: None,
+                staged: true,
+                worktree: true,
+                source: Some(source.to_owned()),
+                dry_run: false,
+                json: false,
+                paths: paths.to_vec(),
+            })
+        }
+        _ => Err(checkout_refusal(
+            "checkout accepts at most one <tree-ish> before `--`; use `git2 restore --source <tree-ish> --staged --worktree -- <path>...`",
+        )),
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn run_checkout_arguments(tokens: &[OsString]) -> anyhow::Result<()> {
+    if tokens.is_empty() {
+        return Err(checkout_refusal(
+            "usage: git2 checkout (<branch> | - | <commit-ish> | -b <new> [<start>] | -B <new> [<start>] | --detach [<commit>] | [<tree-ish>] -- <path>...)",
+        ));
+    }
+    if tokens.len() == 1 && tokens[0] == OsStr::new("-") {
+        return checkout_previous();
+    }
+
+    let mut create: Option<(String, bool)> = None;
+    let mut detach = false;
+    let mut positional = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        let bytes = token.as_bytes();
+        if bytes.starts_with(b"-") && bytes != b"-" {
+            match bytes {
+                b"-b" | b"-B" => {
+                    let Some(name) = tokens.get(index + 1) else {
+                        return Err(checkout_refusal(
+                            "checkout -b/-B requires a new branch name",
+                        ));
+                    };
+                    let Some(name) = name.to_str() else {
+                        return Err(checkout_refusal(
+                            "checkout branch names must be valid UTF-8; use `git2 switch -c <name>`",
+                        ));
+                    };
+                    if create.is_some() {
+                        return Err(checkout_refusal("checkout accepts only one of -b and -B"));
+                    }
+                    create = Some((name.to_owned(), bytes == b"-B"));
+                    index += 2;
+                    continue;
+                }
+                b"--detach" => {
+                    detach = true;
+                    index += 1;
+                    continue;
+                }
+                _ => return Err(unsupported_checkout_option(token)),
+            }
+        }
+        positional.push(token.clone());
+        index += 1;
+    }
+
+    if detach && create.is_some() {
+        return Err(checkout_refusal(
+            "cannot combine -b/-B with --detach; use `git2 switch -c <branch>` or `git2 switch --detach <commit>`",
+        ));
+    }
+    if let Some((name, force)) = create {
+        if positional.len() > 1 {
+            return Err(checkout_refusal(
+                "checkout -b/-B accepts only one start point; use `git2 switch -c <branch> <start>`",
+            ));
+        }
+        let target = positional
+            .first()
+            .map(|token| {
+                token.to_str().map(str::to_owned).ok_or_else(|| {
+                    checkout_refusal(
+                        "checkout start points must be valid UTF-8; use `git2 switch -c <branch> <start>`",
+                    )
+                })
+            })
+            .transpose()?;
+        let (create, force_create) = if force {
+            (None, Some(name))
+        } else {
+            (Some(name), None)
+        };
+        return run_switch(SwitchArgs {
+            run_hooks: false,
+            create,
+            force_create,
+            detach: false,
+            target,
+        });
+    }
+    if detach {
+        if positional.len() > 1 {
+            return Err(checkout_refusal(
+                "checkout --detach accepts at most one commit; use `git2 switch --detach <commit>`",
+            ));
+        }
+        let target = positional
+            .first()
+            .map(|token| {
+                token.to_str().map(str::to_owned).ok_or_else(|| {
+                    checkout_refusal(
+                        "checkout --detach accepts valid UTF-8 revisions; use `git2 switch --detach <commit>`",
+                    )
+                })
+            })
+            .transpose()?;
+        return run_switch(SwitchArgs {
+            run_hooks: false,
+            create: None,
+            force_create: None,
+            detach: true,
+            target,
+        });
+    }
+    match positional.as_slice() {
+        [target] => checkout_single(target),
+        [] => Err(checkout_refusal(
+            "usage: git2 checkout (<branch> | <commit-ish> | [<tree-ish>] -- <path>...)",
+        )),
+        _ => Err(checkout_refusal(
+            "checkout accepts one argument before `--`; use `git2 checkout <tree-ish> -- <path>...` or `git2 restore -- <path>...`",
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let path_like = looks_like_pathspec(target) || checkout_path_exists(&cwd, target);
+    let name = target.to_str();
+    let branch = match name {
+        Some(name) => checkout_core::local_branch_exists(&repository, name)
+            .context("could not inspect local branches")?,
+        None => false,
+    };
+
+    if path_like {
+        let path = quote_checkout_hint(&target.to_string_lossy());
+        if branch {
+            let name = quote_checkout_hint(name.expect("branch names are UTF-8"));
+            return Err(checkout_refusal(format!(
+                "checkout argument {path} is both a path and a local branch; use `git2 restore -- {path}` for the path or `git2 switch {name}` for the branch"
+            )));
+        }
+        return Err(checkout_refusal(format!(
+            "checkout argument {path} is a path; use `git2 restore -- {path}`"
+        )));
+    }
+
+    let Some(name) = name else {
+        return Err(checkout_refusal(
+            "checkout revisions must be valid UTF-8; use `git2 switch --detach <commit>`",
+        ));
+    };
+    if branch {
+        return run_switch(SwitchArgs {
+            run_hooks: false,
+            create: None,
+            force_create: None,
+            detach: false,
+            target: Some(name.to_owned()),
+        });
+    }
+
+    let resolves = git2_core::resolve_revision_oid(&repository, name, false).is_ok();
+    if !resolves && !name.contains('/') {
+        let matches = checkout_core::remote_tracking_matches(&repository, name)
+            .context("could not inspect remote-tracking branches")?;
+        if let Some(remote) = matches.first() {
+            let hint = format!("`git2 switch -c {name} {remote}`");
+            let extra = if matches.len() > 1 {
+                format!(" (candidates: {})", matches.join(", "))
+            } else {
+                String::new()
+            };
+            return Err(checkout_refusal(format!(
+                "branch {name:?} exists only as a remote-tracking branch; Git would create a local tracking branch, but checkout is a strict shim; use {hint}{extra} or `git2 branch {name} {remote}`"
+            )));
+        }
+    }
+
+    run_switch(SwitchArgs {
+        run_hooks: false,
+        create: None,
+        force_create: None,
+        detach: true,
+        target: Some(name.to_owned()),
+    })
+}
+
+#[cfg(unix)]
+fn checkout_previous() -> anyhow::Result<()> {
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    match checkout_core::previous_branch_name(&repository)
+        .context("could not read the HEAD reflog")?
+    {
+        Some(name) if checkout_core::local_branch_exists(&repository, &name)? => {
+            run_switch(SwitchArgs {
+                run_hooks: false,
+                create: None,
+                force_create: None,
+                detach: false,
+                target: Some(name),
+            })
+        }
+        _ => run_switch(SwitchArgs {
+            run_hooks: false,
+            create: None,
+            force_create: None,
+            detach: true,
+            target: Some("@{-1}".to_owned()),
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn checkout_path_exists(cwd: &Path, target: &OsStr) -> bool {
+    let candidate = Path::new(target);
+    let path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        cwd.join(candidate)
+    };
+    path.symlink_metadata().is_ok()
+}
+
+#[cfg(unix)]
+fn strip_quiet(tokens: &mut Vec<OsString>) {
+    tokens.retain(|token| token != OsStr::new("-q") && token != OsStr::new("--quiet"));
+}
+
+#[cfg(unix)]
+fn checkout_refusal(message: impl Into<String>) -> anyhow::Error {
+    CliHandledError {
+        code: 2,
+        message: message.into(),
+        already_printed: false,
+    }
+    .into()
+}
+
+#[cfg(unix)]
+fn unsupported_checkout_option(option: &OsStr) -> anyhow::Error {
+    let rendered = option.to_string_lossy();
+    let detail = match option.as_bytes() {
+        b"-p" | b"--patch" => {
+            "interactive patch checkout is not implemented; use `git2 restore` for whole paths"
+        }
+        b"-m" | b"--merge" => {
+            "merge checkout is not implemented; `git2 switch` already preserves non-conflicting local changes"
+        }
+        b"--ours" | b"--theirs" => {
+            "conflict-side checkout is not implemented; resolve the conflict and use `git2 restore --staged --worktree`"
+        }
+        b"--orphan" => {
+            "orphan checkout is not implemented; use `git2 switch -c <branch>` after removing tracked paths"
+        }
+        b"-f" | b"--force" => {
+            "forced checkout is not implemented; use `git2 switch -C <branch>` to reset a branch"
+        }
+        option if option.starts_with(b"--conflict") => {
+            "conflict-style checkout is not implemented; use `git2 restore`"
+        }
+        b"--overlay" | b"--no-overlay" => "overlay checkout is not implemented; use `git2 restore`",
+        _ => {
+            "this option is not implemented; use `git2 switch` for branch/HEAD changes or `git2 restore` for paths"
+        }
+    };
+    checkout_refusal(format!(
+        "unsupported checkout option {rendered:?}: {detail}; checkout is a strict shim"
+    ))
+}
+
+#[cfg(unix)]
+fn quote_checkout_hint(value: &str) -> String {
+    let simple = !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'.' | b'_' | b'-' | b'/' | b'+' | b'=' | b':' | b'@' | b'%' | b','
+                )
+        });
+    if simple {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 #[cfg(unix)]
