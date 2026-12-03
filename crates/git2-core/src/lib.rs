@@ -16,6 +16,8 @@ pub mod commit;
 #[cfg(unix)]
 pub mod consistency;
 #[cfg(unix)]
+pub mod delegate;
+#[cfg(unix)]
 pub mod diff;
 #[doc(hidden)]
 pub mod fuzz_targets;

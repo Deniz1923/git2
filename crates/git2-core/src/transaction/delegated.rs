@@ -6,7 +6,9 @@ use bstr::BString;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
-use super::codec::{DelegatedRecord, Failpoint, PseudoRefs, RecoveryOutcome};
+use super::codec::{
+    DelegatedRecord, Failpoint, PseudoFile, PseudoState, RecoveryOutcome, command_matches_kind,
+};
 use super::{
     ACTIVE_RECORD, DELEGATED_RECORD, RecoveryRepository, TxContext, apply_unlocked_action,
     cleanup_orphan_pending, cleanup_worktree_temps, foreign_lock_error, metadata_spec,
@@ -38,19 +40,38 @@ pub(crate) struct DelegatedOutcome {
     pub(crate) after_view: ContentId,
 }
 
-/// Capture the exact bytes of Git pseudo-refs that are absent from recovery views.
+/// Git-dir files whose exact pre-command bytes recovery views do not capture.
 ///
-/// Both files are optional; a present-but-unsafe entry is refused before the pending record
+/// The list is bounded and fixed; a later delegation only restores what it captured here.
+const PSEUDO_STATE_FILES: [&[u8]; 11] = [
+    b"ORIG_HEAD",
+    b"FETCH_HEAD",
+    b"BISECT_START",
+    b"BISECT_LOG",
+    b"BISECT_NAMES",
+    b"BISECT_TERMS",
+    b"BISECT_EXPECTED_REV",
+    b"BISECT_ANCESTORS_OK",
+    b"BISECT_HEAD",
+    b"BISECT_FIRST_PARENT",
+    b"BISECT_RUN",
+];
+
+/// Capture the exact bytes of Git pseudo-state files that are absent from recovery views.
+///
+/// Every file is optional; a present-but-unsafe entry is refused before the pending record
 /// exists, so no Git state has been touched when this fails.
-fn capture_pseudo_refs(git_meta: &CheckedRoot) -> Result<PseudoRefs> {
-    Ok(PseudoRefs {
-        orig_head: git_meta
-            .read_file_raw(b"ORIG_HEAD", MAX_CAS_BYTES as u64)?
-            .map(BString::from),
-        fetch_head: git_meta
-            .read_file_raw(b"FETCH_HEAD", MAX_CAS_BYTES as u64)?
-            .map(BString::from),
-    })
+fn capture_pseudo_state(git_meta: &CheckedRoot) -> Result<PseudoState> {
+    let mut files = Vec::with_capacity(PSEUDO_STATE_FILES.len());
+    for name in PSEUDO_STATE_FILES {
+        files.push(PseudoFile {
+            name: BString::from(name),
+            bytes: git_meta
+                .read_file_raw(name, MAX_CAS_BYTES as u64)?
+                .map(BString::from),
+        });
+    }
+    Ok(PseudoState { files })
 }
 
 /// Run a delegated external Git mutation (such as `fetch`, `pull`, `push`, or `remote remove`)
@@ -75,7 +96,7 @@ pub(crate) fn run_delegated_with_hook(
     let before_view = store.current_view()?;
     let before = store.read_view(before_view)?;
     let known_cas = known_cas_for_view(&before);
-    let pseudo_refs = Some(capture_pseudo_refs(&repo.meta_root()?)?);
+    let pseudo_state = capture_pseudo_state(&repo.meta_root()?)?;
     let timestamp_seconds = current_timestamp_seconds();
 
     let mut tx_input = Vec::new();
@@ -94,7 +115,7 @@ pub(crate) fn run_delegated_with_hook(
         timestamp_seconds,
         command,
         allow_conflict_rollback,
-        pseudo_refs,
+        pseudo_state,
         object_format: repo.object_format(),
     };
     hook(Failpoint::BeforePendingWrite)?;
@@ -251,7 +272,7 @@ pub(crate) fn run_delegated_continue_with_hook(
     let record =
         DelegatedRecord::decode(&pending_dir.read(DELEGATED_RECORD, MAX_OPERATION_BYTES)?)?;
     record.ensure_format(repo.object_format()?)?;
-    if !command_has_kind(&record.command, kind) {
+    if !command_matches_kind(&record.command, kind) {
         return Err(Error::UnsupportedRepository(format!(
             "pending delegated command `{}` does not match this continue command",
             String::from_utf8_lossy(record.command.as_slice())
@@ -281,7 +302,7 @@ pub(crate) fn run_delegated_continue_with_hook(
     }
     if let Err(error) = op_result {
         return Err(Error::UnsupportedRepository(format!(
-            "{error}\n`{}` did not finish; resolve any remaining conflicts in Git and run the matching `git2 ... --continue` again, or run `git2 ... --abort` to restore view {}",
+            "{error}\n`{}` did not finish; resolve any remaining conflicts in Git and run the matching `git2 ... --continue` or `--skip` again, or run `git2 ... --abort` to restore view {}",
             String::from_utf8_lossy(record.command.as_slice()),
             record.before_view
         )));
@@ -312,25 +333,17 @@ pub(crate) fn run_delegated_continue_with_hook(
     }
 }
 
-fn command_has_kind(command: &[u8], kind: &[u8]) -> bool {
-    command == kind
-        || command
-            .strip_prefix(kind)
-            .is_some_and(|rest| rest.first() == Some(&b' '))
-}
-
 // Files removed by `git merge --abort` / `git rebase --abort` (verified against Git 2.56).
-// ORIG_HEAD and FETCH_HEAD are deliberately absent: their pre-command bytes are restored from
-// the delegated record instead. Nothing below `rr-cache/` is ever removed: rerere preimages are
+// Pseudo-state files (ORIG_HEAD, FETCH_HEAD, and the BISECT_* set) are restored from the
+// delegated record instead. Nothing below `rr-cache/` is ever removed: rerere preimages are
 // user data that ordinary Git keeps across an abort.
-const TRANSIENT_GIT_FILES: [&[u8]; 11] = [
+const TRANSIENT_GIT_FILES: [&[u8]; 10] = [
     b"MERGE_HEAD",
     b"MERGE_MSG",
     b"MERGE_MODE",
     b"AUTO_MERGE",
     b"CHERRY_PICK_HEAD",
     b"REVERT_HEAD",
-    b"BISECT_LOG",
     b"REBASE_HEAD",
     b"MERGE_AUTOSTASH",
     b"SQUASH_MSG",
@@ -511,7 +524,7 @@ pub(super) fn rollback_delegated(
         restore_index_from_view(&git_meta, store, &before_view, record.tx_id)?;
     }
     clean_git_in_progress_state(&git_meta)?;
-    restore_pseudo_refs(&git_meta, &record)?;
+    restore_pseudo_state(&git_meta, &record)?;
 
     let live_repo = LocalRepository::discover(repo.workdir())?;
     let plan = crate::restore::plan_with_store(
@@ -663,19 +676,13 @@ pub(super) fn restore_index_from_view(
     Ok(())
 }
 
-/// Restore the pseudo-refs that Git may have overwritten or created during the delegated command.
+/// Restore the pseudo-state files that Git may have overwritten or created during delegation.
 ///
-/// A legacy record has no captured bytes, so its pseudo-refs are left untouched: guessing an
-/// absent state there could delete a file that existed before the command.
-fn restore_pseudo_refs(git_meta: &CheckedRoot, record: &DelegatedRecord) -> Result<()> {
-    let Some(refs) = &record.pseudo_refs else {
-        return Ok(());
-    };
-    for (path, expected, idx) in [
-        (b"ORIG_HEAD".as_slice(), &refs.orig_head, usize::MAX - 1),
-        (b"FETCH_HEAD".as_slice(), &refs.fetch_head, usize::MAX - 2),
-    ] {
-        match expected {
+/// Captured bytes are written back atomically; a file absent before the command is removed.
+fn restore_pseudo_state(git_meta: &CheckedRoot, record: &DelegatedRecord) -> Result<()> {
+    for (idx, file) in record.pseudo_state.files.iter().enumerate() {
+        let path = file.name.as_slice();
+        match &file.bytes {
             Some(bytes) => {
                 if git_meta
                     .read_file_raw(path, MAX_CAS_BYTES as u64)?
@@ -684,7 +691,7 @@ fn restore_pseudo_refs(git_meta: &CheckedRoot, record: &DelegatedRecord) -> Resu
                 {
                     continue;
                 }
-                let temp = worktree_temp_name(record.tx_id, idx);
+                let temp = worktree_temp_name(record.tx_id, usize::MAX - idx);
                 git_meta.write_entry_atomic(path, FileKind::Regular, bytes.as_slice(), &temp)?;
             }
             None => {

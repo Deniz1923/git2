@@ -10,6 +10,8 @@ mod commit_amend;
 #[cfg(unix)]
 mod commit_log;
 #[cfg(unix)]
+mod delegation;
+#[cfg(unix)]
 mod diff_show;
 #[cfg(unix)]
 mod history;

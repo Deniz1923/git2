@@ -38,7 +38,7 @@ pub use self::codec::{
     Action, Change, ChangeKind, ChangeScope, EntryState, Failpoint, MutationPlan, PendingPhase,
     PendingSummary, RecoveryOutcome, escape_path_bytes, format_change_line,
 };
-pub(crate) use self::codec::{DelegatedRecord, PendingRecord, decode_plan};
+pub(crate) use self::codec::{DelegatedRecord, PendingRecord, command_matches_kind, decode_plan};
 use self::codec::{LockOwner, encode_plan};
 pub(crate) use self::delegated::{
     DelegatedExit, has_git_conflict_state, run_delegated_continue_with_hook,
@@ -1621,9 +1621,8 @@ fn divergence_error(path: &[u8]) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::codec::{DELEGATED_MAGIC, DELEGATED_MAGIC_V2, DELEGATED_MAGIC_V3, PseudoRefs};
+    use super::codec::{DELEGATED_MAGIC_V4, MAX_PSEUDO_FILES, PseudoFile, PseudoState};
     use super::*;
-    use crate::recovery::write_bytes;
 
     #[test]
     fn legacy_plan_without_reflog_actions_still_decodes() {
@@ -1746,7 +1745,7 @@ mod tests {
         assert!(PendingRecord::decode(&trailing_record).is_err());
     }
 
-    fn sample_delegated(format: ObjectFormat, pseudo_refs: Option<PseudoRefs>) -> DelegatedRecord {
+    fn sample_delegated(format: ObjectFormat, pseudo_state: PseudoState) -> DelegatedRecord {
         DelegatedRecord {
             tx_id: ContentId::for_bytes(b"delegated-tx"),
             parent: ContentId::for_bytes(b"parent"),
@@ -1754,27 +1753,38 @@ mod tests {
             timestamp_seconds: 12345,
             command: BString::from("pull --merge origin"),
             allow_conflict_rollback: true,
-            pseudo_refs,
+            pseudo_state,
             object_format: format,
+        }
+    }
+
+    fn sample_pseudo_state() -> PseudoState {
+        PseudoState {
+            files: vec![
+                PseudoFile {
+                    name: BString::from("ORIG_HEAD"),
+                    bytes: Some(BString::from(b"old\xff-orig\n".to_vec())),
+                },
+                PseudoFile {
+                    name: BString::from("BISECT_START"),
+                    bytes: None,
+                },
+                PseudoFile {
+                    name: BString::from("BISECT_NAMES"),
+                    bytes: Some(BString::from(b"main\x00side\n".to_vec())),
+                },
+            ],
         }
     }
 
     #[test]
     fn delegated_record_round_trips_and_rejects_corruption() {
-        let pseudo_refs = Some(PseudoRefs {
-            orig_head: Some(BString::from(b"old\xff-orig\n".to_vec())),
-            fetch_head: None,
-        });
-        for (format, magic) in [
-            (ObjectFormat::Sha1, DELEGATED_MAGIC_V2),
-            (ObjectFormat::Sha256, DELEGATED_MAGIC_V3),
-        ] {
-            let delegated = sample_delegated(format, pseudo_refs.clone());
+        let pseudo_state = sample_pseudo_state();
+        for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+            let delegated = sample_delegated(format, pseudo_state.clone());
             let encoded = delegated.encode().unwrap();
-            assert!(encoded.starts_with(magic));
-            if format == ObjectFormat::Sha256 {
-                assert_eq!(encoded[magic.len()], format.code());
-            }
+            assert!(encoded.starts_with(DELEGATED_MAGIC_V4));
+            assert_eq!(encoded[DELEGATED_MAGIC_V4.len()], format.code());
             let decoded = DelegatedRecord::decode(&encoded).unwrap();
             assert_eq!(decoded, delegated);
             assert_eq!(decoded.object_format, format);
@@ -1795,38 +1805,60 @@ mod tests {
 
     #[test]
     fn delegated_record_refuses_unknown_versions_and_incompatible_formats() {
-        let sha1 = sample_delegated(ObjectFormat::Sha1, None).encode().unwrap();
-        let mut unknown_version = sha1.clone();
-        unknown_version[DELEGATED_MAGIC.len() - 1] = 0x09;
-        assert!(DelegatedRecord::decode(&unknown_version).is_err());
-
-        let mut sha256 = sample_delegated(ObjectFormat::Sha256, None)
+        let sha1 = sample_delegated(ObjectFormat::Sha1, sample_pseudo_state())
             .encode()
             .unwrap();
-        // v3 declares SHA-256 only; a SHA-1 format byte is incompatible with that version.
-        sha256[DELEGATED_MAGIC.len()] = ObjectFormat::Sha1.code();
-        assert!(DelegatedRecord::decode(&sha256).is_err());
-        sha256[DELEGATED_MAGIC.len()] = 0x7f;
+        let mut unknown_version = sha1.clone();
+        unknown_version[DELEGATED_MAGIC_V4.len() - 1] = 0x09;
+        assert!(DelegatedRecord::decode(&unknown_version).is_err());
+
+        for version in [1_u8, 2, 3] {
+            let mut old = sha1.clone();
+            old[DELEGATED_MAGIC_V4.len() - 1] = version;
+            assert!(
+                DelegatedRecord::decode(&old).is_err(),
+                "v{version} must be refused"
+            );
+        }
+
+        let mut sha256 = sample_delegated(ObjectFormat::Sha256, sample_pseudo_state())
+            .encode()
+            .unwrap();
+        sha256[DELEGATED_MAGIC_V4.len()] = 0x7f;
         assert!(DelegatedRecord::decode(&sha256).is_err());
     }
 
     #[test]
-    fn legacy_delegated_record_without_pseudo_refs_still_decodes() {
-        let mut bytes = DELEGATED_MAGIC.to_vec();
-        bytes.extend_from_slice(ContentId::for_bytes(b"tx").as_bytes());
-        bytes.extend_from_slice(ContentId::for_bytes(b"parent").as_bytes());
-        bytes.extend_from_slice(ContentId::for_bytes(b"before").as_bytes());
-        bytes.extend_from_slice(&7_i64.to_le_bytes());
-        write_bytes(&mut bytes, b"merge topic");
-        bytes.push(1);
-        let decoded = DelegatedRecord::decode(&bytes).unwrap();
-        assert_eq!(decoded.command, BString::from("merge topic"));
-        assert_eq!(decoded.pseudo_refs, None);
-        assert_eq!(decoded.object_format, ObjectFormat::Sha1);
-        assert!(decoded.ensure_format(ObjectFormat::Sha1).is_ok());
-        assert!(decoded.ensure_format(ObjectFormat::Sha256).is_err());
-        let mut trailing = bytes;
-        trailing.push(0);
-        assert!(DelegatedRecord::decode(&trailing).is_err());
+    fn delegated_record_pseudo_state_is_bounded_and_path_safe() {
+        let mut too_many = sample_pseudo_state();
+        too_many.files = (0..=MAX_PSEUDO_FILES)
+            .map(|index| PseudoFile {
+                name: BString::from(format!("BISECT_{index}")),
+                bytes: None,
+            })
+            .collect();
+        assert!(
+            sample_delegated(ObjectFormat::Sha1, too_many)
+                .encode()
+                .is_err()
+        );
+
+        for name in [
+            "../escape",
+            "dir/file",
+            "back\\slash",
+            "..",
+            "",
+            "nul\0name",
+        ] {
+            let mut state = sample_pseudo_state();
+            state.files[0].name = BString::from(name);
+            assert!(
+                sample_delegated(ObjectFormat::Sha1, state)
+                    .encode()
+                    .is_err(),
+                "unsafe pseudo-state name {name:?} was accepted"
+            );
+        }
     }
 }

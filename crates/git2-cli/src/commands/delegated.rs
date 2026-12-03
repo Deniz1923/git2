@@ -24,6 +24,25 @@ use crate::cli::{
 use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
 
+/// Convert a passthrough child exit code into a CLI result without printing another error.
+///
+/// The child inherited stdio and has already reported its own diagnostics; a non-zero status only
+/// needs to become this process's exit code.
+#[cfg(unix)]
+#[allow(dead_code)] // The CLI boundary for M25 read-only passthrough commands; exercised by core tests today.
+pub(crate) fn passthrough_exit(code: i32) -> anyhow::Result<()> {
+    if code == 0 {
+        return Ok(());
+    }
+    let code = u8::try_from(code).unwrap_or(1);
+    Err(CliHandledError {
+        code,
+        message: String::new(),
+        already_printed: true,
+    }
+    .into())
+}
+
 #[cfg(unix)]
 pub(crate) fn run_remote(args: RemoteArgs) -> anyhow::Result<()> {
     ensure_no_pending()?;

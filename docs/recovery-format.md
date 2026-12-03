@@ -6,7 +6,7 @@ The recovery sidecar format is currently version 4 and is experimental. Formats 
 
 The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 4 keeps the format-3 binary view, operation, policy, pending, and CAS record layouts intact; it changes the top-level marker and the linked-worktree private-ref semantics. Format-3 views captured in a linked worktree could include another worktree's `refs/worktree/*`, `refs/bisect/*`, or `refs/rewritten/*`; format 4 captures only the current worktree's own private refs. Formats 1–3 are refused. The additive `.git/git2/horizon` pointer, the two reflog action tags below, and the additive `git2-operation\0\x02` labeled operation header do not change the format marker or existing record layouts; `v1` operations and tags 1–11 decode unchanged. Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
 
-SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x01`, delegated `git2-delegated\0\x01`/`\x02`, operation `git2-operation\0\x01` (or `\x02` when a label message is attached). SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x02` + `0x02`, delegated `git2-delegated\0\x03` + `0x02`, and operation v1/v2 records. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
+SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x01`, operation `git2-operation\0\x01` (or `\x02` when a label message is attached). Delegated pending records always carry an explicit object-format byte after `git2-delegated\0\x04` (`0x01` = SHA-1, `0x02` = SHA-256). SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x02` + `0x02`, and operation v1/v2 records. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
 
 If initialization or adoption is interrupted and the store has no format, policy, or HEAD, git2 reports the missing entry. Preserve the incomplete directory separately before trying adoption again; git2 does not automatically remove it.
 
@@ -392,7 +392,7 @@ Without a keep flag, only unreachable records are deleted and no horizon is writ
 The transaction layer (`crates/git2-core/src/transaction.rs`) drives two pending-state formats under `.git/git2/pending/`:
 
 - a constrained 4-phase state machine (`Prepared -> Applying -> Finalizing -> Committed`) over 13 fixed primitive checked actions (`pending/active` + `pending/plan`) for local mutations;
-- a delegated subprocess journal (`PendingPhase::Delegated = 5`, `pending/delegated`) for `git`-delegated network, remote-tracking, and history mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`, `merge`, `rebase`, `cherry-pick`, `revert`).
+- a delegated subprocess journal (`PendingPhase::Delegated = 5`, `pending/delegated`) for `git`-delegated network, remote-tracking, and history mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`, `merge`, `rebase`, `cherry-pick`, `revert`, and other commands ported onto the generic delegation wrapper such as `am` and `apply`).
 
 Version map for the three record kinds:
 
@@ -400,9 +400,9 @@ Version map for the three record kinds:
 | --- | --- | --- | --- |
 | `pending/active` | `git2-pending\0\x01` | `git2-pending\0\x02` + `0x02` | both versions |
 | `pending/plan` | `git2-plan\0\x01` | `git2-plan\0\x02` + `0x02` | both versions |
-| `pending/delegated` | `git2-delegated\0\x02` (v1 legacy decode only) | `git2-delegated\0\x03` + `0x02` | v1, v2, v3 |
+| `pending/delegated` | `git2-delegated\0\x04` + `0x01` | `git2-delegated\0\x04` + `0x02` | v4 only |
 
-Readers reject unknown versions, format codes other than `0x02` on a v3/v2 header, and a record whose format differs from the repository's. CAS IDs, policy, `HEAD`, `horizon`, fanout, timestamps, and all other fields are unchanged; only record headers and Git-object-ID widths differ.
+Readers reject unknown record versions and any delegated object-format code other than `0x01` or `0x02`; older delegated versions have no compatible pseudo-state section and are refused rather than reinterpreted. CAS IDs, policy, `HEAD`, `horizon`, fanout, timestamps, and all other fields are unchanged; only record headers and Git-object-ID widths differ.
 
 ### `pending/active` (`b"git2-pending\0\x01"` / `b"git2-pending\0\x02"`)
 
@@ -462,36 +462,35 @@ Action tags:
 
 Tag 12 is executed immediately before the corresponding ref write. The line is the exact Git reflog record `<old-hex> <new-hex> <Name <email>> <unix-ts> <tz>\t<message>\n`; a created ref uses 40 zero hex in SHA-1 stores and 64 zero hex in SHA-256 stores. The append uses `O_APPEND` + `write_all` + file `fsync` + parent-directory `fsync`. Appends are replay-aware: when the pending cursor still points at the append, a fully written identical line is skipped and a partial line that byte-prefixes it is completed from the exact offset; independently of replay, any other unterminated tail is truncated back to the last `\n` (`set_len` + `sync_all` + parent `fsync`) before appending. There is no fixed prefix-length threshold, so the same logic handles 40-hex and 64-hex lines. A fresh invocation always appends its own line even when the previous line is byte-identical (same identity and whole-second timestamp). When `move_marker = 1`, an existing log is moved from `move_source` to `path` first (branch rename / D/F ref layout). Tag 13 removes a deleted branch or tag reflog and prunes empty log directories. Reflog lines are append-only history: rollback restores refs but keeps lines already appended, and `undo`/`redo`/`restore` append new lines instead of rewinding old ones. Reflogs are not captured in recovery views.
 
-### `pending/delegated` (`b"git2-delegated\0\x01"` / `\x02` / `\x03`)
+### `pending/delegated` (`b"git2-delegated\0\x04"`)
 
-Whole record limit: 1 MiB (`MAX_OPERATION_BYTES`). Written and synced after capturing `before_view` and before spawning installed `git` for remote/network mutations and for delegated history commands (`merge`, `rebase`, `cherry-pick`, `revert`). Note that in-memory `PendingPhase::Delegated = 5` is reported by `git2 recover --status` whenever `pending/delegated` is present (there is no `pending/active` or `pending/plan` file for delegated transactions). `--continue` runs inside the original pending record so the single appended operation keeps the original `before_view`; `--abort` rolls the record back byte-for-byte without calling the matching `git ... --abort`.
+Whole record limit: 1 MiB (`MAX_OPERATION_BYTES`). Written and synced after capturing `before_view` and before spawning installed `git` for remote/network mutations and for delegated history commands (`merge`, `rebase`, `cherry-pick`, `revert`, and other commands ported onto the generic wrapper such as `am` and `apply`). Note that in-memory `PendingPhase::Delegated = 5` is reported by `git2 recover --status` whenever `pending/delegated` is present (there is no `pending/active` or `pending/plan` file for delegated transactions). `--continue` and `--skip` run inside the original pending record so the single appended operation keeps the original `before_view`; `--abort` rolls the record back byte-for-byte without calling the matching `git ... --abort`.
 
 ```text
-magic:                    16 bytes ("git2-delegated\0\x01" | "\x02" | "\x03")
-                          v1: legacy SHA-1, no pseudo-ref section (decode only)
-                          v2: SHA-1, body + pseudo-ref section (written for SHA-1 repos)
-                          v3: SHA-1 magic with \x03, then one format byte (0x02 = SHA-256),
-                              body + pseudo-ref section (written for SHA-256 repos)
+magic:                    16 bytes ("git2-delegated\0\x04")
+object_format:            u8 (0x01 = SHA-1, 0x02 = SHA-256)
 tx_id:                    32 bytes (SHA-256 of parent, before_view, timestamp, command, allow_conflict_rollback)
 parent_operation:         32 bytes
 before_view:              32 bytes
 timestamp_seconds:        i64
 command:                  bytes (embedded URL userinfo redacted as "***")
 allow_conflict_rollback:  u8 (0=False, 1=True)
-pseudo_ref_marker:        u8 (v1: absent; v2/v3: 0=None, 1=present)
-  when marker = 1:
-    orig_head:            u8 present marker + (u64 length + raw bytes when present)
-    fetch_head:           u8 present marker + (u64 length + raw bytes when present)
+pseudo_state_marker:      u8 (must be 1)
+pseudo_state_count:       u64 (0..=16)
+  repeated count times:
+    name:                 bytes (u64 length + raw bytes; no `/`, `\`, NUL, `.` or `..`)
+    present:              u8 (0=absent, 1=present)
+    bytes:                u64 length + raw bytes (only when present = 1)
 end of record
 ```
 
-The pseudo-ref section stores the exact pre-command bytes of `ORIG_HEAD` and `FETCH_HEAD` (or their absence). It is captured before `pending/delegated` is published and before Git runs. An invalid marker (`invalid delegated pseudo-ref marker <n>`), truncation (`truncated marker` / `truncated byte field`), or trailing byte (`trailing bytes after delegated pending record`) is corruption.
+The pseudo-state section stores the exact pre-command bytes (or absence) of a bounded, fixed list of Git-dir files that recovery views do not capture: `ORIG_HEAD`, `FETCH_HEAD`, `BISECT_START`, `BISECT_LOG`, `BISECT_NAMES`, `BISECT_TERMS`, `BISECT_EXPECTED_REV`, `BISECT_ANCESTORS_OK`, `BISECT_HEAD`, `BISECT_FIRST_PARENT`, and `BISECT_RUN`. It is captured before `pending/delegated` is published and before Git runs. A marker other than `1`, a count above 16, an unsafe name, truncation (`truncated marker` / `truncated byte field`), or trailing bytes is corruption.
 
 Delegated recovery and rollback behavior:
 
 - **Conflict detection:** `has_git_conflict_state` inspects `.git/` for `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge`, `rebase-apply`, `sequencer`, or unmerged stage `!= 0` (or unparseable) index entries. If conflict state is present, plain `git2 recover` refuses and instructs the user either to resolve conflicts in Git and re-run `git2 recover` or to run `git2 recover --rollback`.
 - **Clean/resolved `git2 recover`:** strips any optional `REUC` (resolve-undo) extension left in `.git/index` after manual Git conflict resolution (while refusing a foreign `index.lock`), captures `after_view`, returns `Aborted` if `after_view == before_view`, or writes and selects the `Operation` (`Git2(command)`) and removes `pending/delegated` idempotently.
-- **Conflict-safe `git2 recover --rollback`:** refuses any foreign Git lockfiles. It first inspects the live index and, if it is undecodable, split/sparse, has unmerged stages, or carries a `REUC` extension, replaces it with the exact raw index bytes from the durable `before` view — this happens *before* any Git state is removed, so aborting after a staged conflict resolution cannot get stuck. It then deletes transient Git state files (`MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`, `AUTO_MERGE`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG`, `REBASE_HEAD`, `MERGE_AUTOSTASH`, `SQUASH_MSG`, `MERGE_RR`) and directories (`rebase-merge`, `rebase-apply`, `sequencer`), never touching anything under `rr-cache/`. Pre-existing `ORIG_HEAD` / `FETCH_HEAD` bytes are restored from the pseudo-ref section and Git-created ones are removed; legacy v1 records have no pseudo-ref bytes and leave both files untouched. Finally it applies the verified restore plan back to `before_view`, verifies `actual_before == before_view`, and removes `pending/delegated`.
+- **Conflict-safe `git2 recover --rollback`:** refuses any foreign Git lockfiles. It first inspects the live index and, if it is undecodable, split/sparse, has unmerged stages, or carries a `REUC` extension, replaces it with the exact raw index bytes from the durable `before` view — this happens *before* any Git state is removed, so aborting after a staged conflict resolution cannot get stuck. It then deletes transient Git state files (`MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`, `AUTO_MERGE`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `REBASE_HEAD`, `MERGE_AUTOSTASH`, `SQUASH_MSG`, `MERGE_RR`) and directories (`rebase-merge`, `rebase-apply`, `sequencer`), never touching anything under `rr-cache/`. It then restores every captured pseudo-state file byte-for-byte (removing files that were absent before the command, including `BISECT_LOG`), so pseudo-state is restored rather than deleted. Finally it applies the verified restore plan back to `before_view`, verifies `actual_before == before_view`, and removes `pending/delegated`.
 
 ### Lock ownership, temp debris, and recovery procedure
 

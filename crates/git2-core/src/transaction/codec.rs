@@ -20,11 +20,10 @@ const PLAN_MAGIC: &[u8] = b"git2-plan\0\x01";
 const PLAN_MAGIC_V2: &[u8] = b"git2-plan\0\x02";
 const PENDING_MAGIC: &[u8] = b"git2-pending\0\x01";
 const PENDING_MAGIC_V2: &[u8] = b"git2-pending\0\x02";
-pub(super) const DELEGATED_MAGIC: &[u8] = b"git2-delegated\0\x01";
-/// SHA-1 delegated record with a pseudo-ref section (the only version we write for SHA-1).
-pub(super) const DELEGATED_MAGIC_V2: &[u8] = b"git2-delegated\0\x02";
-/// SHA-256 delegated record: an object-format byte follows, then body and pseudo-ref section.
-pub(super) const DELEGATED_MAGIC_V3: &[u8] = b"git2-delegated\0\x03";
+/// Current delegated record: an object-format byte follows, then body and pseudo-state section.
+pub(super) const DELEGATED_MAGIC_V4: &[u8] = b"git2-delegated\0\x04";
+/// Upper bound on named Git-dir files captured in one delegated record.
+pub(super) const MAX_PSEUDO_FILES: usize = 16;
 
 /// Expected or target state of one captured worktree entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,11 +374,17 @@ pub(crate) struct LockOwner {
     pub(crate) stage_name: BString,
 }
 
-/// Exact pre-command bytes of Git pseudo-refs that recovery views do not capture.
+/// One named Git-dir file captured before a delegated command.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PseudoRefs {
-    pub(crate) orig_head: Option<BString>,
-    pub(crate) fetch_head: Option<BString>,
+pub(crate) struct PseudoFile {
+    pub(crate) name: BString,
+    pub(crate) bytes: Option<BString>,
+}
+
+/// Exact pre-command bytes of bounded Git-dir files that recovery views do not capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PseudoState {
+    pub(crate) files: Vec<PseudoFile>,
 }
 
 fn write_record_header(out: &mut Vec<u8>, v1: &[u8], v2: &[u8], format: ObjectFormat) {
@@ -410,37 +415,52 @@ fn read_record_header(input: &mut &[u8], v1: &[u8], v2: &[u8], noun: &str) -> Re
     Ok(format)
 }
 
-/// Read a delegated record header, returning the object format and whether the record is a
-/// legacy v1 record (which has no pseudo-ref section). Three layouts are accepted:
+/// Read the delegated record header.
 ///
-/// * `git2-delegated\0\x01`: legacy SHA-1, no pseudo-ref section (decode only, never written).
-/// * `git2-delegated\0\x02`: SHA-1 with a pseudo-ref section.
-/// * `git2-delegated\0\x03`: an object-format byte (0x02 = SHA-256), body, pseudo-ref section.
+/// Only `git2-delegated\0\x04` followed by an object-format byte is accepted. Older versions
+/// have no compatible pseudo-state section and are refused rather than reinterpreted.
 ///
 /// # Errors
 ///
-/// Returns [`Error::CorruptRecovery`] for a truncated header, an unknown version, an unknown
-/// format code, or a format that is incompatible with the record version.
-fn read_delegated_header(input: &mut &[u8]) -> Result<(ObjectFormat, bool)> {
+/// Returns [`Error::CorruptRecovery`] for a truncated or old header or an unknown format code.
+fn read_delegated_header(input: &mut &[u8]) -> Result<ObjectFormat> {
     const NOUN: &str = "delegated pending record";
-    let magic = take_exact(input, DELEGATED_MAGIC.len())
+    let magic = take_exact(input, DELEGATED_MAGIC_V4.len())
         .ok_or_else(|| Error::CorruptRecovery(format!("{NOUN} header is truncated")))?;
-    if magic == DELEGATED_MAGIC {
-        return Ok((ObjectFormat::Sha1, true));
+    if magic != DELEGATED_MAGIC_V4 {
+        return Err(Error::CorruptRecovery(format!(
+            "unsupported {NOUN} version; only git2-delegated\\0\\x04 is accepted"
+        )));
     }
-    if magic == DELEGATED_MAGIC_V2 {
-        return Ok((ObjectFormat::Sha1, false));
+    ObjectFormat::from_code(take_byte(input)?)
+}
+
+/// Refuse a pseudo-state file name that could escape the Git directory.
+fn validate_pseudo_file_name(name: &[u8]) -> Result<()> {
+    if name.is_empty()
+        || name == b"."
+        || name == b".."
+        || name.contains(&b'/')
+        || name.contains(&b'\\')
+        || name.contains(&0)
+    {
+        return Err(Error::CorruptRecovery(format!(
+            "invalid delegated pseudo-state file name {:?}",
+            BString::from(name)
+        )));
     }
-    if magic == DELEGATED_MAGIC_V3 {
-        let format = ObjectFormat::from_code(take_byte(input)?)?;
-        if format != ObjectFormat::Sha256 {
-            return Err(Error::CorruptRecovery(format!(
-                "{NOUN} declares {format} with an incompatible record version"
-            )));
-        }
-        return Ok((format, false));
+    Ok(())
+}
+
+/// Report whether a recorded command's first word is exactly `kind`.
+pub(crate) fn command_matches_kind(command: &[u8], kind: &[u8]) -> bool {
+    if kind.is_empty() {
+        return false;
     }
-    Err(Error::CorruptRecovery(format!("invalid {NOUN} header")))
+    match command.iter().position(|byte| *byte == b' ') {
+        Some(index) => &command[..index] == kind,
+        None => command == kind,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,8 +471,7 @@ pub(crate) struct DelegatedRecord {
     pub(crate) timestamp_seconds: i64,
     pub(crate) command: BString,
     pub(crate) allow_conflict_rollback: bool,
-    /// `None` in a legacy v1 record, whose pseudo-ref state is unknown and must be left alone.
-    pub(crate) pseudo_refs: Option<PseudoRefs>,
+    pub(crate) pseudo_state: PseudoState,
     pub(crate) object_format: ObjectFormat,
 }
 
@@ -473,24 +492,35 @@ impl DelegatedRecord {
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-        let mut total = DELEGATED_MAGIC_V2.len()
+        let mut total = DELEGATED_MAGIC_V4.len()
+            + 1
             + DIGEST_LEN * 3
-            + usize::from(self.object_format == ObjectFormat::Sha256)
             + size_of::<i64>()
             + size_of::<u64>()
             + checked_field(self.command.len(), "delegated command")?
             + 1
-            + 1;
-        if let Some(refs) = &self.pseudo_refs {
-            for (bytes, noun) in [
-                (refs.orig_head.as_ref(), "delegated ORIG_HEAD"),
-                (refs.fetch_head.as_ref(), "delegated FETCH_HEAD"),
-            ] {
-                total = add_sizes(total, 1)?;
-                if let Some(bytes) = bytes {
-                    total = add_sizes(total, size_of::<u64>())?;
-                    total = add_sizes(total, checked_field(bytes.len(), noun)?)?;
-                }
+            + 1
+            + size_of::<u64>();
+        if self.pseudo_state.files.len() > MAX_PSEUDO_FILES {
+            return Err(Error::CorruptRecovery(format!(
+                "delegated pending record captures {} pseudo-state files, above the {MAX_PSEUDO_FILES} file limit",
+                self.pseudo_state.files.len()
+            )));
+        }
+        for file in &self.pseudo_state.files {
+            validate_pseudo_file_name(file.name.as_ref())?;
+            total = add_sizes(total, size_of::<u64>())?;
+            total = add_sizes(
+                total,
+                checked_field(file.name.len(), "delegated pseudo-state name")?,
+            )?;
+            total = add_sizes(total, 1)?;
+            if let Some(bytes) = &file.bytes {
+                total = add_sizes(total, size_of::<u64>())?;
+                total = add_sizes(
+                    total,
+                    checked_field(bytes.len(), "delegated pseudo-state bytes")?,
+                )?;
             }
         }
         if total > MAX_OPERATION_BYTES {
@@ -499,26 +529,19 @@ impl DelegatedRecord {
             )));
         }
         let mut out = Vec::with_capacity(total);
-        // SHA-1 uses v2 (with pseudo-refs); SHA-256 uses v3, whose header carries the format.
-        write_record_header(
-            &mut out,
-            DELEGATED_MAGIC_V2,
-            DELEGATED_MAGIC_V3,
-            self.object_format,
-        );
+        out.extend_from_slice(DELEGATED_MAGIC_V4);
+        out.push(self.object_format.code());
         out.extend_from_slice(self.tx_id.as_bytes());
         out.extend_from_slice(self.parent.as_bytes());
         out.extend_from_slice(self.before_view.as_bytes());
         out.extend_from_slice(&self.timestamp_seconds.to_le_bytes());
         write_bytes(&mut out, self.command.as_ref());
         out.push(u8::from(self.allow_conflict_rollback));
-        match &self.pseudo_refs {
-            None => out.push(0),
-            Some(refs) => {
-                out.push(1);
-                encode_opt_bytes(&mut out, refs.orig_head.as_ref());
-                encode_opt_bytes(&mut out, refs.fetch_head.as_ref());
-            }
+        out.push(1);
+        write_count(&mut out, self.pseudo_state.files.len());
+        for file in &self.pseudo_state.files {
+            write_bytes(&mut out, file.name.as_ref());
+            encode_opt_bytes(&mut out, file.bytes.as_ref());
         }
         debug_assert_eq!(out.len(), total);
         Ok(out)
@@ -532,7 +555,7 @@ impl DelegatedRecord {
             )));
         }
         let mut input = bytes;
-        let (object_format, legacy) = read_delegated_header(&mut input)?;
+        let object_format = read_delegated_header(&mut input)?;
         let tx_id = read_content_id(&mut input, "delegated transaction id")?;
         let parent = read_content_id(&mut input, "delegated parent operation")?;
         let before_view = read_content_id(&mut input, "delegated before view")?;
@@ -548,22 +571,38 @@ impl DelegatedRecord {
                 )));
             }
         };
-        let pseudo_refs = if legacy {
-            None
-        } else {
-            match take_byte(&mut input)? {
-                0 => None,
-                1 => Some(PseudoRefs {
-                    orig_head: decode_opt_bytes(&mut input, "delegated ORIG_HEAD")?,
-                    fetch_head: decode_opt_bytes(&mut input, "delegated FETCH_HEAD")?,
-                }),
-                marker => {
-                    return Err(Error::CorruptRecovery(format!(
-                        "invalid delegated pseudo-ref marker {marker}"
-                    )));
-                }
+        match take_byte(&mut input)? {
+            0 => {
+                return Err(Error::CorruptRecovery(
+                    "delegated pending record has no pseudo-state section".to_owned(),
+                ));
             }
-        };
+            1 => {}
+            marker => {
+                return Err(Error::CorruptRecovery(format!(
+                    "invalid delegated pseudo-state marker {marker}"
+                )));
+            }
+        }
+        let count = read_count(&mut input)?;
+        if count > MAX_PSEUDO_FILES {
+            return Err(Error::CorruptRecovery(format!(
+                "delegated pending record captures {count} pseudo-state files, above the {MAX_PSEUDO_FILES} file limit"
+            )));
+        }
+        check_count(
+            count,
+            size_of::<u64>() + 1,
+            input.len(),
+            "pseudo-state file",
+        )?;
+        let mut files = Vec::new();
+        for _ in 0..count {
+            let name = read_bytes(&mut input)?;
+            validate_pseudo_file_name(name.as_ref())?;
+            let bytes = decode_opt_bytes(&mut input, "delegated pseudo-state bytes")?;
+            files.push(PseudoFile { name, bytes });
+        }
         if !input.is_empty() {
             return Err(Error::CorruptRecovery(
                 "trailing bytes after delegated pending record".to_owned(),
@@ -576,7 +615,7 @@ impl DelegatedRecord {
             timestamp_seconds,
             command,
             allow_conflict_rollback,
-            pseudo_refs,
+            pseudo_state: PseudoState { files },
             object_format,
         })
     }

@@ -7,6 +7,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -446,6 +447,34 @@ pub fn push_with_hook(
     })
 }
 
+/// Run a read-only `git` passthrough with inherited stdio and no recovery capture.
+///
+/// The child is always spawned as `git -c protocol.ext.allow=never <args>` with an explicit
+/// argument vector. Its exit code is returned unchanged; a child killed by signal `N` maps to
+/// `128 + N`, matching shell conventions.
+///
+/// # Errors
+///
+/// Returns an error if the Git executable cannot be started or the working directory is missing.
+pub fn run_git_passthrough(cwd: &Path, args: &[OsString]) -> Result<i32> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-c").arg("protocol.ext.allow=never").args(args);
+    cmd.current_dir(cwd);
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let status = cmd.status().map_err(map_git_spawn_error)?;
+    Ok(exit_code_from_status(status))
+}
+
+fn exit_code_from_status(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    let signal = status.signal().unwrap_or(0);
+    128 + signal
+}
+
 pub(crate) fn run_git_command(
     cwd: Option<&Path>,
     args: &[OsString],
@@ -619,6 +648,34 @@ pub(crate) fn format_delegated_command(
     BString::from(out)
 }
 
+/// Render the exact delegated argv as bounded command text for `oplog` and pending records.
+///
+/// The first argv element (the Git subcommand) is already the `subcommand`; a literal `--`
+/// barrier is omitted from the human-readable text. Tokens stay byte-exact when they are not
+/// valid UTF-8, and URL userinfo is redacted when they are.
+pub(crate) fn format_delegated_argv(subcommand: &str, args: &[OsString]) -> BString {
+    let mut out = BString::from(subcommand);
+    for arg in args.iter().skip(1) {
+        let bytes = arg.as_bytes();
+        if bytes == b"--" {
+            continue;
+        }
+        let token = match arg.to_str() {
+            Some(text) => sanitize_url_for_oplog(text).into_bytes(),
+            None => bytes.to_vec(),
+        };
+        if out.len() + 1 + token.len() > MAX_COMMAND_BYTES {
+            if !out.ends_with(b" ...") {
+                out.extend_from_slice(b" ...");
+            }
+            continue;
+        }
+        out.push(b' ');
+        out.extend_from_slice(&token);
+    }
+    out
+}
+
 fn append_bounded_token(out: &mut String, token: &str) {
     if out.len() + 1 + token.len() > MAX_COMMAND_BYTES {
         if !out.ends_with(" ...") {
@@ -712,5 +769,14 @@ mod tests {
         assert!(validate_remote_name("-bad").is_err());
         assert!(reject_private_refspecs(&["HEAD:refs/git2/leak".to_owned()]).is_err());
         assert!(reject_private_refspecs(&[":refs/heads/tmp".to_owned()]).is_ok());
+    }
+
+    #[test]
+    fn passthrough_signal_exit_maps_to_128_plus_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        let killed = ExitStatus::from_raw(9);
+        assert_eq!(exit_code_from_status(killed), 137);
+        let exited = ExitStatus::from_raw(2 << 8);
+        assert_eq!(exit_code_from_status(exited), 2);
     }
 }
