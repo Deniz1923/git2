@@ -72,6 +72,8 @@ pub mod restore_view_path;
 #[cfg(unix)]
 pub mod retention;
 #[cfg(unix)]
+pub mod rm;
+#[cfg(unix)]
 pub mod show;
 #[cfg(unix)]
 pub mod sidecar;

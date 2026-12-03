@@ -18,6 +18,7 @@ use git2_core::pathspec::looks_like_pathspec;
 use git2_core::recovery::RecoveryStore;
 use git2_core::repository::LocalRepository;
 use git2_core::reset::{self, ResetMode, ResetOutcome};
+use git2_core::rm::{self, RmOptions, RmOutcome};
 use git2_core::show;
 use git2_core::signing::SignRequest;
 use git2_core::stage::{self, AddOutcome};
@@ -246,6 +247,85 @@ pub(crate) fn run_add(all: bool, paths: &[OsString]) -> anyhow::Result<()> {
         outcome.staged_count, outcome.removed_count, outcome.after_view, outcome.operation_id
     );
     Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn run_rm(
+    recursive: bool,
+    force: bool,
+    cached: bool,
+    dry_run: bool,
+    quiet: bool,
+    ignore_unmatch: bool,
+    paths: &[OsString],
+) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let options = RmOptions {
+        recursive,
+        force,
+        cached,
+        dry_run,
+        quiet,
+        ignore_unmatch,
+        paths: paths.to_vec(),
+    };
+    if dry_run {
+        let plan = rm_git_error(rm::plan(&repository, &cwd, &options))?;
+        return write_rm_entries(
+            plan.entries.iter().map(|entry| entry.path.as_slice()),
+            quiet,
+        );
+    }
+    let outcome = rm_git_error(run_rm_apply(&repository, &cwd, &options))?;
+    write_rm_entries(
+        outcome.entries.iter().map(|entry| entry.path.as_slice()),
+        quiet,
+    )
+}
+
+#[cfg(unix)]
+fn write_rm_entries<'a>(
+    entries: impl Iterator<Item = &'a [u8]>,
+    quiet: bool,
+) -> anyhow::Result<()> {
+    if quiet {
+        return Ok(());
+    }
+    let mut stdout = io::stdout().lock();
+    for path in entries {
+        stdout.write_all(&rm::format_rm_line(path))?;
+    }
+    Ok(())
+}
+
+/// Print Git-format rm refusals without the generic `Error:` prefix and preserve Git's exit
+/// status: `fatal:` pathspec/recursion errors use 128, safety refusals use 1.
+#[cfg(unix)]
+fn rm_git_error<T>(result: git2_core::Result<T>) -> anyhow::Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(git2_core::Error::UnsupportedRepository(message))
+            if message.starts_with("fatal:") || message.starts_with("error:") =>
+        {
+            let code = if message.starts_with("fatal:") {
+                128
+            } else {
+                1
+            };
+            eprintln!("{message}");
+            Err(CliHandledError {
+                code,
+                message,
+                already_printed: true,
+            }
+            .into())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(unix)]
@@ -1244,6 +1324,24 @@ fn run_add_apply(
     paths: &[OsString],
 ) -> git2_core::Result<AddOutcome> {
     stage::apply(repository, cwd, all, paths)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_rm_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &RmOptions,
+) -> git2_core::Result<RmOutcome> {
+    rm::apply_with_hook(repository, cwd, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_rm_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &RmOptions,
+) -> git2_core::Result<RmOutcome> {
+    rm::apply(repository, cwd, options)
 }
 
 #[cfg(all(unix, debug_assertions))]

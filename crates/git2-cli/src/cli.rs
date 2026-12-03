@@ -137,6 +137,38 @@ pub(crate) enum Command {
         paths: Vec<OsString>,
     },
 
+    /// Remove tracked files from the index and worktree (journaled and undoable).
+    #[cfg(unix)]
+    Rm {
+        /// Allow removing directories' tracked contents recursively.
+        #[arg(short = 'r')]
+        recursive: bool,
+
+        /// Override the up-to-date safety checks.
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Remove only from the index; leave worktree files untouched.
+        #[arg(long)]
+        cached: bool,
+
+        /// Show what would be removed without changing anything.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+
+        /// Suppress the `rm '<path>'` output.
+        #[arg(short = 'q', long)]
+        quiet: bool,
+
+        /// Succeed even when a pathspec matches no tracked path.
+        #[arg(long)]
+        ignore_unmatch: bool,
+
+        /// Git pathspecs relative to the current directory (use `--` for leading `-`).
+        #[arg(value_name = "PATHSPEC")]
+        paths: Vec<OsString>,
+    },
+
     /// Remove captured non-ignored untracked files (dry run unless `-f` is given).
     #[cfg(unix)]
     Clean {

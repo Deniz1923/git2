@@ -46,6 +46,8 @@ mod reset_undo_cli;
 #[cfg(all(unix, debug_assertions))]
 mod restore_cli;
 #[cfg(unix)]
+mod rm_cli;
+#[cfg(unix)]
 mod scan_concurrency_cli;
 #[cfg(unix)]
 mod sha256_cli;

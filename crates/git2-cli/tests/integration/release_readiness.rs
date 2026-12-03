@@ -188,6 +188,7 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     verify_offline_redo(dir.path(), &no_path);
 
     verify_offline_clean(dir.path(), &no_path);
+    verify_offline_rm(dir.path(), &no_path);
     verify_offline_stash(dir.path(), &no_path);
     verify_offline_branch_switch_tag(dir.path(), &no_path);
     verify_offline_checkout(dir.path(), &no_path);
@@ -393,6 +394,51 @@ fn verify_offline_clean(repo_dir: &Path, no_path: &[(&str, &str)]) {
     assert_eq!(
         fs::read(repo_dir.join("offline-clean.txt")).unwrap(),
         b"offline clean\n"
+    );
+}
+
+// `rm` must remove tracked paths and restore them on undo with no installed git on PATH.
+fn verify_offline_rm(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    fs::write(repo_dir.join("offline-rm.txt"), b"offline rm\n").unwrap();
+    assert!(
+        git2(repo_dir, &["add", "--", "offline-rm.txt"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(repo_dir, &["commit", "-m", "offline rm"], no_path)
+            .status
+            .success()
+    );
+
+    let dry = git2(repo_dir, &["rm", "-n", "--", "offline-rm.txt"], no_path);
+    assert!(
+        dry.status.success(),
+        "rm -n: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(dry.stdout).unwrap(),
+        "rm 'offline-rm.txt'\n"
+    );
+    assert!(repo_dir.join("offline-rm.txt").exists());
+
+    let removed = git2(repo_dir, &["rm", "--", "offline-rm.txt"], no_path);
+    assert!(
+        removed.status.success(),
+        "rm: {}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(removed.stdout).unwrap(),
+        "rm 'offline-rm.txt'\n"
+    );
+    assert!(!repo_dir.join("offline-rm.txt").exists());
+
+    assert!(git2(repo_dir, &["undo"], no_path).status.success());
+    assert_eq!(
+        fs::read(repo_dir.join("offline-rm.txt")).unwrap(),
+        b"offline rm\n"
     );
 }
 
