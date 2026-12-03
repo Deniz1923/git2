@@ -93,6 +93,10 @@ pub(crate) enum Command {
         max_file_mib: u64,
     },
 
+    /// Create a repository and adopt it into local `.git/git2/` recovery storage.
+    #[cfg(unix)]
+    Init(InitArgs),
+
     /// Save an explicit checkpoint of an adopted repository, or manage checkpoint tags.
     #[cfg(unix)]
     Checkpoint(CheckpointArgs),
@@ -596,6 +600,51 @@ pub(crate) struct OplogArgs {
     /// Emit versioned RFC 8259 JSON instead of human-readable text.
     #[arg(long, conflicts_with = "oneline")]
     pub(crate) json: bool,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct InitArgs {
+    /// Suppress the initialization and adoption output.
+    #[arg(short = 'q', long)]
+    pub(crate) quiet: bool,
+
+    /// Name for the initial branch (defaults to init.defaultBranch, then master).
+    #[arg(short = 'b', long = "initial-branch", value_name = "NAME")]
+    pub(crate) initial_branch: Option<String>,
+
+    /// Git object format (`sha1` or `sha256`).
+    #[arg(
+        long = "object-format",
+        value_name = "FORMAT",
+        value_parser = ["sha1", "sha256"]
+    )]
+    pub(crate) object_format: Option<String>,
+
+    /// Skip automatic `.git/git2/` recovery adoption after initialization.
+    #[arg(long)]
+    pub(crate) no_adopt: bool,
+
+    /// Bare repositories are not supported.
+    #[arg(long)]
+    pub(crate) bare: bool,
+
+    /// Template directories are not supported.
+    #[arg(long, value_name = "DIRECTORY")]
+    pub(crate) template: Option<OsString>,
+
+    /// Separate Git directories are not supported.
+    #[arg(long = "separate-git-dir", value_name = "DIRECTORY")]
+    pub(crate) separate_git_dir: Option<OsString>,
+
+    /// Shared repository permissions are not supported.
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "PERMISSIONS")]
+    pub(crate) shared: Option<String>,
+
+    /// Destination working directory (defaults to the current directory).
+    #[arg(value_name = "DIRECTORY")]
+    pub(crate) directory: Option<OsString>,
 }
 
 #[cfg(unix)]

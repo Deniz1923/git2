@@ -16,6 +16,8 @@ mod history;
 #[cfg(unix)]
 mod hooks;
 #[cfg(unix)]
+mod init;
+#[cfg(unix)]
 mod linked_worktrees;
 #[cfg(unix)]
 mod machine_cli;

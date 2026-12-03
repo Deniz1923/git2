@@ -221,8 +221,36 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     verify_offline_storage_and_gc(dir.path(), &no_path);
     verify_offline_milestone20(dir.path(), &no_path);
     verify_offline_milestone21(dir.path(), &no_path);
+    verify_offline_init(dir.path(), &no_path);
 
     git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+// `init` must create and adopt a repository without any installed git on PATH.
+fn verify_offline_init(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let initialized = git2(
+        repo_dir,
+        &["init", "-q", "-b", "offline", "offline-init"],
+        no_path,
+    );
+    assert!(
+        initialized.status.success(),
+        "init: {}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    let git_dir = repo_dir.join("offline-init/.git");
+    assert_eq!(
+        fs::read(git_dir.join("HEAD")).unwrap(),
+        b"ref: refs/heads/offline\n"
+    );
+    assert!(git_dir.join("git2/HEAD").is_file());
+    assert!(
+        fs::read_dir(git_dir.join("hooks"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "git2 init must not copy Git's sample hooks"
+    );
 }
 
 fn verify_offline_redo(repo_dir: &Path, no_path: &[(&str, &str)]) {
