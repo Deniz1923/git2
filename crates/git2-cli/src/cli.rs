@@ -880,6 +880,14 @@ pub(crate) enum Command {
     /// Drive a binary-search session (delegated to Git, interruption-recoverable).
     #[cfg(unix)]
     Bisect(BisectArgs),
+    /// Inspect or initialize submodules (delegated to installed git).
+    ///
+    /// `status` and `summary` are read-only. `init` and `sync` only write `.git/config` and are
+    /// not undoable. `add` and `update` record the superproject change; nested submodule
+    /// repository contents (`.git/modules/...` and the submodule worktree files) are outside
+    /// recovery views and are not rolled back by `git2 undo`.
+    #[cfg(unix)]
+    Submodule(SubmoduleArgs),
 
     /// Read or write Git config (delegated to installed git; changes are not undoable by `git2 undo`).
     #[cfg(unix)]
@@ -1582,6 +1590,50 @@ pub(crate) enum RemoteCommand {
         new_url: String,
         old_url: Option<String>,
     },
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct SubmoduleArgs {
+    #[command(subcommand)]
+    pub(crate) command: SubmoduleCommand,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+pub(crate) enum SubmoduleCommand {
+    /// Show the status of submodules (read-only `git submodule status`).
+    Status(SubmodulePassthroughArgs),
+    /// Summarize submodule commits (read-only `git submodule summary`).
+    Summary(SubmodulePassthroughArgs),
+    /// Initialize submodule configuration (not undoable; writes `.git/config` only).
+    Init(SubmodulePassthroughArgs),
+    /// Synchronize submodule URLs (not undoable; writes `.git/config` only).
+    Sync(SubmodulePassthroughArgs),
+    /// Add a submodule through Git and record the superproject change when it differs.
+    Add(SubmodulePassthroughArgs),
+    /// Update submodules through Git after refusing dirty target worktrees.
+    Update(SubmodulePassthroughArgs),
+    /// Refused: runs arbitrary commands inside nested repositories.
+    Foreach(SubmodulePassthroughArgs),
+    /// Refused: deletes nested repository content git2 cannot restore.
+    Deinit(SubmodulePassthroughArgs),
+    /// Refused: moves nested Git directories git2 cannot restore.
+    #[command(name = "absorbgitdirs")]
+    AbsorbGitdirs(SubmodulePassthroughArgs),
+}
+
+/// Arguments forwarded verbatim to `git submodule <action>`.
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct SubmodulePassthroughArgs {
+    /// Arguments forwarded verbatim to installed git.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARG"
+    )]
+    pub(crate) args: Vec<OsString>,
 }
 
 /// Shared `--continue` / `--abort` lifecycle flags for delegated history commands.

@@ -68,6 +68,8 @@ mod status_renames_cli;
 mod storage_gc_cli;
 #[cfg(unix)]
 mod streaming_cli;
+#[cfg(unix)]
+mod submodule_cli;
 #[cfg(all(unix, debug_assertions))]
 mod submodules_sparse_cli;
 #[cfg(unix)]

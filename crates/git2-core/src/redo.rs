@@ -46,7 +46,7 @@ pub fn apply_with_hook(
     repo: &LocalRepository,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<RedoOutcome> {
-    let (operation_id, restored_view) = undo::apply_for(repo, true, hook)?;
+    let (operation_id, restored_view, _) = undo::apply_for(repo, true, hook)?;
     Ok(RedoOutcome {
         operation_id,
         restored_view,

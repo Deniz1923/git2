@@ -749,6 +749,40 @@ impl CheckedRoot {
         Ok(())
     }
 
+    /// Recursively remove a directory tree without following symlinks.
+    ///
+    /// The tree root must itself be a real directory. Every descent uses a no-follow directory
+    /// descriptor, and symlink entries are unlinked rather than traversed.
+    pub(crate) fn remove_tree_no_follow(&self, path: &[u8]) -> Result<()> {
+        let (parents, leaf) = checked_split(path)?;
+        let Some(parent) = traverse_parents_rw(self.fd_for(path), path, &parents, false)? else {
+            return Ok(());
+        };
+        let leaf_os = OsStr::from_bytes(leaf);
+        let stat = match statat(parent.as_fd(), leaf_os, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        if !FileType::from_raw_mode(stat.st_mode).is_dir() {
+            return Err(Error::UnsupportedRepository(format!(
+                "refusing to remove {:?}: it is not a directory",
+                BString::from(path)
+            )));
+        }
+        let directory = openat(
+            parent.as_fd(),
+            leaf_os,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        remove_dir_entries_no_follow(directory.as_fd())?;
+        unlinkat(parent.as_fd(), leaf_os, AtFlags::REMOVEDIR).map_err(io::Error::from)?;
+        fsync(parent.as_fd()).map_err(io::Error::from)?;
+        Ok(())
+    }
+
     /// Remove a stray temporary sibling `temp_name` in `path`'s parent directory if present.
     pub(crate) fn cleanup_temp(&self, path: &[u8], temp_name: &str) -> Result<()> {
         if is_unsafe_component(temp_name.as_bytes()) || temp_name.contains('/') {
@@ -859,6 +893,43 @@ impl Drop for TempEntryGuard<'_> {
             let _ = unlinkat(self.parent, self.name, AtFlags::empty());
         }
     }
+}
+
+fn remove_dir_entries_no_follow(directory: BorrowedFd<'_>) -> Result<()> {
+    let mut reader = Dir::read_from(directory).map_err(io::Error::from)?;
+    let mut names = Vec::new();
+    while let Some(entry) = reader.read() {
+        let entry = entry.map_err(io::Error::from)?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        names.push(name.to_vec());
+    }
+    drop(reader);
+    for name in names {
+        let name = OsStr::from_bytes(&name);
+        let stat = match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => continue,
+            Err(error) => return Err(io::Error::from(error).into()),
+        };
+        if FileType::from_raw_mode(stat.st_mode).is_dir() {
+            let child = openat(
+                directory,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            remove_dir_entries_no_follow(child.as_fd())?;
+            unlinkat(directory, name, AtFlags::REMOVEDIR).map_err(io::Error::from)?;
+        } else {
+            unlinkat(directory, name, AtFlags::empty()).map_err(io::Error::from)?;
+        }
+    }
+    fsync(directory).map_err(io::Error::from)?;
+    Ok(())
 }
 
 fn open_dot_rw(root: BorrowedFd<'_>) -> Result<OwnedFd> {

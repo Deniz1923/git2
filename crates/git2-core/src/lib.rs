@@ -97,6 +97,8 @@ pub mod statcache;
 pub mod status;
 pub mod store;
 #[cfg(unix)]
+pub mod submodule;
+#[cfg(unix)]
 pub mod switch;
 #[cfg(unix)]
 pub mod tag;
