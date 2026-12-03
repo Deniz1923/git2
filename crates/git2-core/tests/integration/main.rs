@@ -26,6 +26,8 @@ mod linked_worktrees;
 #[cfg(unix)]
 mod machine_cli;
 #[cfg(unix)]
+mod mv;
+#[cfg(unix)]
 mod network;
 mod object_interop;
 #[cfg(unix)]

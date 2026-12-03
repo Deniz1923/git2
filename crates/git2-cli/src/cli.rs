@@ -189,6 +189,30 @@ pub(crate) enum Command {
         paths: Vec<OsString>,
     },
 
+    /// Move or rename tracked files and directories, journaled and undoable.
+    #[cfg(unix)]
+    Mv {
+        /// Overwrite an existing non-directory destination.
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Skip sources that would fail instead of aborting.
+        #[arg(short = 'k')]
+        keep_going: bool,
+
+        /// Report what would happen without changing anything.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+
+        /// Print one `Renaming ...` line per moved entry.
+        #[arg(short = 'v', long)]
+        verbose: bool,
+
+        /// Sources followed by the destination (use `--` for leading `-`).
+        #[arg(value_name = "PATH", required = true, num_args = 2..)]
+        paths: Vec<OsString>,
+    },
+
     /// Stash local changes, or manage the stash list (`push`, `list`, `show`, `apply`, `pop`, `drop`).
     #[cfg(unix)]
     Stash(StashArgs),

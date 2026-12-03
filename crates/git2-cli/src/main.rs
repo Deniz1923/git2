@@ -29,8 +29,8 @@ use self::commands::docs::{run_completion, run_manpage};
 use self::commands::init::run_init;
 #[cfg(unix)]
 use self::commands::local::{
-    run_add, run_branch, run_checkout, run_clean, run_commit, run_diff, run_log, run_reset, run_rm,
-    run_show, run_stash, run_status, run_switch, run_tag,
+    run_add, run_branch, run_checkout, run_clean, run_commit, run_diff, run_log, run_mv, run_reset,
+    run_rm, run_show, run_stash, run_status, run_switch, run_tag,
 };
 #[cfg(unix)]
 use self::commands::plumbing::run_plumbing;
@@ -264,6 +264,7 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Add { .. } => ("add", false),
         Command::Rm { .. } => ("rm", false),
         Command::Clean { .. } => ("clean", false),
+        Command::Mv { .. } => ("mv", false),
         Command::Stash(_) => ("stash", false),
         Command::Commit { .. } => ("commit", false),
         Command::Log { .. } => ("log", false),
@@ -355,6 +356,22 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             dirs,
             paths,
         } => run_clean(dry_run, force, dirs, &paths),
+        #[cfg(unix)]
+        Command::Mv {
+            force,
+            keep_going,
+            dry_run,
+            verbose,
+            paths,
+        } => run_mv(
+            &git2_core::mv::MvOptions {
+                force,
+                keep_going,
+                dry_run,
+                paths,
+            },
+            verbose,
+        ),
         #[cfg(unix)]
         Command::Stash(args) => run_stash(args),
         #[cfg(unix)]

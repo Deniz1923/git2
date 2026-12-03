@@ -14,6 +14,7 @@ use git2_core::commit::{self, CommitOptions, CommitOutcome};
 use git2_core::diff::{self, DiffOptions};
 use git2_core::hooks::HookOptions;
 use git2_core::log::{self, LogOptions};
+use git2_core::mv::{self, MvOptions};
 use git2_core::pathspec::looks_like_pathspec;
 use git2_core::recovery::RecoveryStore;
 use git2_core::repository::LocalRepository;
@@ -369,6 +370,66 @@ pub(crate) fn run_clean(
         )?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_mv(options: &MvOptions, verbose: bool) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let dry_run = options.dry_run;
+    let plan = mv::plan(&repository, &cwd, options).context("could not plan move")?;
+    let mut stdout = io::stdout().lock();
+    if dry_run {
+        for moved in &plan.checked {
+            write_checking_line(&mut stdout, moved)?;
+        }
+    }
+    if let Some(issue) = &plan.issue {
+        let mut stderr = io::stderr().lock();
+        stderr.write_all(b"fatal: ")?;
+        stderr.write_all(issue)?;
+        stderr.write_all(b"\n")?;
+        stderr.flush()?;
+        return Err(super::CliHandledError {
+            code: 128,
+            message: String::new(),
+            already_printed: true,
+        }
+        .into());
+    }
+    if dry_run {
+        for moved in &plan.renamed {
+            write_renaming_line(&mut stdout, moved)?;
+        }
+        return Ok(());
+    }
+    let outcome = run_mv_apply(&repository, &cwd, options).context("could not move files")?;
+    if verbose {
+        for moved in &outcome.moves {
+            write_renaming_line(&mut stdout, moved)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_checking_line(out: &mut impl Write, moved: &git2_core::mv::MvMove) -> std::io::Result<()> {
+    out.write_all(b"Checking rename of '")?;
+    out.write_all(&moved.source)?;
+    out.write_all(b"' to '")?;
+    out.write_all(&moved.destination)?;
+    out.write_all(b"'\n")
+}
+
+#[cfg(unix)]
+fn write_renaming_line(out: &mut impl Write, moved: &git2_core::mv::MvMove) -> std::io::Result<()> {
+    out.write_all(b"Renaming ")?;
+    out.write_all(&moved.source)?;
+    out.write_all(b" to ")?;
+    out.write_all(&moved.destination)?;
+    out.write_all(b"\n")
 }
 
 #[cfg(unix)]
@@ -1360,6 +1421,24 @@ fn run_clean_apply(
     options: &CleanOptions,
 ) -> git2_core::Result<git2_core::clean::CleanOutcome> {
     clean::apply(repository, cwd, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_mv_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &MvOptions,
+) -> git2_core::Result<git2_core::mv::MvOutcome> {
+    mv::apply_with_hook(repository, cwd, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_mv_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &MvOptions,
+) -> git2_core::Result<git2_core::mv::MvOutcome> {
+    mv::apply(repository, cwd, options)
 }
 
 #[cfg(all(unix, debug_assertions))]
