@@ -526,6 +526,13 @@ pub(super) fn rollback_delegated(
     clean_git_in_progress_state(&git_meta)?;
     restore_pseudo_state(&git_meta, &record)?;
 
+    // A completed delegated child may have written an index that no after-view ever captured
+    // (for example `am` finishing just before finalization). Persist those exact live bytes so
+    // the rollback plan can verify its expected-before index content.
+    if let Some(index_bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? {
+        store.put_content(&index_bytes)?;
+    }
+
     let live_repo = LocalRepository::discover(repo.workdir())?;
     let plan = crate::restore::plan_with_store(
         &live_repo,

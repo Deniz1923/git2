@@ -517,6 +517,42 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Revert(PickArgs),
 
+    /// Apply a patch to files and/or to the index (delegated to Git; mutating runs are undoable).
+    #[cfg(unix)]
+    Apply {
+        /// `git apply` arguments and patch paths, forwarded unchanged after `--`.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Prepare patches for e-mail submission (delegated to Git, read-only).
+    #[cfg(unix)]
+    FormatPatch {
+        /// `git format-patch` arguments, forwarded unchanged.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Apply a series of patches from a mailbox (delegated to Git, conflict-recoverable).
+    #[cfg(unix)]
+    Am {
+        /// `git am` arguments and mailbox paths, forwarded unchanged after `--`.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
     /// Inspect the object layer while the user-facing commands are built.
     Debug(DebugArgs),
 

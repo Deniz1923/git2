@@ -205,7 +205,17 @@ pub fn skip_delegated(
     kind: &str,
     git_args: &[OsString],
 ) -> Result<DelegateOutcome> {
-    resume_delegated(recovery, kind, git_args, false, |_| Ok(()), "skip")
+    skip_delegated_with_hook(recovery, kind, git_args, |_| Ok(()))
+}
+
+#[doc(hidden)]
+pub fn skip_delegated_with_hook(
+    recovery: &RecoveryRepository,
+    kind: &str,
+    git_args: &[OsString],
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    resume_delegated(recovery, kind, git_args, false, hook, "skip")
 }
 
 /// Abort a stopped delegated command by rolling its record back to the original view.
