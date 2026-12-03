@@ -174,8 +174,8 @@ fn add_literal_special_filenames_from_subdirectory() {
     let repo = LocalRepository::discover(dir_git2.path()).unwrap();
     repo.adopt(AdoptOptions::default()).unwrap();
 
-    // Ordinary Git treats `*` and `[` as pathspec globs unless `--literal-pathspecs` is set;
-    // git2 add treats all arguments literally without globbing `star_extra.txt`!
+    // `:(literal)` makes every argument literal, matching Git's `--literal-pathspecs` and
+    // preventing `*`/`[` from globbing `star_extra.txt`.
     let mut git_args = vec![
         OsStr::new("--literal-pathspecs"),
         OsStr::new("add"),
@@ -190,7 +190,14 @@ fn add_literal_special_filenames_from_subdirectory() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let os_literal: Vec<OsString> = literal.iter().map(|s| s.to_os_string()).collect();
+    let os_literal: Vec<OsString> = literal
+        .iter()
+        .map(|s| {
+            let mut arg = OsString::from(":(literal)");
+            arg.push(*s);
+            arg
+        })
+        .collect();
     stage::apply(&repo, &dir_git2.path().join("nested"), false, &os_literal).unwrap();
 
     assert_eq!(

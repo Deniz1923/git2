@@ -11,17 +11,17 @@ use std::path::Path;
 use bstr::BString;
 use gix::index::entry::Flags;
 
+use crate::pathspec::Pathspec;
 use crate::recovery::{
     ContentId, FileRecord, MAX_CAS_BYTES, Operation, OperationKind, RecoveryStore,
     SHORT_PREFIX_HEX_LEN, View,
 };
 use crate::repository::{decode_index_in, validate_index};
-use crate::stage::resolve_literal_args;
 use crate::transaction::escape_path_bytes;
 use crate::{Error, Result};
 
 /// Filters applied while walking the operation history, newest first.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct OplogOptions {
     /// Maximum number of matching entries to return; `None` means unlimited.
     pub max_count: Option<usize>,
@@ -29,8 +29,8 @@ pub struct OplogOptions {
     pub kind: Option<BString>,
     /// Inclusive lower bound in Unix seconds.
     pub since: Option<i64>,
-    /// Normalized repository-relative literal paths or directories to filter by.
-    pub paths: Vec<BString>,
+    /// CWD-relative pathspecs limiting which operations are shown.
+    pub paths: Pathspec,
 }
 
 /// One durable operation together with its rendered kind and change summary.
@@ -189,14 +189,14 @@ pub fn kind_label(kind: &OperationKind) -> String {
     }
 }
 
-/// Normalize literal CWD-relative CLI paths into repository-relative filter specs.
+/// Parse CWD-relative CLI path filters into a shared pathspec.
 ///
 /// # Errors
 ///
-/// Returns an error if any path is empty, contains NUL, escapes the worktree, or
-/// targets `.git` metadata.
-pub fn normalize_paths(workdir: &Path, cwd: &Path, paths: &[OsString]) -> Result<Vec<BString>> {
-    resolve_literal_args(workdir, cwd, paths)
+/// Returns an error if any argument is empty, contains NUL, uses unknown or attribute magic,
+/// escapes the worktree, or targets `.git` metadata.
+pub fn normalize_paths(workdir: &Path, cwd: &Path, paths: &[OsString]) -> Result<Pathspec> {
+    Pathspec::parse(workdir, cwd, paths)
 }
 
 /// Walk the durable history newest first, applying `options` before computing summaries.
@@ -262,14 +262,14 @@ fn operation_touches_paths(
     before_view: &View,
     after_view: &View,
     summary: &ChangeSummary,
-    specs: &[BString],
+    specs: &Pathspec,
 ) -> Result<bool> {
     if summary
         .files_added
         .iter()
         .chain(summary.files_modified.iter())
         .chain(summary.files_removed.iter())
-        .any(|path| path_matches_any(specs, path.as_slice()))
+        .any(|path| specs.matches(path.as_slice(), false))
     {
         return Ok(true);
     }
@@ -279,16 +279,7 @@ fn operation_touches_paths(
     let touched = index_touched_paths(store, before_view, after_view)?;
     Ok(touched
         .iter()
-        .any(|path| path_matches_any(specs, path.as_slice())))
-}
-
-fn path_matches_any(specs: &[BString], path: &[u8]) -> bool {
-    specs.iter().any(|spec| {
-        let spec = spec.as_slice();
-        spec.is_empty()
-            || path == spec
-            || (path.starts_with(spec) && path.get(spec.len()).copied() == Some(b'/'))
-    })
+        .any(|path| specs.matches(path.as_slice(), false)))
 }
 
 type IndexEntryMap = BTreeMap<(BString, u32), (gix::index::entry::Mode, gix::ObjectId, Flags)>;

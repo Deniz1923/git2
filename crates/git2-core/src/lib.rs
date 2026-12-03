@@ -35,6 +35,8 @@ pub mod oplog;
 #[cfg(unix)]
 pub mod paths;
 #[cfg(unix)]
+pub mod pathspec;
+#[cfg(unix)]
 pub mod recovery;
 #[cfg(unix)]
 pub mod redo;

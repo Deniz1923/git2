@@ -97,15 +97,15 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Checkpoint(CheckpointArgs),
 
-    /// Stage literal file or directory paths (including deletions) or `--all` into the index.
+    /// Stage CWD-relative Git pathspecs (including deletions) or `--all` into the index.
     #[cfg(unix)]
     Add {
         /// Stage all non-ignored and tracked changes, including deletions, across the repository.
         #[arg(short = 'A', long, conflicts_with = "paths")]
         all: bool,
 
-        /// Literal files or directories relative to the current directory (use `--` for leading `-`).
-        #[arg(value_name = "PATH")]
+        /// Git pathspecs relative to the current directory (use `--` for leading `-`).
+        #[arg(value_name = "PATHSPEC")]
         paths: Vec<OsString>,
     },
 
@@ -124,8 +124,8 @@ pub(crate) enum Command {
         #[arg(short = 'd')]
         dirs: bool,
 
-        /// Literal files or directories relative to the current directory (use `--` for leading `-`).
-        #[arg(value_name = "PATH")]
+        /// Git pathspecs relative to the current directory (use `--` for leading `-`).
+        #[arg(value_name = "PATHSPEC")]
         paths: Vec<OsString>,
     },
 
@@ -195,7 +195,7 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Tag(TagArgs),
 
-    /// Restore literal paths from the index or a revision, or a recorded recovery view.
+    /// Restore pathspecs from the index or a revision, or a recorded recovery view.
     #[cfg(unix)]
     Restore(RestoreArgs),
 
@@ -335,6 +335,10 @@ pub(crate) enum Command {
         /// Emit versioned RFC 8259 JSON instead of porcelain output.
         #[arg(long, conflicts_with = "nul")]
         json: bool,
+
+        /// Git pathspecs limiting which changes are reported (use `--` for leading `-`).
+        #[arg(value_name = "PATHSPEC")]
+        paths: Vec<OsString>,
     },
 
     /// Show Git-style unified diffs or a compact change summary.
@@ -356,12 +360,12 @@ pub(crate) enum Command {
         #[arg(long, requires = "stat")]
         json: bool,
 
-        /// Commit revisions, target view, or literal paths; disambiguation applies without `--`.
+        /// Commit revisions, target view, or pathspecs; disambiguation applies without `--`.
         #[arg(value_name = "ARG")]
         args: Vec<OsString>,
 
-        /// Literal files or directories relative to the current directory (after `--`).
-        #[arg(last = true, value_name = "PATH")]
+        /// Git pathspecs relative to the current directory (after `--`).
+        #[arg(last = true, value_name = "PATHSPEC")]
         paths: Vec<OsString>,
     },
 
@@ -589,8 +593,8 @@ pub(crate) struct OplogArgs {
     #[arg(long, value_name = "TIME")]
     pub(crate) since: Option<String>,
 
-    /// Show only operations touching these literal files or directories.
-    #[arg(long = "path", value_name = "PATH", num_args = 1.., action = clap::ArgAction::Append)]
+    /// Show only operations touching these Git pathspecs.
+    #[arg(long = "path", value_name = "PATHSPEC", num_args = 1.., action = clap::ArgAction::Append)]
     pub(crate) paths: Vec<OsString>,
 
     /// Emit versioned RFC 8259 JSON instead of human-readable text.
@@ -656,8 +660,8 @@ pub(crate) struct RestoreArgs {
     #[arg(long)]
     pub(crate) json: bool,
 
-    /// Literal files or directories relative to the current directory (use `--` for leading `-`).
-    #[arg(value_name = "PATH")]
+    /// Git pathspecs relative to the current directory (use `--` for leading `-`).
+    #[arg(value_name = "PATHSPEC")]
     pub(crate) paths: Vec<OsString>,
 }
 

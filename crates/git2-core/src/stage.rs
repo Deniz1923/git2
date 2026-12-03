@@ -14,6 +14,7 @@ use gix::prelude::Find;
 
 use crate::object::{GitOid, ObjectFormat, ObjectKind, RawObject, hash_object_in};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
+use crate::pathspec::{Pathspec, looks_like_pathspec, resolve_literal_args};
 use crate::recovery::{CapturePolicy, ContentId, FileKind, RecoveryStore, View, check_view_size};
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
 use crate::reset::serialize_index;
@@ -63,7 +64,7 @@ pub fn apply_with_hook(
 ) -> Result<AddOutcome> {
     if !all && paths.is_empty() {
         return Err(Error::UnsupportedRepository(
-            "nothing specified, nothing added; provide literal paths or pass --all".to_owned(),
+            "nothing specified, nothing added; provide pathspecs or pass --all".to_owned(),
         ));
     }
     if all && !paths.is_empty() {
@@ -205,22 +206,95 @@ fn scan_stage_targets(
         })
         .map(|entry| BString::from(entry.path(base_index).to_vec()))
         .collect();
-    let normalized_targets = if all {
-        Vec::new()
+    let pathspec = if all {
+        None
     } else {
-        let targets = resolve_literal_args(repo.workdir(), cwd, paths)?;
-        refuse_outside_sparse_cone(repo, base_index, &targets)?;
-        targets
+        let pathspec = Pathspec::parse(repo.workdir(), cwd, paths)?;
+        let matched_tracked: Vec<BString> = live_tracked
+            .iter()
+            .filter(|path| pathspec.matches(path.as_slice(), false))
+            .cloned()
+            .collect();
+        refuse_outside_sparse_cone(repo, base_index, &matched_tracked)?;
+        refuse_literal_ignored(repo, cwd, paths, &worktree, &ignore_profile, &live_tracked)?;
+        Some(pathspec)
     };
-    collect_stage_targets(
+    let targets = collect_stage_targets(
         repo,
         &worktree,
         &ignore_profile,
         &live_tracked,
         &skip_worktree,
         all,
-        &normalized_targets,
-    )
+        pathspec.as_ref(),
+    )?;
+    if let Some(pathspec) = &pathspec
+        && let Some(unmatched) = pathspec.unmatched().next()
+    {
+        return Err(Error::UnsupportedRepository(format!(
+            "pathspec {} did not match any files",
+            escape_path_bytes(unmatched.as_slice())
+        )));
+    }
+    let affected: Vec<BString> = targets
+        .staged
+        .iter()
+        .chain(targets.removed.iter())
+        .cloned()
+        .collect();
+    refuse_outside_sparse_cone(repo, base_index, &affected)?;
+    Ok(targets)
+}
+
+/// Refuse explicitly named ignored files and directories without force, mirroring Git's
+/// advice error while letting glob pathspecs skip ignored entries silently.
+fn refuse_literal_ignored(
+    repo: &LocalRepository,
+    cwd: &Path,
+    paths: &[OsString],
+    worktree: &CheckedRoot,
+    ignore_profile: &IgnoreProfile,
+    live_tracked: &BTreeSet<BString>,
+) -> Result<()> {
+    for arg in paths {
+        if looks_like_pathspec(arg) {
+            continue;
+        }
+        let normalized = resolve_literal_args(repo.workdir(), cwd, std::slice::from_ref(arg))?;
+        let Some(path) = normalized.first() else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        match entry_kind_or_absent(worktree, path.as_slice())? {
+            Some(PathEntryKind::Directory) => {
+                if is_populated_submodule(repo, path.as_slice())? {
+                    continue;
+                }
+                let prefix = dir_prefix(path.as_slice());
+                if ignore_profile.is_ignored(path.as_slice(), true)
+                    && !has_tracked_prefix(live_tracked, prefix.as_slice())
+                {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "directory {} is ignored; forced addition is not supported",
+                        escape_path_bytes(path.as_slice())
+                    )));
+                }
+            }
+            Some(PathEntryKind::Regular | PathEntryKind::Executable | PathEntryKind::Symlink) => {
+                if !live_tracked.contains(path) && ignore_profile.is_ignored(path.as_slice(), false)
+                {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "path {} is ignored; forced addition is not supported",
+                        escape_path_bytes(path.as_slice())
+                    )));
+                }
+            }
+            Some(PathEntryKind::Other) | None => {}
+        }
+    }
+    Ok(())
 }
 
 /// Refuse explicit paths outside the sparse-checkout cone, matching Git's `git add` behaviour
@@ -289,121 +363,6 @@ fn refuse_outside_sparse_cone(
         }
     }
     Ok(())
-}
-
-pub(crate) fn resolve_literal_args(
-    workdir: &Path,
-    cwd: &Path,
-    paths: &[OsString],
-) -> Result<Vec<BString>> {
-    let canonical_root = workdir.canonicalize()?;
-    let canonical_cwd = cwd.canonicalize()?;
-    let cwd_rel = canonical_cwd.strip_prefix(&canonical_root).map_err(|_| {
-        Error::UnsupportedRepository("current directory is outside repository worktree".to_owned())
-    })?;
-    let cwd_components: Vec<&[u8]> = cwd_rel
-        .as_os_str()
-        .as_bytes()
-        .split(|&b| b == b'/')
-        .filter(|part| !part.is_empty())
-        .collect();
-
-    let mut out = Vec::with_capacity(paths.len());
-    for raw in paths {
-        let bytes = raw.as_bytes();
-        if bytes.is_empty() || bytes.contains(&0) {
-            return Err(Error::UnsupportedRepository(format!(
-                "invalid empty or NUL path argument {}",
-                escape_path_bytes(bytes)
-            )));
-        }
-        let rel = normalize_literal_path(workdir, &canonical_root, &cwd_components, bytes)?;
-        if rel.as_slice() == b".git" || rel.starts_with(b".git/") {
-            return Err(Error::UnsupportedRepository(format!(
-                "refusing to stage internal Git metadata path {}",
-                escape_path_bytes(rel.as_slice())
-            )));
-        }
-        out.push(rel);
-    }
-    Ok(out)
-}
-
-fn normalize_literal_path(
-    workdir: &Path,
-    canonical_root: &Path,
-    cwd_components: &[&[u8]],
-    raw: &[u8],
-) -> Result<BString> {
-    let mut stack: Vec<Vec<u8>> = if raw.starts_with(b"/") {
-        let stripped = strip_workdir_prefix(raw, workdir.as_os_str().as_bytes())
-            .or_else(|| strip_workdir_prefix(raw, canonical_root.as_os_str().as_bytes()))
-            .ok_or_else(|| {
-                Error::UnsupportedRepository(format!(
-                    "path {} is outside repository worktree",
-                    escape_path_bytes(raw)
-                ))
-            })?;
-        let mut init = Vec::new();
-        for comp in stripped.split(|&b| b == b'/') {
-            if !comp.is_empty() {
-                push_normalized(&mut init, comp, raw)?;
-            }
-        }
-        return Ok(join_components(&init));
-    } else {
-        cwd_components.iter().map(|c| c.to_vec()).collect()
-    };
-
-    for comp in raw.split(|&b| b == b'/') {
-        if comp.is_empty() || comp == b"." {
-            continue;
-        }
-        push_normalized(&mut stack, comp, raw)?;
-    }
-    Ok(join_components(&stack))
-}
-
-fn strip_workdir_prefix<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
-    let trimmed_root = root.strip_suffix(b"/").unwrap_or(root);
-    let rest = path.strip_prefix(trimmed_root)?;
-    if rest.is_empty() {
-        Some(b"")
-    } else {
-        rest.strip_prefix(b"/")
-    }
-}
-
-fn push_normalized(stack: &mut Vec<Vec<u8>>, comp: &[u8], raw: &[u8]) -> Result<()> {
-    if comp == b"." || comp.is_empty() {
-        return Ok(());
-    }
-    if comp == b".." {
-        if stack.pop().is_none() {
-            return Err(Error::UnsupportedRepository(format!(
-                "path {} escapes repository worktree",
-                escape_path_bytes(raw)
-            )));
-        }
-        return Ok(());
-    }
-    stack.push(comp.to_vec());
-    Ok(())
-}
-
-fn join_components(components: &[Vec<u8>]) -> BString {
-    if components.is_empty() {
-        return BString::default();
-    }
-    let total_len = components.iter().map(Vec::len).sum::<usize>() + components.len() - 1;
-    let mut out = Vec::with_capacity(total_len);
-    for (idx, comp) in components.iter().enumerate() {
-        if idx > 0 {
-            out.push(b'/');
-        }
-        out.extend_from_slice(comp);
-    }
-    BString::from(out)
 }
 
 struct StageTargets {
@@ -484,7 +443,6 @@ fn stage_whole_worktree(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 fn collect_stage_targets(
     repo: &LocalRepository,
     worktree: &CheckedRoot,
@@ -492,7 +450,7 @@ fn collect_stage_targets(
     live_tracked: &BTreeSet<BString>,
     skip_worktree: &BTreeSet<BString>,
     all: bool,
-    targets: &[BString],
+    pathspec: Option<&Pathspec>,
 ) -> Result<StageTargets> {
     let mut out = StageTargets {
         staged: BTreeSet::new(),
@@ -510,92 +468,28 @@ fn collect_stage_targets(
         )?;
         return Ok(out);
     }
-
-    for rel in targets {
-        if rel.is_empty() {
-            stage_whole_worktree(
-                repo,
-                worktree,
-                ignore_profile,
-                live_tracked,
-                skip_worktree,
-                &mut out,
-            )?;
+    let Some(pathspec) = pathspec else {
+        return Err(Error::UnsupportedRepository(
+            "missing pathspec for explicit staging".to_owned(),
+        ));
+    };
+    walk_matching_stage(
+        repo,
+        worktree,
+        ignore_profile,
+        live_tracked,
+        b"",
+        pathspec,
+        &mut out,
+    )?;
+    for tracked in live_tracked {
+        if skip_worktree.contains(tracked) {
             continue;
         }
-        match entry_kind_or_absent(worktree, rel.as_slice())? {
-            Some(PathEntryKind::Directory) => {
-                if is_populated_submodule(repo, rel.as_slice())? {
-                    let oid = submodule_head(repo, rel.as_slice())?;
-                    out.gitlinks.insert(rel.clone(), oid);
-                    out.removed
-                        .retain(|path| !path.starts_with(&dir_prefix(rel.as_slice())));
-                    continue;
-                }
-                let prefix = dir_prefix(rel.as_slice());
-                let has_tracked_under = has_tracked_prefix(live_tracked, prefix.as_slice());
-                if ignore_profile.is_ignored(rel.as_slice(), true) && !has_tracked_under {
-                    return Err(Error::UnsupportedRepository(format!(
-                        "directory {} is ignored; forced addition is not supported",
-                        escape_path_bytes(rel.as_slice())
-                    )));
-                }
-                walk_directory_stage(
-                    repo,
-                    worktree,
-                    ignore_profile,
-                    live_tracked,
-                    rel.as_slice(),
-                    &mut out.staged,
-                    &mut out.gitlinks,
-                )?;
-                for tracked in tracked_with_prefix(live_tracked, prefix.as_slice()) {
-                    if !skip_worktree.contains(tracked)
-                        && entry_kind_or_absent(worktree, tracked.as_slice())?.is_none()
-                    {
-                        out.removed.insert(tracked.clone());
-                    }
-                }
-            }
-            Some(PathEntryKind::Regular | PathEntryKind::Executable | PathEntryKind::Symlink) => {
-                if !live_tracked.contains(rel) && ignore_profile.is_ignored(rel.as_slice(), false) {
-                    return Err(Error::UnsupportedRepository(format!(
-                        "path {} is ignored; forced addition is not supported",
-                        escape_path_bytes(rel.as_slice())
-                    )));
-                }
-                out.staged.insert(rel.clone());
-                let prefix = dir_prefix(rel.as_slice());
-                for tracked in tracked_with_prefix(live_tracked, prefix.as_slice()) {
-                    out.removed.insert(tracked.clone());
-                }
-            }
-            Some(PathEntryKind::Other) => {
-                return Err(Error::UnsupportedRepository(format!(
-                    "unsupported special entry at {}",
-                    escape_path_bytes(rel.as_slice())
-                )));
-            }
-            None => {
-                let prefix = dir_prefix(rel.as_slice());
-                let mut matched = false;
-                if live_tracked.contains(rel) && !skip_worktree.contains(rel) {
-                    out.removed.insert(rel.clone());
-                    matched = true;
-                }
-                for tracked in tracked_with_prefix(live_tracked, prefix.as_slice()) {
-                    if !skip_worktree.contains(tracked) {
-                        out.removed.insert(tracked.clone());
-                        matched = true;
-                    }
-                }
-                if !matched {
-                    return Err(Error::UnsupportedRepository(format!(
-                        "pathspec {} did not match any files",
-                        escape_path_bytes(rel.as_slice())
-                    )));
-                }
-            }
+        if pathspec.matches(tracked.as_slice(), false)
+            && entry_kind_or_absent(worktree, tracked.as_slice())?.is_none()
+        {
+            out.removed.insert(tracked.clone());
         }
     }
     Ok(out)
@@ -668,6 +562,80 @@ fn walk_directory_stage(
                         || !ignore_profile.is_ignored(rel.as_slice(), false)
                     {
                         staged.insert(rel);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk_matching_stage(
+    repo: &LocalRepository,
+    worktree: &CheckedRoot,
+    ignore_profile: &IgnoreProfile,
+    live_tracked: &BTreeSet<BString>,
+    root_dir: &[u8],
+    pathspec: &Pathspec,
+    out: &mut StageTargets,
+) -> Result<()> {
+    let mut queue = VecDeque::new();
+    queue.push_back(BString::from(root_dir));
+    while let Some(dir) = queue.pop_front() {
+        for (name, kind) in worktree.list_dir_entries(dir.as_slice())? {
+            if dir.is_empty() && name.as_slice() == b".git" {
+                continue;
+            }
+            let rel = join_rel(dir.as_slice(), name.as_slice());
+            match kind {
+                PathEntryKind::Directory => {
+                    if name.as_slice() == b".git" {
+                        if pathspec.could_match_dir(rel.as_slice()) {
+                            return Err(Error::UnsupportedRepository(format!(
+                                "nested repository at {} cannot be staged",
+                                escape_path_bytes(dir.as_slice())
+                            )));
+                        }
+                        continue;
+                    }
+                    if is_populated_submodule(repo, rel.as_slice())? {
+                        if pathspec.matches(rel.as_slice(), true) {
+                            let oid = submodule_head(repo, rel.as_slice())?;
+                            out.removed
+                                .retain(|path| !path.starts_with(&dir_prefix(rel.as_slice())));
+                            out.gitlinks.insert(rel, oid);
+                        }
+                        continue;
+                    }
+                    let prefix = dir_prefix(rel.as_slice());
+                    let has_tracked_child = has_tracked_prefix(live_tracked, prefix.as_slice());
+                    if ignore_profile.is_ignored(rel.as_slice(), true) && !has_tracked_child {
+                        continue;
+                    }
+                    if pathspec.could_match_dir(rel.as_slice()) {
+                        queue.push_back(rel);
+                    }
+                }
+                PathEntryKind::Other => {
+                    if pathspec.matches(rel.as_slice(), false)
+                        && !ignore_profile.is_ignored(rel.as_slice(), false)
+                    {
+                        return Err(Error::UnsupportedRepository(format!(
+                            "unsupported special entry at {}",
+                            escape_path_bytes(rel.as_slice())
+                        )));
+                    }
+                }
+                PathEntryKind::Regular | PathEntryKind::Executable | PathEntryKind::Symlink => {
+                    if pathspec.matches(rel.as_slice(), false)
+                        && (live_tracked.contains(&rel)
+                            || !ignore_profile.is_ignored(rel.as_slice(), false))
+                    {
+                        let prefix = dir_prefix(rel.as_slice());
+                        for tracked in tracked_with_prefix(live_tracked, prefix.as_slice()) {
+                            out.removed.insert(tracked.clone());
+                        }
+                        out.staged.insert(rel);
                     }
                 }
             }

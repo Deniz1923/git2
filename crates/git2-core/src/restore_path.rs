@@ -11,6 +11,7 @@ use gix::index::entry::{Flags, Mode, Stat};
 
 use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tag};
 use crate::paths::CheckedRoot;
+use crate::pathspec::Pathspec;
 use crate::recovery::{
     ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View, check_view_size,
 };
@@ -24,7 +25,7 @@ use crate::restore::{
     ensure_no_foreign_locks, file_map, tracked_set,
 };
 use crate::retention::{self, MAX_OBJECT_BYTES};
-use crate::stage::{RepoFilter, resolve_literal_args};
+use crate::stage::RepoFilter;
 use crate::store::{BoundedReader, ObjectStore};
 use crate::transaction::{self, Failpoint, MutationPlan, escape_path_bytes};
 use crate::{Error, Result};
@@ -192,7 +193,7 @@ fn prepare(
 ) -> Result<PreparedPath> {
     if paths.is_empty() {
         return Err(Error::UnsupportedRepository(
-            "nothing specified, nothing restored; provide literal paths".to_owned(),
+            "nothing specified, nothing restored; provide pathspecs".to_owned(),
         ));
     }
     let policy = store.policy()?;
@@ -201,7 +202,7 @@ fn prepare(
     let base_index = live_index
         .clone()
         .unwrap_or_else(|| gix::index::State::new(repo.object_format().to_gix()));
-    let specs = resolve_literal_args(repo.workdir(), cwd, paths)?;
+    let specs = Pathspec::parse(repo.workdir(), cwd, paths)?;
 
     let (staged, mut worktree) = (options.staged, options.worktree);
     if !staged && !worktree {
@@ -220,20 +221,16 @@ fn prepare(
     let tracked = tracked_set(Some(&base_index));
     let live_map = file_map(&live_view);
     let mut matched = BTreeSet::new();
-    for spec in &specs {
-        let mut found = false;
-        for path in source_tree.keys().chain(tracked.iter()) {
-            if path_matches(spec.as_slice(), path.as_slice()) {
-                matched.insert(path.clone());
-                found = true;
-            }
+    for path in source_tree.keys().chain(tracked.iter()) {
+        if specs.matches(path.as_slice(), false) {
+            matched.insert(path.clone());
         }
-        if !found {
-            return Err(Error::UnsupportedRepository(format!(
-                "pathspec {} did not match any files",
-                escape_path_bytes(spec.as_slice())
-            )));
-        }
+    }
+    if let Some(unmatched) = specs.unmatched().next() {
+        return Err(Error::UnsupportedRepository(format!(
+            "pathspec {} did not match any files",
+            escape_path_bytes(unmatched.as_slice())
+        )));
     }
 
     for path in &matched {
@@ -443,18 +440,6 @@ fn prepare(
         command: path_restore_command(options, paths),
         matched_paths: matched.len(),
     })
-}
-
-fn path_matches(spec: &[u8], path: &[u8]) -> bool {
-    if spec.is_empty() {
-        return true;
-    }
-    if path == spec {
-        return true;
-    }
-    let mut prefix = spec.to_vec();
-    prefix.push(b'/');
-    path.starts_with(&prefix)
 }
 
 fn dir_prefix(path: &[u8]) -> Vec<u8> {

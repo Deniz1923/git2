@@ -36,6 +36,7 @@ pub(crate) fn run_status(
     nul: bool,
     find_renames: Option<RenameThreshold>,
     json: bool,
+    paths: &[OsString],
 ) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
@@ -49,9 +50,17 @@ pub(crate) fn run_status(
         find_renames: find_renames.is_some(),
         rename_threshold: find_renames.map(|threshold| threshold.0),
     };
-    let status = repository
-        .status_with_options(options)
-        .context("could not calculate status")?;
+    let status = if paths.is_empty() {
+        repository
+            .status_with_options(options)
+            .context("could not calculate status")?
+    } else {
+        let cwd =
+            std::env::current_dir().context("could not determine current working directory")?;
+        repository
+            .status_with_pathspec(options, &cwd, paths)
+            .context("could not calculate status")?
+    };
     if json {
         json_out::print_json(&json_out::status_json(&status));
         return Ok(());

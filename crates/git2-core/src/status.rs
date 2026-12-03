@@ -1,9 +1,12 @@
 //! Git-style comparisons between HEAD, the index, and the working tree.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::Path;
 
 use bstr::BString;
 
+use crate::pathspec::Pathspec;
 use crate::repository::LocalRepository;
 use crate::{Error, Result};
 
@@ -180,6 +183,68 @@ impl LocalRepository {
     ///
     /// Returns an error if Git metadata, objects, ignores, or working-copy paths cannot be read.
     pub fn status_with_options(&self, options: StatusOptions) -> Result<RepositoryStatus> {
+        self.status_lines(options, Vec::new())
+    }
+
+    /// Compare HEAD, the index, and the working tree while limiting results to `paths`.
+    ///
+    /// `paths` are CWD-relative Git pathspecs resolved against `cwd`, matching
+    /// `git status -- <pathspec>...` including rename splitting when only one side of a
+    /// detected rename is selected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid pathspecs or when Git metadata, objects, ignores, or
+    /// working-copy paths cannot be read.
+    pub fn status_with_pathspec(
+        &self,
+        options: StatusOptions,
+        cwd: &Path,
+        paths: &[OsString],
+    ) -> Result<RepositoryStatus> {
+        let pathspec = Pathspec::parse(self.workdir(), cwd, paths)?;
+        if pathspec.is_empty() {
+            return self.status_with_options(options);
+        }
+        // Rename detection runs before Git applies a pathspec, so a detected rename whose
+        // source and destination are both selected stays one entry while selecting only one
+        // side splits it into a deletion or addition. Compute the full status and filter it.
+        let status = self.status_with_options(options)?;
+        let mut entries = Vec::with_capacity(status.entries.len());
+        for mut entry in status.entries {
+            let path_match = pathspec.matches(entry.path.as_slice(), false);
+            let source_match = entry
+                .source_path
+                .as_ref()
+                .is_some_and(|source| pathspec.matches(source.as_slice(), false));
+            match entry.source_path.as_ref() {
+                None if path_match => entries.push(entry),
+                None => {}
+                Some(_) if path_match && source_match => entries.push(entry),
+                Some(source) => {
+                    if path_match {
+                        entry.staged = Some(StatusCode::Added);
+                        entry.source_path = None;
+                        entries.push(entry);
+                    } else if source_match {
+                        entries.push(StatusEntry {
+                            path: source.clone(),
+                            staged: Some(StatusCode::Deleted),
+                            worktree: None,
+                            source_path: None,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(RepositoryStatus { entries })
+    }
+
+    fn status_lines(
+        &self,
+        options: StatusOptions,
+        patterns: Vec<BString>,
+    ) -> Result<RepositoryStatus> {
         let platform = self
             .inner
             .status(gix::progress::Discard)
@@ -201,7 +266,7 @@ impl LocalRepository {
             platform.tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
         };
         let statuses = platform
-            .into_iter(Vec::<BString>::new())
+            .into_iter(patterns)
             .map_err(|error| Error::Gix(error.to_string()))?;
         let mut entries = BTreeMap::<Vec<u8>, StatusEntry>::new();
         for status in statuses {
