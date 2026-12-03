@@ -107,6 +107,8 @@ pub mod undo;
 pub mod verify;
 #[cfg(unix)]
 pub mod view_inspect;
+#[cfg(unix)]
+pub mod worktree;
 
 #[cfg(unix)]
 pub use commit::CommitOptions;

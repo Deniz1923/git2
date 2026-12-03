@@ -18,13 +18,13 @@ use git2_core::range_diff;
 use git2_core::remote::{self, RemoteAction, RemoteOutput};
 use git2_core::repository::LocalRepository;
 use git2_core::transaction::RecoveryRepository;
+use git2_core::worktree::{self, PruneOptions, RemoveOptions};
 
 use super::{CliHandledError, EXIT_CONFLICT, ensure_no_pending};
 use crate::cli::{
     ContinueAbortArgs, MergeArgs, PickArgs, PullArgs, PushArgs, RebaseArgs, RemoteArgs,
-    RemoteCommand,
+    RemoteCommand, WorktreeArgs, WorktreeCommand,
 };
-#[cfg(debug_assertions)]
 use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
 
@@ -102,6 +102,92 @@ pub(crate) fn run_range_diff(op: Option<&str>, args: &[OsString]) -> anyhow::Res
         range_diff::run_passthrough(&cwd, args)?
     };
     passthrough_exit(code)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_worktree(args: &WorktreeArgs) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    match &args.command {
+        WorktreeCommand::Add { no_adopt, args } => {
+            let outcome = worktree::add_with_hook(&cwd, args, !no_adopt, test_failpoint_hook())
+                .context("could not add worktree")?;
+            for created in &outcome.created {
+                if let Some(adoption) = &created.adoption {
+                    println!(
+                        "adopted worktree {} ({} files, {} bytes) as view {}",
+                        created.path.display(),
+                        adoption.file_count,
+                        adoption.content_bytes,
+                        adoption.view_id
+                    );
+                } else {
+                    println!("added worktree {} without adoption", created.path.display());
+                }
+            }
+        }
+        WorktreeCommand::List { args } => {
+            passthrough_exit(worktree::passthrough(&cwd, &with_subcommand("list", args))?)?;
+        }
+        WorktreeCommand::Remove {
+            force,
+            discard_recovery,
+            worktree,
+        } => {
+            worktree::remove_with_hook(
+                &cwd,
+                worktree,
+                RemoveOptions {
+                    force: *force,
+                    discard_recovery: *discard_recovery,
+                },
+                test_failpoint_hook(),
+                print_archive_notice,
+            )
+            .context("could not remove worktree")?;
+        }
+        WorktreeCommand::Move { args } => {
+            passthrough_exit(worktree::passthrough(&cwd, &with_subcommand("move", args))?)?;
+        }
+        WorktreeCommand::Prune {
+            discard_recovery,
+            args,
+        } => {
+            worktree::prune_with_hook(
+                &cwd,
+                args,
+                PruneOptions {
+                    discard_recovery: *discard_recovery,
+                },
+                test_failpoint_hook(),
+                print_archive_notice,
+            )
+            .context("could not prune worktrees")?;
+        }
+        WorktreeCommand::Lock { args } => {
+            passthrough_exit(worktree::passthrough(&cwd, &with_subcommand("lock", args))?)?;
+        }
+        WorktreeCommand::Unlock { args } => {
+            passthrough_exit(worktree::passthrough(
+                &cwd,
+                &with_subcommand("unlock", args),
+            )?)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn with_subcommand(subcommand: &str, args: &[OsString]) -> Vec<OsString> {
+    let mut command_args = Vec::with_capacity(args.len() + 1);
+    command_args.push(OsString::from(subcommand));
+    command_args.extend(args.iter().cloned());
+    command_args
+}
+
+#[cfg(unix)]
+fn print_archive_notice(archive: &std::path::Path) {
+    println!("archived recovery sidecar to {}", archive.display());
+    println!("restore with: git2 sidecar import {}", archive.display());
 }
 
 #[cfg(unix)]

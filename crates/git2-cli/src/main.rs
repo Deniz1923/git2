@@ -22,7 +22,7 @@ use self::commands::debug::run_debug;
 #[cfg(unix)]
 use self::commands::delegated::{
     run_am, run_apply, run_cherry_pick, run_clone, run_fetch, run_format_patch, run_merge,
-    run_pull, run_push, run_range_diff, run_rebase, run_remote, run_revert,
+    run_pull, run_push, run_range_diff, run_rebase, run_remote, run_revert, run_worktree,
 };
 use self::commands::docs::{run_completion, run_manpage};
 #[cfg(unix)]
@@ -286,6 +286,7 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Diff { json, .. } => ("diff", *json),
         Command::Show { json, .. } => ("show", *json),
         Command::RangeDiff { .. } => ("range-diff", false),
+        Command::Worktree(_) => ("worktree", false),
         Command::Remote(_) => ("remote", false),
         Command::Clone { .. } => ("clone", false),
         Command::Fetch { .. } => ("fetch", false),
@@ -477,6 +478,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
 /// Dispatch the remote-protocol commands and the always-available debug command.
 fn run_remote_and_native(command: Command) -> anyhow::Result<()> {
     match command {
+        #[cfg(unix)]
+        Command::Worktree(args) => run_worktree(&args),
         #[cfg(unix)]
         Command::Remote(args) => run_remote(args),
         #[cfg(unix)]

@@ -513,6 +513,16 @@ pub(crate) enum Command {
         args: Vec<OsString>,
     },
 
+    /// Manage linked worktrees, archiving recovery sidecars before removal.
+    ///
+    /// `add` delegates to Git and adopts every new worktree unless `--no-adopt`.
+    /// `remove` and `prune` export a worktree's sidecar to
+    /// `<common>/git2-archives/worktree-<id>-<unix-ts>.git2a` before Git deletes its
+    /// admin directory; restore it later with `git2 sidecar import <archive>`.
+    /// `list`, `lock`, `unlock`, and `move` are direct Git passthroughs.
+    #[cfg(unix)]
+    Worktree(WorktreeArgs),
+
     /// Manage configured remote repositories (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`).
     #[cfg(unix)]
     Remote(RemoteArgs),
@@ -1160,6 +1170,102 @@ pub(crate) struct PushArgs {
     /// Explicit refspecs to push.
     #[arg(value_name = "REFSPEC")]
     pub(crate) refspecs: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct WorktreeArgs {
+    #[command(subcommand)]
+    pub(crate) command: WorktreeCommand,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+pub(crate) enum WorktreeCommand {
+    /// Add a linked worktree and adopt it unless `--no-adopt` is given.
+    Add {
+        /// Skip automatic `.git/git2/` recovery adoption of the new worktree.
+        #[arg(long)]
+        no_adopt: bool,
+
+        /// Git `worktree add` arguments: `[<git args>...] <path> [<commit-ish>]`.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// List worktrees (read-only Git passthrough).
+    List {
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Remove a worktree, archiving its recovery sidecar first.
+    Remove {
+        /// Force removal of a dirty or locked worktree (passed to Git).
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Remove without archiving the worktree's recovery sidecar.
+        #[arg(long)]
+        discard_recovery: bool,
+
+        /// Worktree path.
+        #[arg(value_name = "WORKTREE")]
+        worktree: OsString,
+    },
+
+    /// Move a worktree; its recovery sidecar follows the admin directory.
+    Move {
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Prune stale worktree admin files, archiving their sidecars first.
+    Prune {
+        /// Prune without archiving any recovery sidecars.
+        #[arg(long)]
+        discard_recovery: bool,
+
+        /// Additional Git `worktree prune` arguments.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Lock a worktree (read-only admin passthrough).
+    Lock {
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Unlock a worktree (read-only admin passthrough).
+    Unlock {
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
 }
 
 #[cfg(unix)]
