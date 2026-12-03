@@ -41,6 +41,7 @@ pub mod oplog;
 pub mod paths;
 #[cfg(unix)]
 pub mod pathspec;
+pub mod range_diff;
 #[cfg(unix)]
 pub mod recovery;
 #[cfg(unix)]

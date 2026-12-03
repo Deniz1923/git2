@@ -21,8 +21,8 @@ use self::cli::{Cli, Command};
 use self::commands::debug::run_debug;
 #[cfg(unix)]
 use self::commands::delegated::{
-    run_cherry_pick, run_clone, run_fetch, run_merge, run_pull, run_push, run_rebase, run_remote,
-    run_revert,
+    run_cherry_pick, run_clone, run_fetch, run_merge, run_pull, run_push, run_range_diff,
+    run_rebase, run_remote, run_revert,
 };
 #[cfg(unix)]
 use self::commands::init::run_init;
@@ -279,6 +279,7 @@ fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
         Command::Status { json, .. } => ("status", *json),
         Command::Diff { json, .. } => ("diff", *json),
         Command::Show { json, .. } => ("show", *json),
+        Command::RangeDiff { .. } => ("range-diff", false),
         Command::Remote(_) => ("remote", false),
         Command::Clone { .. } => ("clone", false),
         Command::Fetch { .. } => ("fetch", false),
@@ -395,6 +396,8 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
         } => run_diff(staged, view.as_deref(), stat, json, &args, &paths),
         #[cfg(unix)]
         Command::Show { view, json, object } => run_show(view.as_deref(), json, object.as_deref()),
+        #[cfg(unix)]
+        Command::RangeDiff { op, args } => run_range_diff(op.as_deref(), &args),
         other => run_remote_and_native(other),
     }
 }

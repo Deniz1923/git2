@@ -26,6 +26,8 @@ mod json_cli;
 mod linked_worktrees_cli;
 #[cfg(unix)]
 mod network_cli;
+#[cfg(unix)]
+mod range_diff_cli;
 #[cfg(all(unix, debug_assertions))]
 mod recovery_ux_cli;
 #[cfg(unix)]
