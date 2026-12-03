@@ -22,7 +22,7 @@ use self::commands::debug::run_debug;
 #[cfg(unix)]
 use self::commands::delegated::{
     run_cherry_pick, run_clone, run_fetch, run_merge, run_pull, run_push, run_range_diff,
-    run_rebase, run_remote, run_revert,
+    run_rebase, run_remote, run_revert, run_submodule,
 };
 #[cfg(unix)]
 use self::commands::init::run_init;
@@ -291,6 +291,7 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Rebase(args) => ("rebase", args.json),
         Command::CherryPick(args) => ("cherry-pick", args.json),
         Command::Revert(args) => ("revert", args.json),
+        Command::Submodule(_) => ("submodule", false),
         Command::Config(_) => ("config", false),
         Command::RevParse(_) => ("rev-parse", false),
         Command::Reflog(_) => ("reflog", false),
@@ -417,6 +418,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Show { view, json, object } => run_show(view.as_deref(), json, object.as_deref()),
         #[cfg(unix)]
         Command::RangeDiff { op, args } => run_range_diff(op.as_deref(), &args),
+        #[cfg(unix)]
+        Command::Submodule(args) => run_submodule(args),
         other => run_remote_and_native(other),
     }
 }

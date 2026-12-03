@@ -1,0 +1,642 @@
+//! End-to-end CLI coverage for delegated `git2 submodule`.
+//!
+//! Superproject changes are recorded in the recovery journal; nested repository contents are
+//! deliberately outside views. Local file URLs need `-c protocol.file.allow=always` on the child.
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::ffi::OsStringExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn git2(directory: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_git2"))
+        .args(arguments)
+        .current_dir(directory)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "git2 test")
+        .env("GIT_AUTHOR_EMAIL", "git2@example.invalid")
+        .env("GIT_COMMITTER_NAME", "git2 test")
+        .env("GIT_COMMITTER_EMAIL", "git2@example.invalid")
+        .output()
+        .expect("run git2")
+}
+
+fn git2_os(directory: &Path, arguments: &[OsString], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_git2"));
+    command
+        .args(arguments)
+        .current_dir(directory)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "git2 test")
+        .env("GIT_AUTHOR_EMAIL", "git2@example.invalid")
+        .env("GIT_COMMITTER_NAME", "git2 test")
+        .env("GIT_COMMITTER_EMAIL", "git2@example.invalid");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("run git2")
+}
+
+fn git(directory: &Path, arguments: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
+        .args(arguments)
+        .current_dir(directory)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "git2 test")
+        .env("GIT_AUTHOR_EMAIL", "git2@example.invalid")
+        .env("GIT_COMMITTER_NAME", "git2 test")
+        .env("GIT_COMMITTER_EMAIL", "git2@example.invalid")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn ok(directory: &Path, arguments: &[&str]) -> Vec<u8> {
+    let output = git2(directory, arguments);
+    assert!(
+        output.status.success(),
+        "git2 {arguments:?} failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn stderr(directory: &Path, arguments: &[&str]) -> String {
+    let output = git2(directory, arguments);
+    assert!(
+        !output.status.success(),
+        "git2 {arguments:?} unexpectedly succeeded"
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn status_z(directory: &Path) -> Vec<u8> {
+    git(directory, &["status", "--porcelain=v1", "-z"])
+}
+
+fn ls_files_z(directory: &Path) -> Vec<u8> {
+    git(directory, &["ls-files", "--stage", "-z"])
+}
+
+fn fsck(directory: &Path) {
+    git(directory, &["fsck", "--full", "--strict"]);
+}
+
+fn init_repo(directory: &Path) {
+    git(directory, &["init", "--quiet", "-b", "main"]);
+    git(directory, &["config", "user.name", "Test User"]);
+    git(directory, &["config", "user.email", "test@example.invalid"]);
+}
+
+fn source_repo(directory: &Path) -> PathBuf {
+    let source = directory.join("source");
+    fs::create_dir(&source).unwrap();
+    init_repo(&source);
+    fs::write(source.join("inside.txt"), b"first\n").unwrap();
+    git(&source, &["add", "inside.txt"]);
+    git(&source, &["commit", "--quiet", "-m", "first"]);
+    source
+}
+
+fn super_with_submodule(directory: &Path, source: &Path) -> PathBuf {
+    let superproject = directory.join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+    let source_path = source.to_string_lossy();
+    git(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            source_path.as_ref(),
+            "sub",
+        ],
+    );
+    git(&superproject, &["commit", "--quiet", "-m", "add submodule"]);
+    superproject
+}
+
+fn populated_fixture() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_repo(dir.path());
+    let superproject = super_with_submodule(dir.path(), &source);
+    (dir, superproject)
+}
+
+#[test]
+fn submodule_status_and_summary_match_git_and_are_read_only() {
+    let (_dir, superproject) = populated_fixture();
+    ok(&superproject, &["adopt"]);
+    assert_eq!(
+        ok(&superproject, &["submodule", "status"]),
+        git(&superproject, &["submodule", "status"])
+    );
+    assert_eq!(
+        ok(&superproject, &["submodule", "summary"]),
+        git(&superproject, &["submodule", "summary"])
+    );
+    let recover = ok(&superproject, &["recover", "--status"]);
+    assert!(
+        String::from_utf8_lossy(&recover).contains("no pending transaction"),
+        "{}",
+        String::from_utf8_lossy(&recover)
+    );
+    fsck(&superproject);
+}
+
+#[test]
+fn submodule_add_is_recorded_and_undo_removes_created_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_repo(dir.path());
+    let superproject = dir.path().join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+    ok(&superproject, &["adopt"]);
+    let before_index = ls_files_z(&superproject);
+    assert!(!superproject.join(".gitmodules").exists());
+
+    let source_url = source.to_string_lossy();
+    ok(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source_url.as_ref(),
+            "lib/sub",
+        ],
+    );
+    assert!(superproject.join(".gitmodules").is_file());
+    assert!(superproject.join("lib/sub/.git").exists());
+    assert!(superproject.join(".git/modules/lib/sub").is_dir());
+    let added_index = ls_files_z(&superproject);
+    assert!(
+        added_index
+            .windows(b"160000".len())
+            .any(|window| window == b"160000"),
+        "the gitlink must be staged: {:?}",
+        String::from_utf8_lossy(&added_index)
+    );
+    assert_eq!(
+        ok(&superproject, &["status", "-z"]),
+        status_z(&superproject)
+    );
+
+    // A commit made inside the submodule after `add` lives only in `.git/modules/lib/sub`.
+    let sub = superproject.join("lib/sub");
+    fs::write(sub.join("nested.txt"), b"nested commit\n").unwrap();
+    git(&sub, &["add", "nested.txt"]);
+    git(&sub, &["commit", "--quiet", "-m", "nested commit"]);
+    let nested_commit = String::from_utf8(git(&sub, &["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let undo = git2(&superproject, &["undo"]);
+    assert!(
+        undo.status.success(),
+        "git2 undo failed: {}",
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    let note = String::from_utf8_lossy(&undo.stderr);
+    assert!(note.contains(".git/modules/lib/sub"), "{note}");
+    assert!(note.contains("--force"), "{note}");
+    assert_eq!(ls_files_z(&superproject), before_index);
+    assert!(!superproject.join(".gitmodules").exists());
+    assert!(!superproject.join("lib/sub").exists());
+    assert!(superproject.join(".git/modules/lib/sub").is_dir());
+    git(
+        &superproject,
+        &[
+            "--git-dir",
+            ".git/modules/lib/sub",
+            "--work-tree",
+            ".",
+            "cat-file",
+            "-e",
+            &format!("{nested_commit}^{{commit}}"),
+        ],
+    );
+    assert_eq!(status_z(&superproject), Vec::<u8>::new());
+
+    // The kept module directory is reusable with `--force`.
+    ok(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--force",
+            source_url.as_ref(),
+            "lib/sub",
+        ],
+    );
+    assert!(superproject.join("lib/sub/.git").is_file());
+    git(
+        &superproject,
+        &[
+            "--git-dir",
+            ".git/modules/lib/sub",
+            "--work-tree",
+            ".",
+            "cat-file",
+            "-e",
+            &format!("{nested_commit}^{{commit}}"),
+        ],
+    );
+    fsck(&superproject);
+}
+
+#[test]
+fn submodule_add_with_custom_name_undo_keeps_the_named_module_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_repo(dir.path());
+    let superproject = dir.path().join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+    ok(&superproject, &["adopt"]);
+
+    let source_url = source.to_string_lossy();
+    ok(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--name",
+            "custom",
+            source_url.as_ref(),
+            "lib/sub",
+        ],
+    );
+    assert!(superproject.join(".git/modules/custom").is_dir());
+    assert!(superproject.join("lib/sub/.git").exists());
+    ok(&superproject, &["undo"]);
+    assert!(superproject.join(".git/modules/custom").is_dir());
+    assert!(!superproject.join("lib/sub").exists());
+    assert_eq!(status_z(&superproject), Vec::<u8>::new());
+    fsck(&superproject);
+}
+
+#[test]
+fn submodule_update_init_clones_and_checks_out_the_pinned_commit() {
+    let (_dir, superproject) = populated_fixture();
+    let pinned = String::from_utf8(git(&superproject, &["rev-parse", "HEAD:sub"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    git(
+        &superproject,
+        &["submodule", "deinit", "--quiet", "--force", "sub"],
+    );
+    if superproject.join("sub").exists() {
+        fs::remove_dir_all(superproject.join("sub")).unwrap();
+    }
+    if superproject.join(".git/modules/sub").exists() {
+        fs::remove_dir_all(superproject.join(".git/modules/sub")).unwrap();
+    }
+    ok(&superproject, &["adopt"]);
+
+    ok(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "sub",
+        ],
+    );
+    assert!(superproject.join("sub/.git").exists());
+    let checked_out = String::from_utf8(git(&superproject.join("sub"), &["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(checked_out, pinned);
+    assert_eq!(
+        ok(&superproject, &["status", "-z"]),
+        status_z(&superproject)
+    );
+    fsck(&superproject);
+}
+
+#[test]
+fn submodule_update_refuses_dirty_target_before_any_mutation() {
+    let (_dir, superproject) = populated_fixture();
+    ok(&superproject, &["adopt"]);
+    let sub = superproject.join("sub");
+    fs::write(sub.join("inside.txt"), b"uncommitted\n").unwrap();
+    let index_before = ls_files_z(&superproject);
+    let gitmodules_before = fs::read(superproject.join(".gitmodules")).unwrap();
+
+    let error = stderr(&superproject, &["submodule", "update", "--init", "sub"]);
+    assert!(error.contains("uncommitted changes"), "{error}");
+    assert_eq!(ls_files_z(&superproject), index_before);
+    assert_eq!(
+        fs::read(superproject.join(".gitmodules")).unwrap(),
+        gitmodules_before
+    );
+    assert_eq!(fs::read(sub.join("inside.txt")).unwrap(), b"uncommitted\n");
+    let recover = ok(&superproject, &["recover", "--status"]);
+    assert!(
+        String::from_utf8_lossy(&recover).contains("no pending transaction"),
+        "{}",
+        String::from_utf8_lossy(&recover)
+    );
+    fsck(&superproject);
+}
+
+#[test]
+fn submodule_add_rejects_ext_urls_before_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let superproject = dir.path().join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+    ok(&superproject, &["adopt"]);
+    let index_before = ls_files_z(&superproject);
+
+    let marker = dir.path().join("pwned");
+    let url = format!("ext::sh -c touch {}", marker.display());
+    let error = stderr(&superproject, &["submodule", "add", &url, "sub"]);
+    assert!(error.contains("ext::"), "{error}");
+    assert!(!marker.exists(), "ext helper must never run");
+    assert!(!superproject.join(".gitmodules").exists());
+    assert_eq!(ls_files_z(&superproject), index_before);
+    fsck(&superproject);
+}
+
+#[test]
+fn submodule_update_refuses_ext_urls_in_gitmodules() {
+    let (_dir, superproject) = populated_fixture();
+    let gitmodules = superproject.join(".gitmodules");
+    let bytes = fs::read(&gitmodules).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let rewritten = text
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("url =") {
+                "url = ext::sh -c true".to_owned()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&gitmodules, format!("{rewritten}\n")).unwrap();
+    ok(&superproject, &["adopt"]);
+
+    let error = stderr(&superproject, &["submodule", "update", "--init", "sub"]);
+    assert!(error.contains("ext::"), "{error}");
+    let recover = ok(&superproject, &["recover", "--status"]);
+    assert!(
+        String::from_utf8_lossy(&recover).contains("no pending transaction"),
+        "{}",
+        String::from_utf8_lossy(&recover)
+    );
+    fsck(&superproject);
+}
+
+#[test]
+fn submodule_update_nested_clone_refuses_ext_from_config() {
+    let (_dir, superproject) = populated_fixture();
+    let marker = superproject.join("nested-clone-pwned");
+    git(
+        &superproject,
+        &["submodule", "deinit", "--quiet", "--force", "sub"],
+    );
+    if superproject.join("sub").exists() {
+        fs::remove_dir_all(superproject.join("sub")).unwrap();
+    }
+    if superproject.join(".git/modules/sub").exists() {
+        fs::remove_dir_all(superproject.join(".git/modules/sub")).unwrap();
+    }
+    // `.gitmodules` stays safe; only the initialized config URL tries the ext helper. This
+    // proves the wrapper's `protocol.ext.allow=never` reaches the nested clone Git spawns.
+    let url = format!("ext::sh -c 'touch {}'", marker.display());
+    git(
+        &superproject,
+        &["config", "submodule.sub.url", url.as_str()],
+    );
+    ok(&superproject, &["adopt"]);
+
+    let error = stderr(&superproject, &["submodule", "update", "--init", "sub"]);
+    assert!(error.contains("transport 'ext' not allowed"), "{error}");
+    assert!(!marker.exists(), "nested clone must not run the ext helper");
+    let recover = ok(&superproject, &["recover", "--status"]);
+    assert!(
+        String::from_utf8_lossy(&recover).contains("no pending transaction"),
+        "{}",
+        String::from_utf8_lossy(&recover)
+    );
+    fsck(&superproject);
+}
+
+#[test]
+fn submodule_foreach_deinit_and_absorbgitdirs_are_refused() {
+    let (_dir, superproject) = populated_fixture();
+    ok(&superproject, &["adopt"]);
+    for action in ["foreach", "deinit", "absorbgitdirs"] {
+        let error = stderr(&superproject, &["submodule", action, "sub"]);
+        assert!(
+            error.contains(&format!("use `git submodule {action}` directly")),
+            "{action}: {error}"
+        );
+    }
+    let recover = ok(&superproject, &["recover", "--status"]);
+    assert!(
+        String::from_utf8_lossy(&recover).contains("no pending transaction"),
+        "{}",
+        String::from_utf8_lossy(&recover)
+    );
+    fsck(&superproject);
+}
+
+#[test]
+fn submodule_add_handles_byte_unsafe_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_repo(dir.path());
+    let superproject = dir.path().join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+    ok(&superproject, &["adopt"]);
+
+    let path = OsString::from_vec(b"sub dir\tname".to_vec());
+    let arguments = vec![
+        OsString::from("-c"),
+        OsString::from("protocol.file.allow=always"),
+        OsString::from("submodule"),
+        OsString::from("add"),
+        OsString::from(source.to_string_lossy().as_ref()),
+        path.clone(),
+    ];
+    let output = git2_os(&superproject, &arguments, &[]);
+    assert!(
+        output.status.success(),
+        "git2 submodule add failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let staged = ls_files_z(&superproject);
+    assert!(
+        staged
+            .windows(path.as_encoded_bytes().len())
+            .any(|window| window == path.as_encoded_bytes()),
+        "byte-unsafe path must be staged: {:?}",
+        String::from_utf8_lossy(&staged)
+    );
+    assert_eq!(
+        ok(&superproject, &["status", "-z"]),
+        status_z(&superproject)
+    );
+
+    let undo_arguments = [OsString::from("undo")];
+    let output = git2_os(&superproject, &undo_arguments, &[]);
+    assert!(
+        output.status.success(),
+        "git2 undo failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        ls_files_z(&superproject),
+        git(&superproject, &["ls-files", "--stage", "-z"])
+    );
+    assert!(!superproject.join(&path).exists());
+    assert_eq!(status_z(&superproject), Vec::<u8>::new());
+    fsck(&superproject);
+}
+
+#[test]
+fn submodule_undo_refuses_non_absorbed_nested_git_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_repo(dir.path());
+    let superproject = dir.path().join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+    ok(&superproject, &["adopt"]);
+    let source_url = source.to_string_lossy();
+    ok(
+        &superproject,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            source_url.as_ref(),
+            "sub",
+        ],
+    );
+    let sub = superproject.join("sub");
+    fs::remove_file(sub.join(".git")).unwrap();
+    fs::create_dir(sub.join(".git")).unwrap();
+
+    let error = stderr(&superproject, &["undo"]);
+    assert!(
+        error.contains("not an absorbed file") && error.contains("nested history"),
+        "{error}"
+    );
+    assert!(sub.join(".git").is_dir());
+    assert!(sub.exists());
+    assert!(superproject.join(".git/modules/sub").is_dir());
+    let recover = ok(&superproject, &["recover", "--status"]);
+    assert!(
+        String::from_utf8_lossy(&recover).contains("no pending transaction"),
+        "{}",
+        String::from_utf8_lossy(&recover)
+    );
+    fsck(&superproject);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn submodule_add_failpoint_rollback_removes_created_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_repo(dir.path());
+    let superproject = dir.path().join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+    ok(&superproject, &["adopt"]);
+    let before_status = status_z(&superproject);
+
+    let source_url = source.to_string_lossy();
+    let output = git2_os(
+        &superproject,
+        &[
+            OsString::from("-c"),
+            OsString::from("protocol.file.allow=always"),
+            OsString::from("submodule"),
+            OsString::from("add"),
+            OsString::from(source_url.as_ref()),
+            OsString::from("sub"),
+        ],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_operation_write")],
+    );
+    assert!(!output.status.success());
+    assert!(superproject.join(".gitmodules").is_file());
+    assert!(superproject.join("sub").is_dir());
+    let sub = superproject.join("sub");
+    fs::write(sub.join("nested.txt"), b"nested commit\n").unwrap();
+    git(&sub, &["add", "nested.txt"]);
+    git(&sub, &["commit", "--quiet", "-m", "nested commit"]);
+    let nested_commit = String::from_utf8(git(&sub, &["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    ok(&superproject, &["recover", "--rollback"]);
+    assert!(!superproject.join(".gitmodules").exists());
+    assert!(!superproject.join("sub").exists());
+    assert!(superproject.join(".git/modules/sub").is_dir());
+    git(
+        &superproject,
+        &[
+            "--git-dir",
+            ".git/modules/sub",
+            "--work-tree",
+            ".",
+            "cat-file",
+            "-e",
+            &format!("{nested_commit}^{{commit}}"),
+        ],
+    );
+    assert_eq!(status_z(&superproject), before_status);
+    fsck(&superproject);
+}
