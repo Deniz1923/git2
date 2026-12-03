@@ -6,6 +6,8 @@ pub(crate) mod delegated;
 #[cfg(unix)]
 pub(crate) mod local;
 #[cfg(unix)]
+pub(crate) mod plumbing;
+#[cfg(unix)]
 pub(crate) mod recovery;
 
 #[cfg(unix)]

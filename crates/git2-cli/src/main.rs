@@ -14,7 +14,7 @@ use git2_core::Error as CoreError;
 
 #[cfg(unix)]
 use self::cli::HookCliFlags;
-use self::cli::{Cli, Command};
+use self::cli::{Cli, Command, GlobalArgs};
 use self::commands::debug::run_debug;
 #[cfg(unix)]
 use self::commands::delegated::{
@@ -26,6 +26,8 @@ use self::commands::local::{
     run_add, run_branch, run_clean, run_commit, run_diff, run_log, run_reset, run_show, run_stash,
     run_status, run_switch, run_tag,
 };
+#[cfg(unix)]
+use self::commands::plumbing::run_plumbing;
 #[cfg(unix)]
 use self::commands::recovery::{
     run_adopt, run_checkpoint, run_gc, run_oplog, run_recover, run_redo, run_restore, run_sidecar,
@@ -39,8 +41,12 @@ use self::commands::{
 fn main() -> ExitCode {
     let cli = Cli::parse();
     #[cfg(unix)]
-    let (cmd_name, wants_json) = command_json_meta(&cli);
-    match dispatch(cli) {
+    let (cmd_name, wants_json) = command_json_meta(&cli.command);
+    #[cfg(unix)]
+    if let Err(err) = apply_global_chdir(&cli.global.chdir) {
+        return handle_cli_error(cmd_name, wants_json, &err);
+    }
+    match dispatch(cli.command, &cli.global) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             #[cfg(unix)]
@@ -54,6 +60,18 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn apply_global_chdir(paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
+    for path in paths {
+        std::env::set_current_dir(path).map_err(|error| CliHandledError {
+            code: 128,
+            message: format!("cannot change to '{}': {error}", path.display()),
+            already_printed: false,
+        })?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -95,8 +113,8 @@ fn classify_exit_code(err: &anyhow::Error) -> u8 {
 }
 
 #[cfg(unix)]
-fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
-    match &cli.command {
+fn command_json_meta(command: &Command) -> (&'static str, bool) {
+    match command {
         Command::Adopt { .. } => ("adopt", false),
         Command::Checkpoint(args) => ("checkpoint", args.json),
         Command::Add { .. } => ("add", false),
@@ -129,14 +147,31 @@ fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
         Command::Rebase(args) => ("rebase", args.json),
         Command::CherryPick(args) => ("cherry-pick", args.json),
         Command::Revert(args) => ("revert", args.json),
+        Command::Config(_) => ("config", false),
+        Command::RevParse(_) => ("rev-parse", false),
+        Command::Reflog(_) => ("reflog", false),
+        Command::Grep(_) => ("grep", false),
+        Command::Blame(_) => ("blame", false),
+        Command::Describe(_) => ("describe", false),
+        Command::CheckIgnore(_) => ("check-ignore", false),
+        Command::MergeBase(_) => ("merge-base", false),
+        Command::LsFiles(_) => ("ls-files", false),
+        Command::LsRemote(_) => ("ls-remote", false),
+        Command::Shortlog(_) => ("shortlog", false),
+        Command::Fsck(_) => ("fsck", false),
+        Command::Archive(_) => ("archive", false),
         Command::Debug(_) => ("debug", false),
     }
 }
 
 // One arm per subcommand: the dispatch table is long by nature.
 #[allow(clippy::too_many_lines)]
-fn dispatch(cli: Cli) -> anyhow::Result<()> {
-    match cli.command {
+fn dispatch(command: Command, global: &GlobalArgs) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if let Some((name, args)) = command.plumbing_name() {
+        return run_plumbing(name, args, global);
+    }
+    match command {
         #[cfg(unix)]
         Command::Adopt { max_file_mib } => run_adopt(max_file_mib),
         #[cfg(unix)]

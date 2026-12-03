@@ -20,8 +20,31 @@ pub(crate) struct HookCliFlags {
 #[derive(Parser)]
 #[command(name = "git2", version, about)]
 pub(crate) struct Cli {
+    #[command(flatten)]
+    pub(crate) global: GlobalArgs,
+
     #[command(subcommand)]
     pub(crate) command: Command,
+}
+
+/// Git-compatible global options accepted before a subcommand.
+#[derive(Args, Default)]
+pub(crate) struct GlobalArgs {
+    /// Run as if git2 was started in <PATH> (may be repeated).
+    #[arg(short = 'C', value_name = "PATH")]
+    pub(crate) chdir: Vec<PathBuf>,
+
+    /// Pass a `NAME=VALUE` config override to delegated plumbing commands (may be repeated).
+    #[arg(short = 'c', value_name = "NAME=VALUE")]
+    pub(crate) configs: Vec<OsString>,
+
+    /// Set the repository directory for delegated plumbing commands.
+    #[arg(long = "git-dir", value_name = "PATH")]
+    pub(crate) git_dir: Option<PathBuf>,
+
+    /// Set the working tree for delegated plumbing commands.
+    #[arg(long = "work-tree", value_name = "PATH")]
+    pub(crate) work_tree: Option<PathBuf>,
 }
 
 /// Similarity threshold accepted by `git2 status -M` / `--find-renames`.
@@ -461,8 +484,109 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Revert(PickArgs),
 
+    /// Read or write Git config (delegated to installed git; changes are not undoable by `git2 undo`).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Config(PlumbingArgs),
+
+    /// Resolve revisions and paths (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    RevParse(PlumbingArgs),
+
+    /// Show reference logs (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Reflog(PlumbingArgs),
+
+    /// Search tracked file contents (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Grep(PlumbingArgs),
+
+    /// Show line-by-line revision attribution (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Blame(PlumbingArgs),
+
+    /// Describe a commit using the most recent tag (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Describe(PlumbingArgs),
+
+    /// Report ignored paths (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    CheckIgnore(PlumbingArgs),
+
+    /// Find common ancestors (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    MergeBase(PlumbingArgs),
+
+    /// List index and worktree files (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    LsFiles(PlumbingArgs),
+
+    /// List references in a remote repository (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    LsRemote(PlumbingArgs),
+
+    /// Summarize commit history by author (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Shortlog(PlumbingArgs),
+
+    /// Verify repository object and ref integrity (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Fsck(PlumbingArgs),
+
+    /// Create an archive of repository files (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Archive(PlumbingArgs),
+
     /// Inspect the object layer while the user-facing commands are built.
     Debug(DebugArgs),
+}
+
+/// Arguments passed verbatim to an installed Git plumbing command.
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct PlumbingArgs {
+    /// Arguments forwarded verbatim to installed git.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARG"
+    )]
+    pub(crate) args: Vec<OsString>,
+}
+
+#[cfg(unix)]
+impl Command {
+    /// Return the delegated plumbing command name and verbatim arguments, if this is one.
+    pub(crate) fn plumbing_name(&self) -> Option<(&'static str, &[OsString])> {
+        match self {
+            Self::Config(args) => Some(("config", &args.args)),
+            Self::RevParse(args) => Some(("rev-parse", &args.args)),
+            Self::Reflog(args) => Some(("reflog", &args.args)),
+            Self::Grep(args) => Some(("grep", &args.args)),
+            Self::Blame(args) => Some(("blame", &args.args)),
+            Self::Describe(args) => Some(("describe", &args.args)),
+            Self::CheckIgnore(args) => Some(("check-ignore", &args.args)),
+            Self::MergeBase(args) => Some(("merge-base", &args.args)),
+            Self::LsFiles(args) => Some(("ls-files", &args.args)),
+            Self::LsRemote(args) => Some(("ls-remote", &args.args)),
+            Self::Shortlog(args) => Some(("shortlog", &args.args)),
+            Self::Fsck(args) => Some(("fsck", &args.args)),
+            Self::Archive(args) => Some(("archive", &args.args)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(unix)]

@@ -457,8 +457,27 @@ pub fn push_with_hook(
 ///
 /// Returns an error if the Git executable cannot be started or the working directory is missing.
 pub fn run_git_passthrough(cwd: &Path, args: &[OsString]) -> Result<i32> {
+    run_git_passthrough_impl(cwd, args, true)
+}
+
+/// Run `git` without the protocol override for commands that cannot invoke a transport.
+///
+/// `git config` never executes a remote helper, and the override would otherwise appear as an
+/// extra command-scope entry in `config --list`, breaking byte-for-byte Git output parity.
+pub(crate) fn run_git_passthrough_unrestricted(cwd: &Path, args: &[OsString]) -> Result<i32> {
+    run_git_passthrough_impl(cwd, args, false)
+}
+
+fn run_git_passthrough_impl(
+    cwd: &Path,
+    args: &[OsString],
+    guard_ext_protocol: bool,
+) -> Result<i32> {
     let mut cmd = Command::new("git");
-    cmd.arg("-c").arg("protocol.ext.allow=never").args(args);
+    if guard_ext_protocol {
+        cmd.arg("-c").arg("protocol.ext.allow=never");
+    }
+    cmd.args(args);
     cmd.current_dir(cwd);
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -580,7 +599,12 @@ pub(crate) fn reject_leading_dash(label: &str, value: &OsStr) -> Result<()> {
 }
 
 pub(crate) fn reject_ext_protocol(url: &str) -> Result<()> {
-    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("ext::") {
+    reject_ext_protocol_os(OsStr::new(url))
+}
+
+pub(crate) fn reject_ext_protocol_os(url: &OsStr) -> Result<()> {
+    let bytes = url.as_bytes();
+    if bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"ext::") {
         return Err(Error::UnsupportedRepository(
             "`ext::` remote helpers are forbidden".to_owned(),
         ));
