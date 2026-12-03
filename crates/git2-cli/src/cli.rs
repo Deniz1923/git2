@@ -169,18 +169,34 @@ pub(crate) enum Command {
         #[arg(long)]
         amend: bool,
 
-        /// Commit message describing the staged snapshot.
+        /// Commit message describing the staged snapshot (repeatable; paragraphs are joined).
         #[arg(
             short = 'm',
             long = "message",
             value_name = "MESSAGE",
-            required_unless_present_any = ["amend", "no_edit"]
+            conflicts_with = "file"
         )]
-        message: Option<String>,
+        message: Vec<String>,
+
+        /// Read the commit message from a file (`-` reads standard input).
+        #[arg(short = 'F', long = "file", value_name = "FILE")]
+        file: Option<OsString>,
+
+        /// Open the message in the configured editor even when `-m`/`-F` was given.
+        #[arg(short = 'e', long)]
+        edit: bool,
 
         /// Reuse the current commit's message without opening an editor (requires --amend).
         #[arg(long)]
         no_edit: bool,
+
+        /// Message cleanup mode: strip, whitespace, verbatim, or scissors.
+        #[arg(
+            long,
+            value_name = "MODE",
+            value_parser = ["strip", "whitespace", "verbatim", "scissors"]
+        )]
+        cleanup: Option<String>,
 
         /// Sign the commit with GPG or SSH, optionally using the given key ID.
         ///
@@ -935,14 +951,14 @@ pub(crate) struct ManpageArgs {
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct TagArgs {
     /// List tags.
-    #[arg(short = 'l', long, conflicts_with_all = ["annotate", "message", "delete"])]
+    #[arg(short = 'l', long, conflicts_with_all = ["annotate", "message", "file", "delete", "edit"])]
     pub(crate) list: bool,
 
-    /// Create an annotated tag object (requires `-m`).
+    /// Create an annotated tag object (opens the editor without -m/-F).
     #[arg(short = 'a', long, conflicts_with = "delete")]
     pub(crate) annotate: bool,
 
-    /// Create a signed annotated tag (implies `-a`; requires `-m`).
+    /// Create a signed annotated tag (implies `-a`; opens the editor without -m/-F).
     #[arg(short = 's', long, conflicts_with_all = ["delete", "list"])]
     pub(crate) sign: bool,
 
@@ -955,17 +971,33 @@ pub(crate) struct TagArgs {
     )]
     pub(crate) local_user: Option<String>,
 
-    /// Tag message for an annotated tag.
+    /// Tag message for an annotated tag (repeatable; paragraphs are joined).
     #[arg(
         short = 'm',
         long = "message",
         value_name = "MESSAGE",
-        conflicts_with = "delete"
+        conflicts_with_all = ["delete", "file"]
     )]
-    pub(crate) message: Option<String>,
+    pub(crate) message: Vec<String>,
+
+    /// Read the tag message from a file (`-` reads standard input).
+    #[arg(short = 'F', long = "file", value_name = "FILE")]
+    pub(crate) file: Option<OsString>,
+
+    /// Open the tag message in the configured editor.
+    #[arg(short = 'e', long, conflicts_with = "delete")]
+    pub(crate) edit: bool,
+
+    /// Message cleanup mode: strip, whitespace, verbatim, or scissors.
+    #[arg(
+        long,
+        value_name = "MODE",
+        value_parser = ["strip", "whitespace", "verbatim", "scissors"]
+    )]
+    pub(crate) cleanup: Option<String>,
 
     /// Delete a tag.
-    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "list"])]
+    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "file", "list", "edit"])]
     pub(crate) delete: bool,
 
     /// Tag name and optional target commit/object.

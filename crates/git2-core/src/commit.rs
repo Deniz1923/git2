@@ -7,14 +7,15 @@ use std::time::SystemTime;
 use bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::{Flags, Mode};
 
+use crate::editor::{self, EditorEnv};
 use crate::hooks::{self, HookOptions};
 use crate::object::{
     Commit, GitOid, ObjectFormat, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode,
 };
 use crate::paths::{CheckedRoot, checked_split};
-use crate::recovery::{ContentId, RecoveryStore, View, check_view_size};
+use crate::recovery::{ContentId, MAX_CAS_BYTES, RecoveryStore, View, check_view_size};
 use crate::reflog;
-use crate::repository::{LocalRepository, known_cas_for_view, validate_index};
+use crate::repository::{LocalRepository, decode_index_in, known_cas_for_view, validate_index};
 use crate::reset::{resolve_ref_chain, trim_newline};
 use crate::restore::{decode_view_index_readonly, ensure_no_foreign_locks};
 use crate::retention::{self, MAX_OBJECT_BYTES};
@@ -101,16 +102,52 @@ pub fn apply_with_options(
     apply_with_options_with_hook(repo, message, options, |_| Ok(()))
 }
 
+/// Record a new commit from already-cleaned message bytes.
+///
+/// This is the byte-safe entry point used by interactive `commit`/`commit --amend` flows after
+/// their chosen cleanup mode has run. The bytes are stored exactly (a trailing newline is not
+/// added), so `--cleanup=verbatim` can preserve Git's exact object bytes.
+///
+/// # Errors
+///
+/// Returns the same errors as [`apply`], plus a refusal for a NUL or empty message.
+pub fn apply_bytes_with_options(
+    repo: &LocalRepository,
+    message: &[u8],
+    options: CommitOptions<'_>,
+) -> Result<CommitOutcome> {
+    apply_bytes_with_options_with_hook(repo, message, options, |_| Ok(()))
+}
+
 #[doc(hidden)]
-#[allow(clippy::too_many_lines)]
+pub fn apply_bytes_with_options_with_hook(
+    repo: &LocalRepository,
+    message: &[u8],
+    options: CommitOptions<'_>,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<CommitOutcome> {
+    let normalized = validate_message_bytes(message)?;
+    apply_normalized_with_hook(repo, normalized, options, hook)
+}
+
+#[doc(hidden)]
 pub fn apply_with_options_with_hook(
     repo: &LocalRepository,
     message: &str,
     options: CommitOptions<'_>,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<CommitOutcome> {
-    let mut normalized_message = normalize_message(message)?;
+    let normalized = normalize_message(message)?;
+    apply_normalized_with_hook(repo, normalized, options, hook)
+}
 
+#[allow(clippy::too_many_lines)]
+fn apply_normalized_with_hook(
+    repo: &LocalRepository,
+    mut normalized_message: BString,
+    options: CommitOptions<'_>,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<CommitOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     if store.has_pending()? {
@@ -326,6 +363,499 @@ pub(crate) fn normalize_message_bytes(bytes: &[u8]) -> Result<BString> {
         ));
     }
     Ok(finish_message(bytes))
+}
+
+/// Validate already-cleaned commit message bytes without changing them.
+///
+/// Unlike [`normalize_message_bytes`] this does not add a trailing newline, which keeps
+/// `--cleanup=verbatim` byte-identical to Git.
+pub(crate) fn validate_message_bytes(bytes: &[u8]) -> Result<BString> {
+    if bytes.contains(&0) {
+        return Err(Error::UnsupportedRepository(
+            "commit message cannot contain NUL bytes".to_owned(),
+        ));
+    }
+    if bytes.is_empty() {
+        return Err(Error::UnsupportedRepository(
+            "Aborting commit due to empty commit message.".to_owned(),
+        ));
+    }
+    Ok(BString::from(bytes))
+}
+
+/// How `--cleanup` transforms a commit or tag message, following Git's modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupMode {
+    /// Remove comment lines, trailing whitespace, and leading/trailing blank lines.
+    Strip,
+    /// Remove trailing whitespace and leading/trailing blank lines but keep comment lines.
+    Whitespace,
+    /// Keep the message bytes exactly as written.
+    Verbatim,
+    /// Like `Whitespace`, truncated at Git's scissors line.
+    Scissors,
+}
+
+impl CleanupMode {
+    /// Parse a `--cleanup=<mode>` value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown mode.
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "strip" => Ok(Self::Strip),
+            "whitespace" => Ok(Self::Whitespace),
+            "verbatim" => Ok(Self::Verbatim),
+            "scissors" => Ok(Self::Scissors),
+            other => Err(Error::UnsupportedRepository(format!(
+                "unknown cleanup mode {other:?}; expected strip, whitespace, verbatim, or scissors"
+            ))),
+        }
+    }
+}
+
+/// The comment prefix from `core.commentChar` (`auto` resolves to `#`).
+///
+/// # Errors
+///
+/// Returns an error if repository configuration cannot be read.
+pub fn comment_prefix(repo: &LocalRepository) -> Result<BString> {
+    match repo.inner.config_snapshot().string("core.commentChar") {
+        None => Ok(BString::from("#")),
+        Some(value) if value.eq_ignore_ascii_case(b"auto") => Ok(BString::from("#")),
+        Some(value) => Ok(BString::from(value.as_bytes())),
+    }
+}
+
+/// Clean message bytes exactly like Git's `strbuf_stripspace` plus scissors handling.
+#[must_use]
+pub fn cleanup_message(bytes: &[u8], mode: CleanupMode, comment_prefix: &[u8]) -> BString {
+    match mode {
+        CleanupMode::Verbatim => BString::from(bytes),
+        CleanupMode::Strip => BString::from(stripspace(bytes, Some(comment_prefix))),
+        CleanupMode::Whitespace => BString::from(stripspace(bytes, None)),
+        CleanupMode::Scissors => {
+            let cut = scissors_prefix(comment_prefix);
+            let truncated = match find_line(bytes, &cut) {
+                Some(offset) => &bytes[..offset],
+                None => bytes,
+            };
+            BString::from(stripspace(truncated, None))
+        }
+    }
+}
+
+fn scissors_prefix(comment_prefix: &[u8]) -> Vec<u8> {
+    let mut prefix = comment_prefix.to_vec();
+    prefix.extend_from_slice(b" ------------------------ >8 ------------------------\n");
+    prefix
+}
+
+fn find_line(bytes: &[u8], line: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let end = bytes[offset..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |position| offset + position + 1);
+        if &bytes[offset..end] == line {
+            return Some(offset);
+        }
+        offset = end;
+    }
+    None
+}
+
+fn stripspace(bytes: &[u8], comment_prefix: Option<&[u8]>) -> Vec<u8> {
+    let comment_prefix = comment_prefix.filter(|prefix| !prefix.is_empty());
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    let mut empties = 0usize;
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let end = bytes[offset..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |position| offset + position + 1);
+        let line = &bytes[offset..end];
+        offset = end;
+        if comment_prefix.is_some_and(|prefix| line.starts_with(prefix)) {
+            continue;
+        }
+        let mut len = line.len();
+        while len > 0 && line[len - 1].is_ascii_whitespace() {
+            len -= 1;
+        }
+        if len > 0 {
+            if empties > 0 && !out.is_empty() {
+                out.push(b'\n');
+            }
+            empties = 0;
+            out.extend_from_slice(&line[..len]);
+            out.push(b'\n');
+        } else {
+            empties += 1;
+        }
+    }
+    out
+}
+
+/// Prepare a commit message from explicit input, an optional editor, and a cleanup mode.
+///
+/// The initial message already ends the way the caller wants it recorded (`-m` appends a
+/// newline, `-F` does not); when an editor is opened it is completed to a line and followed by
+/// Git's comment template. The default cleanup is `strip` when editing and `whitespace`
+/// otherwise.
+///
+/// # Errors
+///
+/// Returns an error if the template or message file cannot be written, editor resolution or
+/// execution fails, or the final message is empty or contains NUL.
+pub fn prepare_commit_message(
+    repo: &LocalRepository,
+    initial: &[u8],
+    amend: bool,
+    open_editor: bool,
+    cleanup: Option<CleanupMode>,
+) -> Result<BString> {
+    prepare_commit_message_with_env(
+        repo,
+        initial,
+        amend,
+        open_editor,
+        cleanup,
+        &EditorEnv::from_process(),
+    )
+}
+
+/// [`prepare_commit_message`] with an explicit editor environment.
+///
+/// # Errors
+///
+/// Returns the same errors as [`prepare_commit_message`].
+pub fn prepare_commit_message_with_env(
+    repo: &LocalRepository,
+    initial: &[u8],
+    amend: bool,
+    open_editor: bool,
+    cleanup: Option<CleanupMode>,
+    env: &EditorEnv,
+) -> Result<BString> {
+    let prefix = comment_prefix(repo)?;
+    let raw = if open_editor {
+        let template = build_commit_template(repo, initial, amend, prefix.as_slice())?;
+        editor::write_and_edit(repo, b"COMMIT_EDITMSG", &template, env)?;
+        read_message_file(repo, b"COMMIT_EDITMSG")?
+    } else {
+        initial.to_vec()
+    };
+    let mode = cleanup.unwrap_or(if open_editor {
+        CleanupMode::Strip
+    } else {
+        CleanupMode::Whitespace
+    });
+    let cleaned = cleanup_message(&raw, mode, prefix.as_slice());
+    validate_message_bytes(cleaned.as_slice())
+}
+
+fn read_message_file(repo: &LocalRepository, name: &[u8]) -> Result<Vec<u8>> {
+    repo.meta_root()?
+        .read_file_raw(name, MAX_CAS_BYTES as u64)?
+        .ok_or_else(|| Error::Io(std::io::Error::other("editor message file disappeared")))
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_commit_template(
+    repo: &LocalRepository,
+    initial: &[u8],
+    amend: bool,
+    prefix: &[u8],
+) -> Result<Vec<u8>> {
+    let meta = repo.meta_root()?;
+    let head_raw = meta
+        .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
+        .ok_or_else(|| Error::CorruptObject("HEAD is missing".to_owned()))?;
+    let trimmed = trim_newline(&head_raw);
+    let (branch, head_oid) = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
+        let (name, oid) = resolve_ref_chain(&meta, target, repo.object_format())?;
+        let short = name
+            .as_slice()
+            .strip_prefix(b"refs/heads/")
+            .unwrap_or(name.as_slice());
+        (Some(BString::from(short)), oid)
+    } else {
+        (None, Some(GitOid::from_hex(trimmed)?))
+    };
+
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let head_commit = match head_oid {
+        Some(oid) => {
+            let object = reader.read(oid)?;
+            if object.kind != ObjectKind::Commit {
+                return Err(Error::CorruptObject(format!(
+                    "HEAD object {oid} is {}, expected commit",
+                    object.kind
+                )));
+            }
+            Some(Commit::parse(&object.data)?)
+        }
+        None => None,
+    };
+    let baseline_tree = match &head_commit {
+        Some(commit) if !amend => Some(commit.tree),
+        Some(commit) => match commit.parents.first() {
+            Some(parent) => {
+                let object = reader.read(*parent)?;
+                if object.kind != ObjectKind::Commit {
+                    return Err(Error::CorruptObject(format!(
+                        "parent {parent} is {}, expected commit",
+                        object.kind
+                    )));
+                }
+                Some(Commit::parse(&object.data)?.tree)
+            }
+            None => None,
+        },
+        None if amend => {
+            return Err(Error::UnsupportedRepository(
+                "nothing to amend (unborn HEAD)".to_owned(),
+            ));
+        }
+        None => None,
+    };
+
+    let index = read_template_index(repo)?;
+    let entries = staged_status_entries(
+        &mut reader,
+        baseline_tree,
+        index.as_ref(),
+        repo.object_format(),
+    )?;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(initial);
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    out.push(b'\n');
+    push_comment_text(
+        &mut out,
+        prefix,
+        b"Please enter the commit message for your changes. Lines starting\n",
+    );
+    let mut ignored = Vec::from(b"with '".as_slice());
+    ignored.extend_from_slice(prefix);
+    ignored.extend_from_slice(b"' will be ignored, and an empty message aborts the commit.\n");
+    push_comment_text(&mut out, prefix, &ignored);
+    push_comment_blank(&mut out, prefix);
+
+    if amend {
+        let commit = head_commit.as_ref().ok_or_else(|| {
+            Error::UnsupportedRepository("nothing to amend (unborn HEAD)".to_owned())
+        })?;
+        if current_identity_differs(repo, &commit.author) {
+            let mut line = Vec::from(b"Author:    ".as_slice());
+            line.extend_from_slice(commit.author.name.as_slice());
+            line.extend_from_slice(b" <");
+            line.extend_from_slice(commit.author.email.as_slice());
+            line.extend_from_slice(b">\n");
+            push_comment_text(&mut out, prefix, &line);
+        }
+        let time = gix::date::Time::new(
+            commit.author.timestamp,
+            i32::from(commit.author.timezone_offset_minutes) * 60,
+        );
+        let date = time
+            .format(gix::date::time::format::DEFAULT)
+            .unwrap_or_else(|_| commit.author.timestamp.to_string());
+        let line = format!("Date:      {date}\n");
+        push_comment_text(&mut out, prefix, line.as_bytes());
+        push_comment_blank(&mut out, prefix);
+    }
+
+    if let Some(branch) = &branch {
+        let mut line = Vec::from(b"On branch ".as_slice());
+        line.extend_from_slice(branch.as_slice());
+        line.push(b'\n');
+        push_comment_text(&mut out, prefix, &line);
+    } else if let Some(oid) = head_oid {
+        let mut line = Vec::from(b"HEAD detached at ".as_slice());
+        line.extend_from_slice(&oid.to_hex().as_bytes()[..7]);
+        line.push(b'\n');
+        push_comment_text(&mut out, prefix, &line);
+    }
+
+    if baseline_tree.is_none() {
+        push_comment_blank(&mut out, prefix);
+        push_comment_text(&mut out, prefix, b"Initial commit\n");
+    }
+    if !entries.is_empty() {
+        push_comment_blank(&mut out, prefix);
+        push_comment_text(&mut out, prefix, b"Changes to be committed:\n");
+        for entry in entries {
+            out.extend_from_slice(prefix);
+            out.push(b'\t');
+            out.extend_from_slice(entry.as_slice());
+            out.push(b'\n');
+        }
+        push_comment_blank(&mut out, prefix);
+    }
+    Ok(out)
+}
+
+fn push_comment_blank(out: &mut Vec<u8>, prefix: &[u8]) {
+    out.extend_from_slice(prefix);
+    out.push(b'\n');
+}
+
+fn push_comment_text(out: &mut Vec<u8>, prefix: &[u8], text: &[u8]) {
+    for line in text.split_inclusive(|byte| *byte == b'\n') {
+        out.extend_from_slice(prefix);
+        if !line.is_empty() && line[0] != b'\n' && line[0] != b'\t' {
+            out.push(b' ');
+        }
+        out.extend_from_slice(line);
+        if !line.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+}
+
+fn current_identity_differs(repo: &LocalRepository, author: &Signature) -> bool {
+    let config = repo.inner.config_snapshot();
+    let name = std::env::var_os("GIT_COMMITTER_NAME").map_or_else(
+        || {
+            config
+                .string("user.name")
+                .map(|value| BString::from(value.as_bytes()))
+        },
+        |value| Some(BString::from(value.as_bytes())),
+    );
+    let email = std::env::var_os("GIT_COMMITTER_EMAIL").map_or_else(
+        || {
+            config
+                .string("user.email")
+                .map(|value| BString::from(value.as_bytes()))
+        },
+        |value| Some(BString::from(value.as_bytes())),
+    );
+    name.is_none_or(|name| {
+        trim_ascii_whitespace(name.as_slice()) != trim_ascii_whitespace(author.name.as_slice())
+    }) || email.is_none_or(|email| {
+        trim_ascii_whitespace(email.as_slice()) != trim_ascii_whitespace(author.email.as_slice())
+    })
+}
+
+fn read_template_index(repo: &LocalRepository) -> Result<Option<gix::index::State>> {
+    let Some(bytes) = repo
+        .meta_root()?
+        .read_file_raw(b"index", MAX_CAS_BYTES as u64)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(decode_index_in(&bytes, repo.object_format())?))
+}
+
+fn staged_status_entries(
+    reader: &mut BoundedReader,
+    baseline_tree: Option<GitOid>,
+    index: Option<&gix::index::State>,
+    format: ObjectFormat,
+) -> Result<Vec<BString>> {
+    let mut baseline = BTreeMap::<BString, (TreeMode, GitOid)>::new();
+    if let Some(tree) = baseline_tree {
+        flatten_tree(reader, tree, b"", &mut baseline)?;
+    }
+    let mut staged = BTreeMap::<BString, (TreeMode, GitOid)>::new();
+    if let Some(index) = index {
+        for entry in index.entries() {
+            let path = entry.path(index);
+            let mode = tree_mode_for_index(entry.mode)?;
+            let oid = GitOid::from_raw(entry.id.as_slice(), format)?;
+            staged.insert(BString::from(path.as_bytes()), (mode, oid));
+        }
+    }
+
+    let mut statuses = BTreeMap::<BString, &'static str>::new();
+    for (path, (mode, oid)) in &staged {
+        let label = match baseline.get(path) {
+            None => "new file:   ",
+            Some((base_mode, base_oid)) => {
+                if base_oid == oid && base_mode == mode {
+                    continue;
+                }
+                if mode_kind(*base_mode) == mode_kind(*mode) {
+                    "modified:   "
+                } else {
+                    "typechange: "
+                }
+            }
+        };
+        statuses.insert(path.clone(), label);
+    }
+    for path in baseline.keys() {
+        if !staged.contains_key(path) {
+            statuses.insert(path.clone(), "deleted:    ");
+        }
+    }
+    Ok(statuses
+        .into_iter()
+        .map(|(path, label)| {
+            let mut line = Vec::from(label.as_bytes());
+            crate::status::quote_c_style(path.as_slice(), &mut line);
+            BString::from(line)
+        })
+        .collect())
+}
+
+fn flatten_tree(
+    reader: &mut BoundedReader,
+    tree: GitOid,
+    prefix: &[u8],
+    out: &mut BTreeMap<BString, (TreeMode, GitOid)>,
+) -> Result<()> {
+    let object = reader.read(tree)?;
+    if object.kind != ObjectKind::Tree {
+        return Err(Error::CorruptObject(format!(
+            "object {tree} is {}, expected tree",
+            object.kind
+        )));
+    }
+    for entry in Tree::parse(&object.data)?.entries {
+        let mut path = prefix.to_vec();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(entry.name.as_slice());
+        if entry.mode == TreeMode::Directory {
+            flatten_tree(reader, entry.oid, &path, out)?;
+        } else {
+            out.insert(BString::from(path), (entry.mode, entry.oid));
+        }
+    }
+    Ok(())
+}
+
+fn mode_kind(mode: TreeMode) -> u8 {
+    match mode {
+        TreeMode::File | TreeMode::Executable => 0,
+        TreeMode::Symlink => 1,
+        TreeMode::Gitlink => 2,
+        TreeMode::Directory => 3,
+    }
+}
+
+fn tree_mode_for_index(mode: Mode) -> Result<TreeMode> {
+    match mode {
+        Mode::FILE => Ok(TreeMode::File),
+        Mode::FILE_EXECUTABLE => Ok(TreeMode::Executable),
+        Mode::SYMLINK => Ok(TreeMode::Symlink),
+        Mode::COMMIT => Ok(TreeMode::Gitlink),
+        _ => Err(Error::UnsupportedRepository(format!(
+            "unsupported staged entry mode {mode:?}"
+        ))),
+    }
 }
 
 fn finish_message(bytes: &[u8]) -> BString {
@@ -611,19 +1141,13 @@ pub(crate) fn build_trees_from_index(
                     escape_path_bytes(path.as_bytes())
                 )));
             }
-            let mode = match entry.mode {
-                Mode::FILE => TreeMode::File,
-                Mode::FILE_EXECUTABLE => TreeMode::Executable,
-                Mode::SYMLINK => TreeMode::Symlink,
-                Mode::COMMIT => TreeMode::Gitlink,
-                _ => {
-                    return Err(Error::UnsupportedRepository(format!(
-                        "unsupported staged entry mode {:?} for {}",
-                        entry.mode,
-                        escape_path_bytes(path.as_bytes())
-                    )));
-                }
-            };
+            let mode = tree_mode_for_index(entry.mode).map_err(|_| {
+                Error::UnsupportedRepository(format!(
+                    "unsupported staged entry mode {:?} for {}",
+                    entry.mode,
+                    escape_path_bytes(path.as_bytes())
+                ))
+            })?;
             let oid = GitOid::from_raw(entry.id.as_slice(), format)?;
             let (dirs, leaf) = checked_split(path.as_bytes())?;
             root.insert(&dirs, leaf, mode, oid, path.as_bytes())?;

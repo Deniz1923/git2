@@ -342,15 +342,21 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Commit {
             amend,
             message,
+            file,
+            edit,
             no_edit,
+            cleanup,
             gpg_sign,
             no_gpg_sign,
             run_hooks,
             no_verify,
         } => run_commit(
             amend,
-            message.as_deref(),
+            &message,
+            file.as_deref(),
+            edit,
             no_edit,
+            cleanup.as_deref(),
             gpg_sign.as_ref(),
             no_gpg_sign,
             HookCliFlags {

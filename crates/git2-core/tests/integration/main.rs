@@ -14,6 +14,8 @@ mod delegation;
 #[cfg(unix)]
 mod diff_show;
 #[cfg(unix)]
+mod editor;
+#[cfg(unix)]
 mod history;
 #[cfg(unix)]
 mod hooks;

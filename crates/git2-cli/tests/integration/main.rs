@@ -16,6 +16,7 @@ mod completion_cli;
 mod crash_recovery;
 #[cfg(unix)]
 mod diff_show_cli;
+mod editor_cli;
 #[cfg(unix)]
 mod global_options_cli;
 #[cfg(unix)]
