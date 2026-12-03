@@ -8,7 +8,7 @@ use git2_core::gc::{self, Options as GcOptions};
 use git2_core::oplog::{self, OplogOptions};
 use git2_core::recovery::{ContentId, RecoveryStore};
 use git2_core::redo::{self, RedoOutcome};
-use git2_core::repository::{AdoptOptions, LocalRepository};
+use git2_core::repository::{AdoptOptions, Adoption, LocalRepository};
 use git2_core::restore;
 use git2_core::restore_path::{self, PathRestoreOptions, PathRestoreOutcome};
 use git2_core::restore_view_path::{self, ViewPathRestoreOutcome};
@@ -37,6 +37,11 @@ pub(crate) fn run_adopt(max_file_mib: u64) -> anyhow::Result<()> {
         .adopt(AdoptOptions { max_file_bytes })
         .context("could not capture the recovery baseline")?;
 
+    print_adoption(&adoption);
+    Ok(())
+}
+
+pub(crate) fn print_adoption(adoption: &Adoption) {
     println!(
         "adopted {} files ({} bytes) as view {}",
         adoption.file_count, adoption.content_bytes, adoption.view_id
@@ -46,7 +51,6 @@ pub(crate) fn run_adopt(max_file_mib: u64) -> anyhow::Result<()> {
             "warning: the baseline contains at least 5 GiB; git2 will not prune recovery data silently"
         );
     }
-    Ok(())
 }
 
 #[cfg(unix)]

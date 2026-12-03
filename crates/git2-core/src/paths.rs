@@ -33,6 +33,13 @@ const READ_CHUNK_BYTES: usize = 16 * 1024;
 /// Symlink targets this long cannot be faithful on Linux; anything longer is refused.
 const MAX_SYMLINK_TARGET_BYTES: usize = 64 * 1024;
 
+/// Mode used by existing worktree-directory creation (`0o755` before umask).
+const DEFAULT_DIR_MODE: Mode = Mode::RWXU
+    .union(Mode::RGRP)
+    .union(Mode::XGRP)
+    .union(Mode::ROTH)
+    .union(Mode::XOTH);
+
 /// Filesystem entry classification observed without following symlinks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathEntryKind {
@@ -553,12 +560,18 @@ impl CheckedRoot {
 
     /// Ensure `path` exists as a real directory without following symlinks.
     pub(crate) fn ensure_dir(&self, path: &[u8]) -> Result<()> {
+        self.ensure_dir_with_mode(path, DEFAULT_DIR_MODE)
+    }
+
+    /// Ensure `path` exists as a real directory, creating missing components with `mode`
+    /// (masked by the process umask).
+    pub(crate) fn ensure_dir_with_mode(&self, path: &[u8], mode: Mode) -> Result<()> {
         let (parents, leaf) = checked_split(path)?;
         let mut components = parents;
         components.push(leaf);
         let mut current = open_dot_rw(self.fd_for(path))?;
         for component in components {
-            current = open_or_create_dir(current.as_fd(), path, component, true)?
+            current = open_or_create_dir(current.as_fd(), path, component, true, mode)?
                 .expect("create_missing=true either succeeds or returns Err");
         }
         Ok(())
@@ -661,6 +674,54 @@ impl CheckedRoot {
         Ok(())
     }
 
+    /// Atomically create or replace a regular file with mode `0o666` masked by the process umask.
+    ///
+    /// Initialization uses this for Git metadata files whose permissions must honor the umask,
+    /// unlike worktree restoration which preserves exact captured modes.
+    pub(crate) fn write_new_file_atomic(
+        &self,
+        path: &[u8],
+        bytes: &[u8],
+        temp_name: &str,
+    ) -> Result<()> {
+        if is_unsafe_component(temp_name.as_bytes()) || temp_name.contains('/') {
+            return Err(unsafe_path_error(temp_name.as_bytes()));
+        }
+        let (parent, leaf) = self.open_parent_dir(path, true)?;
+        let leaf_os = OsStr::from_bytes(&leaf);
+        if let Ok(stat) = statat(parent.as_fd(), leaf_os, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(stat.st_mode).is_dir()
+        {
+            return Err(Error::UnsupportedRepository(format!(
+                "cannot replace directory {:?} with a file",
+                BString::from(path)
+            )));
+        }
+        let temp_os = OsStr::new(temp_name);
+        let _ = unlinkat(parent.as_fd(), temp_os, AtFlags::empty());
+        let mut guard = TempEntryGuard {
+            parent: parent.as_fd(),
+            name: temp_os,
+            active: false,
+        };
+        let fd = openat(
+            parent.as_fd(),
+            temp_os,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::WGRP | Mode::ROTH | Mode::WOTH,
+        )
+        .map_err(io::Error::from)?;
+        guard.active = true;
+        let mut file = File::from(fd);
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        renameat(parent.as_fd(), temp_os, parent.as_fd(), leaf_os).map_err(io::Error::from)?;
+        guard.active = false;
+        fsync(parent.as_fd()).map_err(io::Error::from)?;
+        Ok(())
+    }
+
     /// Remove a regular file or symlink at `path`; absent paths succeed idempotently.
     pub(crate) fn remove_entry(&self, path: &[u8]) -> Result<()> {
         let (parents, leaf) = checked_split(path)?;
@@ -717,7 +778,9 @@ impl CheckedRoot {
             else {
                 return Ok(Vec::new());
             };
-            let Some(dir_fd) = open_or_create_dir(parent.as_fd(), path, leaf, false)? else {
+            let Some(dir_fd) =
+                open_or_create_dir(parent.as_fd(), path, leaf, false, DEFAULT_DIR_MODE)?
+            else {
                 return Ok(Vec::new());
             };
             dir_fd
@@ -813,13 +876,13 @@ fn open_or_create_dir(
     full_path: &[u8],
     component: &[u8],
     create_missing: bool,
+    mode: Mode,
 ) -> Result<Option<OwnedFd>> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let name = OsStr::from_bytes(component);
     match openat(parent, name, flags, Mode::empty()) {
         Ok(dir) => Ok(Some(dir)),
         Err(Errno::NOENT) if create_missing => {
-            let mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
             match mkdirat(parent, name, mode) {
                 Ok(()) | Err(Errno::EXIST) => {}
                 Err(error) => return Err(io::Error::from(error).into()),
@@ -906,7 +969,7 @@ fn traverse_parents_rw(
     let current = if create_missing {
         let mut dir = open_dot_rw(root)?;
         for component in prefix {
-            dir = open_or_create_dir(dir.as_fd(), full_path, component, true)?
+            dir = open_or_create_dir(dir.as_fd(), full_path, component, true, DEFAULT_DIR_MODE)?
                 .expect("create_missing=true returns Some or Err");
         }
         dir
@@ -916,7 +979,13 @@ fn traverse_parents_rw(
         };
         dir
     };
-    open_or_create_dir(current.as_fd(), full_path, last, create_missing)
+    open_or_create_dir(
+        current.as_fd(),
+        full_path,
+        last,
+        create_missing,
+        DEFAULT_DIR_MODE,
+    )
 }
 
 /// Walk `parents` without following symlinks, then read the leaf entry.

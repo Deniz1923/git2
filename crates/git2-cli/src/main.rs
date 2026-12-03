@@ -22,6 +22,8 @@ use self::commands::delegated::{
     run_revert,
 };
 #[cfg(unix)]
+use self::commands::init::run_init;
+#[cfg(unix)]
 use self::commands::local::{
     run_add, run_branch, run_clean, run_commit, run_diff, run_log, run_reset, run_show, run_stash,
     run_status, run_switch, run_tag,
@@ -98,6 +100,7 @@ fn classify_exit_code(err: &anyhow::Error) -> u8 {
 fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
     match &cli.command {
         Command::Adopt { .. } => ("adopt", false),
+        Command::Init(_) => ("init", false),
         Command::Checkpoint(args) => ("checkpoint", args.json),
         Command::Add { .. } => ("add", false),
         Command::Clean { .. } => ("clean", false),
@@ -139,6 +142,8 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         #[cfg(unix)]
         Command::Adopt { max_file_mib } => run_adopt(max_file_mib),
+        #[cfg(unix)]
+        Command::Init(args) => run_init(&args),
         #[cfg(unix)]
         Command::Checkpoint(args) => run_checkpoint(&args),
         #[cfg(unix)]

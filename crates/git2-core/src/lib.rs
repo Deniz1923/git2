@@ -26,6 +26,8 @@ pub mod gc;
 pub mod history;
 #[cfg(unix)]
 pub mod hooks;
+#[cfg(unix)]
+pub mod init;
 pub mod json;
 #[cfg(unix)]
 pub mod log;
