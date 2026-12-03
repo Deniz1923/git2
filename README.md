@@ -120,8 +120,8 @@ bash scripts/demo.sh
 ```text
 git2 adopt [--max-file-mib <MiB>]
 git2 checkpoint [-m|--message <label>] [--tag <name> [--force]] [--list-tags] [--delete-tag <name>] [--json]
-git2 add [--all] [--] [<path>...]
-git2 clean [-n|--dry-run] [-f] [-d] [--] [<path>...]
+git2 add [--all] [--] [<pathspec>...]
+git2 clean [-n|--dry-run] [-f] [-d] [--] [<pathspec>...]
 git2 stash [push [-u|--include-untracked] [-m <msg>]] | list | show [-p] [<stash>] | apply [<stash>] | pop [<stash>] | drop [<stash>]
 git2 commit [-m <message> | --amend [-m <message> | --no-edit]] [-S[<keyid>]] [--no-gpg-sign] [--run-hooks] [--no-verify]
 git2 log [-n|--max-count <n>]
@@ -132,16 +132,16 @@ git2 reset [--soft | --mixed | --hard] [<commit>]
 git2 undo [--dry-run] [--json]
 git2 redo [--dry-run] [--json]
 git2 restore --view <id|prefix|tag> [--dry-run] [--json] [-- <path>...]
-git2 restore [--staged] [--worktree] [-s|--source <rev>] [--dry-run] [--json] [--] <path>...
+git2 restore [--staged] [--worktree] [-s|--source <rev>] [--dry-run] [--json] [--] <pathspec>...
 git2 recover [--status | --rollback] [--json]
-git2 status [-z|--nul] [-M|--find-renames[=<n>]] [--json]
-git2 oplog [-n|--max-count <n>] [--oneline] [--kind <kind>] [--since <time>] [--path <path>...] [--json]
+git2 status [-z|--nul] [-M|--find-renames[=<n>]] [--json] [--] [<pathspec>...]
+git2 oplog [-n|--max-count <n>] [--oneline] [--kind <kind>] [--since <time>] [--path <pathspec>...] [--json]
 git2 storage [--porcelain | --json]
 git2 gc [--dry-run] [--keep-last <N> | --keep-days <days>] [--porcelain | --json]
 git2 verify [--json]
 git2 sidecar export <archive> | import <archive>
-git2 diff [--staged|--cached] [--stat] [--json] [<commit> [<commit>]] [--] [<path>...]
-git2 diff --view <id|prefix|tag> [<id|prefix|tag>] [--stat] [--json] [--] [<path>...]
+git2 diff [--staged|--cached] [--stat] [--json] [<commit> [<commit>]] [--] [<pathspec>...]
+git2 diff --view <id|prefix|tag> [<id|prefix|tag>] [--stat] [--json] [--] [<pathspec>...]
 git2 show [<object>]
 git2 show --view <id|prefix|tag> [<path>] [--json]
 git2 merge [--ff-only | --no-ff] [-m <msg>] [--json] <commit> | --continue | --abort

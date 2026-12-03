@@ -269,3 +269,127 @@ fn cli_status_help_documents_find_renames() {
     assert!(help.contains("--find-renames"), "{help}");
     assert!(help.contains("-M90"), "{help}");
 }
+
+#[test]
+fn cli_status_pathspec_filters_and_splits_renames_like_git() {
+    let directory = tempfile::TempDir::new_in(directory_parent()).unwrap();
+    git(directory.path(), &["init", "--quiet", "-b", "main"]);
+    std::fs::create_dir_all(directory.path().join("src/nested")).unwrap();
+    std::fs::create_dir_all(directory.path().join("sub")).unwrap();
+    for (path, bytes) in [
+        ("a.txt", b"line one\n".repeat(100)),
+        ("README.md", b"readme\n".to_vec()),
+        ("src/lib.rs", b"lib\n".to_vec()),
+        ("src/nested/deep.rs", b"deep\n".to_vec()),
+        ("sub/root.rs", b"root\n".to_vec()),
+    ] {
+        std::fs::write(directory.path().join(path), bytes).unwrap();
+    }
+    git(directory.path(), &["add", "."]);
+    git(
+        directory.path(),
+        &[
+            "-c",
+            "diff.renames=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ],
+    );
+    git(directory.path(), &["mv", "a.txt", "b.txt"]);
+    std::fs::write(directory.path().join("b.txt"), b"line two\n".repeat(100)).unwrap();
+    std::fs::write(directory.path().join("src/lib.rs"), b"changed\n").unwrap();
+    std::fs::write(directory.path().join("README.md"), b"changed\n").unwrap();
+    std::fs::write(directory.path().join("untracked.rs"), b"new\n").unwrap();
+
+    for (subdir, spec) in [
+        ("", "*.txt"),
+        ("", "a.txt"),
+        ("", "b.txt"),
+        ("", ":!*.md"),
+        ("", ":(glob)src/**/*.rs"),
+        ("", ":(literal)a*"),
+        ("", ":(exclude)src"),
+        ("", "*.rs"),
+        ("sub", ":/README.md"),
+    ] {
+        let cwd = directory.path().join(subdir);
+        let actual = Command::new(env!("CARGO_BIN_EXE_git2"))
+            .args(["status", "-z", "-M", "--", spec])
+            .current_dir(&cwd)
+            .output()
+            .expect("run git2");
+        assert!(
+            actual.status.success(),
+            "git2 status {spec:?}: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        let expected = git(
+            &cwd,
+            &[
+                "-c",
+                "status.renames=true",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "-M",
+                "--",
+                spec,
+            ],
+        )
+        .stdout;
+        assert_eq!(actual.stdout, expected, "cwd={subdir:?} spec={spec:?}");
+    }
+}
+
+#[test]
+fn cli_status_json_pathspec_limits_entries() {
+    let directory = tempfile::TempDir::new_in(directory_parent()).unwrap();
+    git(directory.path(), &["init", "--quiet", "-b", "main"]);
+    std::fs::write(directory.path().join("keep.txt"), b"base\n").unwrap();
+    std::fs::write(directory.path().join("skip.md"), b"base\n").unwrap();
+    git(directory.path(), &["add", "."]);
+    git(
+        directory.path(),
+        &[
+            "-c",
+            "diff.renames=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ],
+    );
+    std::fs::write(directory.path().join("keep.txt"), b"changed\n").unwrap();
+    std::fs::write(directory.path().join("skip.md"), b"changed\n").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_git2"))
+        .args(["status", "--json", "--", "keep.txt"])
+        .current_dir(directory.path())
+        .output()
+        .expect("run git2");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert!(json.contains("keep.txt"), "{json}");
+    assert!(!json.contains("skip.md"), "{json}");
+    assert!(json.contains("\"clean\":false"), "{json}");
+}
+
+#[test]
+fn cli_status_unknown_pathspec_magic_is_a_clear_error() {
+    let directory = base_repository();
+    let output = git2(directory.path(), &["status", "--", ":(bogus)a.txt"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("bogus"), "{stderr}");
+}
+
+fn directory_parent() -> &'static std::path::Path {
+    std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+}

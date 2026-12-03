@@ -18,12 +18,12 @@ use crate::diff::{self, DiffStatReport, Side, SideFile};
 use crate::object::{ObjectFormat, ObjectKind, hash_object_in};
 use crate::oplog::escape_message_bytes;
 use crate::paths::CheckedRoot;
+use crate::pathspec::{Pathspec, looks_like_pathspec, resolve_literal_args};
 use crate::recovery::{
     ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, SHORT_PREFIX_HEX_LEN, View,
     validate_tag_name,
 };
 use crate::repository::LocalRepository;
-use crate::stage::resolve_literal_args;
 use crate::store::ObjectStore;
 use crate::transaction::{RecoveryRepository, escape_path_bytes};
 use crate::{Error, Result};
@@ -37,7 +37,7 @@ pub struct ViewDiffOptions<'a> {
     pub target_view: Option<ContentId>,
     /// Emit Git's `--stat` summary instead of a unified patch.
     pub stat: bool,
-    /// Optional literal CWD-relative file or directory path filters.
+    /// Optional CWD-relative Git pathspec filters.
     pub paths: &'a [OsString],
 }
 
@@ -306,7 +306,7 @@ pub fn show_view_path<W: Write>(
 /// Disambiguate `git2 diff --view <base> [<target>] [--] [<path>...]` arguments.
 ///
 /// With `--`, `args` may contain at most one target view ID/prefix and `after_separator` holds
-/// literal paths. Without `--`, the first argument is checked both as a stored view ID/prefix
+/// pathspecs. Without `--`, the first argument is checked both as a stored view ID/prefix
 /// and as a literal path in the live worktree or in `base_view`.
 ///
 /// # Errors
@@ -395,11 +395,7 @@ pub fn diff_views(
 ) -> Result<Vec<u8>> {
     let store = bound_store(recovery);
     let base = store.read_view(options.base_view)?;
-    let specs = if options.paths.is_empty() {
-        Vec::new()
-    } else {
-        resolve_literal_args(recovery.workdir(), cwd, options.paths)?
-    };
+    let specs = Pathspec::parse(recovery.workdir(), cwd, options.paths)?;
 
     let (target_view, live_workdir) = if let Some(target_id) = options.target_view {
         (store.read_view(target_id)?, None)
@@ -425,7 +421,7 @@ pub fn diff_views(
         append_metadata_diff(&base, &target_view, &mut out);
     }
 
-    let prepared = diff::prepare_patches(&old_side, &new_side, &[])?;
+    let prepared = diff::prepare_patches(&old_side, &new_side, &Pathspec::default())?;
     let rendered = if options.stat {
         diff::render_stat(&prepared)
     } else {
@@ -450,11 +446,7 @@ pub fn diff_views_stat(
 ) -> Result<ViewDiffStatReport> {
     let store = bound_store(recovery);
     let base = store.read_view(options.base_view)?;
-    let specs = if options.paths.is_empty() {
-        Vec::new()
-    } else {
-        resolve_literal_args(recovery.workdir(), cwd, options.paths)?
-    };
+    let specs = Pathspec::parse(recovery.workdir(), cwd, options.paths)?;
     let (target_view, live_workdir) = if let Some(target_id) = options.target_view {
         (store.read_view(target_id)?, None)
     } else {
@@ -473,7 +465,7 @@ pub fn diff_views_stat(
             .map(|(repo, max)| (repo.workdir(), *max)),
         &specs,
     )?;
-    let prepared = diff::prepare_patches(&old_side, &new_side, &[])?;
+    let prepared = diff::prepare_patches(&old_side, &new_side, &Pathspec::default())?;
     let diff_stat = diff::report_from_patches(&prepared);
     let meta = if specs.is_empty() {
         collect_metadata_changes(&base, &target_view)
@@ -545,7 +537,7 @@ fn build_sides(
     base: &View,
     target: &View,
     live_workdir: Option<(&Path, u64)>,
-    specs: &[BString],
+    specs: &Pathspec,
 ) -> Result<(Side, Side)> {
     let format = base.object_format;
     let base_map: BTreeMap<&[u8], &FileRecord> = base
@@ -569,11 +561,7 @@ fn build_sides(
     let mut old_side = Side::new();
     let mut new_side = Side::new();
     for path in all_paths {
-        if !specs.is_empty()
-            && !specs
-                .iter()
-                .any(|spec| path_matches_spec(spec.as_slice(), path))
-        {
+        if !specs.matches(path, false) {
             continue;
         }
         let old_entry = base_map.get(path).copied();
@@ -695,6 +683,9 @@ fn format_opt_index(index: Option<ContentId>) -> String {
 }
 
 fn existing_in_workdir_or_view(workdir: &Path, cwd: &Path, view: &View, arg: &OsString) -> bool {
+    if looks_like_pathspec(arg) {
+        return true;
+    }
     let Ok(normalized) = resolve_literal_args(workdir, cwd, std::slice::from_ref(arg)) else {
         return false;
     };
@@ -713,10 +704,6 @@ fn existing_in_workdir_or_view(workdir: &Path, cwd: &Path, view: &View, arg: &Os
     view.files
         .iter()
         .any(|entry| entry.path == *rel || has_dir_prefix(entry.path.as_slice(), rel.as_slice()))
-}
-
-fn path_matches_spec(spec: &[u8], path: &[u8]) -> bool {
-    spec.is_empty() || path == spec || has_dir_prefix(path, spec)
 }
 
 fn has_dir_prefix(path: &[u8], prefix: &[u8]) -> bool {

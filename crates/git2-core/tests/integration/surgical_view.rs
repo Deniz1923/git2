@@ -148,6 +148,17 @@ fn oplog_path_filters_worktree_dirs_deleted_staged_and_non_utf8() {
     .unwrap();
     assert_eq!(sub_entries.len(), 2);
 
+    let glob_spec = oplog::normalize_paths(root, root, &[OsString::from(":(glob)sub/*")]).unwrap();
+    let glob_entries = oplog::read(
+        &store,
+        &OplogOptions {
+            paths: glob_spec,
+            ..OplogOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(glob_entries.len(), 2);
+
     let tracked_spec =
         oplog::normalize_paths(root, root, &[OsString::from("tracked.txt")]).unwrap();
     let tracked_entries = oplog::read(
@@ -328,6 +339,40 @@ fn diff_view_compares_views_live_and_metadata() {
     assert!(!diff_path.contains("index: "), "{diff_path}");
     assert!(!diff_path.contains("b/tracked.txt"), "{diff_path}");
     assert!(diff_path.contains("-draft v1"), "{diff_path}");
+
+    // Exclude and literal magic filter the same view diff.
+    let diff_excluded = String::from_utf8(
+        view_inspect::diff_views(
+            &recovery,
+            root,
+            &ViewDiffOptions {
+                base_view: v2,
+                target_view: Some(v3),
+                stat: false,
+                paths: &[OsString::from(":!tracked.txt")],
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(diff_excluded.contains("b/untracked.txt"), "{diff_excluded}");
+    assert!(!diff_excluded.contains("b/tracked.txt"), "{diff_excluded}");
+    let diff_literal = String::from_utf8(
+        view_inspect::diff_views(
+            &recovery,
+            root,
+            &ViewDiffOptions {
+                base_view: v2,
+                target_view: Some(v3),
+                stat: false,
+                paths: &[OsString::from(":(literal)untracked.txt")],
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(diff_literal.contains("b/untracked.txt"), "{diff_literal}");
+    assert!(!diff_literal.contains("b/tracked.txt"), "{diff_literal}");
 
     // `diff --view v1` against live worktree (without creating lock file)
     let lock_path = repo.git_dir().join("git2/lock");

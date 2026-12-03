@@ -13,6 +13,7 @@ use bstr::BString;
 use gix::index::entry::Flags;
 
 use crate::paths::{CheckedRoot, checked_split};
+use crate::pathspec::Pathspec;
 use crate::recovery::{
     ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View, check_view_size_for,
 };
@@ -21,7 +22,6 @@ use crate::restore::{
     self, MAX_SYMLINK_TARGET_BYTES, at_or_under, decode_view_index_readonly,
     ensure_no_foreign_locks, gitlink_set, is_gitignore_path,
 };
-use crate::stage::resolve_literal_args;
 use crate::transaction::{self, Failpoint, MutationPlan, escape_path_bytes};
 use crate::{Error, Result};
 
@@ -155,12 +155,12 @@ fn prepare(
 ) -> Result<PreparedViewPath> {
     if paths.is_empty() {
         return Err(Error::UnsupportedRepository(
-            "nothing specified, nothing restored; provide literal paths".to_owned(),
+            "nothing specified, nothing restored; provide pathspecs".to_owned(),
         ));
     }
     let policy = store.policy()?;
     let source_view = store.read_view(source_view_id)?;
-    let specs = resolve_literal_args(repo.workdir(), cwd, paths)?;
+    let specs = Pathspec::parse(repo.workdir(), cwd, paths)?;
     let max_bytes = usize::try_from(policy.max_file_bytes)
         .unwrap_or(usize::MAX)
         .min(MAX_CAS_BYTES);
@@ -225,24 +225,20 @@ fn collect_matched_files(
     store: &RecoveryStore,
     source_view_id: ContentId,
     source_view: &View,
-    specs: &[BString],
+    specs: &Pathspec,
     max_bytes: usize,
 ) -> Result<BTreeMap<BString, FileRecord>> {
     let mut matched: BTreeMap<BString, FileRecord> = BTreeMap::new();
-    for spec in specs {
-        let mut found = false;
-        for file in &source_view.files {
-            if path_matches(spec.as_slice(), file.path.as_slice()) {
-                matched.insert(file.path.clone(), file.clone());
-                found = true;
-            }
+    for file in &source_view.files {
+        if specs.matches(file.path.as_slice(), false) {
+            matched.insert(file.path.clone(), file.clone());
         }
-        if !found {
-            return Err(Error::UnsupportedRepository(format!(
-                "pathspec {} did not match any files in view {source_view_id}",
-                escape_path_bytes(spec.as_slice())
-            )));
-        }
+    }
+    if let Some(unmatched) = specs.unmatched().next() {
+        return Err(Error::UnsupportedRepository(format!(
+            "pathspec {} did not match any files in view {source_view_id}",
+            escape_path_bytes(unmatched.as_slice())
+        )));
     }
 
     for file in matched.values() {
@@ -350,10 +346,6 @@ fn collect_dry_run_gitignore_bytes(
         }
     }
     Ok(target_bytes)
-}
-
-fn path_matches(spec: &[u8], path: &[u8]) -> bool {
-    spec.is_empty() || path == spec || has_dir_prefix(path, spec)
 }
 
 fn has_dir_prefix(path: &[u8], prefix: &[u8]) -> bool {

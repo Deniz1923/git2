@@ -17,12 +17,13 @@ use gix::index::entry::{Flags, Mode};
 
 use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tree, TreeMode, hash_object_in};
 use crate::paths::CheckedRoot;
+use crate::pathspec::{Pathspec, looks_like_pathspec, resolve_literal_args};
 use crate::recovery::{FileKind, MAX_CAS_BYTES};
 use crate::refs;
 use crate::repository::{LocalRepository, decode_index_in, validate_index};
 use crate::reset::{resolve_ref_chain, trim_newline};
 use crate::retention::MAX_OBJECT_BYTES;
-use crate::stage::{RepoFilter, resolve_literal_args, worktree_mode};
+use crate::stage::{RepoFilter, worktree_mode};
 use crate::store::{BoundedReader, ObjectStore};
 use crate::transaction::escape_path_bytes;
 use crate::{Error, Result};
@@ -39,7 +40,7 @@ pub struct DiffOptions<'a> {
     pub stat: bool,
     /// Zero, one, or two commit revisions (`HEAD`, branches, tags, object IDs, and `~N`).
     pub commits: &'a [String],
-    /// Literal CWD-relative file or directory pathspecs.
+    /// CWD-relative Git pathspecs; an empty slice means every path.
     pub paths: &'a [OsString],
 }
 
@@ -94,7 +95,7 @@ pub(crate) struct PreparedPatch<'a> {
 /// Resolve `git2 diff` positionals the way Git disambiguates revisions from paths.
 ///
 /// `args` holds arguments before `--`; `after_separator` holds those after it. When `separator`
-/// is true, `args` are treated as revisions and `after_separator` as literal paths, preserving
+/// is true, `args` are treated as revisions and `after_separator` as pathspecs, preserving
 /// the explicit-separator behavior. Otherwise arguments are consumed left to right: an argument
 /// that resolves as a revision and does not exist as a path is a revision; the first argument
 /// that is not a revision starts the pathspec list and every later argument must exist as a path.
@@ -138,15 +139,16 @@ pub fn resolve_diff_args(
                 .map(|_| rev.to_owned())
         });
         let path = existing_literal_path(repo.workdir(), cwd, &worktree, arg);
+        let pathlike = path || looks_like_pathspec(arg);
         if !paths.is_empty() {
-            if path {
+            if pathlike {
                 paths.push(arg.clone());
             } else {
                 return Err(unknown_argument(arg));
             }
             continue;
         }
-        match (revision, path) {
+        match (revision, pathlike) {
             (Some(rev), false) => commits.push(rev),
             (None, true) => paths.push(arg.clone()),
             (Some(_), true) => {
@@ -214,9 +216,9 @@ pub fn diff_trees_rendered(
 ) -> Result<Vec<u8>> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let old = tree_entries(old_tree, &mut reader, &[])?;
-    let new = tree_entries(new_tree, &mut reader, &[])?;
-    let prepared = prepare_patches(&old, &new, &[])?;
+    let old = tree_entries(old_tree, &mut reader, &Pathspec::default())?;
+    let new = tree_entries(new_tree, &mut reader, &Pathspec::default())?;
+    let prepared = prepare_patches(&old, &new, &Pathspec::default())?;
     if stat {
         Ok(render_stat(&prepared))
     } else {
@@ -233,7 +235,7 @@ pub fn diff_trees_rendered(
 /// index has unsupported semantics, or a worktree blob cannot be converted for comparison.
 pub fn diff(repo: &LocalRepository, cwd: &Path, options: &DiffOptions<'_>) -> Result<Vec<u8>> {
     let (old, new) = diff_sides(repo, cwd, options)?;
-    let prepared = prepare_patches(&old, &new, &[])?;
+    let prepared = prepare_patches(&old, &new, &Pathspec::default())?;
     if options.stat {
         Ok(render_stat(&prepared))
     } else {
@@ -252,7 +254,11 @@ pub fn diff_stat(
     options: &DiffOptions<'_>,
 ) -> Result<DiffStatReport> {
     let (old, new) = diff_sides(repo, cwd, options)?;
-    Ok(report_from_patches(&prepare_patches(&old, &new, &[])?))
+    Ok(report_from_patches(&prepare_patches(
+        &old,
+        &new,
+        &Pathspec::default(),
+    )?))
 }
 
 fn diff_sides(
@@ -271,11 +277,7 @@ fn diff_sides(
         ));
     }
 
-    let specs = if options.paths.is_empty() {
-        Vec::new()
-    } else {
-        resolve_literal_args(repo.workdir(), cwd, options.paths)?
-    };
+    let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
     let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
@@ -310,7 +312,7 @@ fn collect_sides(
     options: &DiffOptions<'_>,
     meta: &CheckedRoot,
     reader: &mut BoundedReader,
-    specs: &[BString],
+    specs: &Pathspec,
 ) -> Result<(Side, Side)> {
     if let [old_rev, new_rev] = options.commits {
         return Ok((
@@ -346,12 +348,12 @@ fn read_index(meta: &CheckedRoot, format: ObjectFormat) -> Result<gix::index::St
 fn index_side(
     reader: &mut BoundedReader,
     index: &gix::index::State,
-    specs: &[BString],
+    specs: &Pathspec,
 ) -> Result<Side> {
     let mut out = Side::new();
     for entry in index.entries() {
         let path = entry.path(index);
-        if selected_path(specs, path) {
+        if specs.matches(path, false) {
             out.insert(path.to_owned(), indexed_file(reader, entry)?);
         }
     }
@@ -386,7 +388,7 @@ fn worktree_side(
     repo: &LocalRepository,
     reader: &mut BoundedReader,
     index: &gix::index::State,
-    specs: &[BString],
+    specs: &Pathspec,
 ) -> Result<Side> {
     let worktree = CheckedRoot::open(repo.workdir())?;
     let mut filter = RepoFilter::new_clean(repo, index)?;
@@ -395,7 +397,7 @@ fn worktree_side(
     let mut out = Side::new();
     for entry in index.entries() {
         let path = entry.path(index);
-        if !selected_path(specs, path) {
+        if !specs.matches(path, false) {
             continue;
         }
         let skipped = entry.flags.contains(Flags::SKIP_WORKTREE);
@@ -447,7 +449,7 @@ fn read_worktree_entry(
     }
 }
 
-fn head_tree(meta: &CheckedRoot, reader: &mut BoundedReader, specs: &[BString]) -> Result<Side> {
+fn head_tree(meta: &CheckedRoot, reader: &mut BoundedReader, specs: &Pathspec) -> Result<Side> {
     let raw = meta
         .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
         .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
@@ -478,7 +480,7 @@ fn tree_for_revision(
     repo: &LocalRepository,
     reader: &mut BoundedReader,
     rev: &str,
-    specs: &[BString],
+    specs: &Pathspec,
 ) -> Result<Side> {
     let oid = refs::resolve_revision_oid_with_reader(repo, reader, rev, true)?;
     let object = reader.read(oid)?;
@@ -494,7 +496,7 @@ fn tree_for_revision(
     tree_entries(tree, reader, specs)
 }
 
-fn tree_entries(root: GitOid, reader: &mut BoundedReader, specs: &[BString]) -> Result<Side> {
+fn tree_entries(root: GitOid, reader: &mut BoundedReader, specs: &Pathspec) -> Result<Side> {
     let mut out = Side::new();
     let mut queue = vec![(BString::default(), root, Vec::new())];
     while let Some((prefix, tree_oid, mut ancestors)) = queue.pop() {
@@ -516,14 +518,12 @@ fn tree_entries(root: GitOid, reader: &mut BoundedReader, specs: &[BString]) -> 
             path.extend_from_slice(entry.name.as_slice());
             match entry.mode {
                 TreeMode::Directory => {
-                    if selected_path(specs, &path)
-                        || specs.iter().any(|spec| path_matches(&path, spec))
-                    {
+                    if specs.could_match_dir(&path) {
                         path.push(b'/');
                         queue.push((path, entry.oid, ancestors.clone()));
                     }
                 }
-                _ if !selected_path(specs, &path) => {}
+                _ if !specs.matches(&path, false) => {}
                 TreeMode::Gitlink => {
                     // The pinned commit lives in the submodule's object store; render it without
                     // reading any object from this repository.
@@ -565,11 +565,11 @@ const fn mode_bits(mode: TreeMode) -> u32 {
 pub(crate) fn prepare_patches<'a>(
     old: &'a Side,
     new: &'a Side,
-    specs: &[BString],
+    specs: &Pathspec,
 ) -> Result<Vec<PreparedPatch<'a>>> {
     let mut out = Vec::new();
     for path in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-        if !selected_path(specs, path) {
+        if !specs.matches(path, false) {
             continue;
         }
         let old_file = old.get(path);
@@ -605,17 +605,6 @@ pub(crate) fn prepare_patches<'a>(
         });
     }
     Ok(out)
-}
-
-fn selected_path(specs: &[BString], path: &[u8]) -> bool {
-    specs.is_empty() || specs.iter().any(|spec| path_matches(spec, path))
-}
-
-fn path_matches(spec: &[u8], path: &[u8]) -> bool {
-    if spec.is_empty() {
-        return true;
-    }
-    path == spec || (path.starts_with(spec) && path.get(spec.len()).copied() == Some(b'/'))
 }
 
 fn is_binary(data: Option<&[u8]>) -> bool {
@@ -1043,12 +1032,5 @@ mod tests {
         assert_eq!(hunk_range(1, 0), "0,0");
         assert_eq!(hunk_range(1, 1), "1");
         assert_eq!(hunk_range(4, 3), "4,3");
-    }
-
-    #[test]
-    fn pathspecs_match_only_exact_paths_or_directory_prefixes() {
-        assert!(path_matches(b"dir", b"dir/file"));
-        assert!(path_matches(b"file", b"file"));
-        assert!(!path_matches(b"file", b"file2"));
     }
 }

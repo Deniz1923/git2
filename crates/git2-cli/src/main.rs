@@ -225,7 +225,8 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
             nul,
             find_renames,
             json,
-        } => run_status(nul, find_renames, json),
+            paths,
+        } => run_status(nul, find_renames, json, &paths),
         #[cfg(unix)]
         Command::Diff {
             staged,

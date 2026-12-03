@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use anyhow::Context;
 use git2_core::gc::{self, Options as GcOptions};
 use git2_core::oplog::{self, OplogOptions};
+use git2_core::pathspec::Pathspec;
 use git2_core::recovery::{ContentId, RecoveryStore};
 use git2_core::redo::{self, RedoOutcome};
 use git2_core::repository::{AdoptOptions, Adoption, LocalRepository};
@@ -447,7 +448,7 @@ pub(crate) fn run_oplog(args: &OplogArgs) -> anyhow::Result<()> {
         .transpose()?;
     let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
     let paths = if args.paths.is_empty() {
-        Vec::new()
+        Pathspec::default()
     } else {
         let cwd =
             std::env::current_dir().context("could not determine current working directory")?;
