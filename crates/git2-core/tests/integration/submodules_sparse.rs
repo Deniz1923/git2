@@ -243,6 +243,7 @@ fn gitlink_adopt_status_add_commit_diff_undo_and_privacy() {
         stat: false,
         commits: &commits_slice,
         paths: &[],
+        ..DiffOptions::default()
     };
     let ours = diff::diff(&repo, superproject, &options).unwrap();
     let range = format!("{}..{}", commits_slice[0], commits_slice[1]);
@@ -1148,6 +1149,7 @@ fn submodule_siblings_are_captured_and_clean_gitlinks_do_not_diff() {
         stat: false,
         commits: &[],
         paths: &[],
+        ..DiffOptions::default()
     };
     assert_eq!(
         diff::diff(&repo, root, &options).unwrap(),
@@ -1164,6 +1166,7 @@ fn sparse_diff_keeps_skipped_files_and_switch_preserves_staged_edits() {
         stat: false,
         commits: &[],
         paths: &[],
+        ..DiffOptions::default()
     };
     let repo = LocalRepository::discover(root).unwrap();
     assert_eq!(

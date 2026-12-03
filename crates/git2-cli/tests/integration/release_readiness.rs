@@ -411,11 +411,29 @@ fn verify_offline_diff_show(repo_dir: &Path, no_path: &[(&str, &str)]) {
     );
     assert!(staged.stdout.is_empty());
 
+    let name_status = git2(repo_dir, &["diff", "--cached", "--name-status"], no_path);
+    assert!(
+        name_status.status.success(),
+        "diff --name-status: {}",
+        String::from_utf8_lossy(&name_status.stderr)
+    );
+    let word_diff = git2(repo_dir, &["diff", "--word-diff=plain"], no_path);
+    assert!(
+        word_diff.status.success(),
+        "diff --word-diff=plain: {}",
+        String::from_utf8_lossy(&word_diff.stderr)
+    );
     let show = git2(repo_dir, &["show", "HEAD"], no_path);
     assert!(
         show.status.success(),
         "show: {}",
         String::from_utf8_lossy(&show.stderr)
+    );
+    let show_stat = git2(repo_dir, &["show", "--stat", "HEAD"], no_path);
+    assert!(
+        show_stat.status.success(),
+        "show --stat: {}",
+        String::from_utf8_lossy(&show_stat.stderr)
     );
     assert!(
         String::from_utf8(show.stdout)

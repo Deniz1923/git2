@@ -39,7 +39,7 @@ use self::commands::{
 };
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalized_args());
     #[cfg(unix)]
     let (cmd_name, wants_json) = command_json_meta(&cli);
     match dispatch(cli) {
@@ -231,15 +231,77 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Command::Diff {
             staged,
             view,
-            stat,
+            format,
             json,
             args,
             paths,
-        } => run_diff(staged, view.as_deref(), stat, json, &args, &paths),
+        } => run_diff(staged, view.as_deref(), &format, json, &args, &paths),
         #[cfg(unix)]
-        Command::Show { view, json, object } => run_show(view.as_deref(), json, object.as_deref()),
+        Command::Show {
+            view,
+            json,
+            format,
+            oneline,
+            pretty,
+            separate,
+            first_parent,
+            cc,
+            object,
+        } => run_show(
+            view.as_deref(),
+            &format,
+            oneline,
+            pretty.as_deref(),
+            separate,
+            first_parent,
+            cc,
+            json,
+            object.as_deref(),
+        ),
         other => run_remote_and_native(other),
     }
+}
+
+/// Rewrite bare optional-value rename flags so a following revision is not swallowed as a value.
+fn normalized_args() -> Vec<std::ffi::OsString> {
+    use std::ffi::{OsStr, OsString};
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let rewrite = matches!(
+        args.get(1).and_then(|arg| arg.to_str()),
+        Some("diff" | "show")
+    );
+    if !rewrite {
+        return args;
+    }
+    let mut out = Vec::with_capacity(args.len());
+    let mut after_separator = false;
+    for (index, arg) in args.into_iter().enumerate() {
+        if index == 0 {
+            out.push(arg);
+            continue;
+        }
+        if after_separator {
+            out.push(arg);
+            continue;
+        }
+        if arg == OsStr::new("--") {
+            after_separator = true;
+            out.push(arg);
+            continue;
+        }
+        let replacement = if arg == OsStr::new("-M") || arg == OsStr::new("--find-renames") {
+            Some("--find-renames=50")
+        } else if arg == OsStr::new("-C") || arg == OsStr::new("--find-copies") {
+            Some("--find-copies=50")
+        } else {
+            None
+        };
+        match replacement {
+            Some(value) => out.push(OsString::from(value)),
+            None => out.push(arg),
+        }
+    }
+    out
 }
 
 /// Dispatch the remote-protocol commands and the always-available debug command.
