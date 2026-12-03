@@ -11,9 +11,12 @@ git2-core = { path = "crates/git2-core" }
 anyhow = "1.0.102"
 bstr = "1.12.1"
 clap = { version = "4.6.1", features = ["derive"] }
+clap_complete = "4.6.12"
+clap_mangen = "0.3.4"
 flate2 = { version = "1.1.2", default-features = false, features = ["rust_backend"] }
-gix = { version = "0.84.0", default-features = false, features = ["attributes", "basic", "blob-diff", "merge", "sha1", "sha256", "status", "worktree-mutation"] }
+gix = { version = "0.84.0", default-features = false, features = ["attributes", "basic", "blob-diff", "merge", "revision", "revparse-regex", "sha1", "sha256", "status", "worktree-mutation"] }
 gix-pack = { version = "0.71.0", default-features = false, features = ["sha256"] }
+regex = "1.13.2"
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 sha1 = "0.10.6"
 sha2 = "0.10.9"

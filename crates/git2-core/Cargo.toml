@@ -13,6 +13,7 @@ description = "Local Git-compatible repository core and recovery engine for git2
 bstr.workspace = true
 flate2.workspace = true
 gix.workspace = true
+regex.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

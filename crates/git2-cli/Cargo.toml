@@ -19,6 +19,8 @@ path = "src/main.rs"
 git2-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
+clap_mangen.workspace = true
 
 [dev-dependencies]
 tempfile = "3.27.0"
