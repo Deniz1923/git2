@@ -171,6 +171,135 @@ pub(crate) fn common_dir_from_git_dir(git_dir: &Path) -> Result<PathBuf> {
     })
 }
 
+/// Return the configured global/system configuration value for `key`.
+///
+/// This reads the same sources Git uses outside a repository (installation, system, and user
+/// configuration), including `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_NOSYSTEM`. It never reads a
+/// repository-local file.
+#[must_use]
+pub fn global_config_string(key: &str) -> Option<BString> {
+    gix::config::File::from_globals()
+        .ok()?
+        .string(key)
+        .map(std::borrow::Cow::into_owned)
+}
+
+fn environment_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Build gix open options carrying Git's `-c` overrides and trusting only trusted config.
+fn gix_options() -> gix::open::Options {
+    let context = crate::context::global();
+    let overrides: Vec<BString> = context
+        .config_overrides()
+        .iter()
+        .map(crate::context::ConfigOverride::as_argument)
+        .collect();
+    let mut options =
+        gix::open::Options::default().filter_config_section(gix::config::section::is_trusted);
+    if !overrides.is_empty() {
+        options = options.cli_overrides(overrides);
+    }
+    options
+}
+
+fn trust_map(options: gix::open::Options) -> gix::sec::trust::Mapping<gix::open::Options> {
+    gix::sec::trust::Mapping {
+        full: options.clone(),
+        reduced: options,
+    }
+}
+
+fn open_explicit(git_dir: &Path) -> Result<gix::Repository> {
+    let options = gix_options().open_path_as_is(true);
+    gix::ThreadSafeRepository::open_opts(git_dir.to_path_buf(), options)
+        .map(Into::into)
+        .map_err(|error| Error::Gix(error.to_string()))
+}
+
+fn discover_normal(path: &Path) -> Result<gix::Repository> {
+    gix::ThreadSafeRepository::discover_opts(
+        path,
+        gix::discover::upwards::Options::default(),
+        trust_map(gix_options()),
+    )
+    .map(Into::into)
+    .map_err(|error| Error::Gix(error.to_string()))
+}
+
+fn canonical_git_dir(path: &Path, label: &str) -> Result<PathBuf> {
+    fs::canonicalize(path).map_err(|error| {
+        Error::UnsupportedRepository(format!(
+            "{label} {} cannot be resolved: {error}",
+            path.display()
+        ))
+    })
+}
+
+fn verify_same_git_dir(expected: &Path, actual: &Path, message: &str) -> Result<()> {
+    if canonical_git_dir(expected, "Git directory")? != canonical_git_dir(actual, "Git directory")?
+    {
+        return Err(Error::UnsupportedRepository(message.to_owned()));
+    }
+    Ok(())
+}
+
+/// Return true when command-line context or `GIT_DIR`/`GIT_WORK_TREE` overrides discovery.
+pub(crate) fn discovery_override_active() -> bool {
+    let context = crate::context::global();
+    context.git_dir().is_some()
+        || context.work_tree().is_some()
+        || environment_path("GIT_DIR").is_some()
+        || environment_path("GIT_WORK_TREE").is_some()
+}
+
+/// Discover a repository, applying the command-line context before the environment.
+pub(crate) fn discover_gix(path: &Path) -> Result<gix::Repository> {
+    let context = crate::context::global();
+    let git_dir = context
+        .git_dir()
+        .map(Path::to_path_buf)
+        .or_else(|| environment_path("GIT_DIR"));
+    let work_tree = context
+        .work_tree()
+        .map(Path::to_path_buf)
+        .or_else(|| environment_path("GIT_WORK_TREE"));
+
+    // Opening the worktree honours its `.git` link and gives gix the correct workdir; gix only
+    // accepts `core.worktree` from repository-local config, not from `-c`.
+    if let Some(work_tree) = work_tree {
+        if let Some(git_dir) = git_dir {
+            let opened = gix::ThreadSafeRepository::open_opts(&work_tree, gix_options())
+                .map_err(|error| Error::Gix(error.to_string()))?;
+            verify_same_git_dir(
+                &git_dir,
+                opened.git_dir(),
+                "--git-dir does not match the work tree's `.git` link",
+            )?;
+            return Ok(opened.into());
+        }
+        // Git still discovers the repository from the current directory when only the worktree
+        // is overridden, so do the same before accepting the worktree's own `.git` link.
+        let discovered = discover_normal(path)?;
+        let opened = gix::ThreadSafeRepository::open_opts(&work_tree, gix_options())
+            .map_err(|error| Error::Gix(error.to_string()))?;
+        verify_same_git_dir(
+            discovered.git_dir(),
+            opened.git_dir(),
+            "--work-tree does not belong to the discovered repository",
+        )?;
+        return Ok(opened.into());
+    }
+
+    if let Some(git_dir) = git_dir {
+        return open_explicit(&git_dir);
+    }
+    discover_normal(path)
+}
+
 /// A validated local Git repository.
 pub struct LocalRepository {
     pub(crate) inner: gix::Repository,
@@ -188,8 +317,19 @@ impl LocalRepository {
     /// Returns an error if discovery fails or the repository uses a feature the recovery engine
     /// cannot yet restore safely.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self> {
-        let inner = gix::discover(path.as_ref()).map_err(|error| Error::Gix(error.to_string()))?;
-        Self::validate(inner)
+        Self::validate(discover_gix(path.as_ref())?)
+    }
+
+    /// Read a configuration string from this repository's combined configuration.
+    ///
+    /// The snapshot includes repository, global, and environment sources, plus any `-c`
+    /// overrides installed in [`crate::context`].
+    #[must_use]
+    pub fn config_string(&self, key: &str) -> Option<BString> {
+        self.inner
+            .config_snapshot()
+            .string(key)
+            .map(std::borrow::Cow::into_owned)
     }
 
     // A flat checklist of refusals; splitting it would only scatter the policy.

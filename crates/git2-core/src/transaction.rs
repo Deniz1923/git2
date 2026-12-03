@@ -71,6 +71,16 @@ impl RecoveryRepository {
     /// Returns an error if no supported Git metadata is found or the private recovery store is
     /// absent, unsafe, legacy, or corrupt.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        if crate::repository::discovery_override_active() {
+            let repository = LocalRepository::discover(path.as_ref())?;
+            let store = RecoveryStore::open(repository.git_dir())?;
+            return Ok(Self {
+                git_dir: repository.git_dir().to_path_buf(),
+                common_dir: repository.common_dir().to_path_buf(),
+                workdir: repository.workdir().to_path_buf(),
+                store,
+            });
+        }
         let start = fs::canonicalize(path.as_ref())?;
         for candidate_workdir in start.ancestors() {
             let Some(layout) = GitLayout::discover_from_workdir(candidate_workdir)? else {

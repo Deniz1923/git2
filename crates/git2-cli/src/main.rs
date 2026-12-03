@@ -7,10 +7,13 @@ mod failpoints;
 #[cfg(unix)]
 mod json_out;
 
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use git2_core::Error as CoreError;
+use git2_core::context::{self, ConfigOverride, Context, PagerChoice};
 
 #[cfg(unix)]
 use self::cli::HookCliFlags;
@@ -40,6 +43,17 @@ use self::commands::{
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Err(message) = initialize_globals(&cli) {
+        eprintln!("git2: {message}");
+        return ExitCode::from(1);
+    }
+    let cli = match resolve_alias(cli) {
+        Ok(cli) => cli,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
     #[cfg(unix)]
     let (cmd_name, wants_json) = command_json_meta(&cli);
     match dispatch(cli) {
@@ -56,6 +70,148 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// Apply `-C`, `-c`, `--git-dir`, `--work-tree`, and pager choices to the process context.
+fn initialize_globals(cli: &Cli) -> Result<(), String> {
+    for directory in &cli.change_directory {
+        if directory.is_empty() {
+            continue;
+        }
+        std::env::set_current_dir(directory).map_err(|error| {
+            format!(
+                "cannot change to '{}': {error}",
+                Path::new(directory).display()
+            )
+        })?;
+    }
+
+    let mut overrides = Vec::with_capacity(cli.config.len());
+    for raw in &cli.config {
+        let Some(parsed) = config_override_from_os(raw) else {
+            return Err("empty configuration name in -c".to_owned());
+        };
+        overrides.push(parsed);
+    }
+
+    let git_dir = cli.git_dir.as_deref().map(absolute_path).transpose()?;
+    let work_tree = cli.work_tree.as_deref().map(absolute_path).transpose()?;
+    let pager = if cli.no_pager {
+        PagerChoice::Never
+    } else if cli.paginate {
+        PagerChoice::Always
+    } else {
+        PagerChoice::Default
+    };
+    if !context::set(Context::new(overrides, git_dir, work_tree, pager)) {
+        return Err("internal error: command context was already initialized".to_owned());
+    }
+    Ok(())
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Ok(path.to_path_buf());
+    }
+    std::path::absolute(path)
+        .map_err(|error| format!("cannot resolve '{}': {error}", path.display()))
+}
+
+#[cfg(unix)]
+fn config_override_from_os(value: &OsStr) -> Option<ConfigOverride> {
+    use std::os::unix::ffi::OsStrExt as _;
+    ConfigOverride::parse(value.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn config_override_from_os(value: &OsStr) -> Option<ConfigOverride> {
+    ConfigOverride::parse(value.to_string_lossy().as_bytes())
+}
+
+/// Replace an unknown subcommand with its `[alias]` expansion, recursively.
+fn resolve_alias(cli: Cli) -> Result<Cli, String> {
+    let Command::External(tokens) = cli.command else {
+        return Ok(cli);
+    };
+    let tokens = expand_alias_tokens(tokens)?;
+    let mut argv = Vec::with_capacity(tokens.len() + 1);
+    argv.push(OsString::from("git2"));
+    argv.extend(tokens);
+    match Cli::try_parse_from(argv) {
+        Ok(cli) => Ok(cli),
+        Err(error) => error.exit(),
+    }
+}
+
+#[cfg(unix)]
+fn expand_alias_tokens(mut tokens: Vec<OsString>) -> Result<Vec<OsString>, String> {
+    let mut seen: Vec<OsString> = Vec::new();
+    loop {
+        let Some(first) = tokens.first() else {
+            return Err(unknown_command(None));
+        };
+        let Some(name) = first.to_str() else {
+            return Err(unknown_command(Some(first)));
+        };
+        if Cli::command().find_subcommand(name).is_some() {
+            return Ok(tokens);
+        }
+        if seen.iter().any(|seen| seen == first) || seen.len() >= 100 {
+            return Err(format!(
+                "git2: alias loop detected: expansion of '{name}' does not terminate"
+            ));
+        }
+        let Some(value) = alias_value(name) else {
+            return Err(unknown_command(Some(first)));
+        };
+        if value.starts_with(b"!") {
+            return Err(format!(
+                "git2: alias '{name}' is a shell alias; git2 does not run shell aliases because they bypass recovery. Use 'git {name}' instead."
+            ));
+        }
+        let expanded = crate::cli::split_alias(&value)
+            .ok_or_else(|| format!("git2: alias '{name}' has an unterminated quote"))?;
+        if expanded.is_empty() {
+            return Err(unknown_command(Some(first)));
+        }
+        if expanded
+            .first()
+            .and_then(|token| token.as_encoded_bytes().first())
+            == Some(&b'-')
+        {
+            return Err(format!(
+                "git2: alias '{name}' starts with a global option, which git2 cannot apply; place the global option before the alias name"
+            ));
+        }
+        seen.push(first.clone());
+        let mut next = expanded;
+        next.extend(tokens.into_iter().skip(1));
+        tokens = next;
+    }
+}
+
+#[cfg(not(unix))]
+fn expand_alias_tokens(tokens: Vec<OsString>) -> Result<Vec<OsString>, String> {
+    Err(unknown_command(tokens.first()))
+}
+
+#[cfg(unix)]
+fn alias_value(name: &str) -> Option<Vec<u8>> {
+    let key = format!("alias.{name}");
+    if let Some(value) = context::global().config_override(key.as_bytes()) {
+        return Some(value.to_vec());
+    }
+    if let Ok(repository) = git2_core::repository::LocalRepository::discover(".")
+        && let Some(value) = repository.config_string(&key)
+    {
+        return Some(value.as_slice().to_vec());
+    }
+    git2_core::repository::global_config_string(&key).map(|value| value.as_slice().to_vec())
+}
+
+fn unknown_command(command: Option<&OsStr>) -> String {
+    let rendered = command.map_or_else(String::new, |value| value.to_string_lossy().into_owned());
+    format!("git2: '{rendered}' is not a git2 command. See 'git2 --help'.")
 }
 
 #[cfg(unix)]
@@ -133,6 +289,7 @@ fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
         Command::CherryPick(args) => ("cherry-pick", args.json),
         Command::Revert(args) => ("revert", args.json),
         Command::Debug(_) => ("debug", false),
+        Command::External(_) => ("", false),
     }
 }
 

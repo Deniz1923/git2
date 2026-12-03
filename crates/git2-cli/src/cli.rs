@@ -20,6 +20,30 @@ pub(crate) struct HookCliFlags {
 #[derive(Parser)]
 #[command(name = "git2", version, about)]
 pub(crate) struct Cli {
+    /// Run as if git2 was started in <path>; may be repeated (each relative to the previous).
+    #[arg(short = 'C', value_name = "PATH", allow_hyphen_values = true)]
+    pub(crate) change_directory: Vec<OsString>,
+
+    /// Set a configuration value (`name=value`, or `name` meaning `name=true`).
+    #[arg(short = 'c', value_name = "NAME=VALUE", allow_hyphen_values = true)]
+    pub(crate) config: Vec<OsString>,
+
+    /// Use this Git directory instead of discovering one.
+    #[arg(long = "git-dir", value_name = "PATH")]
+    pub(crate) git_dir: Option<PathBuf>,
+
+    /// Use this working tree instead of the one inferred from the repository.
+    #[arg(long = "work-tree", value_name = "PATH")]
+    pub(crate) work_tree: Option<PathBuf>,
+
+    /// Do not pipe output into a pager (accepted now; paging is not implemented yet).
+    #[arg(long = "no-pager", conflicts_with = "paginate")]
+    pub(crate) no_pager: bool,
+
+    /// Pipe output into a pager (accepted now; paging is not implemented yet).
+    #[arg(short = 'p', long = "paginate", conflicts_with = "no_pager")]
+    pub(crate) paginate: bool,
+
     #[command(subcommand)]
     pub(crate) command: Command,
 }
@@ -471,6 +495,10 @@ pub(crate) enum Command {
 
     /// Inspect the object layer while the user-facing commands are built.
     Debug(DebugArgs),
+
+    /// An unknown command, resolved through `[alias]` before reporting an error.
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 #[cfg(unix)]
@@ -958,6 +986,71 @@ pub(crate) struct PickArgs {
     /// Commits or commit ranges to apply, in order.
     #[arg(value_name = "COMMIT", required_unless_present_any = ["continue_op", "abort"])]
     pub(crate) commits: Vec<String>,
+}
+
+/// Split an alias value using Git's `split_cmdline` rules.
+///
+/// Unquoted whitespace separates arguments, single quotes are literal, double quotes allow
+/// backslash escapes, and a backslash outside quotes escapes the next byte. Returns `None` for an
+/// unterminated quote or a trailing backslash, which Git also rejects.
+#[cfg(unix)]
+pub(crate) fn split_alias(value: &[u8]) -> Option<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut arguments = Vec::new();
+    let mut current = Vec::new();
+    let mut quoted: Option<u8> = None;
+    let mut started = false;
+    let mut index = 0;
+    while index < value.len() {
+        let byte = value[index];
+        match quoted {
+            Some(quote) => {
+                if byte == quote {
+                    quoted = None;
+                    index += 1;
+                } else if byte == b'\\' && quote != b'\'' {
+                    index += 1;
+                    let escaped = *value.get(index)?;
+                    current.push(escaped);
+                    index += 1;
+                } else {
+                    current.push(byte);
+                    index += 1;
+                }
+            }
+            None => {
+                if byte.is_ascii_whitespace() {
+                    if started {
+                        arguments.push(OsString::from_vec(std::mem::take(&mut current)));
+                        started = false;
+                    }
+                    index += 1;
+                } else if byte == b'\'' || byte == b'"' {
+                    quoted = Some(byte);
+                    started = true;
+                    index += 1;
+                } else if byte == b'\\' {
+                    index += 1;
+                    let escaped = *value.get(index)?;
+                    current.push(escaped);
+                    started = true;
+                    index += 1;
+                } else {
+                    current.push(byte);
+                    started = true;
+                    index += 1;
+                }
+            }
+        }
+    }
+    if quoted.is_some() {
+        return None;
+    }
+    if started {
+        arguments.push(OsString::from_vec(current));
+    }
+    Some(arguments)
 }
 
 #[derive(Args)]

@@ -494,9 +494,21 @@ pub(crate) fn run_git_command_with_env(
     extra_env: &[(&str, &str)],
 ) -> Result<GitCommandOutput> {
     let mut cmd = Command::new("git");
+    let context = crate::context::global();
+    // User overrides go first so the safety override below always wins if they conflict.
+    for entry in context.config_overrides() {
+        let argument = entry.as_argument();
+        cmd.arg("-c").arg(OsStr::from_bytes(argument.as_slice()));
+    }
     cmd.arg("-c").arg("protocol.ext.allow=never").args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    if let Some(git_dir) = context.git_dir() {
+        cmd.env("GIT_DIR", git_dir);
+    }
+    if let Some(work_tree) = context.work_tree() {
+        cmd.env("GIT_WORK_TREE", work_tree);
     }
     for (key, value) in extra_env {
         cmd.env(key, value);
