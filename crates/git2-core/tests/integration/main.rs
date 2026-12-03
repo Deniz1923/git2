@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod adoption;
 #[cfg(unix)]
+mod bisect;
+#[cfg(unix)]
 mod branch_switch_tag;
 #[cfg(unix)]
 mod clean;

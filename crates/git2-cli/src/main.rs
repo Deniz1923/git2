@@ -21,8 +21,9 @@ use self::cli::{Cli, Command};
 use self::commands::debug::run_debug;
 #[cfg(unix)]
 use self::commands::delegated::{
-    run_am, run_apply, run_cherry_pick, run_clone, run_fetch, run_format_patch, run_merge,
-    run_pull, run_push, run_range_diff, run_rebase, run_remote, run_revert, run_worktree,
+    run_am, run_apply, run_bisect, run_cherry_pick, run_clone, run_fetch, run_format_patch,
+    run_merge, run_pull, run_push, run_range_diff, run_rebase, run_remote, run_revert,
+    run_worktree,
 };
 use self::commands::docs::{run_completion, run_manpage};
 #[cfg(unix)]
@@ -296,6 +297,7 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Rebase(args) => ("rebase", args.json),
         Command::CherryPick(args) => ("cherry-pick", args.json),
         Command::Revert(args) => ("revert", args.json),
+        Command::Bisect(_) => ("bisect", false),
         Command::Config(_) => ("config", false),
         Command::RevParse(_) => ("rev-parse", false),
         Command::Reflog(_) => ("reflog", false),
@@ -576,6 +578,7 @@ fn run_remote_and_native(command: Command) -> anyhow::Result<()> {
         Command::FormatPatch { args } => run_format_patch(&args),
         #[cfg(unix)]
         Command::Am { args } => run_am(&args),
+        Command::Bisect(args) => run_bisect(args),
         Command::Debug(args) => run_debug(args.command),
         _ => unreachable!("main handles every other command"),
     }

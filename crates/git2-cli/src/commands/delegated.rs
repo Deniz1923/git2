@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use anyhow::Context;
+use git2_core::bisect::{self, BisectAction, BisectQuery, BisectStart, BisectTerm};
 use git2_core::delegate::{DelegateOutcome, DelegateStatus};
 use git2_core::history::{
     self, HistoryKind, HistoryOutcome, HistoryStatus, MergeOptions, PickOptions, RebaseOptions,
@@ -22,8 +23,8 @@ use git2_core::worktree::{self, PruneOptions, RemoveOptions};
 
 use super::{CliHandledError, EXIT_CONFLICT, ensure_no_pending};
 use crate::cli::{
-    ContinueAbortArgs, MergeArgs, PickArgs, PullArgs, PushArgs, RebaseArgs, RemoteArgs,
-    RemoteCommand, WorktreeArgs, WorktreeCommand,
+    BisectArgs, BisectCommand, ContinueAbortArgs, MergeArgs, PickArgs, PullArgs, PushArgs,
+    RebaseArgs, RemoteArgs, RemoteCommand, WorktreeArgs, WorktreeCommand,
 };
 use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
@@ -851,4 +852,86 @@ fn run_push_apply(
     options: &PushOptions,
 ) -> git2_core::Result<PushOutcome> {
     network::push(repository, options)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_bisect(args: BisectArgs) -> anyhow::Result<()> {
+    match args.command {
+        BisectCommand::Log(args) => run_bisect_query(BisectQuery::Log, &args.args),
+        BisectCommand::Terms(args) => run_bisect_query(BisectQuery::Terms, &args.args),
+        BisectCommand::Visualize(args) => run_bisect_query(BisectQuery::Visualize, &args.args),
+        BisectCommand::View(args) => run_bisect_query(BisectQuery::View, &args.args),
+        BisectCommand::Start(args) => {
+            let mut revisions = args.revisions.into_iter();
+            let start = BisectStart {
+                bad: revisions.next(),
+                good: revisions.collect(),
+                term_old: args.term_old,
+                term_new: args.term_new,
+                first_parent: args.first_parent,
+                no_checkout: args.no_checkout,
+            };
+            run_bisect_mutation(&BisectAction::Start(start))
+        }
+        BisectCommand::Good(args) => run_bisect_mutation(&BisectAction::Mark {
+            term: BisectTerm::Good,
+            revisions: args.revisions,
+        }),
+        BisectCommand::Bad(args) => run_bisect_mutation(&BisectAction::Mark {
+            term: BisectTerm::Bad,
+            revisions: args.revisions,
+        }),
+        BisectCommand::Old(args) => run_bisect_mutation(&BisectAction::Mark {
+            term: BisectTerm::Old,
+            revisions: args.revisions,
+        }),
+        BisectCommand::New(args) => run_bisect_mutation(&BisectAction::Mark {
+            term: BisectTerm::New,
+            revisions: args.revisions,
+        }),
+        BisectCommand::Skip(args) => run_bisect_mutation(&BisectAction::Skip(args.revisions)),
+        BisectCommand::Reset(args) => run_bisect_mutation(&BisectAction::Reset(args.commit)),
+        BisectCommand::Replay(args) => run_bisect_mutation(&BisectAction::Replay(args.file)),
+        BisectCommand::Run(args) => {
+            let mut command = args.command;
+            // A leading `--` is the caller's option barrier, not part of the script argv.
+            if command.first().is_some_and(|argument| argument == "--") {
+                command.remove(0);
+            }
+            run_bisect_mutation(&BisectAction::Run(command))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_bisect_query(query: BisectQuery, args: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let code = bisect::query(&cwd, query, args)
+        .context("could not run delegated git bisect inspection")?;
+    passthrough_exit(code)
+}
+
+#[cfg(unix)]
+fn run_bisect_mutation(action: &BisectAction) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    run_bisect_apply(&repository, action).context("could not run delegated git bisect")?;
+    Ok(())
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_bisect_apply(
+    repository: &LocalRepository,
+    action: &BisectAction,
+) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
+    bisect::execute_with_hook(repository, action, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_bisect_apply(
+    repository: &LocalRepository,
+    action: &BisectAction,
+) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
+    bisect::execute(repository, action)
 }

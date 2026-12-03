@@ -1,4 +1,6 @@
 #[cfg(unix)]
+mod bisect_cli;
+#[cfg(unix)]
 mod branch_switch_tag_cli;
 #[cfg(unix)]
 mod checkout_cli;
