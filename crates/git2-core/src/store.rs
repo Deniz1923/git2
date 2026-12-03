@@ -34,6 +34,9 @@ impl ObjectStore {
     ///
     /// Returns an error if no repository is found or its object format is unsupported.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self> {
+        #[cfg(unix)]
+        let repository = crate::repository::discover_gix(path.as_ref())?;
+        #[cfg(not(unix))]
         let repository =
             gix::discover(path.as_ref()).map_err(|error| Error::Gix(error.to_string()))?;
         Self::from_repository(repository)

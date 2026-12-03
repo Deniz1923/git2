@@ -15,6 +15,7 @@ pub mod clean;
 pub mod commit;
 #[cfg(unix)]
 pub mod consistency;
+pub mod context;
 #[cfg(unix)]
 pub mod diff;
 #[doc(hidden)]
