@@ -190,6 +190,7 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     verify_offline_clean(dir.path(), &no_path);
     verify_offline_stash(dir.path(), &no_path);
     verify_offline_branch_switch_tag(dir.path(), &no_path);
+    verify_offline_checkout(dir.path(), &no_path);
 
     let dry_restore = git2(
         dir.path(),
@@ -561,6 +562,38 @@ fn verify_offline_branch_switch_tag(repo_dir: &Path, no_path: &[(&str, &str)]) {
             .success()
     );
     assert!(git2(repo_dir, &["undo"], no_path).status.success());
+}
+
+// The strict checkout shim must forward to switch/restore without any installed git.
+fn verify_offline_checkout(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let switched = git2(repo_dir, &["checkout", "topic"], no_path);
+    assert!(
+        switched.status.success(),
+        "checkout topic: {}",
+        String::from_utf8_lossy(&switched.stderr)
+    );
+    assert!(
+        git2(repo_dir, &["checkout", "main"], no_path)
+            .status
+            .success()
+    );
+
+    fs::write(repo_dir.join("v1.txt"), b"checkout dirty\n").unwrap();
+    let restored = git2(repo_dir, &["checkout", "--", "v1.txt"], no_path);
+    assert!(
+        restored.status.success(),
+        "checkout -- v1.txt: {}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert_ne!(
+        fs::read(repo_dir.join("v1.txt")).unwrap(),
+        b"checkout dirty\n"
+    );
+    assert!(git2(repo_dir, &["undo"], no_path).status.success());
+    assert_eq!(
+        fs::read(repo_dir.join("v1.txt")).unwrap(),
+        b"checkout dirty\n"
+    );
 }
 
 fn verify_offline_milestone20(repo_dir: &Path, no_path: &[(&str, &str)]) {

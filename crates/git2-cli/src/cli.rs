@@ -20,7 +20,7 @@ pub(crate) struct HookCliFlags {
 #[derive(Parser)]
 #[command(name = "git2", version, about)]
 pub(crate) struct Cli {
-    /// Run as if git2 was started in <path>; may be repeated (each relative to the previous).
+    /// Run as if git2 was started in <path> (as `-C <path>`); may be repeated (each relative to the previous).
     #[arg(short = 'C', value_name = "PATH", allow_hyphen_values = true)]
     pub(crate) change_directory: Vec<OsString>,
 
@@ -218,6 +218,10 @@ pub(crate) enum Command {
     /// Switch branches or detach HEAD safely with dirty-worktree overwrite protection.
     #[cfg(unix)]
     Switch(SwitchArgs),
+
+    /// Strict, unambiguous compatibility shim that forwards to `switch`/`restore`.
+    #[cfg(unix)]
+    Checkout(CheckoutArgs),
 
     /// List, create (lightweight or annotated), or delete tags.
     #[cfg(unix)]
@@ -493,6 +497,12 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Revert(PickArgs),
 
+    /// Print a shell completion script for the full command tree.
+    Completion(CompletionArgs),
+
+    /// Write manpages for `git2` and every subcommand into a directory.
+    Manpage(ManpageArgs),
+
     /// Inspect the object layer while the user-facing commands are built.
     Debug(DebugArgs),
 
@@ -764,6 +774,36 @@ pub(crate) struct SwitchArgs {
     /// Target branch or commit/tag revision.
     #[arg(value_name = "TARGET")]
     pub(crate) target: Option<String>,
+}
+
+/// Raw arguments for the strict `checkout` shim.
+///
+/// The shim deliberately parses its own arguments so it can refuse ambiguous branch-vs-path
+/// forms with one exact `switch`/`restore` hint instead of guessing.
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct CheckoutArgs {
+    /// Checkout arguments (`<branch>`, `-b <new>`, `--detach`, or `[<tree-ish>] -- <path>...`).
+    #[arg(
+        value_name = "ARG",
+        allow_hyphen_values = true,
+        trailing_var_arg = true
+    )]
+    pub(crate) args: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub(crate) struct CompletionArgs {
+    /// Shell whose completion script should be printed.
+    #[arg(value_name = "SHELL", value_enum)]
+    pub(crate) shell: clap_complete::Shell,
+}
+
+#[derive(Args)]
+pub(crate) struct ManpageArgs {
+    /// Destination directory for `git2.1` and `git2-<subcommand>.1`.
+    #[arg(value_name = "DIRECTORY")]
+    pub(crate) directory: PathBuf,
 }
 
 #[cfg(unix)]

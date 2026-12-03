@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod branch_switch_tag_cli;
 #[cfg(unix)]
+mod checkout_cli;
+#[cfg(unix)]
 mod clean_cli;
 #[cfg(unix)]
 mod cli;
@@ -8,6 +10,8 @@ mod cli;
 mod commit_amend_cli;
 #[cfg(unix)]
 mod commit_log_cli;
+#[cfg(unix)]
+mod completion_cli;
 #[cfg(all(unix, debug_assertions))]
 mod crash_recovery;
 #[cfg(unix)]

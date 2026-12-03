@@ -24,12 +24,13 @@ use self::commands::delegated::{
     run_cherry_pick, run_clone, run_fetch, run_merge, run_pull, run_push, run_rebase, run_remote,
     run_revert,
 };
+use self::commands::docs::{run_completion, run_manpage};
 #[cfg(unix)]
 use self::commands::init::run_init;
 #[cfg(unix)]
 use self::commands::local::{
-    run_add, run_branch, run_clean, run_commit, run_diff, run_log, run_reset, run_show, run_stash,
-    run_status, run_switch, run_tag,
+    run_add, run_branch, run_checkout, run_clean, run_commit, run_diff, run_log, run_reset,
+    run_show, run_stash, run_status, run_switch, run_tag,
 };
 #[cfg(unix)]
 use self::commands::recovery::{
@@ -265,6 +266,7 @@ fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
         Command::Log { .. } => ("log", false),
         Command::Branch(_) => ("branch", false),
         Command::Switch(_) => ("switch", false),
+        Command::Checkout(_) => ("checkout", false),
         Command::Tag(_) => ("tag", false),
         Command::Restore(args) => ("restore", args.json),
         Command::Reset { .. } => ("reset", false),
@@ -288,6 +290,8 @@ fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
         Command::Rebase(args) => ("rebase", args.json),
         Command::CherryPick(args) => ("cherry-pick", args.json),
         Command::Revert(args) => ("revert", args.json),
+        Command::Completion(_) => ("completion", false),
+        Command::Manpage(_) => ("manpage", false),
         Command::Debug(_) => ("debug", false),
         Command::External(_) => ("", false),
     }
@@ -340,6 +344,8 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Command::Branch(args) => run_branch(&args),
         #[cfg(unix)]
         Command::Switch(args) => run_switch(args),
+        #[cfg(unix)]
+        Command::Checkout(args) => run_checkout(&args),
         #[cfg(unix)]
         Command::Tag(args) => run_tag(&args),
         #[cfg(unix)]
@@ -395,6 +401,8 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
         } => run_diff(staged, view.as_deref(), stat, json, &args, &paths),
         #[cfg(unix)]
         Command::Show { view, json, object } => run_show(view.as_deref(), json, object.as_deref()),
+        Command::Completion(args) => run_completion(&args),
+        Command::Manpage(args) => run_manpage(&args),
         other => run_remote_and_native(other),
     }
 }
