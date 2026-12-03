@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use anyhow::Context;
+use git2_core::delegate::{DelegateOutcome, DelegateStatus};
 use git2_core::history::{
     self, HistoryKind, HistoryOutcome, HistoryStatus, MergeOptions, PickOptions, RebaseOptions,
 };
@@ -12,6 +13,7 @@ use git2_core::network::{
     self, CloneOptions, FetchOptions, FetchOutcome, PullMode, PullOptions, PullOutcome,
     PushOptions, PushOutcome,
 };
+use git2_core::patches::{self, AmAction, ApplyMode};
 use git2_core::range_diff;
 use git2_core::remote::{self, RemoteAction, RemoteOutput};
 use git2_core::repository::LocalRepository;
@@ -340,6 +342,151 @@ pub(crate) fn run_revert(args: &PickArgs) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
+pub(crate) fn run_apply(args: &[OsString]) -> anyhow::Result<()> {
+    if patches::apply_mode(args).context("could not classify apply arguments")?
+        == ApplyMode::Inspect
+    {
+        let cwd = std::env::current_dir().context("could not determine current directory")?;
+        let code = patches::apply_passthrough(&cwd, args).context("read-only git apply failed")?;
+        return passthrough_exit(code);
+    }
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let outcome =
+        run_apply_apply(&repository, args).context("could not apply patch through Git")?;
+    report_apply(&outcome)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_format_patch(args: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current directory")?;
+    let code = patches::format_patch(&cwd, args).context("git format-patch failed")?;
+    passthrough_exit(code)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_am(args: &[OsString]) -> anyhow::Result<()> {
+    match patches::am_action(args).context("could not classify am arguments")? {
+        AmAction::ShowCurrentPatch => {
+            let cwd = std::env::current_dir().context("could not determine current directory")?;
+            let code = patches::am_show_current_patch(&cwd, args)
+                .context("git am --show-current-patch failed")?;
+            passthrough_exit(code)
+        }
+        AmAction::Start => {
+            ensure_no_pending()?;
+            let repository = LocalRepository::discover(".")
+                .context("could not open this supported Git repository")?;
+            let outcome = run_am_start_apply(&repository, args)
+                .context("could not apply mailbox through Git")?;
+            report_am(&outcome)
+        }
+        AmAction::Continue => {
+            let recovery =
+                RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+            let outcome =
+                run_am_continue_apply(&recovery).context("could not continue am through Git")?;
+            report_am(&outcome)
+        }
+        AmAction::Skip => {
+            let recovery =
+                RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+            let outcome =
+                run_am_skip_apply(&recovery).context("could not skip the current am patch")?;
+            report_am(&outcome)
+        }
+        AmAction::Abort => {
+            let recovery =
+                RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+            let outcome = patches::am_abort(&recovery).context("could not abort am")?;
+            report_am(&outcome)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn report_apply(outcome: &DelegateOutcome) -> anyhow::Result<()> {
+    match outcome.status {
+        DelegateStatus::Applied => println!(
+            "applied patch at view {} as operation {}",
+            outcome.after_view,
+            outcome
+                .operation_id
+                .context("applied patch has no operation")?
+        ),
+        DelegateStatus::UpToDate => {
+            println!("apply: no changes at view {}", outcome.after_view);
+        }
+        DelegateStatus::Aborted => println!(
+            "aborted apply; restored pre-operation view {}",
+            outcome.before_view
+        ),
+        DelegateStatus::Stopped => {
+            report_conflicts(outcome, "apply")?;
+            {
+                let mut stderr = io::stderr().lock();
+                writeln!(
+                    stderr,
+                    "Run `git2 recover --rollback` to undo, or resolve the conflicts and run `git2 recover` to finalize."
+                )?;
+            }
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn report_am(outcome: &DelegateOutcome) -> anyhow::Result<()> {
+    match outcome.status {
+        DelegateStatus::Applied => println!(
+            "am at view {} as operation {}",
+            outcome.after_view,
+            outcome
+                .operation_id
+                .context("applied am has no operation")?
+        ),
+        DelegateStatus::UpToDate => {
+            println!("am: no changes at view {}", outcome.after_view);
+        }
+        DelegateStatus::Aborted => println!(
+            "aborted am; restored pre-operation view {}",
+            outcome.before_view
+        ),
+        DelegateStatus::Stopped => {
+            report_conflicts(outcome, "am")?;
+            {
+                let mut stderr = io::stderr().lock();
+                writeln!(
+                    stderr,
+                    "Resolve them with `git add <path>`, then run `git2 am --continue`; run `git2 am --skip` to drop this patch; or run `git2 am --abort` to restore view {}",
+                    outcome.before_view
+                )?;
+            }
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn report_conflicts(outcome: &DelegateOutcome, label: &str) -> anyhow::Result<()> {
+    let mut stderr = io::stderr().lock();
+    if outcome.conflicts.is_empty() {
+        writeln!(stderr, "{label} stopped with conflicts")?;
+    } else {
+        writeln!(stderr, "{label} stopped with conflicts in:")?;
+        for path in &outcome.conflicts {
+            stderr.write_all(b"  ")?;
+            stderr.write_all(path.as_slice())?;
+            stderr.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn history_action(
     action: &ContinueAbortArgs,
     kind: HistoryKind,
@@ -502,6 +649,58 @@ fn run_history_continue_apply(
     quiet: bool,
 ) -> git2_core::Result<HistoryOutcome> {
     history::continue_operation_quiet(recovery, kind, quiet)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_apply_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<DelegateOutcome> {
+    patches::apply_with_hook(repository, args, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_apply_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<DelegateOutcome> {
+    patches::apply(repository, args)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_am_start_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<DelegateOutcome> {
+    patches::am_start_with_hook(repository, args, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_am_start_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<DelegateOutcome> {
+    patches::am_start(repository, args)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_am_continue_apply(recovery: &RecoveryRepository) -> git2_core::Result<DelegateOutcome> {
+    patches::am_continue_with_hook(recovery, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_am_continue_apply(recovery: &RecoveryRepository) -> git2_core::Result<DelegateOutcome> {
+    patches::am_continue(recovery)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_am_skip_apply(recovery: &RecoveryRepository) -> git2_core::Result<DelegateOutcome> {
+    patches::am_skip_with_hook(recovery, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_am_skip_apply(recovery: &RecoveryRepository) -> git2_core::Result<DelegateOutcome> {
+    patches::am_skip(recovery)
 }
 
 #[cfg(all(unix, debug_assertions))]

@@ -33,6 +33,7 @@ mod linked_worktrees_cli;
 mod mv_cli;
 #[cfg(unix)]
 mod network_cli;
+mod patches_cli;
 #[cfg(unix)]
 mod plumbing_cli;
 #[cfg(unix)]

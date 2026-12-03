@@ -21,8 +21,8 @@ use self::cli::{Cli, Command};
 use self::commands::debug::run_debug;
 #[cfg(unix)]
 use self::commands::delegated::{
-    run_cherry_pick, run_clone, run_fetch, run_merge, run_pull, run_push, run_range_diff,
-    run_rebase, run_remote, run_revert,
+    run_am, run_apply, run_cherry_pick, run_clone, run_fetch, run_format_patch, run_merge,
+    run_pull, run_push, run_range_diff, run_rebase, run_remote, run_revert,
 };
 use self::commands::docs::{run_completion, run_manpage};
 #[cfg(unix)]
@@ -310,6 +310,9 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Archive(_) => ("archive", false),
         Command::Completion(_) => ("completion", false),
         Command::Manpage(_) => ("manpage", false),
+        Command::Apply { .. } => ("apply", false),
+        Command::FormatPatch { .. } => ("format-patch", false),
+        Command::Am { .. } => ("am", false),
         Command::Debug(_) => ("debug", false),
         Command::External(_) => ("", false),
     }
@@ -505,6 +508,12 @@ fn run_remote_and_native(command: Command) -> anyhow::Result<()> {
         Command::CherryPick(args) => run_cherry_pick(&args),
         #[cfg(unix)]
         Command::Revert(args) => run_revert(&args),
+        #[cfg(unix)]
+        Command::Apply { args } => run_apply(&args),
+        #[cfg(unix)]
+        Command::FormatPatch { args } => run_format_patch(&args),
+        #[cfg(unix)]
+        Command::Am { args } => run_am(&args),
         Command::Debug(args) => run_debug(args.command),
         _ => unreachable!("main handles every other command"),
     }
