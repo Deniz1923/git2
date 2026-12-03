@@ -107,6 +107,256 @@ impl FromStr for RenameThreshold {
     }
 }
 
+/// Word-diff rendering mode accepted by `--word-diff`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WordDiffArg {
+    Plain,
+    Porcelain,
+    None,
+}
+
+#[cfg(unix)]
+impl FromStr for WordDiffArg {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "plain" => Ok(Self::Plain),
+            "porcelain" => Ok(Self::Porcelain),
+            "none" => Ok(Self::None),
+            "color" => {
+                Err("--word-diff=color is not implemented; use plain or porcelain".to_owned())
+            }
+            other => Err(format!(
+                "invalid word-diff mode {other:?}; expected plain, porcelain, or none"
+            )),
+        }
+    }
+}
+
+/// Line diff algorithm accepted by `--diff-algorithm`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DiffAlgorithmArg {
+    Myers,
+    Minimal,
+    Histogram,
+}
+
+#[cfg(unix)]
+impl FromStr for DiffAlgorithmArg {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "myers" | "default" => Ok(Self::Myers),
+            "minimal" => Ok(Self::Minimal),
+            "histogram" => Ok(Self::Histogram),
+            "patience" => Err(
+                "--diff-algorithm=patience is not supported by the bundled diff engine".to_owned(),
+            ),
+            other => Err(format!(
+                "invalid diff algorithm {other:?}; expected myers, minimal, or histogram"
+            )),
+        }
+    }
+}
+
+/// Shared `diff`/`show` formatting and rename-detection flags.
+#[cfg(unix)]
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Args, Debug, Clone)]
+pub(crate) struct DiffCliArgs {
+    /// Show a compact diffstat instead of the full patch.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "80",
+        require_equals = true,
+        value_name = "WIDTH"
+    )]
+    pub(crate) stat: Option<usize>,
+
+    /// Show only changed path names.
+    #[arg(long)]
+    pub(crate) name_only: bool,
+
+    /// Show a status letter and path for each change.
+    #[arg(long)]
+    pub(crate) name_status: bool,
+
+    /// Show added and deleted line counts per file.
+    #[arg(long)]
+    pub(crate) numstat: bool,
+
+    /// Show raw mode and object ID records.
+    #[arg(long)]
+    pub(crate) raw: bool,
+
+    /// Show only the one-line diffstat summary.
+    #[arg(long)]
+    pub(crate) shortstat: bool,
+
+    /// Show create, delete, mode-change, rename, and copy summaries.
+    #[arg(long)]
+    pub(crate) summary: bool,
+
+    /// Detect renames with an optional similarity threshold (default 50%).
+    #[arg(
+        short = 'M',
+        long = "find-renames",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        value_name = "n"
+    )]
+    pub(crate) find_renames: Option<RenameThreshold>,
+
+    /// Detect copies with an optional similarity threshold (default 50%).
+    #[arg(
+        short = 'C',
+        long = "find-copies",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        value_name = "n"
+    )]
+    pub(crate) find_copies: Option<RenameThreshold>,
+
+    /// Search every source file for copies, not only modified or deleted files.
+    #[arg(long)]
+    pub(crate) find_copies_harder: bool,
+
+    /// Disable rename and copy detection.
+    #[arg(long = "no-renames")]
+    pub(crate) no_renames: bool,
+
+    /// Number of context lines in unified hunks.
+    #[arg(short = 'U', long = "unified", value_name = "n")]
+    pub(crate) unified: Option<usize>,
+
+    /// Render word-level changes (`plain`, `porcelain`, or `none`).
+    #[arg(
+        long = "word-diff",
+        num_args = 0..=1,
+        default_missing_value = "plain",
+        require_equals = true,
+        value_name = "MODE"
+    )]
+    pub(crate) word_diff: Option<WordDiffArg>,
+
+    /// Regex defining words for `--word-diff`.
+    #[arg(long = "word-diff-regex", value_name = "RE")]
+    pub(crate) word_diff_regex: Option<String>,
+
+    /// Use the minimal Myers diff algorithm.
+    #[arg(long, conflicts_with_all = ["histogram", "diff_algorithm"])]
+    pub(crate) minimal: bool,
+
+    /// Use the patience diff algorithm (unsupported by the bundled engine).
+    #[arg(long, conflicts_with_all = ["minimal", "histogram", "diff_algorithm"])]
+    pub(crate) patience: bool,
+
+    /// Use the histogram diff algorithm.
+    #[arg(long, conflicts_with_all = ["minimal", "diff_algorithm"])]
+    pub(crate) histogram: bool,
+
+    /// Select the line diff algorithm (`myers`, `minimal`, or `histogram`).
+    #[arg(long = "diff-algorithm", value_name = "ALGORITHM", conflicts_with_all = ["minimal", "histogram"])]
+    pub(crate) diff_algorithm: Option<DiffAlgorithmArg>,
+
+    /// Suppress patch and stat output (`-s`).
+    #[arg(short = 's', long = "no-patch")]
+    pub(crate) no_patch: bool,
+}
+
+#[cfg(unix)]
+impl DiffCliArgs {
+    pub(crate) fn has_format(&self) -> bool {
+        self.stat.is_some()
+            || self.name_only
+            || self.name_status
+            || self.numstat
+            || self.raw
+            || self.shortstat
+            || self.summary
+            || self.no_patch
+    }
+
+    pub(crate) fn explicit_renames(&self) -> Option<git2_core::diff::RewriteMode> {
+        use git2_core::diff::RewriteMode;
+        if self.no_renames {
+            Some(RewriteMode::Off)
+        } else if self.find_copies_harder {
+            Some(RewriteMode::CopiesHarder)
+        } else if self.find_copies.is_some() {
+            Some(RewriteMode::Copies)
+        } else if self.find_renames.is_some() {
+            Some(RewriteMode::Renames)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn apply<'a>(
+        &'a self,
+        options: &mut git2_core::diff::DiffOptions<'a>,
+    ) -> Result<(), String> {
+        use git2_core::diff::{DiffAlgorithm, DiffFormat, WordDiffMode};
+        options.stat = self.stat.is_some();
+        options.stat_width = self.stat.unwrap_or(80);
+        options.format = if self.raw {
+            DiffFormat::Raw
+        } else if self.name_status {
+            DiffFormat::NameStatus
+        } else if self.name_only {
+            DiffFormat::NameOnly
+        } else if self.numstat {
+            DiffFormat::Numstat
+        } else {
+            DiffFormat::Patch
+        };
+        options.patch = !self.has_format();
+        options.summary = self.summary;
+        options.shortstat = self.shortstat;
+        if let Some(unified) = self.unified {
+            options.unified = unified;
+        }
+        if let Some(mode) = self.explicit_renames() {
+            options.renames = mode;
+        }
+        options.rename_threshold = self.find_renames.map(|value| value.0);
+        options.copy_threshold = self
+            .find_copies
+            .map(|value| value.0)
+            .or(options.rename_threshold);
+        options.word_diff = match self.word_diff {
+            Some(WordDiffArg::Plain) => WordDiffMode::Plain,
+            Some(WordDiffArg::Porcelain) => WordDiffMode::Porcelain,
+            None if self.word_diff_regex.is_some() => WordDiffMode::Plain,
+            Some(WordDiffArg::None) | None => WordDiffMode::None,
+        };
+        options.word_diff_regex = self.word_diff_regex.as_deref();
+        if self.patience {
+            return Err(
+                "--patience is not supported by the bundled diff engine; use --histogram or --minimal"
+                    .to_owned(),
+            );
+        }
+        options.algorithm = if self.minimal {
+            DiffAlgorithm::Minimal
+        } else if self.histogram {
+            DiffAlgorithm::Histogram
+        } else {
+            match self.diff_algorithm {
+                Some(DiffAlgorithmArg::Minimal) => DiffAlgorithm::Minimal,
+                Some(DiffAlgorithmArg::Histogram) => DiffAlgorithm::Histogram,
+                Some(DiffAlgorithmArg::Myers) | None => DiffAlgorithm::Myers,
+            }
+        };
+        Ok(())
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Capture a recovery baseline for an existing supported Git repository.
@@ -456,9 +706,9 @@ pub(crate) enum Command {
         #[arg(long, value_name = "VIEW", conflicts_with = "staged")]
         view: Option<String>,
 
-        /// Show a compact diffstat instead of the full patch.
-        #[arg(long)]
-        stat: bool,
+        /// Rich patch, rename, and formatting options.
+        #[command(flatten)]
+        format: DiffCliArgs,
 
         /// Emit versioned RFC 8259 JSON diffstat (`--stat` is required).
         #[arg(long, requires = "stat")]
@@ -483,6 +733,30 @@ pub(crate) enum Command {
         /// Emit versioned RFC 8259 JSON (`--view` is required).
         #[arg(long, requires = "view")]
         json: bool,
+
+        /// Rich patch, rename, and formatting options for commit diffs.
+        #[command(flatten)]
+        format: DiffCliArgs,
+
+        /// Print the oneline header instead of the medium commit header.
+        #[arg(long)]
+        oneline: bool,
+
+        /// Print a custom commit header (supports `%H`, `%h`, `%s`, `%an`, `%ae`, `%ad`, `%n`, `%%`).
+        #[arg(long = "format", value_name = "FORMAT", conflicts_with = "oneline")]
+        pretty: Option<String>,
+
+        /// Show a separate diff against each parent of a merge commit.
+        #[arg(short = 'm')]
+        separate: bool,
+
+        /// Compare a merge commit only with its first parent.
+        #[arg(long)]
+        first_parent: bool,
+
+        /// Force the default dense combined diff for merge commits (`--cc`).
+        #[arg(long)]
+        cc: bool,
 
         /// Revision/object ID to inspect, or literal file path when `--view` is given.
         #[arg(value_name = "OBJECT")]
