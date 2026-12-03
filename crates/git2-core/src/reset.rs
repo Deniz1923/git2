@@ -27,9 +27,6 @@ use crate::store::{BoundedReader, ObjectStore};
 use crate::transaction::{self, Action, EntryState, Failpoint, MutationPlan, escape_path_bytes};
 use crate::{Error, Result};
 
-/// Maximum first-parent hops permitted in a `~N` revision expression.
-pub const MAX_FIRST_PARENT_STEPS: usize = 10_000;
-
 /// Mode controlling which repository surfaces `git2 reset` updates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetMode {
@@ -61,27 +58,15 @@ pub struct ResetOutcome {
     pub after_view: ContentId,
 }
 
-/// Resolve a commit revision restricted to `HEAD`, full 40-hex commit IDs,
-/// local branch or tag names, and optional `~N` suffixes up to
-/// [`MAX_FIRST_PARENT_STEPS`].
+/// Resolve a commit revision using Git's full revision grammar.
 ///
 /// # Errors
 ///
-/// Returns an error if the revision uses unsupported syntax, names an unborn or unknown
-/// reference, does not resolve to a commit object, or exceeds `~N` parent history/bounds.
+/// Returns an error if the revision is unknown, ambiguous, or does not resolve to a commit.
 pub fn resolve_commit(repo: &LocalRepository, rev: &str) -> Result<GitOid> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    resolve_commit_with_reader(repo, &mut reader, rev)
-}
-
-pub(crate) fn resolve_commit_with_reader(
-    repo: &LocalRepository,
-    reader: &mut BoundedReader,
-    rev: &str,
-) -> Result<GitOid> {
-    let meta = repo.meta_root()?;
-    crate::refs::resolve_revision_oid(&meta, reader, rev, true)
+    crate::refs::resolve_revision_oid_with_reader(repo, &mut reader, rev, true)
 }
 
 /// Apply `git2 reset` cleanly without failure injection.
@@ -118,7 +103,8 @@ pub fn apply_with_hook(
 
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let target_commit = resolve_commit_with_reader(repo, &mut reader, rev)?;
+    let target_commit =
+        crate::refs::resolve_revision_oid_with_reader(repo, &mut reader, rev, true)?;
     let commit_obj = reader.read(target_commit)?;
     if commit_obj.kind != ObjectKind::Commit {
         return Err(Error::UnsupportedRepository(format!(
@@ -183,37 +169,6 @@ pub fn apply_with_hook(
         target_commit,
         after_view: target_view_id,
     })
-}
-
-pub(crate) fn parse_tilde_suffix(rev: &str) -> Result<(&str, usize)> {
-    let Some(tilde) = rev.find('~') else {
-        return Ok((rev, 0));
-    };
-    let base = &rev[..tilde];
-    let suffix = &rev[tilde + 1..];
-    if base.is_empty() || suffix.contains('~') {
-        return Err(Error::UnsupportedRepository(format!(
-            "unsupported revision syntax {rev:?}"
-        )));
-    }
-    let steps = if suffix.is_empty() {
-        1
-    } else {
-        if !suffix.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::UnsupportedRepository(format!(
-                "invalid ~N count in revision {rev:?}"
-            )));
-        }
-        suffix.parse::<usize>().map_err(|_| {
-            Error::UnsupportedRepository(format!("revision count out of range in {rev:?}"))
-        })?
-    };
-    if steps > MAX_FIRST_PARENT_STEPS {
-        return Err(Error::UnsupportedRepository(format!(
-            "revision {rev:?} exceeds maximum {MAX_FIRST_PARENT_STEPS} first-parent steps"
-        )));
-    }
-    Ok((base, steps))
 }
 
 pub(crate) fn resolve_ref_chain(

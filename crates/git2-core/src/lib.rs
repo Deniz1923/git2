@@ -94,6 +94,9 @@ pub mod view_inspect;
 #[cfg(unix)]
 pub use commit::CommitOptions;
 
+#[cfg(unix)]
+pub use refs::{RevisionSet, resolve_revision_oid, resolve_revision_set};
+
 /// Structured details carried by [`Error::PendingTransaction`].
 #[derive(Debug)]
 pub struct PendingDetails {

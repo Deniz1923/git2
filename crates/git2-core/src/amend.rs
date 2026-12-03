@@ -13,14 +13,11 @@ use crate::commit::{
     persist_commit_view, persist_pending_objects, resolve_signature,
 };
 use crate::hooks;
-use crate::object::{
-    Commit, GitOid, ObjectFormat, ObjectKind, RawObject, Signature, hash_object_in,
-};
-use crate::paths::CheckedRoot;
-use crate::recovery::{RecoveryStore, View};
+use crate::object::{Commit, GitOid, ObjectKind, RawObject, Signature, hash_object_in};
+use crate::recovery::RecoveryStore;
 use crate::reflog;
 use crate::repository::{LocalRepository, known_cas_for_view};
-use crate::reset::{plan_head_update, resolve_ref_chain, trim_newline};
+use crate::reset::plan_head_update;
 use crate::restore::{decode_view_index_readonly, ensure_no_foreign_locks};
 use crate::retention::MAX_OBJECT_BYTES;
 use crate::signing::{self, SigningChoice};
@@ -100,13 +97,9 @@ pub fn apply_with_options_with_hook(
     repo.import_external_changes_locked(&store, &lock)?;
     let mut final_message = None;
     if options.hooks.enabled() {
-        let policy = store.policy()?;
         let initial = match message {
             AmendMessage::Message(text) => normalize_message(text)?,
-            AmendMessage::NoEdit => {
-                let (_, live_view) = repo.capture_live_view_readonly(policy)?;
-                read_head_message(repo, &live_view)?
-            }
+            AmendMessage::NoEdit => read_head_message(repo)?,
             AmendMessage::Bytes(bytes) => BString::from(bytes),
         };
         final_message =
@@ -124,15 +117,12 @@ pub fn apply_with_options_with_hook(
 
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let meta = repo.meta_root()?;
     let choice = signing::resolve_commit_signing(repo, options.sign);
     // The hook-edited message (when present) is the one signed and written; the original
     // `AmendMessage` only decides how the initial hook input was derived.
     let amended = build_amended_commit(
         repo,
-        &meta,
         &mut reader,
-        &live_view,
         live_index.as_ref(),
         &committer,
         effective_message,
@@ -199,11 +189,19 @@ pub fn apply_with_options_with_hook(
     })
 }
 
-fn read_head_message(repo: &LocalRepository, live_view: &View) -> Result<BString> {
-    let meta = repo.meta_root()?;
+fn resolve_amend_head(repo: &LocalRepository, reader: &mut BoundedReader) -> Result<GitOid> {
+    if repo.inner.head().is_ok_and(|head| head.is_unborn()) {
+        return Err(Error::UnsupportedRepository(
+            "nothing to amend (unborn HEAD)".to_owned(),
+        ));
+    }
+    crate::refs::resolve_revision_oid_with_reader(repo, reader, "HEAD", true)
+}
+
+fn read_head_message(repo: &LocalRepository) -> Result<BString> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let head_oid = resolve_head_commit(&meta, live_view.head.as_slice(), live_view.object_format)?;
+    let head_oid = resolve_amend_head(repo, &mut reader)?;
     let object = reader.read(head_oid)?;
     if object.kind != ObjectKind::Commit {
         return Err(Error::CorruptObject(format!(
@@ -224,15 +222,13 @@ struct AmendedCommit {
 #[allow(clippy::too_many_arguments)]
 fn build_amended_commit(
     repo: &LocalRepository,
-    meta: &CheckedRoot,
     reader: &mut BoundedReader,
-    live_view: &View,
     live_index: Option<&gix::index::State>,
     committer: &Signature,
     message: AmendMessage<'_>,
     choice: &SigningChoice,
 ) -> Result<AmendedCommit> {
-    let head_oid = resolve_head_commit(meta, live_view.head.as_slice(), live_view.object_format)?;
+    let head_oid = resolve_amend_head(repo, reader)?;
     let head_object = reader.read(head_oid)?;
     if head_object.kind != ObjectKind::Commit {
         return Err(Error::CorruptObject(format!(
@@ -310,20 +306,6 @@ fn build_amended_commit(
         generated,
         message: message_bytes,
     })
-}
-
-fn resolve_head_commit(
-    meta: &CheckedRoot,
-    raw_head: &[u8],
-    format: ObjectFormat,
-) -> Result<GitOid> {
-    let trimmed = trim_newline(raw_head);
-    if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = resolve_ref_chain(meta, target_ref, format)?;
-        oid.ok_or_else(|| Error::UnsupportedRepository("nothing to amend (unborn HEAD)".to_owned()))
-    } else {
-        GitOid::from_hex(trimmed)
-    }
 }
 
 fn is_signature_header(name: &[u8]) -> bool {

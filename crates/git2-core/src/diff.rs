@@ -125,7 +125,6 @@ pub fn resolve_diff_args(
         return Ok((commits, after_separator.to_vec()));
     }
 
-    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let worktree = CheckedRoot::open(repo.workdir())?;
@@ -134,7 +133,7 @@ pub fn resolve_diff_args(
 
     for arg in args {
         let revision = arg.to_str().and_then(|rev| {
-            refs::resolve_revision_oid(&meta, &mut reader, rev, true)
+            refs::resolve_revision_oid_with_reader(repo, &mut reader, rev, true)
                 .ok()
                 .map(|_| rev.to_owned())
         });
@@ -315,13 +314,13 @@ fn collect_sides(
 ) -> Result<(Side, Side)> {
     if let [old_rev, new_rev] = options.commits {
         return Ok((
-            tree_for_revision(meta, reader, old_rev, specs)?,
-            tree_for_revision(meta, reader, new_rev, specs)?,
+            tree_for_revision(repo, reader, old_rev, specs)?,
+            tree_for_revision(repo, reader, new_rev, specs)?,
         ));
     }
     let index = read_index(meta, repo.object_format())?;
     let old = if let Some(rev) = options.commits.first() {
-        tree_for_revision(meta, reader, rev, specs)?
+        tree_for_revision(repo, reader, rev, specs)?
     } else if options.staged {
         head_tree(meta, reader, specs)?
     } else {
@@ -476,12 +475,12 @@ fn head_tree(meta: &CheckedRoot, reader: &mut BoundedReader, specs: &[BString]) 
 }
 
 fn tree_for_revision(
-    meta: &CheckedRoot,
+    repo: &LocalRepository,
     reader: &mut BoundedReader,
     rev: &str,
     specs: &[BString],
 ) -> Result<Side> {
-    let oid = refs::resolve_revision_oid(meta, reader, rev, true)?;
+    let oid = refs::resolve_revision_oid_with_reader(repo, reader, rev, true)?;
     let object = reader.read(oid)?;
     let tree = match object.kind {
         ObjectKind::Commit => Commit::parse(&object.data)?.tree,

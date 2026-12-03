@@ -157,10 +157,10 @@ pub fn apply_with_options_with_hook(
     let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let old_commit =
-        resolve_head_commit_oid(&meta, &live_view).unwrap_or_else(|_| ObjectFormat::Sha1.zero());
+    let old_commit = refs::resolve_revision_oid_with_reader(repo, &mut reader, "HEAD", true)
+        .unwrap_or_else(|_| ObjectFormat::Sha1.zero());
 
-    let resolved = resolve_switch_target(&meta, &mut reader, &live_view, target)?;
+    let resolved = resolve_switch_target(repo, &mut reader, &live_view, target)?;
     if resolved.no_op {
         let outcome = SwitchOutcome {
             operation_id: expected_head,
@@ -230,16 +230,6 @@ pub fn apply_with_options_with_hook(
     };
     drop(lock);
     finish_switch(outcome, repo, options, old_commit)
-}
-
-fn resolve_head_commit_oid(meta: &CheckedRoot, live_view: &View) -> Result<GitOid> {
-    let trimmed = trim_newline(live_view.head.as_slice());
-    if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = crate::reset::resolve_ref_chain(meta, target_ref, live_view.object_format)?;
-        oid.ok_or_else(|| Error::UnsupportedRepository("HEAD is unborn".to_owned()))
-    } else {
-        GitOid::from_hex(trimmed)
-    }
 }
 
 fn finish_switch(
@@ -383,7 +373,7 @@ fn switch_reflog_actions(
 
 #[allow(clippy::too_many_lines)]
 fn resolve_switch_target(
-    meta: &CheckedRoot,
+    repo: &LocalRepository,
     reader: &mut BoundedReader,
     live_view: &View,
     target: &SwitchTarget,
@@ -434,7 +424,7 @@ fn resolve_switch_target(
             )?;
 
             let rev = start_point.as_deref().unwrap_or("HEAD");
-            let target_commit = refs::resolve_revision_oid(meta, reader, rev, true)?;
+            let target_commit = refs::resolve_revision_oid_with_reader(repo, reader, rev, true)?;
             let oid_line = BString::from(format!("{target_commit}\n"));
             let new_head = BString::from(format!("ref: refs/heads/{name}\n"));
 
@@ -480,7 +470,7 @@ fn resolve_switch_target(
         }
         SwitchTarget::Detach { commit } => {
             let rev = commit.as_deref().unwrap_or("HEAD");
-            let target_commit = refs::resolve_revision_oid(meta, reader, rev, true)?;
+            let target_commit = refs::resolve_revision_oid_with_reader(repo, reader, rev, true)?;
             let new_head = BString::from(format!("{target_commit}\n"));
             let no_op = live_view.head == new_head;
             let command = match commit {

@@ -6,12 +6,9 @@
 
 use crate::diff::{self, EMPTY_TREE};
 use crate::log::format_git_date;
-use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tag, Tree};
-use crate::paths::CheckedRoot;
-use crate::recovery::MAX_CAS_BYTES;
+use crate::object::{Commit, GitOid, ObjectKind, Tag, Tree};
 use crate::refs;
 use crate::repository::LocalRepository;
-use crate::reset::{resolve_ref_chain, trim_newline};
 use crate::retention::MAX_OBJECT_BYTES;
 use crate::store::{BoundedReader, ObjectStore};
 use crate::{Error, Result};
@@ -28,32 +25,19 @@ const MAX_TAG_DEPTH: usize = 32;
 /// Returns an error if `HEAD` is unborn, the revision is unknown or ambiguous, an object is
 /// missing or corrupt, or an annotated tag chain exceeds the indirection limit.
 pub fn show(repo: &LocalRepository, object: Option<&str>) -> Result<Vec<u8>> {
-    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let mut out = Vec::new();
-    if let Some(rev) = object
-        && let Some(base) = rev.strip_suffix("^{tree}")
-    {
-        let oid = refs::resolve_revision_oid(&meta, &mut reader, base, true)?;
-        let tree = tree_of_commit(&mut reader, oid)?;
-        format_tree(&mut reader, tree, rev, &mut out)?;
-        return Ok(out);
-    }
-    if let Some((base, path)) = object.and_then(|rev| rev.split_once(':')) {
-        let oid = refs::resolve_revision_oid(&meta, &mut reader, base, true)?;
-        let tree = tree_of_commit(&mut reader, oid)?;
-        let blob = blob_at_path(&mut reader, tree, path.as_bytes())?;
-        out.extend_from_slice(&reader.read(blob)?.data);
-        return Ok(out);
-    }
 
     let (oid, label) = match object {
         Some(rev) => (
-            refs::resolve_revision_oid(&meta, &mut reader, rev, false)?,
+            refs::resolve_revision_oid_with_reader(repo, &mut reader, rev, false)?,
             rev,
         ),
-        None => (resolve_head(&meta, repo.object_format())?, "HEAD"),
+        None => (
+            refs::resolve_revision_oid_with_reader(repo, &mut reader, "HEAD", false)?,
+            "HEAD",
+        ),
     };
     let mut current = oid;
     for _ in 0..MAX_TAG_DEPTH {
@@ -85,17 +69,6 @@ pub fn show(repo: &LocalRepository, object: Option<&str>) -> Result<Vec<u8>> {
     ))
 }
 
-fn tree_of_commit(reader: &mut BoundedReader, oid: GitOid) -> Result<GitOid> {
-    let raw = reader.read(oid)?;
-    match raw.kind {
-        ObjectKind::Commit => Ok(Commit::parse(&raw.data)?.tree),
-        ObjectKind::Tree => Ok(oid),
-        other => Err(Error::UnsupportedRepository(format!(
-            "object {oid} is a {other}, expected commit or tree"
-        ))),
-    }
-}
-
 fn format_tree(
     reader: &mut BoundedReader,
     tree: GitOid,
@@ -120,73 +93,6 @@ fn format_tree(
         out.push(b'\n');
     }
     Ok(())
-}
-
-fn blob_at_path(reader: &mut BoundedReader, tree: GitOid, path: &[u8]) -> Result<GitOid> {
-    let mut current = tree;
-    let components: Vec<&[u8]> = path
-        .split(|&byte| byte == b'/')
-        .filter(|part| !part.is_empty())
-        .collect();
-    if components.is_empty() {
-        return Err(Error::UnsupportedRepository("empty blob path".to_owned()));
-    }
-    for (index, component) in components.iter().enumerate() {
-        let raw = reader.read(current)?;
-        if raw.kind != ObjectKind::Tree {
-            return Err(Error::UnsupportedRepository(format!(
-                "path {} does not name a tree entry",
-                String::from_utf8_lossy(path)
-            )));
-        }
-        let entries = Tree::parse_in(&raw.data, reader.format())?.entries;
-        let entry = entries
-            .iter()
-            .find(|entry| entry.name.as_slice() == *component)
-            .ok_or_else(|| {
-                Error::UnsupportedRepository(format!(
-                    "path {} does not exist in this tree",
-                    String::from_utf8_lossy(path)
-                ))
-            })?;
-        if index + 1 == components.len() {
-            if entry.mode == crate::object::TreeMode::Directory {
-                return Err(Error::UnsupportedRepository(format!(
-                    "path {} names a tree, not a blob",
-                    String::from_utf8_lossy(path)
-                )));
-            }
-            return Ok(entry.oid);
-        }
-        if entry.mode != crate::object::TreeMode::Directory {
-            return Err(Error::UnsupportedRepository(format!(
-                "path {} traverses a non-directory entry",
-                String::from_utf8_lossy(path)
-            )));
-        }
-        current = entry.oid;
-    }
-    Err(Error::UnsupportedRepository(format!(
-        "path {} does not name a blob",
-        String::from_utf8_lossy(path)
-    )))
-}
-
-fn resolve_head(meta: &CheckedRoot, format: ObjectFormat) -> Result<GitOid> {
-    let raw = meta
-        .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
-        .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
-    let trimmed = trim_newline(&raw);
-    if let Some(target) = trimmed.strip_prefix(b"ref: ") {
-        let (leaf, oid) = resolve_ref_chain(meta, target, format)?;
-        return oid.ok_or_else(|| {
-            Error::UnsupportedRepository(format!(
-                "current branch {} does not have any commits yet",
-                String::from_utf8_lossy(leaf.as_slice())
-            ))
-        });
-    }
-    GitOid::from_hex(trimmed)
 }
 
 fn format_tag(tag: &Tag, blank_before_target: bool, out: &mut Vec<u8>) {
