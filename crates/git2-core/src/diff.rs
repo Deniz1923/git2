@@ -163,6 +163,13 @@ pub fn resolve_diff_args(
     Ok((commits, paths))
 }
 
+pub(crate) fn existing_path_arg(repo: &LocalRepository, cwd: &Path, arg: &OsString) -> bool {
+    let Ok(worktree) = CheckedRoot::open(repo.workdir()) else {
+        return false;
+    };
+    existing_literal_path(repo.workdir(), cwd, &worktree, arg)
+}
+
 fn existing_literal_path(
     workdir: &Path,
     cwd: &Path,
@@ -496,8 +503,12 @@ fn tree_for_revision(
     tree_entries(tree, reader, specs)
 }
 
-fn tree_entries(root: GitOid, reader: &mut BoundedReader, specs: &Pathspec) -> Result<Side> {
-    let mut out = Side::new();
+pub(crate) fn tree_path_entries(
+    root: GitOid,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+) -> Result<BTreeMap<BString, (u32, GitOid)>> {
+    let mut out = BTreeMap::new();
     let mut queue = vec![(BString::default(), root, Vec::new())];
     while let Some((prefix, tree_oid, mut ancestors)) = queue.pop() {
         if ancestors.contains(&tree_oid) {
@@ -524,30 +535,43 @@ fn tree_entries(root: GitOid, reader: &mut BoundedReader, specs: &Pathspec) -> R
                     }
                 }
                 _ if !specs.matches(&path, false) => {}
-                TreeMode::Gitlink => {
-                    // The pinned commit lives in the submodule's object store; render it without
-                    // reading any object from this repository.
-                    out.insert(path, gitlink_file(entry.oid));
-                }
-                TreeMode::File | TreeMode::Executable | TreeMode::Symlink => {
-                    let blob = reader.read(entry.oid)?;
-                    if blob.kind != ObjectKind::Blob {
-                        return Err(Error::CorruptObject(format!(
-                            "tree entry {path:?} points to a {}, expected blob",
-                            blob.kind
-                        )));
-                    }
-                    out.insert(
-                        path,
-                        SideFile {
-                            mode: mode_bits(entry.mode),
-                            oid: entry.oid,
-                            data: blob.data,
-                        },
-                    );
+                _ => {
+                    out.insert(path, (mode_bits(entry.mode), entry.oid));
                 }
             }
         }
+    }
+    Ok(out)
+}
+
+pub(crate) fn tree_entries(
+    root: GitOid,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+) -> Result<Side> {
+    let mut out = Side::new();
+    for (path, (mode, oid)) in tree_path_entries(root, reader, specs)? {
+        if mode == 0o160_000 {
+            // The pinned commit lives in the submodule's object store; render it without
+            // reading any object from this repository.
+            out.insert(path, gitlink_file(oid));
+            continue;
+        }
+        let blob = reader.read(oid)?;
+        if blob.kind != ObjectKind::Blob {
+            return Err(Error::CorruptObject(format!(
+                "tree entry {path:?} points to a {}, expected blob",
+                blob.kind
+            )));
+        }
+        out.insert(
+            path,
+            SideFile {
+                mode,
+                oid,
+                data: blob.data,
+            },
+        );
     }
     Ok(out)
 }
@@ -983,6 +1007,36 @@ fn append_stat_line(
     out.extend(std::iter::repeat_n(b'-', minus));
     out.push(b'\n');
     (added, deleted)
+}
+
+fn mode_class(mode: u32) -> u32 {
+    mode & 0o170_000
+}
+
+pub(crate) fn render_name_only(patches: &[PreparedPatch<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for patch in patches {
+        out.extend_from_slice(&quote_c_style(patch.path.as_slice()));
+        out.push(b'\n');
+    }
+    out
+}
+
+pub(crate) fn render_name_status(patches: &[PreparedPatch<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for patch in patches {
+        let status = match (patch.old, patch.new) {
+            (None, Some(_)) => b'A',
+            (Some(_), None) => b'D',
+            (Some(old), Some(new)) if mode_class(old.mode) != mode_class(new.mode) => b'T',
+            _ => b'M',
+        };
+        out.push(status);
+        out.push(b'\t');
+        out.extend_from_slice(&quote_c_style(patch.path.as_slice()));
+        out.push(b'\n');
+    }
+    out
 }
 
 pub(crate) fn render_stat(patches: &[PreparedPatch<'_>]) -> Vec<u8> {

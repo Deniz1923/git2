@@ -23,6 +23,8 @@ mod json_cli;
 #[cfg(unix)]
 mod linked_worktrees_cli;
 #[cfg(unix)]
+mod log_rich_cli;
+#[cfg(unix)]
 mod network_cli;
 #[cfg(all(unix, debug_assertions))]
 mod recovery_ux_cli;

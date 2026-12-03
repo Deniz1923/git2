@@ -7,6 +7,8 @@ mod failpoints;
 #[cfg(unix)]
 mod json_out;
 
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -38,7 +40,37 @@ use self::commands::{
     CliHandledError, EXIT_CONFLICT, EXIT_CORRUPT, EXIT_DIVERGED, EXIT_HORIZON, EXIT_PENDING,
 };
 
+#[cfg(unix)]
+fn normalized_argv() -> Vec<OsString> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut args: Vec<OsString> = std::env::args_os().collect();
+    let mut after_separator = false;
+    for arg in args.iter_mut().skip(1) {
+        let bytes = arg.as_bytes();
+        if after_separator {
+            continue;
+        }
+        if bytes == b"--" {
+            after_separator = true;
+            continue;
+        }
+        if bytes.len() > 1
+            && bytes[0] == b'-'
+            && bytes[1..].iter().all(u8::is_ascii_digit)
+            && let Ok(value) = std::str::from_utf8(&bytes[1..])
+        {
+            // Git accepts `-<n>` as shorthand for `--max-count=<n>`.
+            *arg = OsString::from(format!("--max-count={value}"));
+        }
+    }
+    args
+}
+
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    let cli = Cli::parse_from(normalized_argv());
+    #[cfg(not(unix))]
     let cli = Cli::parse();
     #[cfg(unix)]
     let (cmd_name, wants_json) = command_json_meta(&cli);
@@ -106,7 +138,7 @@ fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
         Command::Clean { .. } => ("clean", false),
         Command::Stash(_) => ("stash", false),
         Command::Commit { .. } => ("commit", false),
-        Command::Log { .. } => ("log", false),
+        Command::Log(_) => ("log", false),
         Command::Branch(_) => ("branch", false),
         Command::Switch(_) => ("switch", false),
         Command::Tag(_) => ("tag", false),
@@ -178,7 +210,7 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
             },
         ),
         #[cfg(unix)]
-        Command::Log { max_count } => run_log(max_count),
+        Command::Log(args) => run_log(&args),
         #[cfg(unix)]
         Command::Branch(args) => run_branch(&args),
         #[cfg(unix)]

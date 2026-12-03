@@ -170,6 +170,8 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     assert!(log_str.contains("offline commit"));
     assert!(log_str.contains("v1"));
 
+    verify_offline_rich_log(dir.path(), &no_path);
+
     verify_offline_diff_show(dir.path(), &no_path);
 
     assert!(git2(dir.path(), &["checkpoint"], &no_path).status.success());
@@ -253,6 +255,27 @@ fn verify_offline_init(repo_dir: &Path, no_path: &[(&str, &str)]) {
             .is_none(),
         "git2 init must not copy Git's sample hooks"
     );
+}
+
+fn verify_offline_rich_log(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let output = git2(
+        repo_dir,
+        &[
+            "log",
+            "--graph",
+            "--oneline",
+            "--all",
+            "--decorate=short",
+            "-2",
+        ],
+        no_path,
+    );
+    assert!(
+        output.status.success(),
+        "rich log: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("offline commit"));
 }
 
 fn verify_offline_pathspecs(repo_dir: &Path, no_path: &[(&str, &str)]) {

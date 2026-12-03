@@ -31,6 +31,7 @@ pub mod init;
 pub mod json;
 #[cfg(unix)]
 pub mod log;
+mod log_graph;
 #[cfg(unix)]
 pub mod network;
 pub mod object;
