@@ -468,29 +468,35 @@ pub(crate) fn run_git_passthrough_unrestricted(cwd: &Path, args: &[OsString]) ->
     run_git_passthrough_impl(cwd, args, false)
 }
 
-fn run_git_passthrough_impl(
-    cwd: &Path,
-    args: &[OsString],
-    guard_ext_protocol: bool,
-) -> Result<i32> {
+/// A `git` command carrying the process context: user `-c` overrides first (so git2's own safety
+/// overrides added later win) and any explicit `GIT_DIR`/`GIT_WORK_TREE`.
+fn git_command() -> Command {
     let mut cmd = Command::new("git");
     let context = crate::context::global();
-    // User overrides go first so the safety override below always wins if they conflict.
     for entry in context.config_overrides() {
         let argument = entry.as_argument();
         cmd.arg("-c").arg(OsStr::from_bytes(argument.as_slice()));
     }
-    if guard_ext_protocol {
-        cmd.arg("-c").arg("protocol.ext.allow=never");
-    }
-    cmd.args(args);
-    cmd.current_dir(cwd);
     if let Some(git_dir) = context.git_dir() {
         cmd.env("GIT_DIR", git_dir);
     }
     if let Some(work_tree) = context.work_tree() {
         cmd.env("GIT_WORK_TREE", work_tree);
     }
+    cmd
+}
+
+fn run_git_passthrough_impl(
+    cwd: &Path,
+    args: &[OsString],
+    guard_ext_protocol: bool,
+) -> Result<i32> {
+    let mut cmd = git_command();
+    if guard_ext_protocol {
+        cmd.arg("-c").arg("protocol.ext.allow=never");
+    }
+    cmd.args(args);
+    cmd.current_dir(cwd);
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -524,22 +530,10 @@ pub(crate) fn run_git_command_with_env(
     capture_stdout: bool,
     extra_env: &[(&str, &str)],
 ) -> Result<GitCommandOutput> {
-    let mut cmd = Command::new("git");
-    let context = crate::context::global();
-    // User overrides go first so the safety override below always wins if they conflict.
-    for entry in context.config_overrides() {
-        let argument = entry.as_argument();
-        cmd.arg("-c").arg(OsStr::from_bytes(argument.as_slice()));
-    }
+    let mut cmd = git_command();
     cmd.arg("-c").arg("protocol.ext.allow=never").args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
-    }
-    if let Some(git_dir) = context.git_dir() {
-        cmd.env("GIT_DIR", git_dir);
-    }
-    if let Some(work_tree) = context.work_tree() {
-        cmd.env("GIT_WORK_TREE", work_tree);
     }
     for (key, value) in extra_env {
         cmd.env(key, value);
