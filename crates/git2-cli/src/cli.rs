@@ -34,11 +34,11 @@ pub(crate) struct Cli {
     #[arg(long = "work-tree", value_name = "PATH")]
     pub(crate) work_tree: Option<PathBuf>,
 
-    /// Do not pipe output into a pager (accepted now; paging is not implemented yet).
+    /// Do not pipe output into a pager.
     #[arg(long = "no-pager", conflicts_with = "paginate")]
     pub(crate) no_pager: bool,
 
-    /// Pipe output into a pager (accepted now; paging is not implemented yet).
+    /// Pipe output into a pager even when the command would not page by default.
     #[arg(short = 'p', long = "paginate", conflicts_with = "no_pager")]
     pub(crate) paginate: bool,
 
@@ -1114,7 +1114,7 @@ pub(crate) enum Command {
     /// Drive a binary-search session (delegated to Git, interruption-recoverable).
     #[cfg(unix)]
     Bisect(BisectArgs),
-    /// Inspect or initialize submodules (delegated to installed git).
+    /// Inspect, add, or update submodules (delegated to installed git).
     ///
     /// `status` and `summary` are read-only. `init` and `sync` only write `.git/config` and are
     /// not undoable. `add` and `update` record the superproject change; nested submodule

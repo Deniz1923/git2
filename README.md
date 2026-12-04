@@ -69,6 +69,8 @@ Object retention has its own bounds (128 MiB per Git object payload, 1,000,000 d
 ## Known limitations
 
 - Still experimental: recovery metadata is clone-local, ignored files and repository config are outside the guarantee, and there is no background watcher.
+- While a merge, rebase, cherry-pick, or revert is stopped on a conflict, `status`, `log`, `diff`, `show`, and `add` refuse to run. Use ordinary `git` for them (`command git` if `git` is aliased to `git2`), then `git2 merge --continue`.
+- `git2 show` does not take pathspecs.
 - Native line diffs may choose different but equivalent hunks than Git on large rewrites; `--patience` is refused.
 - `git2 branch` output is uncolored, and there is no long `status` format.
 - Interactive patch prompts omit Git's `j`/`J`/`k`/`K`/`g`/`/` navigation.
