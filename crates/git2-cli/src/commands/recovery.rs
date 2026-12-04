@@ -137,6 +137,18 @@ fn resolve_view_argument(store: &RecoveryStore, raw: &str) -> anyhow::Result<Con
 
 #[cfg(unix)]
 pub(crate) fn run_restore(args: &RestoreArgs) -> anyhow::Result<()> {
+    run_restore_impl(args, false)
+}
+
+/// Forward `git checkout <tree-ish> -- <pathspec>` to path restore without deleting index-only
+/// paths, matching Git's checkout semantics.
+#[cfg(unix)]
+pub(crate) fn run_restore_source_only(args: &RestoreArgs) -> anyhow::Result<()> {
+    run_restore_impl(args, true)
+}
+
+#[cfg(unix)]
+fn run_restore_impl(args: &RestoreArgs, source_only: bool) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
@@ -170,6 +182,7 @@ pub(crate) fn run_restore(args: &RestoreArgs) -> anyhow::Result<()> {
         staged: args.staged,
         worktree: args.worktree,
         source: args.source.clone(),
+        source_only,
     };
     if args.dry_run {
         let plan = restore_path::plan(&repository, &cwd, &options, &args.paths)

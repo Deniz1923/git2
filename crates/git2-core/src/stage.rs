@@ -56,6 +56,15 @@ pub fn apply(
     apply_with_hook(repo, cwd, all, paths, |_| Ok(()))
 }
 
+fn ensure_adopted(repo: &LocalRepository) -> Result<()> {
+    if !RecoveryStore::exists(repo.git_dir())? {
+        return Err(Error::UnsupportedRepository(
+            "run `git2 adopt` before staging files".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 #[doc(hidden)]
 pub fn apply_with_hook(
     repo: &LocalRepository,
@@ -74,6 +83,7 @@ pub fn apply_with_hook(
             "--all cannot be combined with explicit paths".to_owned(),
         ));
     }
+    ensure_adopted(repo)?;
 
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;

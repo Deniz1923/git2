@@ -482,14 +482,28 @@ fn am_conflict_skip_continues_with_second_patch() {
     let before_head = head(&work);
 
     let mbox_arg = OsString::from(mbox.as_os_str());
-    let stopped = patches::am_start(&repo(&work), std::slice::from_ref(&mbox_arg)).unwrap();
+    let stopped = patches::am_start(
+        &repo(&work),
+        &[
+            OsString::from("--committer-date-is-author-date"),
+            mbox_arg.clone(),
+        ],
+    )
+    .unwrap();
     assert_eq!(stopped.status, DelegateStatus::Stopped);
     assert!(has_pending(&work));
     assert!(work.join(".git/rebase-apply").exists());
     assert!(
-        !git_raw(&twin, &["am", mbox.to_str().unwrap()])
-            .status
-            .success()
+        !git_raw(
+            &twin,
+            &[
+                "am",
+                "--committer-date-is-author-date",
+                mbox.to_str().unwrap()
+            ]
+        )
+        .status
+        .success()
     );
 
     let skipped = patches::am_skip(&recovery(&work)).unwrap();

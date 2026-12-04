@@ -997,16 +997,19 @@ fn restore_path_refuses_skip_worktree_paths_without_mutation() {
             staged: false,
             worktree: true,
             source: None,
+            source_only: false,
         },
         PathRestoreOptions {
             staged: true,
             worktree: false,
             source: None,
+            source_only: false,
         },
         PathRestoreOptions {
             staged: true,
             worktree: true,
             source: None,
+            source_only: false,
         },
     ] {
         let error = restore_path::apply(
@@ -1049,6 +1052,7 @@ fn path_restore_preserves_existing_index_flags() {
             staged: true,
             worktree: true,
             source: None,
+            source_only: false,
         },
         &[std::ffi::OsString::from("kept/file.txt")],
     )

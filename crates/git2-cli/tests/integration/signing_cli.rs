@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -414,12 +413,10 @@ fn cli_commit_sign_and_run_hooks_together_signs_the_rewritten_message() {
     let hooks = dir.path().join(".git/hooks");
     fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("commit-msg");
-    fs::write(
+    crate::write_executable_script(
         &hook,
-        "#!/bin/sh\nprintf 'signed by cli hook\\n' > \"$1\"\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        b"#!/bin/sh\nprintf 'signed by cli hook\\n' > \"$1\"\nexit 0\n",
+    );
 
     let committed = git2(
         dir.path(),

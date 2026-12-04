@@ -98,6 +98,18 @@ pub fn init(directory: &Path, options: &InitOptions) -> Result<InitOutcome> {
         .validate()?;
     }
 
+    if let Ok(metadata) = fs::symlink_metadata(directory)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(Error::UnsupportedRepository(format!(
+            "initialization path {} is a symbolic link",
+            directory.display()
+        )));
+    }
+    // Resolve symlinked parents before creating anything so no write travels through a link.
+    let directory = resolve_destination(directory)?;
+    let directory = directory.as_path();
+
     let destination_exists = match fs::symlink_metadata(directory) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(Error::UnsupportedRepository(format!(
@@ -170,7 +182,22 @@ fn create(workdir: &Path, git_dir: &Path, options: &InitOptions) -> Result<InitO
     write_layout(&root, Some(&branch), format, git_dir)?;
     sync_directory(git_dir)?;
 
-    let adoption = adopt_if_requested(workdir, options)?;
+    let adoption = match adopt_if_requested(workdir, options) {
+        Ok(adoption) => adoption,
+        Err(error) => {
+            // This call created `.git`; leaving a half-initialized repository after a
+            // reported failure would hide the partial mutation from the caller. Only remove
+            // a real directory: `remove_dir_all` never follows a swapped-in symlink.
+            match fs::symlink_metadata(git_dir) {
+                Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(git_dir)?,
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            sync_directory(workdir)?;
+            return Err(error);
+        }
+    };
     Ok(InitOutcome {
         git_dir: fs::canonicalize(git_dir)?,
         reinitialized: false,
@@ -179,30 +206,32 @@ fn create(workdir: &Path, git_dir: &Path, options: &InitOptions) -> Result<InitO
 }
 
 fn reinitialize(workdir: &Path, git_dir: &Path, options: &InitOptions) -> Result<InitOutcome> {
-    let repository = gix::discover(workdir).map_err(|error| {
-        Error::UnsupportedRepository(format!(
-            "{} is not a supported existing repository: {error}",
-            workdir.display()
-        ))
-    })?;
-    if repository.workdir().is_none() || repository.is_bare() {
-        return Err(Error::UnsupportedRepository(
-            "bare repositories are not supported".to_owned(),
-        ));
-    }
-    let format = ObjectFormat::from_gix(repository.object_hash())?;
-    if let Some(requested) = options.object_format
-        && requested != format
-    {
-        return Err(Error::UnsupportedRepository(format!(
-            "attempt to reinitialize repository with a different object format \
-             (existing {format}, requested {requested})"
-        )));
-    }
+    let format = match gix::open(git_dir) {
+        Ok(repository) => {
+            if repository.workdir().is_none() || repository.is_bare() {
+                return Err(Error::UnsupportedRepository(
+                    "bare repositories are not supported".to_owned(),
+                ));
+            }
+            let format = ObjectFormat::from_gix(repository.object_hash())?;
+            if let Some(requested) = options.object_format
+                && requested != format
+            {
+                return Err(Error::UnsupportedRepository(format!(
+                    "attempt to reinitialize repository with a different object format \
+                     (existing {format}, requested {requested})"
+                )));
+            }
+            format
+        }
+        // Git happily (re)initializes an existing `.git` directory that has no usable HEAD
+        // or is otherwise incomplete, so a failed discovery is not by itself a refusal.
+        Err(_) => existing_format(git_dir, options.object_format)?,
+    };
 
     let root = CheckedRoot::open(git_dir)?;
     let branch = if root.entry_kind(b"HEAD")?.is_none() {
-        Some(resolve_branch(None)?)
+        Some(resolve_branch(options.initial_branch.as_deref())?)
     } else {
         None
     };
@@ -215,6 +244,36 @@ fn reinitialize(workdir: &Path, git_dir: &Path, options: &InitOptions) -> Result
         reinitialized: true,
         adoption,
     })
+}
+
+/// Read the object format declared by an existing but not-yet-discoverable Git directory.
+fn existing_format(git_dir: &Path, requested: Option<ObjectFormat>) -> Result<ObjectFormat> {
+    let declared = gix::config::File::from_git_dir(git_dir.to_path_buf())
+        .ok()
+        .and_then(|config| {
+            config
+                .string("extensions.objectformat")
+                .and_then(|value| value.to_str().ok().map(str::to_ascii_lowercase))
+        });
+    let format = match declared.as_deref() {
+        Some("sha256") => ObjectFormat::Sha256,
+        Some("sha1") | None => ObjectFormat::Sha1,
+        Some(other) => {
+            return Err(Error::UnsupportedRepository(format!(
+                "unsupported extensions.objectFormat {other:?} in {}",
+                git_dir.join("config").display()
+            )));
+        }
+    };
+    if let Some(requested) = requested
+        && requested != format
+    {
+        return Err(Error::UnsupportedRepository(format!(
+            "attempt to reinitialize repository with a different object format \
+             (existing {format}, requested {requested})"
+        )));
+    }
+    Ok(format)
 }
 
 fn resolve_branch(explicit: Option<&str>) -> Result<String> {
@@ -332,6 +391,38 @@ fn sync_directory(path: &Path) -> Result<()> {
     let directory = File::open(path)?;
     directory.sync_all()?;
     Ok(())
+}
+
+/// Resolve symlinked existing ancestors while keeping missing trailing components.
+fn resolve_destination(path: &Path) -> Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match fs::symlink_metadata(current) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(parent) = current.parent() else {
+                    return Ok(path.to_path_buf());
+                };
+                missing.push(
+                    current
+                        .file_name()
+                        .map_or_else(|| std::ffi::OsString::from(".."), ToOwned::to_owned),
+                );
+                current = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let mut resolved = fs::canonicalize(current)?;
+    for component in missing.into_iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved)
 }
 
 /// Create `path` and missing parents, refusing existing symlinks or non-directories.

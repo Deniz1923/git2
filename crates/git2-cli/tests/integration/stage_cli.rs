@@ -46,6 +46,18 @@ fn init_stage_repo() -> tempfile::TempDir {
 }
 
 #[test]
+fn add_without_adoption_reports_how_to_adopt() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    fs::write(dir.path().join("a.txt"), b"a\n").unwrap();
+
+    let output = git2(dir.path(), &["add", "a.txt"], None);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("git2 adopt"), "{stderr}");
+}
+
+#[test]
 fn cli_add_dash_subdir_all_and_undo() {
     let dir = init_stage_repo();
 

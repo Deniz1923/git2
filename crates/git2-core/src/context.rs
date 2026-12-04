@@ -5,6 +5,7 @@
 //! get an empty default, so existing behaviour is unchanged unless a caller opts in.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
 
 use bstr::{BStr, BString};
@@ -135,6 +136,27 @@ impl Context {
 }
 
 static CONTEXT: OnceLock<Context> = OnceLock::new();
+
+/// Anchor inherited relative `GIT_DIR`/`GIT_WORK_TREE` values to the parent's current directory.
+///
+/// Child commands are often spawned from the worktree root while the caller ran elsewhere, so a
+/// still-relative inherited value would resolve against the child's directory instead.
+pub(crate) fn anchor_inherited_git_environment(cmd: &mut Command) {
+    for name in ["GIT_DIR", "GIT_WORK_TREE"] {
+        let Some(value) = std::env::var_os(name) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(&value);
+        if path.is_relative()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            cmd.env(name, cwd.join(path));
+        }
+    }
+}
 
 /// Install the process-wide context. Returns `false` if one was already installed.
 pub fn set(context: Context) -> bool {

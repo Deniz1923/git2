@@ -206,8 +206,8 @@ pub(crate) fn verify_worktree_preconditions(
         let path = match action {
             Action::WriteWorktreeEntry { path, .. }
             | Action::RemoveWorktreeEntry { path, .. }
-            | Action::EnsureDir { path }
-            | Action::RemoveEmptyDir { path } => path.as_slice(),
+            | Action::EnsureDir { path, .. }
+            | Action::RemoveEmptyDir { path, .. } => path.as_slice(),
             _ => continue,
         };
         if !checked.insert(path.to_vec()) {

@@ -307,6 +307,114 @@ fn forwards_tree_paths_to_index_and_worktree_like_git() {
 }
 
 #[test]
+fn tree_pathspec_does_not_delete_index_only_files() {
+    let (oracle, candidate) = twin();
+    for root in [oracle.path(), candidate.path()] {
+        fs::write(root.join("f.txt"), b"changed\n").unwrap();
+        fs::write(root.join("added.txt"), b"never committed\n").unwrap();
+        assert!(git(root, &["add", "-A"]).status.success());
+    }
+
+    assert!(
+        git(oracle.path(), &["checkout", "HEAD", "--", "."])
+            .status
+            .success()
+    );
+    let actual = git2(candidate.path(), &["checkout", "HEAD", "--", "."]);
+    assert!(
+        actual.status.success(),
+        "git2 checkout HEAD -- .: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    assert_eq!(fs::read(candidate.path().join("f.txt")).unwrap(), b"main\n");
+    assert!(
+        candidate.path().join("added.txt").exists(),
+        "checkout must leave an index-only path staged on disk"
+    );
+    assert!(
+        git(candidate.path(), &["ls-files"])
+            .stdout
+            .windows(b"added.txt".len())
+            .any(|window| window == b"added.txt"),
+        "added.txt must stay in the index"
+    );
+    compare_repos(oracle.path(), candidate.path());
+}
+
+#[test]
+fn previous_revision_switches_the_previous_branch() {
+    let (oracle, candidate) = twin();
+    for root in [oracle.path(), candidate.path()] {
+        assert!(
+            git(root, &["checkout", "--quiet", "feature"])
+                .status
+                .success()
+        );
+        assert!(git(root, &["checkout", "--quiet", "main"]).status.success());
+    }
+    let expected = git(oracle.path(), &["checkout", "@{-1}"]);
+    assert!(
+        expected.status.success(),
+        "git checkout @{{-1}}: {}",
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    let actual = git2(candidate.path(), &["checkout", "@{-1}"]);
+    assert!(
+        actual.status.success(),
+        "git2 checkout @{{-1}}: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    compare_repos(oracle.path(), candidate.path());
+}
+
+#[test]
+fn dash_switches_a_hex_named_previous_branch() {
+    let (oracle, candidate) = twin();
+    for root in [oracle.path(), candidate.path()] {
+        assert!(
+            git(root, &["checkout", "--quiet", "-b", "cafe", "main"])
+                .status
+                .success()
+        );
+        assert!(git(root, &["checkout", "--quiet", "main"]).status.success());
+    }
+    let expected = git(oracle.path(), &["checkout", "-"]);
+    assert!(
+        expected.status.success(),
+        "git checkout -: {}",
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    let actual = git2(candidate.path(), &["checkout", "-"]);
+    assert!(
+        actual.status.success(),
+        "git2 checkout -: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    compare_repos(oracle.path(), candidate.path());
+}
+
+#[test]
+fn head_named_worktree_file_does_not_hide_the_revision() {
+    let (oracle, candidate) = twin();
+    for root in [oracle.path(), candidate.path()] {
+        fs::write(root.join("HEAD"), b"not a ref\n").unwrap();
+    }
+    let expected = git(oracle.path(), &["checkout", "HEAD"]);
+    assert!(
+        expected.status.success(),
+        "git checkout HEAD: {}",
+        String::from_utf8_lossy(&expected.stderr)
+    );
+    let actual = git2(candidate.path(), &["checkout", "HEAD"]);
+    assert!(
+        actual.status.success(),
+        "git2 checkout HEAD with a file named HEAD: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    compare_repos(oracle.path(), candidate.path());
+}
+
+#[test]
 fn forwards_byte_unsafe_pathspecs_like_git() {
     let (oracle, candidate) = twin();
     let names = [

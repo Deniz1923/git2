@@ -537,8 +537,7 @@ fn amend_refuses_unborn_signed_empty_ita_config_and_locks_before_mutation() {
     let hooks = dir.path().join(".git/hooks");
     fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("prepare-commit-msg");
-    fs::write(&hook, b"#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable_script(&hook, b"#!/bin/sh\nexit 1\n");
     let error = apply(&repo(dir.path()), AmendMessage::Message("hooked")).unwrap_err();
     assert!(error.to_string().contains("prepare-commit-msg"), "{error}");
     fs::remove_file(&hook).unwrap();

@@ -317,6 +317,69 @@ fn remove_discard_recovery_skips_archiving() {
 }
 
 #[test]
+fn prune_parses_git_output_with_the_c_locale() {
+    let main = main_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let worktree = parent.path().join("locale-pruned");
+    let added = git2(
+        &main.path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "locale-pruned",
+            worktree.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    fs::remove_dir_all(&worktree).unwrap();
+
+    let real_git = String::from_utf8(
+        Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let wrapper_dir = tempfile::tempdir().unwrap();
+    let log = wrapper_dir.path().join("locale.log");
+    crate::write_executable_script(
+        &wrapper_dir.path().join("git"),
+        b"#!/bin/sh\nprintf '%s|%s|%s\\n' \"$LC_ALL\" \"${LANGUAGE-<unset>}\" \"$*\" >> \"$GIT2_LOCALE_LOG\"\nexec \"$GIT2_REAL_GIT\" \"$@\"\n",
+    );
+    let path = format!(
+        "{}:{}",
+        wrapper_dir.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let log_arg = log.to_str().unwrap();
+    let pruned = git2(
+        &main.path,
+        &["worktree", "prune"],
+        &[
+            ("PATH", &path),
+            ("GIT2_REAL_GIT", &real_git),
+            ("GIT2_LOCALE_LOG", log_arg),
+        ],
+    );
+    assert!(pruned.status.success(), "{}", stderr(&pruned));
+
+    let logged = fs::read_to_string(&log).unwrap();
+    let parsed = logged
+        .lines()
+        .find(|line| line.contains("worktree prune --dry-run -v"))
+        .unwrap_or_else(|| panic!("no dry-run call recorded:\n{logged}"));
+    assert!(
+        parsed.starts_with("C||"),
+        "parsed git output did not force LC_ALL=C with an empty LANGUAGE:\n{logged}"
+    );
+}
+
+#[test]
 fn prune_archives_and_the_archive_imports_into_a_readded_worktree() {
     let main = main_repo();
     let parent = tempfile::tempdir().unwrap();

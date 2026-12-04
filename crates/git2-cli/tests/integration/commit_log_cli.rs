@@ -48,6 +48,48 @@ fn git(directory: &Path, arguments: &[&str]) -> Output {
 }
 
 #[test]
+fn commit_and_undo_with_ignore_rule_changes_keep_untracked_files() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    fs::write(dir.path().join(".gitignore"), b"*.log\nbuild/\n").unwrap();
+    fs::write(dir.path().join("tracked.log"), b"tracked\n").unwrap();
+    fs::write(dir.path().join("f"), b"f\n").unwrap();
+    git(dir.path(), &["add", "-f", ".gitignore", "tracked.log", "f"]);
+    git(dir.path(), &["commit", "-q", "-m", "initial"]);
+    fs::write(dir.path().join("secret.log"), b"secret\n").unwrap();
+    fs::create_dir(dir.path().join("build")).unwrap();
+    fs::write(dir.path().join("build/o"), b"object\n").unwrap();
+    fs::write(dir.path().join("x.tmp"), b"temporary\n").unwrap();
+    assert!(git2(dir.path(), &["adopt"]).status.success());
+
+    fs::write(dir.path().join(".gitignore"), b"*.tmp\n").unwrap();
+    assert!(git2(dir.path(), &["add", ".gitignore"]).status.success());
+    let committed = git2(dir.path(), &["commit", "-m", "ignore tmp files"]);
+    assert!(
+        committed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&committed.stderr)
+    );
+    assert!(git2(dir.path(), &["status"]).status.success());
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(dir.path().join(path).is_file(), "{path}");
+    }
+
+    let undone = git2(dir.path(), &["undo"]);
+    assert!(
+        undone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(fs::read(dir.path().join(".gitignore")).unwrap(), b"*.tmp\n");
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(dir.path().join(path).is_file(), "undo removed {path}");
+    }
+    assert!(!dir.path().join(".git/git2/pending/active").exists());
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
 fn cli_commit_log_undo_and_identity_precedence() {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "--quiet"]);

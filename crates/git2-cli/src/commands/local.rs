@@ -30,7 +30,7 @@ use git2_core::tag::{self, TagOutcome};
 use git2_core::transaction::RecoveryRepository;
 use git2_core::view_inspect::{self, ViewDiffOptions, ViewRenderOptions};
 
-use super::recovery::run_restore;
+use super::recovery::{run_restore, run_restore_source_only};
 use super::{CliHandledError, ensure_no_pending};
 use crate::cli::{
     BranchArgs, CheckoutArgs, DiffCliArgs, HookCliFlags, RenameThreshold, RestoreArgs, StashArgs,
@@ -89,9 +89,7 @@ pub(crate) fn run_diff(
     paths: &[OsString],
 ) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
-    let separator = std::env::args_os()
-        .skip(1)
-        .any(|arg| arg == OsStr::new("--"));
+    let separator = crate::effective_has_separator();
     if let Some(raw_view) = view {
         let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
         let store = view_inspect::bound_store(&recovery);
@@ -732,9 +730,7 @@ pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
-    let separator = std::env::args_os()
-        .skip(1)
-        .any(|arg| arg == OsStr::new("--"));
+    let separator = crate::effective_has_separator();
     let (revisions, paths) =
         log::resolve_log_args(&repository, &cwd, &args.args, &args.paths, separator)
             .context("could not resolve log arguments")?;
@@ -846,7 +842,8 @@ fn parse_date_mode(raw: &str) -> anyhow::Result<DateMode> {
         "default" => DateMode::Default,
         "iso" | "iso8601" => DateMode::Iso,
         "iso-strict" | "iso8601-strict" => DateMode::IsoStrict,
-        "relative" | "local" => DateMode::Relative,
+        "relative" => DateMode::Relative,
+        "local" => DateMode::Local,
         "short" => DateMode::Short,
         "raw" => DateMode::Raw,
         "unix" => DateMode::Unix,
@@ -1026,7 +1023,7 @@ pub(crate) fn run_checkout(args: &CheckoutArgs) -> anyhow::Result<()> {
 /// so the raw process arguments provide the authoritative count of values after the barrier.
 #[cfg(unix)]
 fn checkout_separator(tokens: &[OsString]) -> Option<(usize, bool)> {
-    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let raw: Vec<OsString> = crate::effective_args().iter().skip(1).cloned().collect();
     let position = raw
         .iter()
         .position(|argument| argument == OsStr::new("--"))?;
@@ -1068,7 +1065,7 @@ fn forward_checkout_paths(head: &[OsString], paths: &[OsString]) -> anyhow::Resu
                     "checkout <tree-ish> must be valid UTF-8; use `git2 restore --source <tree-ish> --staged --worktree -- <path>...`",
                 ));
             };
-            run_restore(&RestoreArgs {
+            run_restore_source_only(&RestoreArgs {
                 view: None,
                 staged: true,
                 worktree: true,
@@ -1210,14 +1207,15 @@ fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
-    let path_like = looks_like_pathspec(target) || checkout_path_exists(&cwd, target);
     let name = target.to_str();
     let branch = match name {
         Some(name) => checkout_core::local_branch_exists(&repository, name)
             .context("could not inspect local branches")?,
         None => false,
     };
-
+    let resolves =
+        name.is_some_and(|name| git2_core::resolve_revision_oid(&repository, name, false).is_ok());
+    let path_like = looks_like_pathspec(target) || checkout_path_exists(&cwd, target);
     if path_like {
         let path = quote_checkout_hint(&target.to_string_lossy());
         if branch {
@@ -1226,9 +1224,11 @@ fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
                 "checkout argument {path} is both a path and a local branch; use `git2 restore -- {path}` for the path or `git2 switch {name}` for the branch"
             )));
         }
-        return Err(checkout_refusal(format!(
-            "checkout argument {path} is a path; use `git2 restore -- {path}`"
-        )));
+        if !resolves {
+            return Err(checkout_refusal(format!(
+                "checkout argument {path} is a path; use `git2 restore -- {path}`"
+            )));
+        }
     }
 
     let Some(name) = name else {
@@ -1246,7 +1246,33 @@ fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
         });
     }
 
-    let resolves = git2_core::resolve_revision_oid(&repository, name, false).is_ok();
+    if name == "@{-1}"
+        && let Some(previous) = checkout_core::previous_branch_name(&repository)
+            .context("could not read the HEAD reflog")?
+        && checkout_core::local_branch_exists(&repository, &previous)?
+    {
+        return run_switch(SwitchArgs {
+            run_hooks: false,
+            create: None,
+            force_create: None,
+            detach: false,
+            target: Some(previous),
+        });
+    }
+
+    if (name == "HEAD" || name == "@")
+        && let Some(current) =
+            checkout_core::current_branch_name(&repository).context("could not read HEAD")?
+    {
+        return run_switch(SwitchArgs {
+            run_hooks: false,
+            create: None,
+            force_create: None,
+            detach: false,
+            target: Some(current),
+        });
+    }
+
     if !resolves && !name.contains('/') {
         let matches = checkout_core::remote_tracking_matches(&repository, name)
             .context("could not inspect remote-tracking branches")?;

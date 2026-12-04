@@ -15,7 +15,6 @@ fn git(directory: &Path, arguments: &[&str], envs: &[(&str, &str)]) -> Output {
         .current_dir(directory)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("TZ", "UTC")
         .env("LC_ALL", "C");
     for &(key, value) in envs {
         command.env(key, value);
@@ -222,6 +221,7 @@ fn parse_date(raw: &str) -> DateMode {
         "iso" => DateMode::Iso,
         "iso-strict" => DateMode::IsoStrict,
         "relative" => DateMode::Relative,
+        "local" => DateMode::Local,
         "short" => DateMode::Short,
         "raw" => DateMode::Raw,
         "unix" => DateMode::Unix,
@@ -414,6 +414,48 @@ fn pathspec_simplification_and_bytes_match_git() {
 }
 
 #[test]
+fn graph_paths_rewrite_through_hidden_commits_match_git() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "--quiet", "-b", "main"], &[]);
+    git_ok(dir.path(), &["config", "user.name", "A U Thor"], &[]);
+    git_ok(
+        dir.path(),
+        &["config", "user.email", "author@example.invalid"],
+        &[],
+    );
+    let mut fixture = Fixture {
+        dir,
+        now: 1_700_000_000,
+    };
+    fs::create_dir_all(fixture.dir.path().join("docs")).unwrap();
+    fixture.write(b"docs/base.txt", b"base\n");
+    fixture.now += 10;
+    fixture.commit("base", fixture.now, AUTHOR);
+    fixture.git(&["checkout", "--quiet", "-b", "side"]);
+    fixture.write(b"docs/side.txt", b"side\n");
+    fixture.now += 10;
+    fixture.commit("side docs", fixture.now, AUTHOR);
+
+    fixture.git(&["checkout", "--quiet", "main"]);
+    fixture.write(b"docs/main.txt", b"main\n");
+    fixture.now += 10;
+    fixture.commit("main docs", fixture.now, AUTHOR);
+    fixture.write(b"other.txt", b"other\n");
+    fixture.now += 10;
+    fixture.commit("hidden main tip", fixture.now, AUTHOR);
+    fixture.now += 10;
+    fixture.git(&["merge", "--quiet", "--no-ff", "side", "-m", "merge side"]);
+
+    for args in [
+        vec!["log", "--graph", "--oneline", "--", "docs"],
+        vec!["log", "--graph", "--oneline", "--all", "--", "docs"],
+        vec!["log", "--graph", "--oneline", "--all"],
+    ] {
+        compare(&fixture, &args);
+    }
+}
+
+#[test]
 fn pretty_formats_filters_and_dates_match_git() {
     let fixture = build_fixture();
     for args in [
@@ -434,6 +476,8 @@ fn pretty_formats_filters_and_dates_match_git() {
         vec!["log", "--date=iso", "-n", "1"],
         vec!["log", "--date=iso-strict", "-n", "1"],
         vec!["log", "--date=relative", "-n", "1"],
+        vec!["log", "--date=local", "-n", "2"],
+        vec!["log", "--format=%h%x09%an%x09%ar%d", "-n", "2"],
         vec!["log", "--date=short", "-n", "1"],
         vec!["log", "--date=raw", "-n", "1"],
         vec!["log", "--date=unix", "-n", "1"],

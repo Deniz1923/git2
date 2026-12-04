@@ -20,8 +20,8 @@ use crate::reset::{
     flatten_tree, persist_target_view, resolve_ref_chain, serialize_index, trim_newline,
 };
 use crate::restore::{
-    IgnoreProfile, component_count, decode_view_index_readonly, ensure_no_foreign_locks, file_map,
-    join_rel,
+    IgnoreProfile, capture_newly_unignored_files, component_count, decode_view_index_readonly,
+    ensure_no_foreign_locks, file_map, is_gitignore_path, join_rel,
 };
 use crate::retention::MAX_OBJECT_BYTES;
 use crate::sparse::effective_skip_paths;
@@ -239,6 +239,14 @@ fn prepare_rm(
         )));
     }
 
+    if !pathspec.has_positive() && !index.entries().is_empty() && !options.recursive {
+        // An exclude-only pathspec implicitly selects "." (everything not excluded), and
+        // Git still requires -r for that implicit recursive match.
+        return Err(Error::UnsupportedRepository(
+            "fatal: not removing '.' recursively without -r".to_owned(),
+        ));
+    }
+
     for (argument, matched, recursive) in pathspec.entry_results() {
         if !matched {
             if options.ignore_unmatch {
@@ -367,7 +375,7 @@ fn prepare_rm(
     actions.extend(
         empty_dirs
             .into_iter()
-            .map(|path| Action::RemoveEmptyDir { path }),
+            .map(|path| Action::RemoveEmptyDir { path, mode: None }),
     );
     actions.push(Action::WriteIndex {
         expected_before: live_view.index,
@@ -378,10 +386,13 @@ fn prepare_rm(
         let known_cas = known_cas_for_view(live_view);
         ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
         let objects = ObjectStore::open(repo.git_dir())?;
-        let mut target_files = live_view.files.clone();
-        target_files.retain(|file| !selected_paths.contains(&file.path));
+        let mut target_files: BTreeMap<BString, FileRecord> = live_view
+            .files
+            .iter()
+            .map(|file| (file.path.clone(), file.clone()))
+            .collect();
+        let mut cas_writes = Vec::new();
         if options.cached {
-            target_files.clone_from(&live_view.files);
             remove_newly_ignored(
                 repo,
                 store,
@@ -389,6 +400,24 @@ fn prepare_rm(
                 &selected_paths,
                 &mut target_files,
             )?;
+        } else {
+            target_files.retain(|path, _| !selected_paths.contains(path));
+            if selected_paths
+                .iter()
+                .any(|path| is_gitignore_path(path.as_slice()))
+            {
+                cas_writes = capture_newly_unignored_files(
+                    repo,
+                    store,
+                    &worktree,
+                    live_view,
+                    Some(&index),
+                    &mut target_files,
+                    &decoded_new,
+                    store.policy()?,
+                    None,
+                )?;
+            }
         }
         let target_view = persist_target_view(
             store,
@@ -397,8 +426,8 @@ fn prepare_rm(
             live_view.head.clone(),
             live_view.refs.clone(),
             Some(&new_index_bytes),
-            target_files,
-            Vec::new(),
+            target_files.into_values().collect(),
+            cas_writes,
         )?;
         return Ok(PreparedRm {
             entries: selected
@@ -493,7 +522,9 @@ fn refuse_unsafe_paths(
         let path = entry.path(index);
         let path_owned = BString::from(path.to_vec());
         let mut local_changes = false;
-        if entry.mode != Mode::COMMIT {
+        if entry.mode != Mode::COMMIT
+            && !entry.flags.contains(gix::index::entry::Flags::ASSUME_VALID)
+        {
             match worktree.entry_kind(path)? {
                 None | Some(PathEntryKind::Directory) => continue,
                 Some(PathEntryKind::Other) => local_changes = true,
@@ -688,7 +719,7 @@ fn remove_newly_ignored(
     store: &RecoveryStore,
     new_index: &gix::index::State,
     removed: &BTreeSet<BString>,
-    target_files: &mut Vec<FileRecord>,
+    target_files: &mut BTreeMap<BString, FileRecord>,
 ) -> Result<()> {
     let worktree = CheckedRoot::open(repo.workdir())?;
     let case = if repo.ignore_case() {
@@ -706,9 +737,8 @@ fn remove_newly_ignored(
         Some(new_index),
         store.policy()?,
     )?;
-    target_files.retain(|file| {
-        !removed.contains(&file.path) || !profile.is_ignored(file.path.as_slice(), false)
-    });
+    target_files
+        .retain(|path, _| !removed.contains(path) || !profile.is_ignored(path.as_slice(), false));
     Ok(())
 }
 

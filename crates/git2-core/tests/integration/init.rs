@@ -458,6 +458,27 @@ fn init_refuses_a_directory_that_is_a_symlink() {
 }
 
 #[test]
+fn failed_adoption_removes_the_repository_it_created() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::write(directory.path().join("too-big"), b"0123456789").unwrap();
+    let options = InitOptions {
+        adopt: true,
+        max_file_bytes: 4,
+        ..options("main")
+    };
+    let error = init::init(directory.path(), &options).unwrap_err();
+    assert!(
+        matches!(error, Error::UnsupportedRepository(_)),
+        "{error:?}"
+    );
+    assert!(!directory.path().join(".git").exists());
+    assert_eq!(
+        fs::read(directory.path().join("too-big")).unwrap(),
+        b"0123456789"
+    );
+}
+
+#[test]
 fn init_accepts_byte_unsafe_directory_names() {
     use std::os::unix::ffi::OsStrExt as _;
 

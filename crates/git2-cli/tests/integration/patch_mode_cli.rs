@@ -190,8 +190,7 @@ fn cli_add_patch_editor_edit_and_invalid_reprompt() {
 
     let good = tempfile::tempdir().unwrap();
     let good_script = good.path().join("edit.sh");
-    fs::write(&good_script, b"#!/bin/sh\nsed -i '/^+B$/d' \"$1\"\n").unwrap();
-    fs::set_permissions(&good_script, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable_script(&good_script, b"#!/bin/sh\nsed -i '/^+B$/d' \"$1\"\n");
     let envs = [("GIT_EDITOR", good_script.as_os_str())];
     let args: Vec<&OsStr> = vec![OsStr::new("add"), OsStr::new("-p")];
 
@@ -215,8 +214,7 @@ fn cli_add_patch_editor_edit_and_invalid_reprompt() {
     }
     let bad = tempfile::tempdir().unwrap();
     let bad_script = bad.path().join("edit.sh");
-    fs::write(&bad_script, b"#!/bin/sh\nsed -i 's/^ a$/ zzz/' \"$1\"\n").unwrap();
-    fs::set_permissions(&bad_script, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable_script(&bad_script, b"#!/bin/sh\nsed -i 's/^ a$/ zzz/' \"$1\"\n");
     let envs = [("GIT_EDITOR", bad_script.as_os_str())];
 
     let before = fs::read(dir_git2.path().join(".git/index")).unwrap();
@@ -318,6 +316,40 @@ fn cli_restore_patch_worktree_staged_and_source() {
             fs::read(dir_git2.path().join("f.txt")).unwrap()
         );
     }
+}
+
+#[test]
+fn cli_restore_patch_unignores_untracked_files_after_rewriting_gitignore() {
+    let (dir_git, dir_git2) = init_pair();
+    for dir in [dir_git.path(), dir_git2.path()] {
+        fs::write(dir.join(".gitignore"), b"").unwrap();
+        git_ok(dir, &["add", ".gitignore"]);
+        git_ok(dir, &["commit", "-q", "-m", "base"]);
+        fs::write(dir.join("secret.log"), b"ignored\n").unwrap();
+        fs::write(dir.join(".gitignore"), b"*.log\n").unwrap();
+    }
+    let adopt = git2(dir_git2.path(), &["adopt"], b"");
+    assert!(adopt.status.success());
+
+    let oracle = git(dir_git.path(), &["restore", "-p"], b"y\nq\n");
+    assert!(oracle.status.success());
+    let ours = git2(dir_git2.path(), &["restore", "-p"], b"y\nq\n");
+    assert!(
+        ours.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    assert_eq!(fs::read(dir_git2.path().join(".gitignore")).unwrap(), b"");
+    assert_eq!(
+        git_ok(
+            dir_git.path(),
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all",]
+        ),
+        git_ok(
+            dir_git2.path(),
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all",]
+        )
+    );
 }
 
 #[test]

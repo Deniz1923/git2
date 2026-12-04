@@ -11,7 +11,9 @@ use gix::ignore::glob::pattern::Case;
 use gix::ignore::search::Ignore;
 
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
-use crate::recovery::{CapturePolicy, ContentId, FileKind, MAX_CAS_BYTES, RecoveryStore, View};
+use crate::recovery::{
+    CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View,
+};
 use crate::repository::{LocalRepository, decode_index_in, validate_index};
 use crate::retention;
 use crate::store::ObjectStore;
@@ -309,6 +311,12 @@ pub(crate) fn decode_view_index_readonly(
         return Ok(None);
     };
     let meta = CheckedRoot::open(git_dir)?;
+    // Read before the bytes: an older timestamp only marks more entries as racy.
+    let written_at = std::fs::metadata(git_dir.join("index"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since_epoch| since_epoch.as_secs());
     let Some(bytes) = meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
         return Ok(None);
     };
@@ -317,7 +325,15 @@ pub(crate) fn decode_view_index_readonly(
             "Git index changed concurrently during restore planning".to_owned(),
         ));
     }
-    Ok(Some(decode_index_in(&bytes, view.object_format)?))
+    let mut index = decode_index_in(&bytes, view.object_format)?;
+    // Like Git, drop the cached size of racily clean entries. Their stat data cannot prove they are
+    // unmodified, and a rewritten index with a newer timestamp would hide a same-second edit.
+    for entry in index.entries_mut() {
+        if u64::from(entry.stat.mtime.secs) >= written_at {
+            entry.stat.size = 0;
+        }
+    }
+    Ok(Some(index))
 }
 
 fn verify_target_files_eligible(
@@ -720,6 +736,7 @@ fn inspect_non_live_entry(
         let disk_state = EntryState {
             kind: captured.kind,
             content: ContentId::for_bytes(&captured.bytes),
+            mode: None,
         };
         if disk_state == *target_entry {
             scan.reclassified_keep.insert(rel.clone());
@@ -986,10 +1003,168 @@ pub(crate) fn file_map(view: &View) -> BTreeMap<BString, EntryState> {
                 EntryState {
                     kind: file.kind,
                     content: file.content,
+                    mode: None,
                 },
             )
         })
         .collect()
+}
+
+/// Add worktree entries that become eligible untracked files once ignore rules change.
+///
+/// `rm` and `mv` can delete or relocate a tracked `.gitignore`, exposing files that the live
+/// view omitted as ignored. Recovery views must describe the real post-mutation worktree, so
+/// the target view is extended with those files before it is hashed. Returns the captured
+/// payloads that the caller must persist to the CAS.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn capture_newly_unignored_files(
+    repo: &LocalRepository,
+    store: &RecoveryStore,
+    worktree: &CheckedRoot,
+    live_view: &View,
+    live_index: Option<&gix::index::State>,
+    target_files: &mut BTreeMap<BString, FileRecord>,
+    target_index: &gix::index::State,
+    policy: CapturePolicy,
+    bytes_override: Option<&BTreeMap<ContentId, Vec<u8>>>,
+) -> Result<Vec<Vec<u8>>> {
+    let excludes_file = repo.global_excludes_file()?;
+    let case = if repo.ignore_case() {
+        Case::Fold
+    } else {
+        Case::Sensitive
+    };
+    let target_view = View {
+        head: live_view.head.clone(),
+        refs: live_view.refs.clone(),
+        index: live_view.index,
+        files: target_files.values().cloned().collect(),
+        retained_objects: live_view.retained_objects.clone(),
+        object_format: live_view.object_format,
+    };
+    let target_profile = IgnoreProfile::for_target(
+        repo.common_dir(),
+        repo.workdir(),
+        excludes_file.clone(),
+        case,
+        Some(target_index),
+        &target_view,
+        store,
+        policy,
+        bytes_override,
+    )?;
+    let current_profile = IgnoreProfile::for_live(
+        repo.common_dir(),
+        repo.workdir(),
+        worktree,
+        excludes_file,
+        case,
+        live_index,
+        Some(target_index),
+        policy,
+    )?;
+
+    let live_map = file_map(live_view);
+    let live_dirs = ancestor_dir_set(live_map.keys().map(|path| path.as_slice()));
+    let target_dirs = ancestor_dir_set(target_files.keys().map(|path| path.as_slice()));
+    let target_file_set: BTreeSet<&[u8]> =
+        target_files.keys().map(|path| path.as_slice()).collect();
+    let mut payloads = Vec::new();
+    let mut new_files = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(BString::default());
+
+    while let Some(dir) = queue.pop_front() {
+        for (name, kind) in worktree.list_dir_entries(dir.as_slice())? {
+            if dir.is_empty() && name.as_slice() == b".git" {
+                continue;
+            }
+            let rel = join_rel(dir.as_slice(), name.as_slice());
+            let under_target_file = has_ancestor_in(rel.as_slice(), &target_file_set);
+            match kind {
+                PathEntryKind::Directory => {
+                    if current_profile.is_opaque(rel.as_slice())
+                        || target_profile.is_opaque(rel.as_slice())
+                    {
+                        continue;
+                    }
+                    if name.as_slice() == b".git" {
+                        check_nested_git_dir(
+                            rel.as_slice(),
+                            under_target_file,
+                            target_dirs.contains(&rel),
+                            &target_profile,
+                            "rm or mv",
+                        )?;
+                        continue;
+                    }
+                    if target_files.contains_key(&rel)
+                        || target_file_set.contains(rel.as_slice())
+                        || target_dirs.contains(&rel)
+                        || live_dirs.contains(&rel)
+                        || !current_profile.is_ignored(rel.as_slice(), true)
+                        || !target_profile.is_ignored(rel.as_slice(), true)
+                    {
+                        queue.push_back(rel);
+                    }
+                }
+                PathEntryKind::Other => {
+                    if under_target_file
+                        || target_files.contains_key(&rel)
+                        || target_dirs.contains(&rel)
+                        || live_map.contains_key(&rel)
+                        || !current_profile.is_ignored(rel.as_slice(), false)
+                        || !target_profile.is_ignored(rel.as_slice(), false)
+                    {
+                        return Err(Error::UnsupportedRepository(format!(
+                            "unsupported worktree entry at {} blocks the operation",
+                            escape_path_bytes(rel.as_slice())
+                        )));
+                    }
+                }
+                PathEntryKind::Regular | PathEntryKind::Executable | PathEntryKind::Symlink => {
+                    if live_map.contains_key(&rel) || target_files.contains_key(&rel) {
+                        continue;
+                    }
+                    if under_target_file || target_dirs.contains(&rel) {
+                        return Err(Error::UnsupportedRepository(format!(
+                            "newly unignored entry {} blocks a target path",
+                            escape_path_bytes(rel.as_slice())
+                        )));
+                    }
+                    if target_profile.is_ignored(rel.as_slice(), false) {
+                        continue;
+                    }
+                    let captured = worktree
+                        .read_entry(rel.as_slice(), policy.max_file_bytes)?
+                        .ok_or_else(|| {
+                            Error::UnsupportedRepository(format!(
+                                "entry {} disappeared during planning",
+                                escape_path_bytes(rel.as_slice())
+                            ))
+                        })?;
+                    let content = ContentId::for_bytes(&captured.bytes);
+                    new_files.push((
+                        rel,
+                        FileRecord {
+                            path: BString::default(),
+                            kind: captured.kind,
+                            content,
+                        },
+                    ));
+                    payloads.push(captured.bytes);
+                }
+            }
+        }
+    }
+    for (path, mut file) in new_files {
+        file.path = path.clone();
+        target_files.insert(path, file);
+    }
+    // The symmetric change also has to leave the view: an untracked file that the target
+    // ignore rules now exclude is absent from a fresh capture even though it stays on disk.
+    target_files.retain(|path, _| !target_profile.is_ignored(path.as_slice(), false));
+    Ok(payloads)
 }
 
 pub(crate) fn split_refs(
@@ -1134,7 +1309,10 @@ pub(crate) fn push_dir_lifecycle_actions(
             .then_with(|| Reverse(left).cmp(&Reverse(right)))
     });
     for dir in dirs_to_remove {
-        actions.push(Action::RemoveEmptyDir { path: dir });
+        actions.push(Action::RemoveEmptyDir {
+            path: dir,
+            mode: None,
+        });
     }
 
     let mut dirs_to_ensure: Vec<BString> = target_dirs
@@ -1148,6 +1326,9 @@ pub(crate) fn push_dir_lifecycle_actions(
             .then_with(|| left.cmp(right))
     });
     for dir in dirs_to_ensure {
-        actions.push(Action::EnsureDir { path: dir });
+        actions.push(Action::EnsureDir {
+            path: dir,
+            mode: None,
+        });
     }
 }

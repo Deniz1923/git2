@@ -58,10 +58,8 @@ fn init_repo() -> tempfile::TempDir {
 }
 
 fn script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    fs::write(&path, body).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable_script(&path, body.as_bytes());
     path
 }
 
