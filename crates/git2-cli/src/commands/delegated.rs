@@ -442,31 +442,86 @@ pub(crate) fn run_merge(args: MergeArgs) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn run_rebase(args: &RebaseArgs) -> anyhow::Result<()> {
-    if let Some(outcome) = history_action(&args.action, HistoryKind::Rebase, args.json)? {
-        return report_history(
-            &outcome,
-            args.upstream.as_deref().unwrap_or_default(),
-            args.json,
+    if args.quit {
+        return Err(anyhow::anyhow!(
+            "`git2 rebase --quit` is refused; use `git2 rebase --abort` to restore the pre-rebase view, or run `git rebase --quit` to keep the current HEAD"
+        ));
+    }
+    if args.json && (args.interactive || args.edit_todo) {
+        return Err(CliHandledError {
+            code: 2,
+            message: "`--json` cannot be combined with an interactive rebase".to_owned(),
+            already_printed: false,
+        }
+        .into());
+    }
+    let (upstream, branch) = if args.root {
+        if args.branch.is_some() {
+            return Err(anyhow::anyhow!(
+                "`--root` accepts at most one branch argument"
+            ));
+        }
+        (None, args.upstream.clone())
+    } else {
+        (args.upstream.clone(), args.branch.clone())
+    };
+    let detail = rebase_detail(args, upstream.as_deref(), branch.as_deref());
+    if args.edit_todo {
+        let recovery =
+            RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+        history::edit_todo(&recovery).context("could not edit the rebase todo list")?;
+        println!(
+            "edited the rebase todo list; the pending rebase is still active; run `git2 rebase --continue`"
         );
+        return Ok(());
+    }
+    if args.skip {
+        let recovery =
+            RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+        let outcome = run_history_skip_apply(&recovery, HistoryKind::Rebase)
+            .context("could not skip the current rebase step")?;
+        return report_history(&outcome, &detail, args.json);
+    }
+    if let Some(outcome) = history_action(&args.action, HistoryKind::Rebase, args.json)? {
+        return report_history(&outcome, &detail, args.json);
     }
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    let upstream = args.upstream.clone().unwrap_or_default();
-    let detail = match &args.onto {
-        Some(newbase) => format!("--onto {newbase} {upstream}"),
-        None => upstream.clone(),
-    };
     let outcome = run_rebase_apply(
         &repository,
         &RebaseOptions {
             onto: args.onto.clone(),
             upstream,
+            branch,
+            interactive: args.interactive,
+            autosquash: args.autosquash,
+            exec: args.exec.clone(),
+            root: args.root,
+            update_refs: args.update_refs,
+            rebase_merges: args.rebase_merges.clone(),
             quiet: args.json,
         },
     )
     .context("could not rebase through Git")?;
     report_history(&outcome, &detail, args.json)
+}
+
+#[cfg(unix)]
+fn rebase_detail(args: &RebaseArgs, upstream: Option<&str>, branch: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if args.interactive {
+        parts.push("-i");
+    }
+    if args.root {
+        parts.push("--root");
+    }
+    if let Some(newbase) = &args.onto {
+        parts.extend(["--onto", newbase.as_str()]);
+    }
+    parts.extend(upstream);
+    parts.extend(branch);
+    parts.join(" ")
 }
 
 #[cfg(unix)]
@@ -819,6 +874,22 @@ fn run_history_continue_apply(
     quiet: bool,
 ) -> git2_core::Result<HistoryOutcome> {
     history::continue_operation_quiet(recovery, kind, quiet)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_history_skip_apply(
+    recovery: &RecoveryRepository,
+    kind: HistoryKind,
+) -> git2_core::Result<HistoryOutcome> {
+    history::skip_operation_with_hook(recovery, kind, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_history_skip_apply(
+    recovery: &RecoveryRepository,
+    kind: HistoryKind,
+) -> git2_core::Result<HistoryOutcome> {
+    history::skip_operation(recovery, kind)
 }
 
 #[cfg(all(unix, debug_assertions))]

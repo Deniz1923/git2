@@ -192,7 +192,27 @@ pub fn continue_delegated_with_hook(
     quiet: bool,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<DelegateOutcome> {
-    resume_delegated(recovery, kind, git_args, quiet, hook, "continue")
+    continue_delegated_with_mode(recovery, kind, git_args, quiet, false, hook)
+}
+
+#[doc(hidden)]
+pub fn continue_delegated_with_mode(
+    recovery: &RecoveryRepository,
+    kind: &str,
+    git_args: &[OsString],
+    quiet: bool,
+    interactive: bool,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    resume_delegated(
+        recovery,
+        kind,
+        git_args,
+        quiet,
+        interactive,
+        hook,
+        "continue",
+    )
 }
 
 /// Skip the current step of a stopped delegated command, keeping its original record.
@@ -205,7 +225,45 @@ pub fn skip_delegated(
     kind: &str,
     git_args: &[OsString],
 ) -> Result<DelegateOutcome> {
-    skip_delegated_with_hook(recovery, kind, git_args, |_| Ok(()))
+    skip_delegated_with_mode(recovery, kind, git_args, false, |_| Ok(()))
+}
+
+#[doc(hidden)]
+pub fn skip_delegated_with_mode(
+    recovery: &RecoveryRepository,
+    kind: &str,
+    git_args: &[OsString],
+    interactive: bool,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    resume_delegated(recovery, kind, git_args, false, interactive, hook, "skip")
+}
+
+/// Run `git <kind> --edit-todo` while keeping the pending delegated record active.
+///
+/// This is the one delegated continuation that intentionally does not finalize: Git only rewrites
+/// its todo list, and the caller must still choose `--continue`, `--skip`, or `--abort`.
+///
+/// # Errors
+///
+/// Returns an error if there is no matching pending record, Git fails, or sidecar state is corrupt.
+pub(crate) fn edit_todo_delegated(recovery: &RecoveryRepository, kind: &str) -> Result<()> {
+    pending_for(recovery, kind, "edit-todo")?;
+    let store = RecoveryStore::open(recovery.git_dir())?.with_format(recovery.object_format()?);
+    let _lock = store.try_lock()?;
+    pending_for(recovery, kind, "edit-todo")?;
+    let workdir = recovery.workdir().to_path_buf();
+    let argv = [OsString::from(kind), OsString::from("--edit-todo")];
+    let output = run_git_command_with_env(Some(&workdir), &argv, false, &[])?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedRepository(format_git_failure(
+            &format!("git {kind}"),
+            output.status,
+            &output.stderr,
+        )))
+    }
 }
 
 #[doc(hidden)]
@@ -215,7 +273,7 @@ pub fn skip_delegated_with_hook(
     git_args: &[OsString],
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<DelegateOutcome> {
-    resume_delegated(recovery, kind, git_args, false, hook, "skip")
+    skip_delegated_with_mode(recovery, kind, git_args, false, hook)
 }
 
 /// Abort a stopped delegated command by rolling its record back to the original view.
@@ -274,20 +332,30 @@ fn resume_delegated(
     kind: &str,
     git_args: &[OsString],
     quiet: bool,
+    interactive: bool,
     mut hook: impl FnMut(Failpoint) -> Result<()>,
     action: &str,
 ) -> Result<DelegateOutcome> {
     let summary = pending_for(recovery, kind, action)?;
     let workdir = recovery.workdir().to_path_buf();
-    let argv = non_interactive_argv(git_args);
+    let argv = if interactive {
+        git_args.to_vec()
+    } else {
+        non_interactive_argv(git_args)
+    };
+    let quiet = !interactive && quiet;
+    let env: &[(&str, &str)] = if interactive {
+        &[]
+    } else {
+        &NON_INTERACTIVE_ENV
+    };
     let label = format!("git {kind}");
     let outcome = transaction::run_delegated_continue_with_hook(
         recovery,
         kind.as_bytes(),
         &mut hook,
         || {
-            let output =
-                run_git_command_with_env(Some(&workdir), &argv, quiet, &NON_INTERACTIVE_ENV)?;
+            let output = run_git_command_with_env(Some(&workdir), &argv, quiet, env)?;
             if output.status.success() {
                 Ok(())
             } else {

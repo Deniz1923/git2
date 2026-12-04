@@ -67,12 +67,20 @@ pub(crate) fn ensure_no_pending() -> anyhow::Result<()> {
         && let Some(summary) =
             transaction::pending(&recovery).context("could not inspect pending transaction")?
     {
-        let message = format!(
+        let mut message = format!(
             "a pending transaction {} ({}) exists for {}; run `git2 recover --status`, `git2 recover`, or `git2 recover --rollback` first",
             summary.tx_id,
             phase_label(summary.phase),
             String::from_utf8_lossy(summary.command.as_ref()),
         );
+        // Native mutations are refused while a delegated rebase owns the worktree/index. The
+        // interactive workflow still needs an amend, so point at the Git command Git itself
+        // expects while stopped at an `edit` todo entry.
+        if summary.phase == PendingPhase::Delegated && summary.command.starts_with(b"rebase") {
+            message.push_str(
+                "; to amend the current commit during an interactive rebase stop, use `git commit --amend`",
+            );
+        }
         return Err(CoreError::PendingTransaction(Box::new(PendingDetails {
             message,
             tx_id: Some(summary.tx_id.to_hex()),

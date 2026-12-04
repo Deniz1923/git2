@@ -13,7 +13,7 @@ use bstr::BString;
 
 use crate::delegate::{self, DelegateCommand, DelegateOutcome, DelegateStatus};
 use crate::repository::LocalRepository;
-use crate::transaction::RecoveryRepository;
+use crate::transaction::{self, PendingPhase, RecoveryRepository};
 use crate::{Error, Result};
 
 /// The four delegated history command families.
@@ -95,11 +95,26 @@ pub struct MergeOptions {
 
 /// Options for [`rebase`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct RebaseOptions {
     /// Replay onto `<newbase>` instead of `<upstream>` (`git rebase --onto`).
     pub onto: Option<String>,
-    /// Upstream revision to rebase onto.
-    pub upstream: String,
+    /// Upstream revision to rebase onto; omitted only with `root`.
+    pub upstream: Option<String>,
+    /// Branch to check out before rebasing (`git rebase <upstream> <branch>`).
+    pub branch: Option<String>,
+    /// Edit the todo list with the user's editor (`git rebase -i`).
+    pub interactive: bool,
+    /// Move `fixup!`/`squash!` commits under their target.
+    pub autosquash: bool,
+    /// Commands to insert after each todo entry (`git rebase --exec`).
+    pub exec: Vec<String>,
+    /// Rebase all reachable commits up to the root.
+    pub root: bool,
+    /// Update local branches pointing at commits being rebased.
+    pub update_refs: bool,
+    /// Recreate merge commits; an empty string passes `--rebase-merges` without a mode.
+    pub rebase_merges: Option<String>,
     /// Capture delegated Git stdout/stderr rather than inheriting stdio (used by `--json`).
     pub quiet: bool,
 }
@@ -152,11 +167,16 @@ pub fn merge_with_hook(
         args,
         vec![options.commit.clone()],
         options.quiet,
+        false,
         hook,
     )
 }
 
 /// Rebase the current branch onto `<upstream>` (or `--onto <newbase> <upstream>`).
+///
+/// With [`RebaseOptions::interactive`] Git opens the user's sequence editor and keeps the
+/// `pending/delegated` record active across `edit`, `break`, conflict, and failed `exec` stops.
+/// `root`, `autosquash`, `exec`, `update_refs`, and `rebase_merges` are passed through to Git.
 ///
 /// # Errors
 ///
@@ -175,17 +195,64 @@ pub fn rebase_with_hook(
 ) -> Result<HistoryOutcome> {
     let mut args = vec![OsString::from("rebase")];
     let mut verify = Vec::new();
+    if options.interactive {
+        args.push(OsString::from("-i"));
+    }
+    if options.autosquash {
+        args.push(OsString::from("--autosquash"));
+    }
+    if options.root {
+        args.push(OsString::from("--root"));
+    }
+    if options.update_refs {
+        args.push(OsString::from("--update-refs"));
+    }
+    if let Some(mode) = &options.rebase_merges {
+        if mode.is_empty() {
+            args.push(OsString::from("--rebase-merges"));
+        } else {
+            args.push(OsString::from(format!("--rebase-merges={mode}")));
+        }
+    }
+    for command in &options.exec {
+        if command.contains('\0') {
+            return Err(Error::UnsupportedRepository(
+                "rebase --exec command cannot contain NUL bytes".to_owned(),
+            ));
+        }
+        args.push(OsString::from("--exec"));
+        args.push(OsString::from(command));
+    }
     if let Some(newbase) = &options.onto {
         delegate::validate_token("rebase --onto", newbase)?;
         args.push(OsString::from("--onto"));
         args.push(OsString::from(newbase));
         verify.push(newbase.clone());
     }
-    delegate::validate_token("rebase upstream", &options.upstream)?;
-    verify.push(options.upstream.clone());
-    args.push(OsString::from("--"));
-    args.push(OsString::from(&options.upstream));
-    start(repo, HistoryKind::Rebase, args, verify, options.quiet, hook)
+    if let Some(upstream) = &options.upstream {
+        delegate::validate_token("rebase upstream", upstream)?;
+        verify.push(upstream.clone());
+        args.push(OsString::from("--"));
+        args.push(OsString::from(upstream));
+    } else if !options.root {
+        return Err(Error::UnsupportedRepository(
+            "rebase requires an upstream unless --root is used".to_owned(),
+        ));
+    }
+    if let Some(branch) = &options.branch {
+        delegate::validate_token("rebase branch", branch)?;
+        verify.push(branch.clone());
+        args.push(OsString::from(branch));
+    }
+    start(
+        repo,
+        HistoryKind::Rebase,
+        args,
+        verify,
+        options.quiet,
+        options.interactive,
+        hook,
+    )
 }
 
 /// Cherry-pick the given commits through a conflict-recoverable delegated transaction.
@@ -248,7 +315,7 @@ fn start_pick(
     }
     args.push(OsString::from("--"));
     args.extend(revisions.iter().map(OsString::from));
-    start(repo, kind, args, revisions, options.quiet, hook)
+    start(repo, kind, args, revisions, options.quiet, false, hook)
 }
 
 /// Continue a stopped `merge`, `rebase`, `cherry-pick`, or `revert`.
@@ -298,9 +365,68 @@ pub fn continue_operation_with_quiet_and_hook(
     hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
 ) -> Result<HistoryOutcome> {
     let args = [OsString::from(kind.as_str()), OsString::from("--continue")];
-    let outcome =
-        delegate::continue_delegated_with_hook(recovery, kind.as_str(), &args, quiet, hook)?;
+    let interactive = kind == HistoryKind::Rebase && pending_rebase_is_interactive(recovery)?;
+    let outcome = delegate::continue_delegated_with_mode(
+        recovery,
+        kind.as_str(),
+        &args,
+        quiet,
+        interactive,
+        hook,
+    )?;
     Ok(history_outcome(kind, outcome))
+}
+
+/// Skip the current patch of a stopped history command and continue.
+///
+/// For an interactive rebase the continuation inherits stdio and the user's editor; for every
+/// other delegated history command it keeps the non-interactive environment.
+///
+/// # Errors
+///
+/// Returns an error if there is no matching pending record, recovery HEAD moved, Git fails, or
+/// sidecar state is corrupt.
+pub fn skip_operation(recovery: &RecoveryRepository, kind: HistoryKind) -> Result<HistoryOutcome> {
+    skip_operation_with_hook(recovery, kind, |_| Ok(()))
+}
+
+#[doc(hidden)]
+pub fn skip_operation_with_hook(
+    recovery: &RecoveryRepository,
+    kind: HistoryKind,
+    hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
+) -> Result<HistoryOutcome> {
+    let args = [OsString::from(kind.as_str()), OsString::from("--skip")];
+    let interactive = kind == HistoryKind::Rebase && pending_rebase_is_interactive(recovery)?;
+    let outcome =
+        delegate::skip_delegated_with_mode(recovery, kind.as_str(), &args, interactive, hook)?;
+    Ok(history_outcome(kind, outcome))
+}
+
+/// Edit the todo list of a stopped interactive rebase without finishing it.
+///
+/// Git opens the configured sequence editor and rewrites `.git/rebase-merge/git-rebase-todo`;
+/// the pending delegated record stays active so `--continue`, `--skip`, or `--abort` can follow.
+///
+/// # Errors
+///
+/// Returns an error if no interactive `rebase` record is pending, Git fails, or sidecar state is
+/// corrupt.
+pub fn edit_todo(recovery: &RecoveryRepository) -> Result<()> {
+    delegate::edit_todo_delegated(recovery, HistoryKind::Rebase.as_str())
+}
+
+fn pending_rebase_is_interactive(recovery: &RecoveryRepository) -> Result<bool> {
+    let Some(summary) = transaction::pending(recovery)? else {
+        return Ok(false);
+    };
+    if summary.phase != PendingPhase::Delegated {
+        return Ok(false);
+    }
+    Ok(summary
+        .command
+        .split(|byte| *byte == b' ')
+        .any(|word| word == b"-i" || word == b"--interactive"))
 }
 
 /// Abort a stopped history command by rolling its delegated record back to `before_view`.
@@ -324,13 +450,14 @@ fn start(
     args: Vec<OsString>,
     revisions_to_verify: Vec<String>,
     quiet: bool,
+    interactive: bool,
     hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
 ) -> Result<HistoryOutcome> {
     let command = DelegateCommand {
         kind: kind.as_str().to_owned(),
         args,
         revisions_to_verify,
-        interactive: false,
+        interactive,
         conflict_capable: true,
         quiet,
     };

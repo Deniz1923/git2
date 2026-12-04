@@ -1848,21 +1848,82 @@ pub(crate) struct MergeArgs {
 
 #[cfg(unix)]
 #[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct RebaseArgs {
+    /// Edit the todo list with the configured editor before replaying commits.
+    #[arg(short = 'i', long)]
+    pub(crate) interactive: bool,
+
+    /// Move `fixup!`/`squash!` commits under their target (requires `--interactive`).
+    #[arg(long, conflicts_with_all = ["continue_op", "abort", "skip", "edit_todo", "quit"])]
+    pub(crate) autosquash: bool,
+
+    /// Insert `exec <CMD>` after each commit in the todo list.
+    #[arg(
+        short = 'x',
+        long = "exec",
+        value_name = "CMD",
+        conflicts_with_all = ["continue_op", "abort", "skip", "edit_todo", "quit"]
+    )]
+    pub(crate) exec: Vec<String>,
+
+    /// Rebase all reachable commits up to the root instead of using an upstream.
+    #[arg(long, conflicts_with_all = ["continue_op", "abort", "skip", "edit_todo", "quit"])]
+    pub(crate) root: bool,
+
+    /// Update local branches that point at commits being rebased.
+    #[arg(long, conflicts_with_all = ["continue_op", "abort", "skip", "edit_todo", "quit"])]
+    pub(crate) update_refs: bool,
+
+    /// Recreate merge commits instead of linearizing history.
+    #[arg(
+        short = 'r',
+        long = "rebase-merges",
+        value_name = "MODE",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        conflicts_with_all = ["continue_op", "abort", "skip", "edit_todo", "quit"]
+    )]
+    pub(crate) rebase_merges: Option<String>,
+
     /// Replay commits onto `<NEWBASE>` instead of `<UPSTREAM>`.
-    #[arg(long, value_name = "NEWBASE", conflicts_with_all = ["continue_op", "abort"])]
+    #[arg(long, value_name = "NEWBASE", conflicts_with_all = ["continue_op", "abort", "skip", "edit_todo", "quit"])]
     pub(crate) onto: Option<String>,
 
     #[command(flatten)]
     pub(crate) action: ContinueAbortArgs,
+
+    /// Skip the current patch and continue.
+    #[arg(long, conflicts_with_all = ["continue_op", "abort", "edit_todo", "quit"])]
+    pub(crate) skip: bool,
+
+    /// Edit the todo list of a stopped interactive rebase.
+    #[arg(long = "edit-todo", conflicts_with_all = ["continue_op", "abort", "skip", "quit"])]
+    pub(crate) edit_todo: bool,
+
+    /// Refused: abort but keep HEAD where it is.
+    #[arg(long, conflicts_with_all = ["continue_op", "abort", "skip", "edit_todo"])]
+    pub(crate) quit: bool,
 
     /// Emit versioned RFC 8259 JSON instead of human-readable output.
     #[arg(long)]
     pub(crate) json: bool,
 
     /// Upstream revision to rebase onto.
-    #[arg(value_name = "UPSTREAM", required_unless_present_any = ["continue_op", "abort"])]
+    #[arg(
+        value_name = "UPSTREAM",
+        required_unless_present_any = ["continue_op", "abort", "skip", "edit_todo", "quit", "root"],
+        conflicts_with_all = ["continue_op", "abort", "skip", "edit_todo", "quit"]
+    )]
     pub(crate) upstream: Option<String>,
+
+    /// Branch to check out before rebasing.
+    #[arg(
+        value_name = "BRANCH",
+        conflicts_with_all = ["continue_op", "abort", "skip", "edit_todo", "quit"]
+    )]
+    pub(crate) branch: Option<String>,
 }
 
 #[cfg(unix)]
