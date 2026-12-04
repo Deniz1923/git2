@@ -8,13 +8,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
 use bstr::{BString, ByteSlice as _};
 
 use crate::delegate::{self, DelegateCommand, DelegateOutcome};
 use crate::network;
+use crate::options::{long_option, long_option_takes_next, short_option, short_option_takes_next};
 use crate::paths::{CheckedRoot, checked_split};
 use crate::recovery::{ContentId, MAX_CAS_BYTES, MAX_FIELD_BYTES, RecoveryStore};
 use crate::repository::{LocalRepository, decode_index_in};
@@ -93,7 +94,16 @@ pub fn refuse(action: &str) -> Error {
 /// Returns an error if the repository is unadopted, arguments are unsafe, the target path or its
 /// module directory already exists, a pending transaction exists, or Git fails.
 pub fn add(repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
-    add_with_hook(repo, args, |_| Ok(()))
+    add_in(repo.workdir(), repo, args)
+}
+
+/// Add a submodule with the child running in the caller's directory.
+///
+/// # Errors
+///
+/// Returns the same errors as [`add`].
+pub fn add_in(cwd: &Path, repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
+    add_in_with_hook(cwd, repo, args, |_| Ok(()))
 }
 
 #[doc(hidden)]
@@ -102,12 +112,22 @@ pub fn add_with_hook(
     args: &[OsString],
     hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
 ) -> Result<DelegateOutcome> {
-    let target = add_target(args)?;
+    add_in_with_hook(repo.workdir(), repo, args, hook)
+}
+
+#[doc(hidden)]
+pub fn add_in_with_hook(
+    cwd: &Path,
+    repo: &LocalRepository,
+    args: &[OsString],
+    hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    let target = add_target(cwd, repo, args)?;
     validate_tokens(args)?;
     ensure_add_targets_absent(repo, &target, args_have_force(args))?;
     let mut child_args = vec![OsString::from("submodule"), OsString::from("add")];
     child_args.extend(args.iter().cloned());
-    run_delegated(repo, child_args, hook)
+    run_delegated(cwd, repo, child_args, hook)
 }
 
 /// Update submodules through Git after refusing unsafe URLs and dirty target worktrees.
@@ -119,11 +139,30 @@ pub fn add_with_hook(
 /// fails. The dirty-submodule refusal happens before any write because nested changes are not
 /// captured and `git submodule update` could overwrite them.
 pub fn update(repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
-    update_with_hook(repo, args, |_| Ok(()))
+    update_in(repo.workdir(), repo, args)
+}
+
+/// Update submodules with the child running in the caller's directory.
+///
+/// # Errors
+///
+/// Returns the same errors as [`update`].
+pub fn update_in(cwd: &Path, repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
+    update_in_with_hook(cwd, repo, args, |_| Ok(()))
 }
 
 #[doc(hidden)]
 pub fn update_with_hook(
+    repo: &LocalRepository,
+    args: &[OsString],
+    hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    update_in_with_hook(repo.workdir(), repo, args, hook)
+}
+
+#[doc(hidden)]
+pub fn update_in_with_hook(
+    cwd: &Path,
     repo: &LocalRepository,
     args: &[OsString],
     hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
@@ -134,10 +173,11 @@ pub fn update_with_hook(
     ensure_submodules_clean(repo.workdir(), &targets)?;
     let mut child_args = vec![OsString::from("submodule"), OsString::from("update")];
     child_args.extend(args.iter().cloned());
-    run_delegated(repo, child_args, hook)
+    run_delegated(cwd, repo, child_args, hook)
 }
 
 fn run_delegated(
+    cwd: &Path,
     repo: &LocalRepository,
     argv: Vec<OsString>,
     hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
@@ -145,6 +185,7 @@ fn run_delegated(
     let command = DelegateCommand {
         kind: "submodule".to_owned(),
         args: argv,
+        cwd: Some(cwd.to_path_buf()),
         revisions_to_verify: Vec::new(),
         interactive: false,
         conflict_capable: false,
@@ -159,7 +200,7 @@ struct AddTarget {
 }
 
 /// Discover the worktree path and module name of an `add` invocation.
-fn add_target(args: &[OsString]) -> Result<AddTarget> {
+fn add_target(cwd: &Path, repo: &LocalRepository, args: &[OsString]) -> Result<AddTarget> {
     let mut positional = Vec::new();
     let mut name = None;
     let mut skip_value = false;
@@ -182,12 +223,12 @@ fn add_target(args: &[OsString]) -> Result<AddTarget> {
             index += 1;
             continue;
         }
-        if let Some(value) = bytes.strip_prefix(b"--name=") {
-            name = Some(BString::from(value.to_vec()));
-            index += 1;
-            continue;
-        }
-        if bytes == b"--name" {
+        if long_option(OsStr::from_bytes(bytes), "--name") {
+            if let Some(equals) = bytes.iter().position(|byte| *byte == b'=') {
+                name = Some(BString::from(bytes[equals + 1..].to_vec()));
+                index += 1;
+                continue;
+            }
             let value = args.get(index + 1).ok_or_else(|| {
                 Error::UnsupportedRepository("submodule add --name requires a value".to_owned())
             })?;
@@ -212,7 +253,7 @@ fn add_target(args: &[OsString]) -> Result<AddTarget> {
         Error::UnsupportedRepository("submodule add requires a repository URL".to_owned())
     })?;
     network::reject_ext_protocol_os(OsStr::from_bytes(url))?;
-    let path = match positional.get(1) {
+    let raw_path = match positional.get(1) {
         Some(path) => BString::from(path.clone()),
         None => default_submodule_path(url).ok_or_else(|| {
             Error::UnsupportedRepository(
@@ -220,6 +261,14 @@ fn add_target(args: &[OsString]) -> Result<AddTarget> {
             )
         })?,
     };
+    // Git resolves the submodule path relative to the caller's directory, but recovery views
+    // and safety checks use repository-relative paths.
+    let mut normalized = crate::pathspec::resolve_literal_args(
+        repo.workdir(),
+        cwd,
+        &[OsString::from_vec(raw_path.as_slice().to_vec())],
+    )?;
+    let path = normalized.remove(0);
     checked_split(path.as_slice()).map_err(|_| {
         Error::UnsupportedRepository(format!(
             "unsafe submodule path {:?}",
@@ -237,10 +286,12 @@ fn add_target(args: &[OsString]) -> Result<AddTarget> {
 }
 
 fn add_option_takes_value(bytes: &[u8]) -> bool {
-    matches!(
-        bytes,
-        b"--reference" | b"--depth" | b"--branch" | b"-b" | b"--jobs" | b"-j"
-    )
+    let arg = OsStr::from_bytes(bytes);
+    ["--reference", "--depth", "--branch", "--jobs"]
+        .iter()
+        .any(|name| long_option_takes_next(arg, name))
+        || short_option_takes_next(arg, b'b')
+        || short_option_takes_next(arg, b'j')
 }
 
 /// Derive Git's default submodule path from a URL, mirroring `git submodule add`.
@@ -291,7 +342,7 @@ fn ensure_add_targets_absent(
 
 fn args_have_force(args: &[OsString]) -> bool {
     args.iter()
-        .any(|arg| matches!(arg.as_bytes(), b"--force" | b"-f"))
+        .any(|arg| long_option(arg.as_os_str(), "--force") || short_option(arg.as_os_str(), b'f'))
 }
 
 fn validate_tokens(args: &[OsString]) -> Result<()> {
@@ -351,13 +402,13 @@ fn update_positional_paths(args: &[OsString]) -> Vec<BString> {
             continue;
         }
         if bytes.starts_with(b"--") {
-            if !bytes.contains(&b'=') && update_option_takes_value(bytes) {
+            if update_option_takes_value(bytes) {
                 skip_value = true;
             }
             continue;
         }
         if bytes.starts_with(b"-") && bytes.len() > 1 {
-            if bytes == b"-j" {
+            if short_option_takes_next(arg.as_os_str(), b'j') {
                 skip_value = true;
             }
             continue;
@@ -368,7 +419,11 @@ fn update_positional_paths(args: &[OsString]) -> Vec<BString> {
 }
 
 fn update_option_takes_value(bytes: &[u8]) -> bool {
-    matches!(bytes, b"--reference" | b"--depth" | b"--jobs" | b"-j")
+    let arg = OsStr::from_bytes(bytes);
+    ["--reference", "--depth", "--jobs"]
+        .iter()
+        .any(|name| long_option_takes_next(arg, name))
+        || short_option_takes_next(arg, b'j')
 }
 
 fn normalize_target(path: &[u8]) -> BString {
@@ -450,7 +505,11 @@ pub(crate) fn ensure_submodules_clean(workdir: &Path, targets: &[BString]) -> Re
         if fs::symlink_metadata(sub_dir.join(".git")).is_err() {
             continue;
         }
-        let args = [OsString::from("status"), OsString::from("--porcelain")];
+        let args = [
+            OsString::from("status"),
+            OsString::from("--porcelain"),
+            OsString::from("--ignore-submodules=none"),
+        ];
         let output = network::run_git_command(Some(&sub_dir), &args, true)?;
         if !output.status.success() {
             return Err(Error::UnsupportedRepository(format!(

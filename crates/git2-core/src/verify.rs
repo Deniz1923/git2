@@ -235,7 +235,7 @@ fn audit_top_level(store: &RecoveryStore, report: &mut VerifyReport) -> Result<(
     let entries = root.entries()?;
     for (name, kind) in entries {
         match name.as_str() {
-            "cas" | "views" | "operations" | "pending" | "tags" => {
+            "cas" | "views" | "operations" | "pending" | "pseudo" | "tags" => {
                 if !kind.is_dir() {
                     push_issue(
                         report,

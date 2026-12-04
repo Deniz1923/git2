@@ -640,3 +640,59 @@ fn submodule_add_failpoint_rollback_removes_created_artifacts() {
     assert_eq!(status_z(&superproject), before_status);
     fsck(&superproject);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn killed_add_rollback_removes_partial_nested_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_repo(dir.path());
+    let superproject = dir.path().join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+    ok(&superproject, &["adopt"]);
+    let before_status = status_z(&superproject);
+
+    let source_url = source.to_string_lossy();
+    let crashed = git2_os(
+        &superproject,
+        &[
+            OsString::from("-c"),
+            OsString::from("protocol.file.allow=always"),
+            OsString::from("submodule"),
+            OsString::from("add"),
+            OsString::from(source_url.as_ref()),
+            OsString::from("sub"),
+        ],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_prepare")],
+    );
+    assert!(!crashed.status.success(), "failpoint should abort");
+    assert!(
+        superproject.join(".git/git2/pending/delegated").exists(),
+        "pending record missing"
+    );
+
+    // The state a killed `git submodule add` can leave: module directory plus the
+    // absorbed worktree, but no gitlink staged in the index yet.
+    let module = superproject.join(".git/modules/sub");
+    fs::create_dir_all(&module).unwrap();
+    git(&module, &["init", "--quiet", "--bare"]);
+    fs::create_dir(superproject.join("sub")).unwrap();
+    fs::write(
+        superproject.join("sub/.git"),
+        b"gitdir: ../.git/modules/sub\n",
+    )
+    .unwrap();
+    fs::write(superproject.join("sub/partial.txt"), b"partial\n").unwrap();
+
+    ok(&superproject, &["recover", "--rollback"]);
+    assert!(!superproject.join(".git/git2/pending/delegated").exists());
+    assert!(
+        !superproject.join("sub").exists(),
+        "partial nested worktree survived rollback"
+    );
+    assert_eq!(status_z(&superproject), before_status);
+    fsck(&superproject);
+}

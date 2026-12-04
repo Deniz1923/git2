@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 use crate::network::{
     format_delegated_argv, format_git_failure, run_git_command, run_git_passthrough,
 };
+use crate::options::{
+    long_option, long_option_takes_next, option_segment, short_option, short_option_takes_next,
+};
+use crate::paths::CheckedRoot;
 use crate::recovery::{ContentId, RecoveryStore};
 use crate::repository::{AdoptOptions, Adoption, LocalRepository, current_timestamp_seconds};
 use crate::sidecar;
@@ -126,9 +130,9 @@ pub fn add_with_hook(
     let mut command_args = vec![OsString::from("worktree"), OsString::from("add")];
     command_args.extend(args.iter().cloned());
     let command = format_delegated_argv("worktree", &command_args);
-    let workdir = repo.workdir().to_path_buf();
+    let child_cwd = cwd.to_path_buf();
     let delegated = transaction::run_delegated_with_hook(&repo, command, false, hook, move || {
-        run_delegated_git(&workdir, &command_args, "git worktree add")
+        run_delegated_git(&child_cwd, &command_args, "git worktree add")
     })?;
 
     let after_paths = list_worktree_paths(cwd)?;
@@ -202,9 +206,9 @@ pub fn remove_with_hook(
     command_args.push(OsString::from("--"));
     command_args.push(worktree.to_os_string());
     let command = format_delegated_argv("worktree", &command_args);
-    let workdir = repo.workdir().to_path_buf();
+    let child_cwd = cwd.to_path_buf();
     let delegated = transaction::run_delegated_with_hook(&repo, command, false, hook, move || {
-        run_delegated_git(&workdir, &command_args, "git worktree remove")
+        run_delegated_git(&child_cwd, &command_args, "git worktree remove")
     })?;
 
     Ok(RemoveOutcome {
@@ -243,6 +247,27 @@ pub fn prune_with_hook(
     let repo = LocalRepository::discover(cwd)?;
     ensure_no_pending(&repo)?;
 
+    if is_dry_run(args) {
+        // A dry run removes nothing, so it must not export sidecar archives or open the journal.
+        let mut command_args = vec![OsString::from("worktree"), OsString::from("prune")];
+        command_args.extend(args.iter().cloned());
+        let output = run_git_command(Some(cwd), &command_args, false)?;
+        if !output.status.success() {
+            return Err(Error::UnsupportedRepository(format_git_failure(
+                "git worktree prune",
+                output.status,
+                &output.stderr,
+            )));
+        }
+        let view = RecoveryStore::open(repo.git_dir())?.current_view()?;
+        return Ok(PruneOutcome {
+            operation_id: None,
+            before_view: view,
+            after_view: view,
+            archives: Vec::new(),
+        });
+    }
+
     let ids = prunable_ids(cwd, args)?;
     let mut archives = Vec::new();
     for id in &ids {
@@ -258,9 +283,9 @@ pub fn prune_with_hook(
     let mut command_args = vec![OsString::from("worktree"), OsString::from("prune")];
     command_args.extend(args.iter().cloned());
     let command = format_delegated_argv("worktree", &command_args);
-    let workdir = repo.workdir().to_path_buf();
+    let child_cwd = cwd.to_path_buf();
     let delegated = transaction::run_delegated_with_hook(&repo, command, false, hook, move || {
-        run_delegated_git(&workdir, &command_args, "git worktree prune")
+        run_delegated_git(&child_cwd, &command_args, "git worktree prune")
     })?;
 
     Ok(PruneOutcome {
@@ -271,12 +296,8 @@ pub fn prune_with_hook(
     })
 }
 
-fn run_delegated_git(
-    workdir: &Path,
-    command_args: &[OsString],
-    label: &str,
-) -> Result<DelegatedExit> {
-    let output = run_git_command(Some(workdir), command_args, false)?;
+fn run_delegated_git(cwd: &Path, command_args: &[OsString], label: &str) -> Result<DelegatedExit> {
+    let output = run_git_command(Some(cwd), command_args, false)?;
     if output.status.success() {
         Ok(DelegatedExit::Success)
     } else {
@@ -399,11 +420,23 @@ fn admin_worktree_path(admin: &Path) -> Option<PathBuf> {
         return None;
     }
     let gitdir = PathBuf::from(OsStr::from_bytes(bytes));
+    // `worktree.useRelativePaths` makes Git write this path relative to the admin directory.
+    let gitdir = if gitdir.is_absolute() {
+        gitdir
+    } else {
+        admin.join(gitdir)
+    };
     Some(
         gitdir
             .parent()
             .map_or_else(|| gitdir.clone(), Path::to_path_buf),
     )
+}
+
+fn is_dry_run(args: &[OsString]) -> bool {
+    option_segment(args)
+        .iter()
+        .any(|arg| long_option(arg.as_os_str(), "--dry-run") || short_option(arg.as_os_str(), b'n'))
 }
 
 fn prunable_ids(cwd: &Path, args: &[OsString]) -> Result<Vec<OsString>> {
@@ -445,6 +478,133 @@ fn prunable_ids(cwd: &Path, args: &[OsString]) -> Result<Vec<OsString>> {
         }
     }
     Ok(ids)
+}
+
+/// Remove a linked worktree created by an interrupted `worktree add`.
+///
+/// Rollback may only delete the exact worktree named by the recorded command, and only when its
+/// admin entry proves it is a linked worktree and it holds no local changes. The Git directory
+/// itself stays untouched.
+pub(crate) fn rollback_created_worktree(
+    workdir: &Path,
+    common: &Path,
+    command: &[u8],
+) -> Result<()> {
+    let Some(raw) = worktree_add_target(command) else {
+        return Ok(());
+    };
+    let candidate = resolve_command_path(workdir, raw);
+    if fs::symlink_metadata(&candidate).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {} during rollback: it is a symlink",
+            candidate.display()
+        )));
+    }
+    let Ok(target_canon) = fs::canonicalize(&candidate) else {
+        return Ok(());
+    };
+    let current = fs::canonicalize(workdir)?;
+    if target_canon == current || current.starts_with(&target_canon) {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {} while rolling back `worktree add`: it contains the current worktree",
+            candidate.display()
+        )));
+    }
+    let Some((id, admin)) = find_admin(common, &candidate, Some(&target_canon))? else {
+        return Ok(());
+    };
+    if admin.join("locked").exists() {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove locked worktree {} during rollback",
+            candidate.display()
+        )));
+    }
+    let status_args = [
+        OsString::from("status"),
+        OsString::from("--porcelain=v1"),
+        OsString::from("-z"),
+        OsString::from("--untracked-files=all"),
+    ];
+    let status = run_git_command(Some(&target_canon), &status_args, true)?;
+    if !status.status.success() {
+        return Err(Error::UnsupportedRepository(format_git_failure(
+            "git status",
+            status.status,
+            &status.stderr,
+        )));
+    }
+    if !status.stdout.is_empty() {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {} during rollback: it holds local changes",
+            candidate.display()
+        )));
+    }
+    let parent = target_canon
+        .parent()
+        .ok_or_else(|| Error::UnsupportedRepository("worktree path has no parent".to_owned()))?;
+    let leaf = target_canon
+        .file_name()
+        .ok_or_else(|| Error::UnsupportedRepository("worktree path has no name".to_owned()))?;
+    CheckedRoot::open(parent)?.remove_tree_no_follow(leaf.as_bytes())?;
+    let admin_root = CheckedRoot::open(&common.join("worktrees"))?;
+    admin_root.remove_tree_no_follow(id.as_bytes())?;
+    Ok(())
+}
+
+fn worktree_add_target(command: &[u8]) -> Option<&[u8]> {
+    let rest = command.strip_prefix(b"worktree add")?;
+    if !rest.is_empty() && !rest.starts_with(b" ") {
+        return None;
+    }
+    let tokens: Vec<&[u8]> = rest
+        .split(u8::is_ascii_whitespace)
+        .filter(|token| !token.is_empty())
+        .collect();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if token == b"--" {
+            return tokens.get(index + 1).copied();
+        }
+        if token.starts_with(b"--") {
+            let name = token.split(|byte| *byte == b'=').next().unwrap_or(token);
+            let name = OsStr::from_bytes(name);
+            if !token.contains(&b'=')
+                && (long_option_takes_next(name, "--reason")
+                    || long_option_takes_next(name, "--orphan"))
+            {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if token.starts_with(b"-") && token.len() > 1 {
+            let name = OsStr::from_bytes(token);
+            if short_option_takes_next(name, b'b') || short_option_takes_next(name, b'B') {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        return Some(token);
+    }
+    None
+}
+
+fn resolve_command_path(workdir: &Path, raw: &[u8]) -> PathBuf {
+    let path = PathBuf::from(OsStr::from_bytes(raw));
+    if path.is_absolute() {
+        return path;
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let candidate = cwd.join(&path);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    workdir.join(path)
 }
 
 fn archive_sidecar(

@@ -635,3 +635,131 @@ fn am_lifecycle_refusals_and_wrong_kind_are_explicit() {
     }
     assert!(!has_pending(&work));
 }
+
+#[test]
+fn apply_in_caller_subdirectory_patches_the_subdirectory_file() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "apply-subdir");
+    fs::create_dir(work.join("sub")).unwrap();
+    fs::write(work.join("sub/target.txt"), b"same\n").unwrap();
+    git(&work, &["add", "sub/target.txt"]);
+    git(&work, &["commit", "--quiet", "-m", "sub target"]);
+    adopt(&work);
+
+    let patch = root.path().join("p.diff");
+    fs::write(
+        &patch,
+        b"--- a/target.txt\n+++ b/target.txt\n@@ -1 +1 @@\n-same\n+patched\n",
+    )
+    .unwrap();
+    let outcome = patches::apply_in(
+        &work.join("sub"),
+        &repo(&work),
+        &[OsString::from(patch.as_os_str())],
+    )
+    .unwrap();
+    assert_eq!(outcome.status, DelegateStatus::Applied);
+    assert_eq!(fs::read(work.join("sub/target.txt")).unwrap(), b"patched\n");
+    assert_eq!(fs::read(work.join("tracked.txt")).unwrap(), b"one\ntwo\n");
+}
+
+#[test]
+fn apply_abbreviated_guard_flags_are_refused_before_mutation() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "apply-abbrev");
+    adopt(&work);
+    let before = snapshot(&work);
+
+    let escaped = root.path().join("escaped.txt");
+    let escape_patch = root.path().join("escape.diff");
+    fs::write(
+        &escape_patch,
+        b"--- /dev/null\n+++ b/../escaped.txt\n@@ -0,0 +1 @@\n+escaped\n",
+    )
+    .unwrap();
+    for flag in ["--unsafe-paths", "--unsafe-path"] {
+        let error = patches::apply(
+            &repo(&work),
+            &[
+                OsString::from(flag),
+                OsString::from(escape_patch.as_os_str()),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("outside the worktree"),
+            "{flag}: {error}"
+        );
+        assert!(!escaped.exists(), "{flag} escaped the worktree");
+        assert_eq!(snapshot(&work), before, "{flag} mutated the worktree");
+    }
+
+    let partial_patch = root.path().join("partial.diff");
+    fs::write(
+        &partial_patch,
+        b"--- a/tracked.txt\n+++ b/tracked.txt\n@@ -1,2 +1,2 @@\n-one\n+ONE\n two\n\
+--- a/missing.txt\n+++ b/missing.txt\n@@ -1 +1 @@\n-old\n+new\n",
+    )
+    .unwrap();
+    for flag in ["--reject", "--rej"] {
+        let error = patches::apply(
+            &repo(&work),
+            &[
+                OsString::from(flag),
+                OsString::from(partial_patch.as_os_str()),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("partial"), "{flag}: {error}");
+        assert_eq!(
+            snapshot(&work),
+            before,
+            "{flag} partially applied the patch"
+        );
+    }
+}
+
+#[test]
+fn am_abort_keeps_untracked_file_created_during_conflict() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "am-abort-untracked");
+    fs::write(work.join("tracked.txt"), b"main\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "main"]);
+    adopt(&work);
+
+    let mbox = root.path().join("conflict.mbox");
+    fs::write(
+        &mbox,
+        b"From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n\
+From: Patch Author <patch@example.invalid>\n\
+Date: Mon, 1 Jan 2024 00:00:00 +0000\n\
+Subject: [PATCH] change\n\
+\n\
+---\n\
+ tracked.txt | 2 +-\n\
+ 1 file changed, 1 insertion(+), 1 deletion(-)\n\
+\n\
+diff --git a/tracked.txt b/tracked.txt\n\
+index df967b9..e019be0 100644\n\
+--- a/tracked.txt\n\
++++ b/tracked.txt\n\
+@@ -1 +1 @@\n\
+-base\n\
++from patch\n",
+    )
+    .unwrap();
+
+    let stopped = patches::am_start(&repo(&work), &[OsString::from(mbox.as_os_str())]).unwrap();
+    assert_eq!(stopped.status, DelegateStatus::Stopped);
+    assert!(has_pending(&work));
+
+    fs::write(work.join("keep.txt"), b"keep me\n").unwrap();
+    let aborted = patches::am_abort(&recovery(&work)).unwrap();
+    assert_eq!(aborted.status, DelegateStatus::Aborted);
+    assert!(
+        work.join("keep.txt").exists(),
+        "am --abort deleted the user's untracked file"
+    );
+    assert!(!has_pending(&work));
+    git(&work, &["fsck", "--full", "--strict"]);
+}

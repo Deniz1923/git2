@@ -39,11 +39,13 @@ pub use self::codec::{
     Action, Change, ChangeKind, ChangeScope, EntryState, Failpoint, MutationPlan, PendingPhase,
     PendingSummary, RecoveryOutcome, escape_path_bytes, format_change_line,
 };
-pub(crate) use self::codec::{DelegatedRecord, PendingRecord, command_matches_kind, decode_plan};
+pub(crate) use self::codec::{
+    DelegatedRecord, PendingRecord, PseudoState, command_matches_kind, decode_plan,
+};
 use self::codec::{LockOwner, encode_plan};
 pub(crate) use self::delegated::{
-    DelegatedExit, has_git_conflict_state, run_delegated_continue_with_hook,
-    run_delegated_with_hook,
+    DelegatedExit, capture_pseudo_state, has_git_conflict_state, run_delegated_continue_with_hook,
+    run_delegated_with_hook, write_pseudo_state,
 };
 use self::delegated::{recover_delegated, rollback_delegated};
 
@@ -677,12 +679,21 @@ pub fn recover_with_hook(
 /// Returns an error if the transaction already moved recovery `HEAD`, a foreign lock exists,
 /// live state diverged from both expected outcomes, or restoration fails.
 pub fn rollback(repo: &RecoveryRepository) -> Result<RecoveryOutcome> {
+    rollback_with(repo, false)
+}
+
+/// Roll back an explicit `--abort` while keeping untracked files the user created.
+pub(crate) fn rollback_preserving_untracked(repo: &RecoveryRepository) -> Result<RecoveryOutcome> {
+    rollback_with(repo, true)
+}
+
+fn rollback_with(repo: &RecoveryRepository, preserve_untracked: bool) -> Result<RecoveryOutcome> {
     let store = repo.store();
     let _lock = store.try_lock()?;
     let pending_dir = store.pending_dir()?;
     if !pending_dir.exists(ACTIVE_RECORD)? {
         if pending_dir.exists(DELEGATED_RECORD)? {
-            return rollback_delegated(repo, store, &pending_dir);
+            return rollback_delegated(repo, store, &pending_dir, preserve_untracked);
         }
         cleanup_orphan_pending(store, &pending_dir)?;
         return Ok(RecoveryOutcome::Clean);

@@ -5,7 +5,7 @@
 //! the durable `pending/delegated` record, continue/skip/abort lifecycles, and undo capture.
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bstr::BString;
 
@@ -35,6 +35,10 @@ pub struct DelegateCommand {
     pub kind: String,
     /// Exact arguments after `git`, including the subcommand as the first element.
     pub args: Vec<OsString>,
+    /// Directory the child must run in, so caller-relative paths mean what Git expects.
+    ///
+    /// `None` keeps the historical repository-root behaviour for callers without a CLI cwd.
+    pub cwd: Option<PathBuf>,
     /// Positional revisions verified as commits before any write; file paths stay untouched.
     pub revisions_to_verify: Vec<String>,
     /// Inherit stdio and let Git use the caller's normal editors.
@@ -52,7 +56,7 @@ pub enum DelegateStatus {
     Applied,
     /// Git made no change; no operation was appended.
     UpToDate,
-    /// Git stopped with conflicts; the pending record stays active.
+    /// Git stopped with conflicts or at an interactive `edit`/`break`; the pending record stays active.
     Stopped,
     /// Rollback restored the pre-command view byte-for-byte.
     Aborted,
@@ -71,6 +75,8 @@ pub struct DelegateOutcome {
     pub operation_id: Option<ContentId>,
     /// Unmerged worktree paths reported when `status` is [`DelegateStatus::Stopped`].
     pub conflicts: Vec<BString>,
+    /// Git stopped at an interactive `edit`/`break` with no conflicts.
+    pub stopped_clean: bool,
 }
 
 /// Run a delegated mutation through `pending/delegated`.
@@ -100,11 +106,14 @@ pub fn run_delegated_command_with_hook(
             command.kind
         )));
     }
-    verify_revisions(repo.workdir(), &command.revisions_to_verify)?;
+    let workdir = command
+        .cwd
+        .clone()
+        .unwrap_or_else(|| repo.workdir().to_path_buf());
+    verify_revisions(&workdir, &command.revisions_to_verify)?;
 
     let recorded = format_delegated_argv(&command.kind, &command.args);
     let recovery = RecoveryRepository::open(repo.workdir())?;
-    let workdir = repo.workdir().to_path_buf();
     let argv = start_argv(command);
     let label = format!("git {}", command.kind);
     let quiet = !command.interactive && command.quiet;
@@ -135,7 +144,9 @@ pub fn run_delegated_command_with_hook(
 
     match delegated {
         Ok(outcome) => Ok(DelegateOutcome {
-            status: if outcome.operation_id.is_some() {
+            status: if outcome.stopped_clean {
+                DelegateStatus::Stopped
+            } else if outcome.operation_id.is_some() {
                 DelegateStatus::Applied
             } else {
                 DelegateStatus::UpToDate
@@ -144,6 +155,7 @@ pub fn run_delegated_command_with_hook(
             after_view: outcome.after_view,
             operation_id: outcome.operation_id,
             conflicts: Vec::new(),
+            stopped_clean: outcome.stopped_clean,
         }),
         Err(error) => {
             let pending = transaction::pending(&recovery)?;
@@ -162,6 +174,7 @@ pub fn run_delegated_command_with_hook(
                     after_view: before_view,
                     operation_id: None,
                     conflicts: conflicted_paths(repo.workdir())?,
+                    stopped_clean: false,
                 })
             } else {
                 Err(error)
@@ -284,7 +297,7 @@ pub fn skip_delegated_with_hook(
 /// view is unavailable, or restoration fails.
 pub fn abort_delegated(recovery: &RecoveryRepository, kind: &str) -> Result<DelegateOutcome> {
     pending_for(recovery, kind, "abort")?;
-    match transaction::rollback(recovery)? {
+    match transaction::rollback_preserving_untracked(recovery)? {
         RecoveryOutcome::RolledBack { before_view } | RecoveryOutcome::Aborted { before_view } => {
             Ok(DelegateOutcome {
                 status: DelegateStatus::Aborted,
@@ -292,6 +305,7 @@ pub fn abort_delegated(recovery: &RecoveryRepository, kind: &str) -> Result<Dele
                 after_view: before_view,
                 operation_id: None,
                 conflicts: Vec::new(),
+                stopped_clean: false,
             })
         }
         other => Err(Error::UnsupportedRepository(format!(
@@ -369,7 +383,7 @@ fn resume_delegated(
     )?;
 
     Ok(DelegateOutcome {
-        status: if outcome.still_conflicted {
+        status: if outcome.still_conflicted || outcome.stopped_clean {
             DelegateStatus::Stopped
         } else if outcome.operation_id.is_some() {
             DelegateStatus::Applied
@@ -384,6 +398,7 @@ fn resume_delegated(
         } else {
             Vec::new()
         },
+        stopped_clean: outcome.stopped_clean,
     })
 }
 

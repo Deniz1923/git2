@@ -605,3 +605,80 @@ fn bisect_requires_git_on_path_and_leaves_no_pending_record() {
     assert_eq!(head(&work), before_head);
     assert!(pseudo_state(&work).values().all(Option::is_none));
 }
+
+#[test]
+fn undo_after_reset_restores_a_usable_bisect_session() {
+    let directory = tempfile::tempdir().unwrap();
+    let work = setup(directory.path(), "undo-reset");
+    let adopt = git2(&work, &["adopt"], &[]);
+    assert!(
+        adopt.status.success(),
+        "adopt: {}",
+        String::from_utf8_lossy(&adopt.stderr)
+    );
+
+    let started = git2(&work, &["bisect", "start", "HEAD", "HEAD~15"], &[]);
+    assert!(
+        started.status.success(),
+        "start: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(work.join(".git/BISECT_START").exists());
+    let reset = git2(&work, &["bisect", "reset"], &[]);
+    assert!(
+        reset.status.success(),
+        "reset: {}",
+        String::from_utf8_lossy(&reset.stderr)
+    );
+    assert!(pseudo_state(&work).values().all(Option::is_none));
+
+    let undone = git2(&work, &["undo"], &[]);
+    assert!(
+        undone.status.success(),
+        "undo: {}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert!(
+        work.join(".git/BISECT_START").exists(),
+        "undo did not restore BISECT_START"
+    );
+    let good = git2(&work, &["bisect", "good"], &[]);
+    assert!(
+        good.status.success(),
+        "bisect session unusable after undoing reset: {}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+}
+
+#[test]
+fn undo_after_start_removes_the_created_session_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let work = setup(directory.path(), "undo-start");
+    let adopt = git2(&work, &["adopt"], &[]);
+    assert!(
+        adopt.status.success(),
+        "adopt: {}",
+        String::from_utf8_lossy(&adopt.stderr)
+    );
+    let before = head(&work);
+
+    let started = git2(&work, &["bisect", "start", "HEAD", "HEAD~15"], &[]);
+    assert!(
+        started.status.success(),
+        "start: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    assert!(work.join(".git/BISECT_START").exists());
+
+    let undone = git2(&work, &["undo"], &[]);
+    assert!(
+        undone.status.success(),
+        "undo: {}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(head(&work), before);
+    assert!(
+        pseudo_state(&work).values().all(Option::is_none),
+        "undo left bisect session state behind"
+    );
+}

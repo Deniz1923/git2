@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use crate::network::{
     reject_ext_protocol_os, run_git_passthrough, run_git_passthrough_unrestricted,
 };
+use crate::options::{long_option, option_segment, short_option};
 use crate::{Error, Result};
 
 /// A Git plumbing subcommand that may be delegated to installed Git.
@@ -97,7 +98,7 @@ impl PlumbingCommand {
 /// Returns [`Error::UnsupportedRepository`] for every refused form.
 pub fn validate(command: PlumbingCommand, args: &[OsString]) -> Result<()> {
     match command {
-        PlumbingCommand::Reflog => reject_destructive_reflog(args),
+        PlumbingCommand::Reflog => reject_mutating_reflog(args),
         PlumbingCommand::LsRemote => {
             reject_upload_pack(args)?;
             reject_ext_urls(args)
@@ -144,28 +145,35 @@ pub fn run(command: PlumbingCommand, args: &[OsString]) -> Result<i32> {
     }
 }
 
-fn reject_destructive_reflog(args: &[OsString]) -> Result<()> {
-    const DESTRUCTIVE: [&[u8]; 3] = [b"expire", b"delete", b"drop"];
-    for arg in args {
-        if DESTRUCTIVE.contains(&arg.as_bytes()) {
-            return Err(Error::UnsupportedRepository(format!(
-                "`git2 reflog {}` rewrites or deletes reflog history; use git directly",
-                arg.to_string_lossy()
-            )));
-        }
+fn reject_mutating_reflog(args: &[OsString]) -> Result<()> {
+    // Git treats the first positional token as a subcommand only when it is one of its known
+    // names; anything else is a ref for the default `show`. Requiring the read-only set among
+    // known subcommands keeps `reflog HEAD` working while refusing `write` and history rewrites.
+    const READ_ONLY: [&[u8]; 3] = [b"show", b"list", b"exists"];
+    const KNOWN: [&[u8]; 7] = [
+        b"show", b"list", b"exists", b"expire", b"delete", b"drop", b"write",
+    ];
+    let Some(first) = option_segment(args)
+        .iter()
+        .find(|arg| !arg.as_bytes().starts_with(b"-"))
+    else {
+        return Ok(());
+    };
+    let name = first.as_bytes();
+    if KNOWN.contains(&name) && !READ_ONLY.contains(&name) {
+        return Err(Error::UnsupportedRepository(format!(
+            "`git2 reflog {}` rewrites or deletes reflog history; use git directly",
+            first.to_string_lossy()
+        )));
     }
     Ok(())
 }
 
 fn reject_upload_pack(args: &[OsString]) -> Result<()> {
-    for arg in args {
-        let bytes = arg.as_bytes();
-        // `--upload-pack` has no short spelling other than `-u`; `-u<exec>` is also accepted by
-        // Git's option parser.
-        if bytes.starts_with(b"-u")
-            || bytes == b"--upload-pack"
-            || bytes.starts_with(b"--upload-pack=")
-        {
+    for arg in option_segment(args) {
+        // `--upload-pack` has no short spelling other than `-u`; Git also accepts abbreviated
+        // long options and clustered short flags such as `-qu`.
+        if long_option(arg, "--upload-pack") || short_option(arg, b'u') {
             return Err(Error::UnsupportedRepository(
                 "`ls-remote --upload-pack`/`-u` runs a caller-chosen program; use git directly"
                     .to_owned(),
@@ -183,8 +191,8 @@ fn reject_ext_urls(args: &[OsString]) -> Result<()> {
 }
 
 fn reject_remote_archive(args: &[OsString]) -> Result<()> {
-    for arg in args {
-        if option_matches(arg, "--remote") || option_matches(arg, "--exec") {
+    for arg in option_segment(args) {
+        if long_option(arg, "--remote") || long_option(arg, "--exec") {
             return Err(Error::UnsupportedRepository(
                 "`archive --remote`/`--exec` fetches or executes a remote program; use git directly"
                     .to_owned(),
@@ -195,18 +203,15 @@ fn reject_remote_archive(args: &[OsString]) -> Result<()> {
 }
 
 fn reject_lost_found(args: &[OsString]) -> Result<()> {
-    if args.iter().any(|arg| arg.as_bytes() == b"--lost-found") {
+    if option_segment(args)
+        .iter()
+        .any(|arg| long_option(arg, "--lost-found"))
+    {
         return Err(Error::UnsupportedRepository(
             "`fsck --lost-found` writes into .git/lost-found; use git directly".to_owned(),
         ));
     }
     Ok(())
-}
-
-fn option_matches(arg: &OsString, name: &str) -> bool {
-    let bytes = arg.as_bytes();
-    let name = name.as_bytes();
-    bytes == name || (bytes.starts_with(name) && bytes.get(name.len()) == Some(&b'='))
 }
 
 #[cfg(test)]
@@ -219,17 +224,28 @@ mod tests {
 
     #[test]
     fn destructive_reflog_subcommands_are_refused() {
-        for subcommand in ["expire", "delete", "drop"] {
+        for subcommand in ["expire", "delete", "drop", "write"] {
             let error = validate(PlumbingCommand::Reflog, &args(&[subcommand])).unwrap_err();
             assert!(error.to_string().contains("use git directly"), "{error}");
         }
         assert!(validate(PlumbingCommand::Reflog, &args(&["show", "HEAD"])).is_ok());
+        assert!(validate(PlumbingCommand::Reflog, &args(&["list"])).is_ok());
+        assert!(validate(PlumbingCommand::Reflog, &args(&["exists", "HEAD"])).is_ok());
         assert!(validate(PlumbingCommand::Reflog, &args(&["--all"])).is_ok());
+        assert!(validate(PlumbingCommand::Reflog, &args(&["HEAD"])).is_ok());
     }
 
     #[test]
     fn upload_pack_ext_urls_archive_transport_and_lost_found_are_refused() {
-        for value in ["--upload-pack", "--upload-pack=evil", "-u", "-uevil"] {
+        for value in [
+            "--upload-pack",
+            "--upload-pack=evil",
+            "--upl=evil",
+            "--upload-p",
+            "-u",
+            "-uevil",
+            "-qu",
+        ] {
             assert!(
                 validate(PlumbingCommand::LsRemote, &args(&[value])).is_err(),
                 "{value}"
@@ -237,14 +253,26 @@ mod tests {
         }
         assert!(validate(PlumbingCommand::LsRemote, &args(&["EXT::sh -c whoami"])).is_err());
         assert!(validate(PlumbingCommand::LsRemote, &args(&["origin"])).is_ok());
-        for value in ["--remote", "--remote=evil", "--exec", "--exec=evil"] {
+        for value in [
+            "--remote",
+            "--remote=evil",
+            "--rem=evil",
+            "--exec",
+            "--exec=evil",
+            "--ex=evil",
+        ] {
             assert!(
                 validate(PlumbingCommand::Archive, &args(&[value, "HEAD"])).is_err(),
                 "{value}"
             );
         }
         assert!(validate(PlumbingCommand::Archive, &args(&["-o", "x.tar", "HEAD"])).is_ok());
-        assert!(validate(PlumbingCommand::Fsck, &args(&["--lost-found"])).is_err());
+        for value in ["--lost-found", "--lost"] {
+            assert!(
+                validate(PlumbingCommand::Fsck, &args(&[value])).is_err(),
+                "{value}"
+            );
+        }
         assert!(validate(PlumbingCommand::Fsck, &args(&["--full", "--strict"])).is_ok());
     }
 

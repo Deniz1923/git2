@@ -387,6 +387,69 @@ pub(crate) struct PseudoState {
     pub(crate) files: Vec<PseudoFile>,
 }
 
+const PSEUDO_MAGIC: &[u8] = b"git2-pseudo\0\x01";
+
+impl PseudoState {
+    /// Encode the snapshot kept alongside an operation for `undo`/`redo`.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        if self.files.len() > MAX_PSEUDO_FILES {
+            return Err(Error::CorruptRecovery(format!(
+                "pseudo-state snapshot captures {} files, above the {MAX_PSEUDO_FILES} file limit",
+                self.files.len()
+            )));
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(PSEUDO_MAGIC);
+        write_count(&mut out, self.files.len());
+        for file in &self.files {
+            validate_pseudo_file_name(file.name.as_ref())?;
+            write_bytes(&mut out, file.name.as_ref());
+            encode_opt_bytes(&mut out, file.bytes.as_ref());
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_OPERATION_BYTES {
+            return Err(Error::CorruptRecovery(format!(
+                "pseudo-state snapshot of {} bytes exceeds the {MAX_OPERATION_BYTES} byte limit",
+                bytes.len()
+            )));
+        }
+        let mut input = bytes;
+        if take_exact(&mut input, PSEUDO_MAGIC.len()) != Some(PSEUDO_MAGIC) {
+            return Err(Error::CorruptRecovery(
+                "invalid pseudo-state snapshot header".to_owned(),
+            ));
+        }
+        let count = read_count(&mut input)?;
+        if count > MAX_PSEUDO_FILES {
+            return Err(Error::CorruptRecovery(format!(
+                "pseudo-state snapshot captures {count} files, above the {MAX_PSEUDO_FILES} file limit"
+            )));
+        }
+        check_count(
+            count,
+            size_of::<u64>() + 1,
+            input.len(),
+            "pseudo-state file",
+        )?;
+        let mut files = Vec::new();
+        for _ in 0..count {
+            let name = read_bytes(&mut input)?;
+            validate_pseudo_file_name(name.as_ref())?;
+            let bytes = decode_opt_bytes(&mut input, "pseudo-state bytes")?;
+            files.push(PseudoFile { name, bytes });
+        }
+        if !input.is_empty() {
+            return Err(Error::CorruptRecovery(
+                "trailing bytes after pseudo-state snapshot".to_owned(),
+            ));
+        }
+        Ok(Self { files })
+    }
+}
+
 fn write_record_header(out: &mut Vec<u8>, v1: &[u8], v2: &[u8], format: ObjectFormat) {
     if format == ObjectFormat::Sha1 {
         out.extend_from_slice(v1);

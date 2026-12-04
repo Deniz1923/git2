@@ -357,11 +357,15 @@ fn interactive_edit_stop_keeps_pending_and_continue_finishes() {
     let before = stdout(&work, &["rev-parse", "HEAD"]);
 
     let stopped = git2(&work, &["rebase", "-i", "HEAD~2"], &env);
-    assert_eq!(
-        stopped.status.code(),
-        Some(1),
-        "an edit stop must exit with status 1:\nstdout:\n{}\nstderr:\n{}",
+    assert!(
+        stopped.status.success(),
+        "an edit stop must exit 0 like Git:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&stopped.stdout),
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&stopped.stderr).contains("conflicts"),
+        "an edit stop is not a conflict:\n{}",
         String::from_utf8_lossy(&stopped.stderr)
     );
     assert!(has_pending(&work));
