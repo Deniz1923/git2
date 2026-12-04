@@ -1611,7 +1611,7 @@ fn render_commit_parts(
             out.extend_from_slice(b" <");
             out.extend_from_slice(entry.commit.author.email.as_slice());
             out.extend_from_slice(b">\n\n");
-            append_message(&mut out, entry.commit.message.as_slice());
+            append_pretty_message(&mut out, &subject(entry.commit.message.as_slice()));
         }
         LogFormat::Medium => {
             append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
@@ -1623,7 +1623,7 @@ fn render_commit_parts(
             out.extend_from_slice(b">\nDate:   ");
             out.extend_from_slice(format_date(&entry.commit.author, query.date).as_bytes());
             out.extend_from_slice(b"\n\n");
-            append_message(&mut out, entry.commit.message.as_slice());
+            append_pretty_message(&mut out, entry.commit.message.as_slice());
         }
         LogFormat::Full => {
             append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
@@ -1633,7 +1633,7 @@ fn render_commit_parts(
             out.extend_from_slice(b"\nCommit: ");
             append_identity(&mut out, &entry.commit.committer);
             out.extend_from_slice(b"\n\n");
-            append_message(&mut out, entry.commit.message.as_slice());
+            append_pretty_message(&mut out, entry.commit.message.as_slice());
         }
         LogFormat::Fuller => {
             append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
@@ -1647,7 +1647,7 @@ fn render_commit_parts(
             out.extend_from_slice(b"\nCommitDate: ");
             out.extend_from_slice(format_date(&entry.commit.committer, query.date).as_bytes());
             out.extend_from_slice(b"\n\n");
-            append_message(&mut out, entry.commit.message.as_slice());
+            append_pretty_message(&mut out, entry.commit.message.as_slice());
         }
         LogFormat::Raw => {
             let mut line = b"commit ".to_vec();
@@ -1770,6 +1770,17 @@ fn append_raw_signature(out: &mut Vec<u8>, signature: &Signature) {
 }
 
 fn append_message(out: &mut Vec<u8>, message: &[u8]) {
+    append_indented_lines(out, message, false);
+}
+
+/// Render a commit message the way Git's pretty formats (`medium`, `full`, `show`, and friends)
+/// do: drop trailing blank lines and expand tabs at eight-column stops relative to the message
+/// line, before adding the four-space indent.
+pub(crate) fn append_pretty_message(out: &mut Vec<u8>, message: &[u8]) {
+    append_indented_lines(out, message, true);
+}
+
+fn append_indented_lines(out: &mut Vec<u8>, message: &[u8], expand_tabs: bool) {
     let mut end = message.len();
     while end > 0 && message[end - 1] == b'\n' {
         end -= 1;
@@ -1780,7 +1791,21 @@ fn append_message(out: &mut Vec<u8>, message: &[u8]) {
     }
     for line in message[..end].split(|&byte| byte == b'\n') {
         out.extend_from_slice(b"    ");
-        out.extend_from_slice(line);
+        if expand_tabs {
+            let mut column = 0_usize;
+            for &byte in line {
+                if byte == b'\t' {
+                    let spaces = 8 - column % 8;
+                    out.extend(std::iter::repeat_n(b' ', spaces));
+                    column += spaces;
+                } else {
+                    out.push(byte);
+                    column += 1;
+                }
+            }
+        } else {
+            out.extend_from_slice(line);
+        }
         out.push(b'\n');
     }
 }

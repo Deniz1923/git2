@@ -294,6 +294,9 @@ pub(crate) struct PreparedPatch<'a> {
     old: Option<&'a SideFile>,
     new: Option<&'a SideFile>,
     hunks: Vec<LineHunk>,
+    /// Git renders a type change as a deletion followed by an addition, while stat output still
+    /// uses the plain content diff in `hunks`.
+    type_change: Option<(Vec<LineHunk>, Vec<LineHunk>)>,
     added: u32,
     deleted: u32,
     binary: bool,
@@ -1416,6 +1419,11 @@ fn index_side_inner(
 ) -> Result<Side> {
     let mut out = Side::new();
     for entry in index.entries() {
+        // Git omits intent-to-add entries from the index side of a diff: the worktree diff
+        // shows them as new files and the staged diff shows nothing.
+        if entry.flags.contains(Flags::INTENT_TO_ADD) {
+            continue;
+        }
         let path = entry.path(index);
         if specs.matches(path, false) {
             if !load && entry.mode != Mode::COMMIT {
@@ -2305,6 +2313,24 @@ fn build_patch<'a>(
         let after = new_file.map_or(&[][..], |file| file.data.as_slice());
         compute_line_hunks(before, after, options)?
     };
+    let type_change = match (old_file, new_file) {
+        (Some(before), Some(after))
+            if options.counts && before.mode & 0o170_000 != after.mode & 0o170_000 =>
+        {
+            let deleted = if side_is_binary(Some(before)) {
+                Vec::new()
+            } else {
+                compute_line_hunks(&before.data, &[], options)?.0
+            };
+            let added = if side_is_binary(Some(after)) {
+                Vec::new()
+            } else {
+                compute_line_hunks(&[], &after.data, options)?.0
+            };
+            Some((deleted, added))
+        }
+        _ => None,
+    };
     Ok(PreparedPatch {
         path: new_path.clone(),
         old_path: old_path.clone(),
@@ -2313,6 +2339,7 @@ fn build_patch<'a>(
         old: old_file,
         new: new_file,
         hunks,
+        type_change,
         added,
         deleted,
         binary,
@@ -2829,6 +2856,60 @@ pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], options: &RenderOpti
     let palette = options.palette.as_ref();
     let mut out = Vec::new();
     for patch in patches {
+        if let Some((deleted, added)) = &patch.type_change {
+            if append_patch_header_sides(
+                &mut out,
+                &patch.old_path,
+                &patch.new_path,
+                patch.old,
+                None,
+                None,
+                palette,
+            ) {
+                if side_is_binary(patch.old) {
+                    append_binary_files_line(
+                        &mut out,
+                        &patch.old_path,
+                        &patch.new_path,
+                        true,
+                        false,
+                    );
+                } else {
+                    append_file_labels_sides(
+                        &mut out,
+                        &patch.old_path,
+                        &patch.new_path,
+                        true,
+                        false,
+                        palette,
+                    );
+                    append_line_hunks(&mut out, deleted, palette);
+                }
+            }
+            append_patch_header_sides(
+                &mut out,
+                &patch.old_path,
+                &patch.new_path,
+                None,
+                patch.new,
+                None,
+                palette,
+            );
+            if side_is_binary(patch.new) {
+                append_binary_files_line(&mut out, &patch.old_path, &patch.new_path, false, true);
+            } else {
+                append_file_labels_sides(
+                    &mut out,
+                    &patch.old_path,
+                    &patch.new_path,
+                    false,
+                    true,
+                    palette,
+                );
+                append_line_hunks(&mut out, added, palette);
+            }
+            continue;
+        }
         if !append_patch_header(&mut out, patch, palette) {
             continue;
         }
@@ -2837,21 +2918,13 @@ pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], options: &RenderOpti
             _ => true,
         };
         if patch.binary && content_changed {
-            let old_label = if patch.old.is_some() {
-                quoted_two(b"a/", &patch.old_path)
-            } else {
-                b"/dev/null".to_vec()
-            };
-            let new_label = if patch.new.is_some() {
-                quoted_two(b"b/", &patch.new_path)
-            } else {
-                b"/dev/null".to_vec()
-            };
-            out.extend_from_slice(b"Binary files ");
-            out.extend_from_slice(&old_label);
-            out.extend_from_slice(b" and ");
-            out.extend_from_slice(&new_label);
-            out.extend_from_slice(b" differ\n");
+            append_binary_files_line(
+                &mut out,
+                &patch.old_path,
+                &patch.new_path,
+                patch.old.is_some(),
+                patch.new.is_some(),
+            );
             continue;
         }
         if patch.hunks.is_empty() {
@@ -2878,14 +2951,34 @@ fn append_patch_header(
     patch: &PreparedPatch<'_>,
     palette: Option<&crate::color::Palette>,
 ) -> bool {
+    append_patch_header_sides(
+        out,
+        &patch.old_path,
+        &patch.new_path,
+        patch.old,
+        patch.new,
+        patch.rewrite,
+        palette,
+    )
+}
+
+fn append_patch_header_sides(
+    out: &mut Vec<u8>,
+    old_path: &BString,
+    new_path: &BString,
+    old_file: Option<&SideFile>,
+    new_file: Option<&SideFile>,
+    rewrite: Option<RewriteInfo>,
+    palette: Option<&crate::color::Palette>,
+) -> bool {
     let mut line = Vec::new();
     line.extend_from_slice(b"diff --git ");
-    extend_quoted_two(&mut line, b"a/", &patch.old_path);
+    extend_quoted_two(&mut line, b"a/", old_path);
     line.push(b' ');
-    extend_quoted_two(&mut line, b"b/", &patch.new_path);
+    extend_quoted_two(&mut line, b"b/", new_path);
     push_meta_line(out, palette, &line);
 
-    if let Some(rewrite) = patch.rewrite {
+    if let Some(rewrite) = rewrite {
         push_meta_line(
             out,
             palette,
@@ -2895,26 +2988,26 @@ fn append_patch_header(
         match rewrite.kind {
             RewriteKind::Rename => {
                 line.extend_from_slice(b"rename from ");
-                line.extend_from_slice(&quote_c_style(&patch.old_path));
+                line.extend_from_slice(&quote_c_style(old_path));
                 push_meta_line(out, palette, &line);
                 line.clear();
                 line.extend_from_slice(b"rename to ");
-                line.extend_from_slice(&quote_c_style(&patch.new_path));
+                line.extend_from_slice(&quote_c_style(new_path));
                 push_meta_line(out, palette, &line);
             }
             RewriteKind::Copy => {
                 line.extend_from_slice(b"copy from ");
-                line.extend_from_slice(&quote_c_style(&patch.old_path));
+                line.extend_from_slice(&quote_c_style(old_path));
                 push_meta_line(out, palette, &line);
                 line.clear();
                 line.extend_from_slice(b"copy to ");
-                line.extend_from_slice(&quote_c_style(&patch.new_path));
+                line.extend_from_slice(&quote_c_style(new_path));
                 push_meta_line(out, palette, &line);
             }
         }
     }
 
-    match (patch.old, patch.new) {
+    match (old_file, new_file) {
         (None, Some(new)) => {
             line.clear();
             line.extend_from_slice(b"new file mode ");
@@ -2961,13 +3054,31 @@ fn append_file_labels(
     patch: &PreparedPatch<'_>,
     palette: Option<&crate::color::Palette>,
 ) {
-    let old_label = if patch.old.is_some() {
-        quoted_file_label(b"a/", &patch.old_path)
+    append_file_labels_sides(
+        out,
+        &patch.old_path,
+        &patch.new_path,
+        patch.old.is_some(),
+        patch.new.is_some(),
+        palette,
+    );
+}
+
+fn append_file_labels_sides(
+    out: &mut Vec<u8>,
+    old_path: &BString,
+    new_path: &BString,
+    old_present: bool,
+    new_present: bool,
+    palette: Option<&crate::color::Palette>,
+) {
+    let old_label = if old_present {
+        quoted_file_label(b"a/", old_path)
     } else {
         b"/dev/null".to_vec()
     };
-    let new_label = if patch.new.is_some() {
-        quoted_file_label(b"b/", &patch.new_path)
+    let new_label = if new_present {
+        quoted_file_label(b"b/", new_path)
     } else {
         b"/dev/null".to_vec()
     };
@@ -2981,6 +3092,30 @@ fn append_file_labels(
     push_meta_line(out, palette, &line);
 }
 
+fn append_binary_files_line(
+    out: &mut Vec<u8>,
+    old_path: &BString,
+    new_path: &BString,
+    old_present: bool,
+    new_present: bool,
+) {
+    let old_label = if old_present {
+        quoted_two(b"a/", old_path)
+    } else {
+        b"/dev/null".to_vec()
+    };
+    let new_label = if new_present {
+        quoted_two(b"b/", new_path)
+    } else {
+        b"/dev/null".to_vec()
+    };
+    out.extend_from_slice(b"Binary files ");
+    out.extend_from_slice(&old_label);
+    out.extend_from_slice(b" and ");
+    out.extend_from_slice(&new_label);
+    out.extend_from_slice(b" differ\n");
+}
+
 fn append_hunk_header(out: &mut Vec<u8>, hunk: &LineHunk, palette: Option<&crate::color::Palette>) {
     let mut line = Vec::new();
     line.extend_from_slice(b"@@ -");
@@ -2991,7 +3126,9 @@ fn append_hunk_header(out: &mut Vec<u8>, hunk: &LineHunk, palette: Option<&crate
     if let Some(palette) = palette {
         crate::color::Palette::paint(out, &palette.diff_frag, &line);
         if let Some(function) = &hunk.function {
-            out.push(b' ');
+            // Git colors the separating blank with the context slot, so even an empty context
+            // color leaves a reset before the function text.
+            crate::color::Palette::paint(out, &palette.diff_context, b" ");
             crate::color::Palette::paint(out, &palette.diff_func, function);
         }
         out.push(b'\n');
@@ -3273,6 +3410,60 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
     let palette = options.palette.as_ref();
     let mut out = Vec::new();
     for patch in patches {
+        if let Some((deleted, added)) = &patch.type_change {
+            if append_patch_header_sides(
+                &mut out,
+                &patch.old_path,
+                &patch.new_path,
+                patch.old,
+                None,
+                None,
+                palette,
+            ) {
+                if side_is_binary(patch.old) {
+                    append_binary_files_line(
+                        &mut out,
+                        &patch.old_path,
+                        &patch.new_path,
+                        true,
+                        false,
+                    );
+                } else {
+                    append_file_labels_sides(
+                        &mut out,
+                        &patch.old_path,
+                        &patch.new_path,
+                        true,
+                        false,
+                        palette,
+                    );
+                    append_word_hunks(&mut out, deleted, regex.as_ref(), options);
+                }
+            }
+            append_patch_header_sides(
+                &mut out,
+                &patch.old_path,
+                &patch.new_path,
+                None,
+                patch.new,
+                None,
+                palette,
+            );
+            if side_is_binary(patch.new) {
+                append_binary_files_line(&mut out, &patch.old_path, &patch.new_path, false, true);
+            } else {
+                append_file_labels_sides(
+                    &mut out,
+                    &patch.old_path,
+                    &patch.new_path,
+                    false,
+                    true,
+                    palette,
+                );
+                append_word_hunks(&mut out, added, regex.as_ref(), options);
+            }
+            continue;
+        }
         if !append_patch_header(&mut out, patch, palette) {
             continue;
         }
@@ -3281,54 +3472,56 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
             _ => true,
         };
         if patch.binary && content_changed {
-            let old_label = if patch.old.is_some() {
-                quoted_two(b"a/", &patch.old_path)
-            } else {
-                b"/dev/null".to_vec()
-            };
-            let new_label = if patch.new.is_some() {
-                quoted_two(b"b/", &patch.new_path)
-            } else {
-                b"/dev/null".to_vec()
-            };
-            out.extend_from_slice(b"Binary files ");
-            out.extend_from_slice(&old_label);
-            out.extend_from_slice(b" and ");
-            out.extend_from_slice(&new_label);
-            out.extend_from_slice(b" differ\n");
+            append_binary_files_line(
+                &mut out,
+                &patch.old_path,
+                &patch.new_path,
+                patch.old.is_some(),
+                patch.new.is_some(),
+            );
             continue;
         }
         if patch.hunks.is_empty() {
             continue;
         }
         append_file_labels(&mut out, patch, palette);
-        for hunk in &patch.hunks {
-            append_hunk_header(&mut out, hunk, palette);
-            let mut old_text = Vec::new();
-            let mut new_text = Vec::new();
-            for (kind, content) in &hunk.lines {
-                match kind {
-                    DiffLineKind::Context => {
-                        old_text.extend_from_slice(content);
-                        new_text.extend_from_slice(content);
-                    }
-                    DiffLineKind::Remove => old_text.extend_from_slice(content),
-                    DiffLineKind::Add => new_text.extend_from_slice(content),
-                }
-            }
-            let segments = word_diff_segments(&old_text, &new_text, regex.as_ref());
-            match options.word_diff {
-                WordDiffMode::Plain => render_word_plain(&mut out, &segments),
-                WordDiffMode::Porcelain => render_word_porcelain(&mut out, &segments),
-                WordDiffMode::Color => render_word_color(&mut out, &segments, palette),
-                WordDiffMode::None => {}
-            }
-            if !out.ends_with(b"\n") {
-                out.push(b'\n');
-            }
-        }
+        append_word_hunks(&mut out, &patch.hunks, regex.as_ref(), options);
     }
     Ok(out)
+}
+
+fn append_word_hunks(
+    out: &mut Vec<u8>,
+    hunks: &[LineHunk],
+    regex: Option<&Regex>,
+    options: &RenderOptions,
+) {
+    let palette = options.palette.as_ref();
+    for hunk in hunks {
+        append_hunk_header(out, hunk, palette);
+        let mut old_text = Vec::new();
+        let mut new_text = Vec::new();
+        for (kind, content) in &hunk.lines {
+            match kind {
+                DiffLineKind::Context => {
+                    old_text.extend_from_slice(content);
+                    new_text.extend_from_slice(content);
+                }
+                DiffLineKind::Remove => old_text.extend_from_slice(content),
+                DiffLineKind::Add => new_text.extend_from_slice(content),
+            }
+        }
+        let segments = word_diff_segments(&old_text, &new_text, regex);
+        match options.word_diff {
+            WordDiffMode::Plain => render_word_plain(out, &segments),
+            WordDiffMode::Porcelain => render_word_porcelain(out, &segments),
+            WordDiffMode::Color => render_word_color(out, &segments, palette),
+            WordDiffMode::None => {}
+        }
+        if !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3520,29 +3713,38 @@ fn render_word_color(
     segments: &[WordSeg],
     palette: Option<&crate::color::Palette>,
 ) {
+    let mut line_colored = false;
     for segment in segments {
         match (segment.kind, palette) {
             (WordSegKind::Context | WordSegKind::Remove | WordSegKind::Add, None) => {
                 out.extend_from_slice(&segment.text);
             }
-            (WordSegKind::Context, Some(_)) => append_context_text(out, &segment.text),
+            (WordSegKind::Context, Some(_)) => {
+                append_context_text(out, &segment.text, &mut line_colored);
+            }
             (WordSegKind::Remove, Some(palette)) => {
                 append_marked(out, &segment.text, &palette.diff_old, crate::color::RESET);
+                line_colored = !segment.text.ends_with(b"\n");
             }
             (WordSegKind::Add, Some(palette)) => {
                 append_marked(out, &segment.text, &palette.diff_new, crate::color::RESET);
+                line_colored = !segment.text.ends_with(b"\n");
             }
         }
     }
 }
 
-fn append_context_text(out: &mut Vec<u8>, text: &[u8]) {
+fn append_context_text(out: &mut Vec<u8>, text: &[u8], line_colored: &mut bool) {
+    let mut line_has_content = !out.is_empty() && !out.ends_with(b"\n");
     for &byte in text {
-        if byte == b'\n'
-            && !out.ends_with(crate::color::RESET)
-            && !matches!(out.last(), Some(b' ' | b'\t'))
-        {
-            out.extend_from_slice(crate::color::RESET);
+        if byte == b'\n' {
+            if !*line_colored && line_has_content && !out.ends_with(crate::color::RESET) {
+                out.extend_from_slice(crate::color::RESET);
+            }
+            *line_colored = false;
+            line_has_content = false;
+        } else {
+            line_has_content = true;
         }
         out.push(byte);
     }

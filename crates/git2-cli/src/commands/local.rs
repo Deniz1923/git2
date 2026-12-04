@@ -40,6 +40,7 @@ use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
 
 #[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools)]
 pub(crate) fn run_status(
     nul: bool,
     find_renames: Option<RenameThreshold>,
@@ -47,6 +48,7 @@ pub(crate) fn run_status(
     paths: &[OsString],
     color: Option<git2_core::color::ColorWhen>,
     no_color: bool,
+    porcelain: bool,
 ) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
@@ -84,7 +86,11 @@ pub(crate) fn run_status(
     );
     let palette = crate::color::palette(Some(&repository), enabled);
     let _pager = crate::pager::start("status", false)?;
-    let colored = if nul { None } else { palette.as_ref() };
+    let colored = if nul || porcelain {
+        None
+    } else {
+        palette.as_ref()
+    };
     io::stdout()
         .lock()
         .write_all(&status.porcelain_v1_with(nul, colored))

@@ -1,6 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -777,4 +778,187 @@ fn name_status_skips_unchanged_blobs_even_when_missing() {
         core_diff(root, &worktree_options),
         git(root, &["diff", "--name-status", "--no-renames"])
     );
+}
+
+fn random_diff_name(rng: &mut crate::Rng, serial: usize) -> OsString {
+    let text = format!("{serial}");
+    match rng.below(6) {
+        0 => OsString::from(format!("file{text}.txt")),
+        1 => OsString::from(format!("with space {text}")),
+        2 => OsString::from(format!("tab\t{text}")),
+        3 => OsString::from(format!("new\nline{text}")),
+        4 => {
+            let mut bytes = b"raw_".to_vec();
+            bytes.push(0xff);
+            bytes.extend_from_slice(format!("_{text}").as_bytes());
+            OsString::from_vec(bytes)
+        }
+        _ => OsString::from(format!("-dash{text}")),
+    }
+}
+
+fn random_text(rng: &mut crate::Rng) -> Vec<u8> {
+    let mut out = Vec::new();
+    let lines = 1 + rng.below(5);
+    for line in 0..lines {
+        let word = match rng.below(4) {
+            0 => "alpha",
+            1 => "beta",
+            2 => "gamma",
+            _ => "delta",
+        };
+        out.extend_from_slice(format!("{word} {line}").as_bytes());
+        if line + 1 == lines && rng.below(4) == 0 {
+            break;
+        }
+        if rng.below(5) == 0 {
+            out.extend_from_slice(b"\r\n");
+        } else {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+fn write_random_entry(root: &Path, name: &OsStr, rng: &mut crate::Rng) {
+    let path = root.join(name);
+    match rng.below(5) {
+        0 | 1 => write(root, name, &random_text(rng)),
+        2 => {
+            write(root, name, &random_text(rng));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        3 => {
+            write(root, name, b"\x00binary\xffdata\n");
+        }
+        _ => {
+            std::os::unix::fs::symlink(format!("target{}", rng.below(100)), &path).unwrap();
+        }
+    }
+}
+
+fn mutate_random_entry(root: &Path, name: &OsStr, serial: usize, rng: &mut crate::Rng) {
+    if rng.below(4) == 0 {
+        return;
+    }
+    let path = root.join(name);
+    let metadata = fs::symlink_metadata(&path);
+    if metadata.is_err() {
+        return;
+    }
+    match rng.below(7) {
+        0 | 1 => write(root, name, &random_text(rng)),
+        2 => fs::remove_file(&path).unwrap(),
+        3 => {
+            if metadata.is_ok_and(|m| m.file_type().is_file()) {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        4 => {
+            let was_symlink = metadata.is_ok_and(|m| m.file_type().is_symlink());
+            fs::remove_file(&path).unwrap();
+            if was_symlink {
+                write(root, name, &random_text(rng));
+            } else {
+                std::os::unix::fs::symlink("changed target", &path).unwrap();
+            }
+        }
+        5 => {
+            if metadata.is_ok_and(|m| m.file_type().is_file()) {
+                fs::write(&path, b"crlf\r\nwithout newline").unwrap();
+            }
+        }
+        _ => {
+            let destination = random_diff_name(rng, 1000 + serial);
+            let destination = root.join(destination);
+            if !destination.exists() {
+                fs::rename(&path, destination).unwrap();
+            }
+        }
+    }
+}
+
+fn is_binary_patch(patch: &[u8]) -> bool {
+    patch
+        .windows(b"Binary files ".len())
+        .any(|window| window == b"Binary files ")
+        || patch
+            .windows(b"GIT binary patch".len())
+            .any(|window| window == b"GIT binary patch")
+}
+
+fn apply_check(root: &Path, patch: &[u8], cached: bool, serial: usize) {
+    if patch.is_empty() || is_binary_patch(patch) {
+        return;
+    }
+    let patch_dir = tempfile::tempdir().unwrap();
+    let patch_path = patch_dir.path().join("random.patch");
+    fs::write(&patch_path, patch).unwrap();
+    let mut args = vec![OsStr::new("apply"), OsStr::new("--check")];
+    if cached {
+        args.push(OsStr::new("--cached"));
+    }
+    args.push(patch_path.as_os_str());
+    let output = git_cmd(root, &args);
+    assert!(
+        output.status.success(),
+        "case {serial}: git apply --check rejected git2 output:\n{}\npatch:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(patch)
+    );
+}
+
+#[test]
+fn random_worktree_and_index_diffs_apply_with_real_git() {
+    let mut rng = crate::Rng::new(0x2545_f491_4f6c_dd1d);
+    for serial in 0..50_usize {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init(root);
+        git(root, &["config", "user.name", "git2 test"]);
+        git(root, &["config", "user.email", "git2@example.invalid"]);
+        let file_count = 1 + usize::try_from(rng.below(4)).unwrap();
+        let mut names = Vec::new();
+        for index in 0..file_count {
+            let name = random_diff_name(&mut rng, index);
+            write_random_entry(root, &name, &mut rng);
+            names.push(name);
+        }
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "--quiet", "-m", "base"]);
+
+        for (index, name) in names.iter().enumerate() {
+            mutate_random_entry(root, name, index, &mut rng);
+        }
+
+        let worktree = core_diff(root, &DiffOptions::default());
+        let expected_worktree = git(root, &["diff"]);
+        assert_eq!(
+            String::from_utf8_lossy(&worktree),
+            String::from_utf8_lossy(&expected_worktree),
+            "case {serial}: worktree diff differed"
+        );
+        assert_eq!(worktree, expected_worktree, "case {serial}: worktree bytes");
+
+        git(root, &["add", "-A"]);
+        let staged = core_diff(
+            root,
+            &DiffOptions {
+                staged: true,
+                ..DiffOptions::default()
+            },
+        );
+        let expected_staged = git(root, &["diff", "--cached"]);
+        assert_eq!(
+            String::from_utf8_lossy(&staged),
+            String::from_utf8_lossy(&expected_staged),
+            "case {serial}: staged diff differed"
+        );
+        assert_eq!(staged, expected_staged, "case {serial}: staged bytes");
+
+        git(root, &["reset", "--hard", "--quiet"]);
+        git(root, &["clean", "-fdq"]);
+        apply_check(root, &worktree, false, serial);
+        apply_check(root, &staged, true, serial);
+    }
 }

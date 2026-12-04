@@ -94,6 +94,26 @@ use std::path::Path;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 
+/// Deterministic xorshift generator shared by seeded property/fuzz tests.
+pub(crate) struct Rng(u64);
+
+impl Rng {
+    pub(crate) const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    pub(crate) fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    pub(crate) fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
 /// Write an executable script without ever holding a writable descriptor for it in this process.
 ///
 /// A forked test thread could otherwise inherit that descriptor and make a later `exec` fail with
