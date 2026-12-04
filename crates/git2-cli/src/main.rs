@@ -523,7 +523,17 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             paths,
             color,
             no_color,
-        } => run_status(nul, find_renames, json, &paths, color, no_color),
+            short: _,
+            porcelain,
+        } => run_status(
+            nul,
+            find_renames,
+            json,
+            &paths,
+            color,
+            no_color,
+            porcelain.is_some(),
+        ),
         #[cfg(unix)]
         Command::Diff {
             staged,

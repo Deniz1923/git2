@@ -316,13 +316,7 @@ fn append_commit_header(
     );
     out.extend_from_slice(b"\n\n");
 
-    let body: &[u8] = commit.message.as_slice();
-    let trimmed = body.strip_suffix(b"\n").unwrap_or(body);
-    for line in trimmed.split(|&byte| byte == b'\n') {
-        out.extend_from_slice(b"    ");
-        out.extend_from_slice(line);
-        out.push(b'\n');
-    }
+    crate::log::append_pretty_message(out, commit.message.as_slice());
     out.push(b'\n');
 }
 

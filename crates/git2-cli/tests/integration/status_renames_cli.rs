@@ -393,3 +393,36 @@ fn cli_status_unknown_pathspec_magic_is_a_clear_error() {
 fn directory_parent() -> &'static std::path::Path {
     std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
 }
+
+#[test]
+fn status_accepts_short_and_porcelain_flags() {
+    let dir = base_repository();
+    std::fs::write(dir.path().join("a.txt"), b"line one\nchanged\n").unwrap();
+    std::fs::write(dir.path().join("untracked.txt"), b"new\n").unwrap();
+    let expected = git(dir.path(), &["status", "--porcelain=v1"]).stdout;
+    for arguments in [
+        &["status", "-s"][..],
+        &["status", "--short"][..],
+        &["status", "--porcelain"][..],
+        &["status", "--porcelain=v1"][..],
+    ] {
+        let actual = git2(dir.path(), arguments);
+        assert!(
+            actual.status.success(),
+            "git2 {arguments:?} failed: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, expected, "git2 {arguments:?}");
+    }
+
+    let porcelain = git2(dir.path(), &["status", "--porcelain", "--color=always"]);
+    assert!(
+        !porcelain.stdout.contains(&0x1b),
+        "--porcelain must never be colored"
+    );
+    let short = git2(dir.path(), &["status", "--short", "--color=always"]);
+    assert_eq!(
+        short.stdout,
+        git(dir.path(), &["-c", "color.status=always", "status", "-s"]).stdout
+    );
+}

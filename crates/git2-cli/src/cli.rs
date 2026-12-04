@@ -893,6 +893,22 @@ pub(crate) enum Command {
         #[arg(long, conflicts_with = "nul")]
         json: bool,
 
+        /// Show the short status format (the default output for this command).
+        #[arg(short = 's', long = "short")]
+        short: bool,
+
+        /// Use the porcelain v1 format, which is never colored.
+        #[arg(
+            long,
+            value_name = "VERSION",
+            num_args = 0..=1,
+            default_missing_value = "v1",
+            value_parser = ["v1"],
+            require_equals = true,
+            conflicts_with = "json"
+        )]
+        porcelain: Option<String>,
+
         /// Git pathspecs limiting which changes are reported (use `--` for leading `-`).
         #[arg(value_name = "PATHSPEC")]
         paths: Vec<OsString>,

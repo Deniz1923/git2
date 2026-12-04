@@ -396,3 +396,50 @@ fn log_is_read_only_and_never_leaves_pending_state() {
         assert_eq!(fs::read_dir(pending).unwrap().count(), 0);
     }
 }
+
+fn message_repository(message: &[u8]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "A U Thor"]);
+    git(
+        dir.path(),
+        &["config", "user.email", "author@example.invalid"],
+    );
+    fs::write(dir.path().join("f"), b"x\n").unwrap();
+    git(dir.path(), &["add", "f"]);
+    let message_dir = tempfile::tempdir().unwrap();
+    let message_path = message_dir.path().join("msg.txt");
+    fs::write(&message_path, message).unwrap();
+    git(
+        dir.path(),
+        &["commit", "--quiet", "-F", message_path.to_str().unwrap()],
+    );
+    dir
+}
+
+#[test]
+fn log_pretty_short_prints_only_the_subject() {
+    let dir = message_repository(b"subject\n\nbody line\n");
+    let git2 = git2(dir.path(), &["log", "-1", "--pretty=short"]);
+    assert!(
+        git2.status.success(),
+        "git2 log failed: {}",
+        String::from_utf8_lossy(&git2.stderr)
+    );
+    assert_eq!(
+        git2.stdout,
+        git(dir.path(), &["log", "-1", "--pretty=short"]).stdout
+    );
+}
+
+#[test]
+fn log_medium_expands_tabs_and_drops_trailing_blank_lines() {
+    let dir = message_repository(b"subject\n\nbefore\tafter\n\n");
+    let git2 = git2(dir.path(), &["log", "-1"]);
+    assert!(
+        git2.status.success(),
+        "git2 log failed: {}",
+        String::from_utf8_lossy(&git2.stderr)
+    );
+    assert_eq!(git2.stdout, git(dir.path(), &["log", "-1"]).stdout);
+}

@@ -407,3 +407,45 @@ fn stdin_is_never_consumed_for_pager_selection() {
     assert!(child.wait().expect("wait").success());
     assert!(!stdout.is_empty());
 }
+
+#[test]
+fn colored_hunk_headers_and_word_diff_context_match_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    git(path, &["init", "--quiet", "-b", "main"]);
+    git(path, &["config", "user.name", "git2 test"]);
+    git(path, &["config", "user.email", "git2@example.invalid"]);
+    fs::write(
+        path.join("a.rs"),
+        b"fn alpha() {\n    one();\n}\n\nfn beta() {\n    two();\n}\n",
+    )
+    .unwrap();
+    git(path, &["add", "a.rs"]);
+    git(path, &["commit", "--quiet", "-m", "base"]);
+    fs::write(
+        path.join("a.rs"),
+        b"fn alpha() {\n    one();\n}\n\nfn beta() {\n    three();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        path.join("words.txt"),
+        b"alpha beta gamma\ndelta epsilon\nzeta eta theta\n",
+    )
+    .unwrap();
+    git(path, &["add", "words.txt"]);
+    git(path, &["commit", "--quiet", "-m", "words"]);
+    fs::write(
+        path.join("words.txt"),
+        b"alpha BETA gamma\ndelta epsilon\nzeta eta theta\n",
+    )
+    .unwrap();
+
+    for arguments in [
+        &["diff", "--color=always"][..],
+        &["diff", "--color=always", "--word-diff=color"][..],
+    ] {
+        let actual = git2(path, arguments);
+        assert_success(&actual, &format!("git2 {arguments:?}"));
+        assert_eq!(actual.stdout, git(path, arguments), "{arguments:?}");
+    }
+}

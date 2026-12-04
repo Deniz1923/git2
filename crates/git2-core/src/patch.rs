@@ -369,6 +369,7 @@ struct Item {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct SessionFile {
     path: BString,
     old: Option<SideFile>,
@@ -376,6 +377,8 @@ struct SessionFile {
     special: bool,
     addition: bool,
     deletion: bool,
+    /// Addition half of a type change: Git refuses to add over the still-present index entry.
+    type_change_addition: bool,
     header: Vec<u8>,
     p_prefix: Vec<u8>,
     items: Vec<Item>,
@@ -439,6 +442,7 @@ impl SessionFile {
             special,
             addition,
             deletion,
+            type_change_addition: false,
             header,
             p_prefix,
             items,
@@ -1275,7 +1279,7 @@ pub fn add_with_hook_colored(
     let mut attributes = AttrResolver::new(&repo.inner, &base_index);
     let old = diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?;
     let new = diff::worktree_side(repo, &mut reader, &base_index, &specs, &mut attributes)?;
-    let (files, binary_count) = collect_file_sessions(old, new, Labels::Normal)?;
+    let (files, binary_count) = collect_file_sessions(old, new, Labels::Normal, true)?;
     refuse_gitlinks(&files)?;
     if files.is_empty() {
         report_no_text_changes(out, binary_count)?;
@@ -1324,6 +1328,11 @@ pub fn add_with_hook_colored(
             base_mode,
         )?;
         if !resolved.changed {
+            continue;
+        }
+        if resolved.exists && file.type_change_addition && index_map.contains_key(&file.path) {
+            // The matching deletion hunk was declined, so the old index entry is still there.
+            // Git's `apply` rejects the addition, but `add -p` continues and exits successfully.
             continue;
         }
         changed_files += 1;
@@ -1495,7 +1504,7 @@ pub fn restore_with_hook_colored(
     } else {
         diff::worktree_side(repo, &mut reader, &base_index, &specs, &mut attributes)?
     };
-    let (files, binary_count) = collect_file_sessions(old, new, labels)?;
+    let (files, binary_count) = collect_file_sessions(old, new, labels, false)?;
     refuse_gitlinks(&files)?;
     if files.is_empty() {
         report_no_text_changes(out, binary_count)?;
@@ -1742,6 +1751,7 @@ fn collect_file_sessions(
     mut old: Side,
     mut new: Side,
     labels: Labels,
+    split_type_change: bool,
 ) -> Result<(Vec<SessionFile>, usize)> {
     let mut paths: BTreeSet<BString> = old.keys().cloned().collect();
     paths.extend(new.keys().cloned());
@@ -1766,7 +1776,26 @@ fn collect_file_sessions(
             binary += 1;
             continue;
         }
-        files.push(SessionFile::new(old_file, new_file, path, labels)?);
+        let type_change = split_type_change
+            && matches!(
+                (&old_file, &new_file),
+                (Some(before), Some(after))
+                    if before.mode & 0o170_000 != after.mode & 0o170_000
+            );
+        if type_change {
+            // Git patches a type change as a full deletion followed by a full addition. Splitting
+            // the interactive session the same way keeps add -p from updating a blob while the
+            // index still records the old file type.
+            let (Some(before), Some(after)) = (old_file, new_file) else {
+                unreachable!("type change has both sides");
+            };
+            files.push(SessionFile::new(Some(before), None, path.clone(), labels)?);
+            let mut addition = SessionFile::new(None, Some(after), path, labels)?;
+            addition.type_change_addition = true;
+            files.push(addition);
+        } else {
+            files.push(SessionFile::new(old_file, new_file, path, labels)?);
+        }
     }
     Ok((files, binary))
 }

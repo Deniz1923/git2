@@ -540,3 +540,56 @@ fn cli_add_patch_failpoint_during_index_write_recovers() {
     );
     git_ok(dir_git2.path(), &["fsck", "--full", "--strict"]);
 }
+
+#[test]
+fn cli_add_patch_type_change_matches_git_and_undoes() {
+    for answers in [&b"n\ny\n"[..], b"y\ny\n"] {
+        let (dir_git, dir_git2) = init_pair();
+        for dir in [dir_git.path(), dir_git2.path()] {
+            std::os::unix::fs::symlink("target", dir.join("l")).unwrap();
+            git_ok(dir, &["add", "l"]);
+            git_ok(dir, &["commit", "-q", "-m", "base"]);
+            fs::remove_file(dir.join("l")).unwrap();
+            fs::write(dir.join("l"), b"target\n").unwrap();
+        }
+        let adopt = git2(dir_git2.path(), &["adopt"], b"");
+        assert!(
+            adopt.status.success(),
+            "{}",
+            String::from_utf8_lossy(&adopt.stderr)
+        );
+        let before = fs::read(dir_git2.path().join(".git/index")).unwrap();
+
+        let oracle = git(dir_git.path(), &["add", "-p"], answers);
+        assert!(
+            oracle.status.success(),
+            "git add -p failed: {}",
+            String::from_utf8_lossy(&oracle.stderr)
+        );
+        let ours = git2(dir_git2.path(), &["add", "-p"], answers);
+        assert!(
+            ours.status.success(),
+            "git2 add -p failed: {}",
+            String::from_utf8_lossy(&ours.stderr)
+        );
+        assert_eq!(
+            git_ok(dir_git2.path(), &["ls-files", "--stage", "-z"]),
+            git_ok(dir_git.path(), &["ls-files", "--stage", "-z"]),
+            "type-change add -p wrote a different index for {answers:?}"
+        );
+
+        if answers == b"y\ny\n" {
+            let undo = git2(dir_git2.path(), &["undo"], b"");
+            assert!(
+                undo.status.success(),
+                "git2 undo failed: {}",
+                String::from_utf8_lossy(&undo.stderr)
+            );
+            assert_eq!(
+                fs::read(dir_git2.path().join(".git/index")).unwrap(),
+                before,
+                "undo did not restore the pre-add index"
+            );
+        }
+    }
+}

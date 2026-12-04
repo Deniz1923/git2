@@ -1,6 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -400,4 +401,138 @@ fn hex_named_branch_is_not_shadowed_by_an_object_prefix() {
         format!("commit {branch_oid}"),
         "a hex-named branch must take precedence over an object prefix"
     );
+}
+
+fn init_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+    let real = tempfile::tempdir().unwrap();
+    let ours = tempfile::tempdir().unwrap();
+    for dir in [real.path(), ours.path()] {
+        git(dir, &["init", "--quiet", "-b", "main"]);
+        git(dir, &["config", "user.name", "git2 test"]);
+        git(dir, &["config", "user.email", "git2@example.invalid"]);
+    }
+    (real, ours)
+}
+
+#[test]
+fn tree_diff_pathspec_limits_files_present_on_both_sides() {
+    let dir = setup();
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    for name in ["top.txt", "sub/in.txt"] {
+        fs::write(dir.path().join(name), b"old\n").unwrap();
+    }
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "both"]);
+    for name in ["top.txt", "sub/in.txt"] {
+        fs::write(dir.path().join(name), b"new\n\nend\n").unwrap();
+    }
+    git(dir.path(), &["commit", "--quiet", "-am", "change"]);
+    for spec in ["sub", "top.txt", "missing", ":(exclude)sub"] {
+        let args = ["diff", "--color=always", "HEAD~1", "HEAD", "--", spec];
+        let actual = git2(dir.path(), &args);
+        assert_eq!(actual.stdout, git(dir.path(), &args), "{spec}");
+    }
+}
+
+#[test]
+fn type_change_diff_is_delete_plus_add_and_applies() {
+    let (real, ours) = init_pair();
+    for dir in [real.path(), ours.path()] {
+        symlink("target", dir.join("l")).unwrap();
+        git(dir, &["add", "l"]);
+        git(dir, &["commit", "--quiet", "-m", "base"]);
+        fs::remove_file(dir.join("l")).unwrap();
+        fs::write(dir.join("l"), b"target\n").unwrap();
+    }
+    let adopt = git2(ours.path(), &["adopt"]);
+    assert!(adopt.status.success(), "git2 adopt failed");
+
+    let expected = git(real.path(), &["diff"]);
+    let actual = git2(ours.path(), &["diff"]);
+    assert!(
+        actual.status.success(),
+        "git2 diff failed: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    assert_eq!(actual.stdout, expected, "type-change diff differs from Git");
+
+    git(real.path(), &["restore", "--", "."]);
+    let patch_path = real.path().join("ours.diff");
+    fs::write(&patch_path, &actual.stdout).unwrap();
+    let applied = std::process::Command::new("git")
+        .args(["apply", "--check"])
+        .arg(&patch_path)
+        .current_dir(real.path())
+        .output()
+        .unwrap();
+    assert!(
+        applied.status.success(),
+        "git apply rejects git2's type-change patch: {}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+}
+
+#[test]
+fn intent_to_add_entries_are_absent_from_diffs() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "git2 test"]);
+    git(
+        dir.path(),
+        &["config", "user.email", "git2@example.invalid"],
+    );
+    fs::write(dir.path().join("f"), b"base\n").unwrap();
+    git(dir.path(), &["add", "f"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "base"]);
+    fs::write(dir.path().join("n"), b"new\n").unwrap();
+    git(dir.path(), &["add", "-N", "n"]);
+    fs::write(dir.path().join("f"), b"base\nmod\n").unwrap();
+    let adopt = git2(dir.path(), &["adopt"]);
+    assert!(adopt.status.success(), "git2 adopt failed");
+
+    for args in [vec!["diff"], vec!["diff", "--staged"]] {
+        let actual = git2(dir.path(), &args);
+        assert!(
+            actual.status.success(),
+            "git2 {args:?} failed: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, git(dir.path(), &args), "git2 {args:?}");
+    }
+}
+
+#[test]
+fn show_message_body_expands_tabs_and_drops_trailing_blank_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    git(dir.path(), &["config", "user.name", "git2 test"]);
+    git(
+        dir.path(),
+        &["config", "user.email", "git2@example.invalid"],
+    );
+    let msgdir = tempfile::tempdir().unwrap();
+    let message = msgdir.path().join("msg.txt");
+    fs::write(&message, b"subject\n\nbefore\tafter\n\n").unwrap();
+    fs::write(dir.path().join("f"), b"x\n").unwrap();
+    git(dir.path(), &["add", "f"]);
+    git(
+        dir.path(),
+        &[
+            "commit",
+            "--quiet",
+            "--cleanup=verbatim",
+            "-F",
+            message.to_str().unwrap(),
+        ],
+    );
+    let adopt = git2(dir.path(), &["adopt"]);
+    assert!(adopt.status.success(), "git2 adopt failed");
+
+    let actual = git2(dir.path(), &["show", "--no-patch"]);
+    assert!(
+        actual.status.success(),
+        "git2 show failed: {}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    assert_eq!(actual.stdout, git(dir.path(), &["show", "--no-patch"]));
 }

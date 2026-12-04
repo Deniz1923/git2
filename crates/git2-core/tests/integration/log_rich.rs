@@ -569,3 +569,85 @@ fn malformed_arguments_and_unsupported_combinations_are_refused() {
     );
     assert!(unknown.is_err());
 }
+
+#[test]
+fn random_merge_graphs_match_git() {
+    const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let mut rng = crate::Rng::new(0x9e37_79b9_7f4a_7c15);
+    for history in 0..120_u64 {
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "--quiet", "-b", "main"], &[]);
+        git_ok(dir.path(), &["config", "user.name", "A U Thor"], &[]);
+        git_ok(
+            dir.path(),
+            &["config", "user.email", "author@example.invalid"],
+            &[],
+        );
+        let mut commits: Vec<String> = Vec::new();
+        let mut parents_seen: Vec<Vec<usize>> = Vec::new();
+        let count = 3 + rng.below(12);
+        for index in 0..count {
+            let mut parents: Vec<usize> = Vec::new();
+            if index > 0 {
+                let wanted = match rng.below(10) {
+                    0..=4 => 1,
+                    5..=7 => 2,
+                    _ => 3,
+                };
+                for _ in 0..wanted {
+                    let candidate = usize::try_from(rng.below(index)).unwrap();
+                    if !parents.contains(&candidate) {
+                        parents.push(candidate);
+                    }
+                }
+                if parents.is_empty() {
+                    parents.push(usize::try_from(rng.below(index)).unwrap());
+                }
+            }
+            parents_seen.push(parents.clone());
+            let seconds = 1_700_000_000_u64 + index * 10;
+            let date = format!("{seconds} +0000");
+            let mut arguments = vec!["commit-tree".to_owned(), EMPTY_TREE.to_owned()];
+            for parent in &parents {
+                arguments.push("-p".to_owned());
+                arguments.push(commits[*parent].clone());
+            }
+            arguments.push("-m".to_owned());
+            arguments.push(format!("c{index}"));
+            let borrowed: Vec<&str> = arguments.iter().map(String::as_str).collect();
+            let output = git_ok(
+                dir.path(),
+                &borrowed,
+                &[
+                    ("GIT_AUTHOR_NAME", "A U Thor"),
+                    ("GIT_AUTHOR_EMAIL", "author@example.invalid"),
+                    ("GIT_COMMITTER_NAME", "C O Mitter"),
+                    ("GIT_COMMITTER_EMAIL", "committer@example.invalid"),
+                    ("GIT_AUTHOR_DATE", &date),
+                    ("GIT_COMMITTER_DATE", &date),
+                ],
+            );
+            let oid = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+            git_ok(
+                dir.path(),
+                &["update-ref", &format!("refs/heads/b{index}"), &oid],
+                &[],
+            );
+            commits.push(oid);
+        }
+        let fixture = Fixture {
+            dir,
+            now: 1_700_000_000,
+        };
+        let repo = LocalRepository::discover(fixture.dir.path()).unwrap();
+        let args = ["log", "--graph", "--oneline", "--all"];
+        let query = query_from_args(&fixture, &args);
+        let actual = log::run_to_vec(&repo, fixture.dir.path(), &query).unwrap();
+        let expected = git_ok(fixture.dir.path(), &args, &[]).stdout;
+        assert_eq!(
+            String::from_utf8_lossy(&actual),
+            String::from_utf8_lossy(&expected),
+            "history {history} parents {parents_seen:?} differed"
+        );
+    }
+}

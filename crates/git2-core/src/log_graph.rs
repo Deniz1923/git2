@@ -515,6 +515,7 @@ impl Graph {
     fn output_post_merge_line(&mut self, line: &mut Line) {
         const MERGE_CHARS: [u8; 3] = *b"/|\\";
         let first_parent = self.parents.first().copied();
+        let mut parent_color = None;
         let mut seen_this = false;
         let mut i = 0;
         while i <= self.num_columns {
@@ -559,10 +560,18 @@ impl Graph {
             } else {
                 self.write_column(line, color, b'|');
                 if self.merge_layout != 0 || i + 1 != self.commit_index {
-                    line.add(b' ');
+                    if let Some(parent_color) = parent_color {
+                        // Draw the horizontal edge underneath the first parent, like Git's
+                        // `parent_col` lookup in graph.c.
+                        self.write_column(line, parent_color, b'_');
+                    } else {
+                        line.add(b' ');
+                    }
                 }
             }
-            let _ = first_parent;
+            if Some(column_commit) == first_parent {
+                parent_color = Some(color);
+            }
             i += 1;
         }
     }
