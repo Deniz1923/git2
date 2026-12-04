@@ -53,6 +53,8 @@ fn git_text(dir: &Path, args: &[&str]) -> String {
 fn init_repo(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "--quiet", "-b", "main"]);
+    // Background maintenance removes its lock file while a test copies the repository.
+    git(dir, &["config", "maintenance.auto", "false"]);
     git(dir, &["config", "user.name", "A U Thor"]);
     git(dir, &["config", "user.email", "author@example.invalid"]);
     fs::write(dir.join("a.txt"), b"base\n").unwrap();

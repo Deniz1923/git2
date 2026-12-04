@@ -50,6 +50,8 @@ fn setup(root: &Path, name: &str) -> PathBuf {
     let work = root.join(name);
     fs::create_dir_all(&work).unwrap();
     git(&work, &["init", "--quiet", "-b", "main"]);
+    // Background maintenance removes its lock file while a test copies the repository.
+    git(&work, &["config", "maintenance.auto", "false"]);
     git(&work, &["config", "user.name", "Bisect Test"]);
     git(&work, &["config", "user.email", "bisect@example.invalid"]);
     for index in 1..=TOTAL_COMMITS {
