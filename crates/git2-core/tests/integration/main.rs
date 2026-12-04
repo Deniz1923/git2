@@ -77,6 +77,8 @@ mod storage_gc;
 #[cfg(unix)]
 mod streaming;
 #[cfg(unix)]
+mod submodule;
+#[cfg(unix)]
 mod submodules_sparse;
 #[cfg(unix)]
 mod surgical_view;

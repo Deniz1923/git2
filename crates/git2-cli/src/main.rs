@@ -23,7 +23,7 @@ use self::commands::debug::run_debug;
 use self::commands::delegated::{
     run_am, run_apply, run_bisect, run_cherry_pick, run_clone, run_fetch, run_format_patch,
     run_merge, run_pull, run_push, run_range_diff, run_rebase, run_remote, run_revert,
-    run_worktree,
+    run_submodule, run_worktree,
 };
 use self::commands::docs::{run_completion, run_manpage};
 #[cfg(unix)]
@@ -298,6 +298,7 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::CherryPick(args) => ("cherry-pick", args.json),
         Command::Revert(args) => ("revert", args.json),
         Command::Bisect(_) => ("bisect", false),
+        Command::Submodule(_) => ("submodule", false),
         Command::Config(_) => ("config", false),
         Command::RevParse(_) => ("rev-parse", false),
         Command::Reflog(_) => ("reflog", false),
@@ -493,6 +494,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::RangeDiff { op, args } => run_range_diff(op.as_deref(), &args),
         Command::Completion(args) => run_completion(&args),
         Command::Manpage(args) => run_manpage(&args),
+        #[cfg(unix)]
+        Command::Submodule(args) => run_submodule(args),
         other => run_remote_and_native(other),
     }
 }

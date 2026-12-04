@@ -256,6 +256,12 @@ pub(crate) fn run_undo(dry_run: bool, json: bool) -> anyhow::Result<()> {
             "undid operation to view {} as operation {}",
             outcome.restored_view, outcome.operation_id
         );
+        for name in &outcome.kept_submodule_modules {
+            eprintln!(
+                "note: kept .git/modules/{} and its nested history; re-adding needs `git2 submodule add --force` or manual removal of that directory",
+                String::from_utf8_lossy(name.as_slice())
+            );
+        }
     }
     Ok(())
 }

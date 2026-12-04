@@ -18,13 +18,15 @@ use git2_core::patches::{self, AmAction, ApplyMode};
 use git2_core::range_diff;
 use git2_core::remote::{self, RemoteAction, RemoteOutput};
 use git2_core::repository::LocalRepository;
+use git2_core::submodule;
 use git2_core::transaction::RecoveryRepository;
 use git2_core::worktree::{self, PruneOptions, RemoveOptions};
 
 use super::{CliHandledError, EXIT_CONFLICT, ensure_no_pending};
 use crate::cli::{
     BisectArgs, BisectCommand, ContinueAbortArgs, MergeArgs, PickArgs, PullArgs, PushArgs,
-    RebaseArgs, RemoteArgs, RemoteCommand, WorktreeArgs, WorktreeCommand,
+    RebaseArgs, RemoteArgs, RemoteCommand, SubmoduleArgs, SubmoduleCommand, WorktreeArgs,
+    WorktreeCommand,
 };
 use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
@@ -80,6 +82,87 @@ pub(crate) fn run_remote(args: RemoteArgs) -> anyhow::Result<()> {
             .context("could not write remote output to standard output")?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_submodule(args: SubmoduleArgs) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    match args.command {
+        SubmoduleCommand::Status(args) => passthrough_exit(submodule::status(&cwd, &args.args)?),
+        SubmoduleCommand::Summary(args) => passthrough_exit(submodule::summary(&cwd, &args.args)?),
+        SubmoduleCommand::Init(args) => passthrough_exit(submodule::init(&cwd, &args.args)?),
+        SubmoduleCommand::Sync(args) => passthrough_exit(submodule::sync(&cwd, &args.args)?),
+        SubmoduleCommand::Add(args) => run_submodule_mutation("submodule add", &args.args, false),
+        SubmoduleCommand::Update(args) => {
+            run_submodule_mutation("submodule update", &args.args, true)
+        }
+        SubmoduleCommand::Foreach(_) => Err(submodule::refuse("foreach").into()),
+        SubmoduleCommand::Deinit(_) => Err(submodule::refuse("deinit").into()),
+        SubmoduleCommand::AbsorbGitdirs(_) => Err(submodule::refuse("absorbgitdirs").into()),
+    }
+}
+
+#[cfg(unix)]
+fn run_submodule_mutation(action: &str, args: &[OsString], update: bool) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let outcome = if update {
+        run_submodule_update_apply(&repository, args)
+            .with_context(|| format!("could not {action} through Git"))?
+    } else {
+        run_submodule_add_apply(&repository, args)
+            .with_context(|| format!("could not {action} through Git"))?
+    };
+    if let Some(operation_id) = outcome.operation_id {
+        println!(
+            "{action} at view {} as operation {operation_id}",
+            outcome.after_view
+        );
+    } else {
+        println!(
+            "{action}: no superproject changes recorded at view {}",
+            outcome.after_view
+        );
+    }
+    if !update {
+        eprintln!(
+            "note: nested submodule repository contents (.git/modules/... and the submodule worktree) are outside recovery views"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_submodule_add_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
+    submodule::add_with_hook(repository, args, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_submodule_add_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
+    submodule::add(repository, args)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_submodule_update_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
+    submodule::update_with_hook(repository, args, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_submodule_update_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
+    submodule::update(repository, args)
 }
 
 #[cfg(unix)]
