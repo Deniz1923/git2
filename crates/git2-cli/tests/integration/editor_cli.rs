@@ -318,6 +318,29 @@ fn cli_message_flags_and_template_copying() {
 }
 
 #[test]
+fn cli_commit_template_expands_home_and_aborts_when_unedited() {
+    let dir = init_repo();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("template.txt"), b"template message\n").unwrap();
+    fs::write(dir.path().join("f"), b"x\n").unwrap();
+    git(dir.path(), &["add", "f"]);
+    git(dir.path(), &["config", "commit.template", "~/template.txt"]);
+    let home = home.path().to_str().unwrap();
+
+    let untouched = git2_isolated(
+        dir.path(),
+        &["commit"],
+        &[("HOME", home), ("GIT_EDITOR", "true")],
+    );
+    assert!(!untouched.status.success());
+    assert!(
+        stderr(&untouched).contains("you did not edit the message"),
+        "{}",
+        stderr(&untouched)
+    );
+}
+
+#[test]
 fn cli_commit_template_matches_git_and_undoes() {
     let real = init_plain_repo();
     let ours = init_repo();

@@ -1,7 +1,6 @@
 //! Native `git2 commit -m <message>` built on the durable pending journal.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::time::SystemTime;
 
@@ -558,6 +557,7 @@ pub fn prepare_commit_message_with_env(
     if mode == CleanupMode::Scissors && !open_editor {
         mode = CleanupMode::Whitespace;
     }
+    let untouched = from_template.then(|| cleanup_message(&initial, mode, prefix.as_slice()));
     let raw = if open_editor {
         let template = build_commit_template(
             repo,
@@ -573,6 +573,11 @@ pub fn prepare_commit_message_with_env(
         initial
     };
     let cleaned = cleanup_message(&raw, mode, prefix.as_slice());
+    if untouched.is_some_and(|template| !template.is_empty() && template == cleaned) {
+        return Err(Error::UnsupportedRepository(
+            "Aborting commit; you did not edit the message.".to_owned(),
+        ));
+    }
     validate_message_bytes(cleaned.as_slice())
 }
 
@@ -603,11 +608,20 @@ fn configured_cleanup(repo: &LocalRepository) -> Result<Option<CleanupMode>> {
 }
 
 fn read_commit_template(repo: &LocalRepository) -> Result<Option<Vec<u8>>> {
-    let Some(value) = repo.inner.config_snapshot().string("commit.template") else {
+    // Read as a path so `~/` expands; Git resolves a relative template from the worktree root.
+    let Some(path) = repo
+        .inner
+        .config_snapshot()
+        .trusted_path("commit.template")
+        .transpose()
+        .map_err(|error| {
+            Error::UnsupportedRepository(format!("invalid commit.template: {error}"))
+        })?
+    else {
         return Ok(None);
     };
-    let path = OsStr::from_bytes(value.as_bytes());
-    let bytes = std::fs::read(path).map_err(|error| {
+    let path = repo.workdir().join(path);
+    let bytes = std::fs::read(&path).map_err(|error| {
         Error::UnsupportedRepository(format!("could not read '{}': {error}", path.display()))
     })?;
     Ok(Some(bytes))
