@@ -1,7 +1,6 @@
 //! End-to-end coverage for Git global options, discovery context, and `[alias]` expansion.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -467,15 +466,14 @@ fn hooks_see_config_overrides() {
 
     let observed = directory.path().join("hook-name.txt");
     let hook = directory.path().join(".git/hooks/pre-commit");
-    fs::write(
+    crate::write_executable_script(
         &hook,
         format!(
             "#!/bin/sh\ngit config user.name > '{}'\n",
             observed.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        )
+        .as_bytes(),
+    );
 
     let output = git2(
         directory.path(),

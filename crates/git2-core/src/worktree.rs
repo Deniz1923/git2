@@ -13,7 +13,8 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use crate::network::{
-    format_delegated_argv, format_git_failure, run_git_command, run_git_passthrough,
+    format_delegated_argv, format_git_failure, run_git_command, run_git_command_for_parsing,
+    run_git_passthrough,
 };
 use crate::recovery::{ContentId, RecoveryStore};
 use crate::repository::{AdoptOptions, Adoption, LocalRepository, current_timestamp_seconds};
@@ -295,7 +296,7 @@ fn list_worktree_paths(cwd: &Path) -> Result<Vec<PathBuf>> {
         OsString::from("--porcelain"),
         OsString::from("-z"),
     ];
-    let output = run_git_command(Some(cwd), &args, true)?;
+    let output = run_git_command_for_parsing(Some(cwd), &args)?;
     if !output.status.success() {
         return Err(Error::UnsupportedRepository(format_git_failure(
             "git worktree list",
@@ -414,7 +415,7 @@ fn prunable_ids(cwd: &Path, args: &[OsString]) -> Result<Vec<OsString>> {
         OsString::from("-v"),
     ];
     command_args.extend(args.iter().cloned());
-    let output = run_git_command(Some(cwd), &command_args, true)?;
+    let output = run_git_command_for_parsing(Some(cwd), &command_args)?;
     if !output.status.success() {
         return Err(Error::UnsupportedRepository(format_git_failure(
             "git worktree prune",
