@@ -354,3 +354,193 @@ fn missing_flag_arguments_and_dry_run_keep_the_worktree_untouched() {
     assert!(!single.status.success());
     assert_eq!(status_bytes(directory.path()), before);
 }
+
+#[test]
+fn trailing_slash_destination_must_exist_as_a_directory() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        git(directory, &["init", "--quiet", "-b", "main"]);
+        fs::write(directory.join("f"), b"new\n").unwrap();
+        fs::write(directory.join("g"), b"keep\n").unwrap();
+        git(directory, &["add", "f", "g"]);
+        git(directory, &["commit", "-q", "-m", "initial"]);
+    }
+    assert!(git2(ours.path(), &["adopt"], None).status.success());
+
+    let our = git2(ours.path(), &["mv", "-f", "f", "g/"], None);
+    let their = git_os(
+        theirs.path(),
+        &[
+            OsStr::new("mv"),
+            OsStr::new("-f"),
+            OsStr::new("f"),
+            OsStr::new("g/"),
+        ],
+    );
+    assert_eq!(our.status.code(), their.status.code());
+    assert_eq!(
+        String::from_utf8_lossy(&our.stderr),
+        String::from_utf8_lossy(&their.stderr)
+    );
+    assert_eq!(fs::read(ours.path().join("f")).unwrap(), b"new\n");
+    assert_eq!(fs::read(ours.path().join("g")).unwrap(), b"keep\n");
+    assert_eq!(status_bytes(ours.path()), status_bytes(theirs.path()));
+}
+
+#[test]
+fn move_preserves_source_permission_bits() {
+    let directory = tempfile::tempdir().unwrap();
+    git(directory.path(), &["init", "--quiet", "-b", "main"]);
+    fs::write(directory.path().join("f"), b"secret\n").unwrap();
+    fs::create_dir(directory.path().join("secret-dir")).unwrap();
+    fs::write(directory.path().join("secret-dir/x"), b"x\n").unwrap();
+    fs::set_permissions(
+        directory.path().join("f"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::set_permissions(
+        directory.path().join("secret-dir"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    git(directory.path(), &["add", "."]);
+    git(directory.path(), &["commit", "-q", "-m", "initial"]);
+    assert!(git2(directory.path(), &["adopt"], None).status.success());
+
+    assert!(
+        git2(directory.path(), &["mv", "f", "g"], None)
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::metadata(directory.path().join("g"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert!(
+        git2(directory.path(), &["mv", "secret-dir", "hidden"], None)
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::metadata(directory.path().join("hidden"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(directory.path().join("hidden/x"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    git(directory.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn moving_gitignore_adds_newly_unignored_untracked_files_to_the_view() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        git(directory, &["init", "--quiet", "-b", "main"]);
+        fs::write(directory.join(".gitignore"), b"*.log\n").unwrap();
+        fs::write(directory.join("keep.txt"), b"keep\n").unwrap();
+        fs::create_dir(directory.join("sub")).unwrap();
+        fs::write(directory.join("sub/keep.txt"), b"sub\n").unwrap();
+        git(directory, &["add", "."]);
+        git(directory, &["commit", "-q", "-m", "initial"]);
+        fs::write(directory.join("secret.log"), b"ignored\n").unwrap();
+    }
+    assert!(git2(ours.path(), &["adopt"], None).status.success());
+
+    let moved = git2(ours.path(), &["mv", ".gitignore", "sub/gi"], None);
+    assert!(
+        moved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+    git(theirs.path(), &["mv", ".gitignore", "sub/gi"]);
+    assert!(ours.path().join("sub/gi").is_file());
+    assert_eq!(status_bytes(ours.path()), status_bytes(theirs.path()));
+
+    // The new file is part of the undoable operation, so undo restores the ignore file.
+    let undone = git2(ours.path(), &["undo"], None);
+    assert!(
+        undone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert!(ours.path().join(".gitignore").is_file());
+    assert!(!ours.path().join("sub/gi").exists());
+    assert_eq!(
+        fs::read(ours.path().join("secret.log")).unwrap(),
+        b"ignored\n"
+    );
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn moving_a_file_onto_gitignore_drops_newly_ignored_untracked_files() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        git(directory, &["init", "--quiet", "-b", "main"]);
+        fs::write(directory.join("patterns"), b"*.log\n").unwrap();
+        git(directory, &["add", "patterns"]);
+        git(directory, &["commit", "-q", "-m", "initial"]);
+        fs::write(directory.join("secret.log"), b"untracked\n").unwrap();
+    }
+    assert!(git2(ours.path(), &["adopt"], None).status.success());
+
+    let moved = git2(ours.path(), &["mv", "patterns", ".gitignore"], None);
+    assert!(
+        moved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+    git(theirs.path(), &["mv", "patterns", ".gitignore"]);
+    assert_eq!(status_bytes(ours.path()), status_bytes(theirs.path()));
+    assert_eq!(
+        fs::read(ours.path().join("secret.log")).unwrap(),
+        b"untracked\n"
+    );
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn move_can_shadow_a_tracked_directory_missing_from_the_worktree() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        git(directory, &["init", "--quiet", "-b", "main"]);
+        fs::create_dir(directory.join("dir")).unwrap();
+        fs::write(directory.join("dir/x"), b"x\n").unwrap();
+        fs::write(directory.join("a"), b"a\n").unwrap();
+        git(directory, &["add", "."]);
+        git(directory, &["commit", "-q", "-m", "initial"]);
+    }
+    assert!(git2(ours.path(), &["adopt"], None).status.success());
+    fs::remove_dir_all(ours.path().join("dir")).unwrap();
+    fs::remove_dir_all(theirs.path().join("dir")).unwrap();
+
+    let moved = git2(ours.path(), &["mv", "a", "dir"], None);
+    assert!(
+        moved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+    git(theirs.path(), &["mv", "a", "dir"]);
+    assert_eq!(fs::read(ours.path().join("dir")).unwrap(), b"a\n");
+    assert!(!ours.path().join("a").exists());
+    assert_eq!(status_bytes(ours.path()), status_bytes(theirs.path()));
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+}

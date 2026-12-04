@@ -376,6 +376,7 @@ fn prepare(
                 let state = transaction::EntryState {
                     kind: *kind,
                     content: ContentId::for_bytes(&worktree_bytes),
+                    mode: None,
                 };
                 if live_map.get(path) != Some(&state) {
                     bytes.insert(state.content, worktree_bytes.clone());
@@ -431,6 +432,26 @@ fn prepare(
                 target_files.remove(path);
             }
         }
+    }
+
+    if matched
+        .iter()
+        .any(|path| restore::is_gitignore_path(path.as_slice()))
+    {
+        let worktree_root = CheckedRoot::open(repo.workdir())?;
+        let target_index = decoded_index.as_ref().unwrap_or(&base_index);
+        let payloads = restore::capture_newly_unignored_files(
+            repo,
+            store,
+            &worktree_root,
+            &live_view,
+            Some(&base_index),
+            &mut target_files,
+            target_index,
+            policy,
+            Some(&bytes),
+        )?;
+        cas_writes.extend(payloads);
     }
 
     if index_changed {

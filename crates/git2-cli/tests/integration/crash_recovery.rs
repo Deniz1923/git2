@@ -441,3 +441,39 @@ fn path_restore_after_prepare_abort_recovers_without_operation() {
         "aborted transaction must not append restore: {oplog}"
     );
 }
+
+#[test]
+fn mv_rollback_never_removes_a_pre_existing_destination_directory() {
+    for failpoint in ["abort:after_action:0", "abort:after_action:1"] {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "--quiet", "-b", "main"]);
+        fs::write(dir.path().join("a"), b"alpha\n").unwrap();
+        fs::create_dir(dir.path().join("into")).unwrap();
+        fs::write(dir.path().join("into/keep.txt"), b"keep\n").unwrap();
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "initial"]);
+        assert!(git2(dir.path(), &["adopt"], None).status.success());
+
+        let crashed = git2(dir.path(), &["mv", "a", "into"], Some(failpoint));
+        assert!(
+            !crashed.status.success(),
+            "failpoint {failpoint} did not abort"
+        );
+        assert!(dir.path().join(".git/git2/pending/active").is_file());
+
+        let rollback = git2(dir.path(), &["recover", "--rollback"], None);
+        assert!(
+            rollback.status.success(),
+            "rollback after {failpoint} failed: {}",
+            String::from_utf8_lossy(&rollback.stderr)
+        );
+        assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"alpha\n");
+        assert_eq!(
+            fs::read(dir.path().join("into/keep.txt")).unwrap(),
+            b"keep\n"
+        );
+        assert!(dir.path().join("into").is_dir());
+        assert!(!dir.path().join(".git/git2/pending/active").exists());
+        git(dir.path(), &["fsck", "--full", "--strict"]);
+    }
+}

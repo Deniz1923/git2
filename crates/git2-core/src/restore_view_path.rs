@@ -43,6 +43,7 @@ struct PreparedViewPath {
     view: View,
     live_index: Option<gix::index::State>,
     target_bytes: BTreeMap<ContentId, Vec<u8>>,
+    cas_writes: Vec<Vec<u8>>,
     command: BString,
     matched_paths: usize,
 }
@@ -114,6 +115,11 @@ pub fn apply_with_hook(
     repo.import_external_changes_locked(&store, &lock)?;
     let head = store.head()?;
     let prepared = prepare(repo, cwd, &store, source_view, paths, false)?;
+    let live = store.read_view(prepared.live_view_id)?;
+    let known_cas = crate::repository::known_cas_for_view(&live);
+    for payload in &prepared.cas_writes {
+        crate::retention::persist_cas_with_known(&store, payload, &known_cas)?;
+    }
     let target = store.put_view(&prepared.view)?;
     hook(Failpoint::BeforeRestorePlan)?;
     let plan = restore::plan_prepared(
@@ -178,6 +184,9 @@ fn prepare(
     check_df_conflicts(&matched, &target_files)?;
 
     let matched_count = matched.len();
+    let matched_has_gitignore = matched
+        .keys()
+        .any(|path| is_gitignore_path(path.as_slice()));
     for (path, record) in matched {
         target_files.insert(path, record);
     }
@@ -192,6 +201,25 @@ fn prepare(
     } else {
         BTreeMap::new()
     };
+
+    let mut cas_writes = Vec::new();
+    if matched_has_gitignore {
+        let worktree = CheckedRoot::open(repo.workdir())?;
+        let target_index = live_index
+            .clone()
+            .unwrap_or_else(|| gix::index::State::new(repo.object_format().to_gix()));
+        cas_writes = restore::capture_newly_unignored_files(
+            repo,
+            store,
+            &worktree,
+            &live_view,
+            live_index.as_ref(),
+            &mut target_files,
+            &target_index,
+            policy,
+            Some(&target_bytes),
+        )?;
+    }
 
     let files: Vec<FileRecord> = target_files.into_values().collect();
     check_view_size_for(
@@ -216,6 +244,7 @@ fn prepare(
         view,
         live_index,
         target_bytes,
+        cas_writes,
         command: view_path_restore_command(source_view_id, paths),
         matched_paths: matched_count,
     })

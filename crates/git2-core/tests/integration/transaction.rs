@@ -240,13 +240,16 @@ fn build_multi_actions(
         expected_before: EntryState {
             kind: remove_entry.kind,
             content: remove_entry.content,
+            mode: None,
         },
     });
     actions.push(Action::RemoveEmptyDir {
         path: BString::from("gone_dir"),
+        mode: None,
     });
     actions.push(Action::EnsureDir {
         path: BString::from("nested"),
+        mode: None,
     });
     actions.push(Action::WriteWorktreeEntry {
         path: BString::from("nested/new.sh"),
@@ -254,6 +257,7 @@ fn build_multi_actions(
         target: EntryState {
             kind: new_entry.kind,
             content: new_entry.content,
+            mode: None,
         },
     });
     actions.push(Action::WriteIndex {
@@ -348,8 +352,8 @@ fn serialize_action(action: &Action) -> String {
                 expected_before.content.to_hex()
             )
         }
-        Action::EnsureDir { path } => format!("ensure-dir|{}", hex_encode(path.as_ref())),
-        Action::RemoveEmptyDir { path } => format!("rm-dir|{}", hex_encode(path.as_ref())),
+        Action::EnsureDir { path, .. } => format!("ensure-dir|{}", hex_encode(path.as_ref())),
+        Action::RemoveEmptyDir { path, .. } => format!("rm-dir|{}", hex_encode(path.as_ref())),
         Action::WriteIndex {
             expected_before,
             target,
@@ -450,9 +454,11 @@ fn read_plan_fixture(file: &Path) -> MutationPlan {
             },
             "ensure-dir" => Action::EnsureDir {
                 path: BString::from(hex_decode(parts[1])),
+                mode: None,
             },
             "rm-dir" => Action::RemoveEmptyDir {
                 path: BString::from(hex_decode(parts[1])),
+                mode: None,
             },
             "write-idx" => Action::WriteIndex {
                 expected_before: if parts[1] == "none" {
@@ -527,6 +533,7 @@ fn parse_entry_state(s: &str) -> EntryState {
     EntryState {
         kind,
         content: c.parse().unwrap(),
+        mode: None,
     }
 }
 
@@ -717,6 +724,7 @@ fn first_action_failure_leaves_a_recoverable_pending_record() {
         target: EntryState {
             kind: FileKind::Regular,
             content,
+            mode: None,
         },
     }];
     let plan = MutationPlan {

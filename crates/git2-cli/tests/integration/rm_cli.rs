@@ -262,3 +262,118 @@ fn child_abort_matrix_recovers_and_rolls_back() {
     assert!(!second.path().join(".git/git2/pending/active").exists());
     git(second.path(), &["fsck", "--full", "--strict"]);
 }
+
+fn git_raw(directory: &Path, arguments: &[&str]) -> Output {
+    Command::new("git")
+        .args(arguments)
+        .current_dir(directory)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "cli test")
+        .env("GIT_AUTHOR_EMAIL", "cli@example.invalid")
+        .env("GIT_COMMITTER_NAME", "cli test")
+        .env("GIT_COMMITTER_EMAIL", "cli@example.invalid")
+        .output()
+        .expect("run git")
+}
+
+fn status_bytes(directory: &Path) -> Vec<u8> {
+    git_raw(
+        directory,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )
+    .stdout
+}
+
+#[test]
+fn removing_gitignore_unignores_untracked_files_in_the_target_view() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        git(directory, &["init", "--quiet", "-b", "main"]);
+        fs::write(directory.join(".gitignore"), b"*.log\n").unwrap();
+        fs::write(directory.join("keep.txt"), b"keep\n").unwrap();
+        git(directory, &["add", "."]);
+        git(directory, &["commit", "-q", "-m", "initial"]);
+        fs::write(directory.join("secret.log"), b"ignored\n").unwrap();
+    }
+    assert!(git2_str(ours.path(), &["adopt"]).status.success());
+
+    let removed = git2_str(ours.path(), &["rm", ".gitignore"]);
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert_eq!(stdout(&removed), git(theirs.path(), &["rm", ".gitignore"]));
+    assert!(!ours.path().join(".gitignore").exists());
+    assert_eq!(status_bytes(ours.path()), status_bytes(theirs.path()));
+    assert!(!ours.path().join(".git/git2/pending/active").exists());
+
+    let undone = git2_str(ours.path(), &["undo"]);
+    assert!(
+        undone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(
+        fs::read(ours.path().join(".gitignore")).unwrap(),
+        b"*.log\n"
+    );
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn exclude_only_pathspec_requires_recursive_like_git() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        git(directory, &["init", "--quiet", "-b", "main"]);
+        fs::create_dir(directory.join("d")).unwrap();
+        fs::write(directory.join("d/x"), b"x\n").unwrap();
+        fs::write(directory.join("a"), b"a\n").unwrap();
+        git(directory, &["add", "."]);
+        git(directory, &["commit", "-q", "-m", "initial"]);
+    }
+    assert!(git2_str(ours.path(), &["adopt"]).status.success());
+
+    let our = git2_str(ours.path(), &["rm", ":(exclude)a"]);
+    let their = git_raw(theirs.path(), &["rm", ":(exclude)a"]);
+    assert_eq!(our.status.code(), their.status.code());
+    assert_eq!(
+        String::from_utf8_lossy(&our.stderr),
+        String::from_utf8_lossy(&their.stderr)
+    );
+    assert!(ours.path().join("d/x").is_file());
+    assert!(ours.path().join("a").is_file());
+    assert_eq!(status_bytes(ours.path()), status_bytes(theirs.path()));
+    assert!(!ours.path().join(".git/git2/pending/active").exists());
+}
+
+#[test]
+fn assume_unchanged_file_is_removed_without_a_local_change_check() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        git(directory, &["init", "--quiet", "-b", "main"]);
+        fs::write(directory.join("f"), b"original\n").unwrap();
+        git(directory, &["add", "f"]);
+        git(directory, &["commit", "-q", "-m", "initial"]);
+    }
+    assert!(git2_str(ours.path(), &["adopt"]).status.success());
+    for directory in [ours.path(), theirs.path()] {
+        git(directory, &["update-index", "--assume-unchanged", "f"]);
+        fs::write(directory.join("f"), b"modified\n").unwrap();
+    }
+
+    let removed = git2_str(ours.path(), &["rm", "f"]);
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert_eq!(stdout(&removed), git(theirs.path(), &["rm", "f"]));
+    assert!(!ours.path().join("f").exists());
+    assert_eq!(status_bytes(ours.path()), status_bytes(theirs.path()));
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+}

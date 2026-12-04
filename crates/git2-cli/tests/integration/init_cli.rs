@@ -296,6 +296,14 @@ fn init_accepts_byte_unsafe_directory_arguments() {
             "{name:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let name_bytes = name.as_bytes();
+        assert!(
+            output
+                .stdout
+                .windows(name_bytes.len())
+                .any(|window| window == name_bytes),
+            "init output must preserve raw path bytes for {name:?}"
+        );
         let destination = root.path().join(name);
         assert_eq!(
             fs::read(destination.join(".git/HEAD")).unwrap(),
@@ -321,4 +329,44 @@ fn init_accepts_byte_unsafe_directory_arguments() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(nested.join(".git/HEAD").is_file());
     assert!(nested.join(".git/git2/HEAD").is_file());
+}
+
+#[test]
+fn reinitializes_an_existing_git_directory_without_a_valid_head() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    fs::create_dir(ours.path().join(".git")).unwrap();
+    fs::create_dir(theirs.path().join(".git")).unwrap();
+
+    let output = git2(ours.path(), &["init", "--no-adopt", "-q"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    git(theirs.path(), &["init", "--quiet", "."]);
+    assert!(ours.path().join(".git/HEAD").is_file());
+    assert!(ours.path().join(".git/config").is_file());
+    assert_eq!(
+        fs::read(ours.path().join(".git/HEAD")).unwrap(),
+        fs::read(theirs.path().join(".git/HEAD")).unwrap()
+    );
+    assert_eq!(
+        fs::read(ours.path().join(".git/config")).unwrap(),
+        fs::read(theirs.path().join(".git/config")).unwrap()
+    );
+    let status = git(ours.path(), &["status", "--porcelain=v1"]);
+    assert!(status.stdout.is_empty());
+}
+
+#[test]
+fn creates_a_new_destination_below_a_symlinked_parent() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("real")).unwrap();
+    symlink("real", root.path().join("link")).unwrap();
+
+    let output = git2(root.path(), &["init", "--no-adopt", "-q", "link/new"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(root.path().join("real/new/.git/HEAD").is_file());
+    let status = git(
+        root.path().join("real/new").as_path(),
+        &["status", "--porcelain=v1"],
+    );
+    assert!(status.stdout.is_empty());
 }

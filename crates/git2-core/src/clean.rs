@@ -16,11 +16,11 @@ use gix::ignore::glob::pattern::Case;
 
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::pathspec::Pathspec;
-use crate::recovery::{ContentId, RecoveryStore, View};
-use crate::repository::LocalRepository;
+use crate::recovery::{ContentId, FileRecord, RecoveryStore, View};
+use crate::repository::{LocalRepository, known_cas_for_view};
 use crate::restore::{
-    IgnoreProfile, component_count, decode_view_index_readonly, file_map, gitlink_set, join_rel,
-    mark_ancestors, tracked_set,
+    IgnoreProfile, capture_newly_unignored_files, component_count, decode_view_index_readonly,
+    file_map, gitlink_set, is_gitignore_path, join_rel, mark_ancestors, tracked_set,
 };
 use crate::transaction::{self, Action, Failpoint, MutationPlan};
 use crate::{Error, Result};
@@ -269,10 +269,39 @@ fn build_plan(
             _ => None,
         })
         .collect();
-    let mut target_view = live_view.clone();
-    target_view
+    let mut target_files: BTreeMap<BString, FileRecord> = live_view
         .files
-        .retain(|file| !removed_paths.contains(&file.path));
+        .iter()
+        .map(|file| (file.path.clone(), file.clone()))
+        .collect();
+    target_files.retain(|path, _| !removed_paths.contains(path));
+    if removed_paths
+        .iter()
+        .any(|path| is_gitignore_path(path.as_slice()))
+    {
+        let target_index = live_index
+            .clone()
+            .unwrap_or_else(|| gix::index::State::new(repo.object_format().to_gix()));
+        let payloads = capture_newly_unignored_files(
+            repo,
+            store,
+            &worktree,
+            live_view,
+            live_index.as_ref(),
+            &mut target_files,
+            &target_index,
+            store.policy()?,
+            None,
+        )?;
+        if persist_target {
+            let known = known_cas_for_view(live_view);
+            for payload in &payloads {
+                crate::retention::persist_cas_with_known(store, payload, &known)?;
+            }
+        }
+    }
+    let mut target_view = live_view.clone();
+    target_view.files = target_files.into_values().collect();
     // A preview computes the same deterministic ID without persisting a new view.
     let target_view_id = if persist_target {
         store.put_view(&target_view)?
@@ -472,7 +501,7 @@ fn build_actions(
     actions.extend(
         dir_removals
             .into_iter()
-            .map(|path| Action::RemoveEmptyDir { path }),
+            .map(|path| Action::RemoveEmptyDir { path, mode: None }),
     );
     actions
 }
