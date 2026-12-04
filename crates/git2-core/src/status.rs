@@ -90,14 +90,53 @@ impl RepositoryStatus {
     /// `<source> -> <destination>`.
     #[must_use]
     pub fn porcelain_v1(&self, nul_terminated: bool) -> Vec<u8> {
+        self.porcelain_v1_with(nul_terminated, None)
+    }
+
+    /// Encode Git's short status with `color.status.<slot>` colors.
+    ///
+    /// `-z` and `--porcelain` callers pass `None`; Git never colors those
+    /// machine-readable forms.
+    #[must_use]
+    pub fn porcelain_v1_with(
+        &self,
+        nul_terminated: bool,
+        palette: Option<&crate::color::Palette>,
+    ) -> Vec<u8> {
         let mut output = Vec::new();
         let terminator = if nul_terminated { 0 } else { b'\n' };
         for entry in &self.entries {
             if entry.staged.is_none() && entry.worktree == Some(StatusCode::Untracked) {
-                output.extend_from_slice(b"??");
+                let letter = b"??";
+                if let Some(palette) = palette {
+                    crate::color::Palette::paint(&mut output, &palette.status_untracked, letter);
+                } else {
+                    output.extend_from_slice(letter);
+                }
             } else {
-                output.push(entry.staged.map_or(b' ', StatusCode::as_byte));
-                output.push(entry.worktree.map_or(b' ', StatusCode::as_byte));
+                let staged = entry.staged.map_or(b' ', StatusCode::as_byte);
+                let worktree = entry.worktree.map_or(b' ', StatusCode::as_byte);
+                for (letter, status, is_staged) in [
+                    (staged, entry.staged, true),
+                    (worktree, entry.worktree, false),
+                ] {
+                    if let Some(palette) = palette
+                        && letter != b' '
+                        && let Some(status) = status
+                    {
+                        let color = if is_staged {
+                            match status {
+                                StatusCode::Added | StatusCode::Copied => &palette.status_added,
+                                _ => &palette.status_updated,
+                            }
+                        } else {
+                            &palette.status_changed
+                        };
+                        crate::color::Palette::paint(&mut output, color, &[letter]);
+                    } else {
+                        output.push(letter);
+                    }
+                }
             }
             output.push(b' ');
             if let Some(source) = &entry.source_path {

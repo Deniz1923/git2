@@ -79,7 +79,7 @@ pub fn show_with(
             ObjectKind::Tag => {
                 let tag = Tag::parse(&raw.data)?;
                 let target_is_blob = reader.read(tag.object)?.kind == ObjectKind::Blob;
-                format_tag(&tag, !target_is_blob, &mut out);
+                format_tag(&tag, !target_is_blob, &mut out, options.diff.palette);
                 current = tag.object;
             }
             ObjectKind::Commit => {
@@ -131,9 +131,19 @@ fn format_tree(
     Ok(())
 }
 
-fn format_tag(tag: &Tag, blank_before_target: bool, out: &mut Vec<u8>) {
-    out.extend_from_slice(b"tag ");
-    out.extend_from_slice(tag.name.as_slice());
+fn format_tag(
+    tag: &Tag,
+    blank_before_target: bool,
+    out: &mut Vec<u8>,
+    palette: Option<&crate::color::Palette>,
+) {
+    let mut line = b"tag ".to_vec();
+    line.extend_from_slice(tag.name.as_slice());
+    if let Some(palette) = palette {
+        crate::color::Palette::paint(out, &palette.diff_commit, &line);
+    } else {
+        out.extend_from_slice(&line);
+    }
     out.push(b'\n');
     if let Some(tagger) = &tag.tagger {
         out.extend_from_slice(b"Tagger: ");
@@ -255,7 +265,13 @@ fn append_commit_header(
         return;
     }
     if options.oneline {
-        out.extend_from_slice(&oid.to_hex().as_bytes()[..7]);
+        let hex_string = oid.to_hex();
+        let hex = &hex_string.as_bytes()[..7];
+        if let Some(palette) = options.diff.palette {
+            crate::color::Palette::paint(out, &palette.diff_commit, hex);
+        } else {
+            out.extend_from_slice(hex);
+        }
         out.push(b' ');
         out.extend_from_slice(subject(commit));
         out.push(b'\n');
@@ -265,12 +281,17 @@ fn append_commit_header(
         return;
     }
 
-    out.extend_from_slice(b"commit ");
-    out.extend_from_slice(oid.to_hex().as_bytes());
+    let mut header = b"commit ".to_vec();
+    header.extend_from_slice(oid.to_hex().as_bytes());
     if let Some(parent) = from {
-        out.extend_from_slice(b" (from ");
-        out.extend_from_slice(parent.to_hex().as_bytes());
-        out.push(b')');
+        header.extend_from_slice(b" (from ");
+        header.extend_from_slice(parent.to_hex().as_bytes());
+        header.push(b')');
+    }
+    if let Some(palette) = options.diff.palette {
+        crate::color::Palette::paint(out, &palette.diff_commit, &header);
+    } else {
+        out.extend_from_slice(&header);
     }
     out.push(b'\n');
     if commit.parents.len() > 1 {
@@ -453,7 +474,7 @@ mod tests {
             message: BString::from(vec![b'm', 0xff, b'\n']),
         };
         let mut out = Vec::new();
-        format_tag(&tag, true, &mut out);
+        format_tag(&tag, true, &mut out, None);
         assert_eq!(out, b"tag v1\n\nm\xff\n\n");
     }
 }
