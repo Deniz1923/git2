@@ -273,9 +273,13 @@ fn cli_tag_sign_flags_and_output_match_git() {
             .any(|w| w == b"-----BEGIN SSH SIGNATURE-----")
     );
 
-    let missing_message = git2(dir.path(), &["tag", "-s", "v-no-message"]);
+    let missing_message = git2_isolated(
+        dir.path(),
+        &["tag", "-s", "v-no-message"],
+        &[("GIT_EDITOR", ":")],
+    );
     assert!(!missing_message.status.success());
-    assert!(String::from_utf8_lossy(&missing_message.stderr).contains("requires `-m <message>`"));
+    assert!(String::from_utf8_lossy(&missing_message.stderr).contains("no tag message?"));
     let conflict = git2(dir.path(), &["tag", "-s", "-d", "v-s"]);
     assert!(!conflict.status.success());
     git(dir.path(), &["fsck", "--full", "--strict"]);

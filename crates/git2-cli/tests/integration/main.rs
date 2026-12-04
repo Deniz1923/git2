@@ -1,5 +1,9 @@
 #[cfg(unix)]
+mod bisect_cli;
+#[cfg(unix)]
 mod branch_switch_tag_cli;
+#[cfg(unix)]
+mod checkout_cli;
 #[cfg(unix)]
 mod clean_cli;
 #[cfg(unix)]
@@ -8,10 +12,15 @@ mod cli;
 mod commit_amend_cli;
 #[cfg(unix)]
 mod commit_log_cli;
+#[cfg(unix)]
+mod completion_cli;
 #[cfg(all(unix, debug_assertions))]
 mod crash_recovery;
 #[cfg(unix)]
 mod diff_show_cli;
+mod editor_cli;
+#[cfg(unix)]
+mod global_options_cli;
 #[cfg(unix)]
 mod history_cli;
 #[cfg(unix)]
@@ -25,7 +34,14 @@ mod linked_worktrees_cli;
 #[cfg(unix)]
 mod log_rich_cli;
 #[cfg(unix)]
+mod mv_cli;
+#[cfg(unix)]
 mod network_cli;
+mod patches_cli;
+#[cfg(unix)]
+mod plumbing_cli;
+#[cfg(unix)]
+mod range_diff_cli;
 #[cfg(all(unix, debug_assertions))]
 mod recovery_ux_cli;
 #[cfg(unix)]
@@ -36,6 +52,8 @@ mod release_readiness;
 mod reset_undo_cli;
 #[cfg(all(unix, debug_assertions))]
 mod restore_cli;
+#[cfg(unix)]
+mod rm_cli;
 #[cfg(unix)]
 mod scan_concurrency_cli;
 #[cfg(unix)]
@@ -56,3 +74,5 @@ mod streaming_cli;
 mod submodules_sparse_cli;
 #[cfg(unix)]
 mod surgical_view_cli;
+#[cfg(unix)]
+mod worktree_cli;

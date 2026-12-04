@@ -11,6 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use bstr::{BStr, BString, ByteSlice};
+use gix::pathspec::search::MatchKind;
 use gix::pathspec::{Defaults, Search, SearchMode};
 
 use crate::transaction::escape_path_bytes;
@@ -30,6 +31,8 @@ struct Entry {
     arg: BString,
     excluded: bool,
     matched: Cell<bool>,
+    /// The pattern matched a directory prefix (Git's `MATCHED_RECURSIVELY`).
+    recursive: Cell<bool>,
     kind: EntryKind,
 }
 
@@ -123,6 +126,7 @@ impl Pathspec {
                 arg: BString::from(bytes),
                 excluded,
                 matched: Cell::new(false),
+                recursive: Cell::new(false),
                 kind,
             });
         }
@@ -149,7 +153,9 @@ impl Pathspec {
         let mut excluded = false;
         for entry in &self.entries {
             let found = match &entry.kind {
-                EntryKind::All { prefix } => prefix_matches(prefix.as_ref(), path).then_some(false),
+                EntryKind::All { prefix } => {
+                    prefix_matches(prefix.as_ref(), path).then_some((false, MatchKind::Always))
+                }
                 EntryKind::Search(search) => {
                     let mut search = search.borrow_mut();
                     search
@@ -158,10 +164,10 @@ impl Pathspec {
                             Some(is_dir),
                             &mut |_, _, _, _| false,
                         )
-                        .map(|matched| matched.is_excluded())
+                        .map(|matched| (matched.is_excluded(), matched.kind))
                 }
             };
-            let Some(is_excluded) = found else {
+            let Some((is_excluded, kind)) = found else {
                 continue;
             };
             if entry.excluded {
@@ -169,6 +175,9 @@ impl Pathspec {
             } else {
                 positive = true;
                 entry.matched.set(true);
+                if matches!(kind, MatchKind::Prefix | MatchKind::Always) {
+                    entry.recursive.set(true);
+                }
             }
         }
         if self.any_positive {
@@ -198,6 +207,17 @@ impl Pathspec {
             .iter()
             .filter(|entry| !entry.excluded && !entry.matched.get())
             .map(|entry| &entry.arg)
+    }
+
+    /// Iterate over patterns in their original order with match state.
+    ///
+    /// Each item is `(argument, matched, matched-recursively)`. Excluded patterns never report a
+    /// recursive match, mirroring Git's `seen[]` handling for `git rm`'s `-r` check.
+    pub(crate) fn entry_results(&self) -> impl Iterator<Item = (&BString, bool, bool)> {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.excluded)
+            .map(|entry| (&entry.arg, entry.matched.get(), entry.recursive.get()))
     }
 }
 

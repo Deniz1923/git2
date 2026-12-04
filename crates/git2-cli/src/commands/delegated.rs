@@ -1,9 +1,12 @@
 //! Delegated remote/networking and multi-step history commands.
 
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
 use anyhow::Context;
+use git2_core::bisect::{self, BisectAction, BisectQuery, BisectStart, BisectTerm};
+use git2_core::delegate::{DelegateOutcome, DelegateStatus};
 use git2_core::history::{
     self, HistoryKind, HistoryOutcome, HistoryStatus, MergeOptions, PickOptions, RebaseOptions,
 };
@@ -11,16 +14,18 @@ use git2_core::network::{
     self, CloneOptions, FetchOptions, FetchOutcome, PullMode, PullOptions, PullOutcome,
     PushOptions, PushOutcome,
 };
+use git2_core::patches::{self, AmAction, ApplyMode};
+use git2_core::range_diff;
 use git2_core::remote::{self, RemoteAction, RemoteOutput};
 use git2_core::repository::LocalRepository;
 use git2_core::transaction::RecoveryRepository;
+use git2_core::worktree::{self, PruneOptions, RemoveOptions};
 
 use super::{CliHandledError, EXIT_CONFLICT, ensure_no_pending};
 use crate::cli::{
-    ContinueAbortArgs, MergeArgs, PickArgs, PullArgs, PushArgs, RebaseArgs, RemoteArgs,
-    RemoteCommand,
+    BisectArgs, BisectCommand, ContinueAbortArgs, MergeArgs, PickArgs, PullArgs, PushArgs,
+    RebaseArgs, RemoteArgs, RemoteCommand, WorktreeArgs, WorktreeCommand,
 };
-#[cfg(debug_assertions)]
 use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
 
@@ -29,7 +34,6 @@ use crate::json_out;
 /// The child inherited stdio and has already reported its own diagnostics; a non-zero status only
 /// needs to become this process's exit code.
 #[cfg(unix)]
-#[allow(dead_code)] // The CLI boundary for M25 read-only passthrough commands; exercised by core tests today.
 pub(crate) fn passthrough_exit(code: i32) -> anyhow::Result<()> {
     if code == 0 {
         return Ok(());
@@ -76,6 +80,115 @@ pub(crate) fn run_remote(args: RemoteArgs) -> anyhow::Result<()> {
             .context("could not write remote output to standard output")?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_range_diff(op: Option<&str>, args: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let code = if let Some(operation) = op {
+        if args.len() > 1 {
+            return Err(anyhow::anyhow!(
+                "range-diff --op accepts at most one <ref> argument"
+            ));
+        }
+        let recovery = RecoveryRepository::open(".")
+            .context("range-diff --op requires an adopted repository")?;
+        range_diff::run_operation(
+            &cwd,
+            &recovery,
+            operation,
+            args.first().map(OsString::as_os_str),
+        )?
+    } else {
+        range_diff::run_passthrough(&cwd, args)?
+    };
+    passthrough_exit(code)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_worktree(args: &WorktreeArgs) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    match &args.command {
+        WorktreeCommand::Add { no_adopt, args } => {
+            let outcome = worktree::add_with_hook(&cwd, args, !no_adopt, test_failpoint_hook())
+                .context("could not add worktree")?;
+            for created in &outcome.created {
+                if let Some(adoption) = &created.adoption {
+                    println!(
+                        "adopted worktree {} ({} files, {} bytes) as view {}",
+                        created.path.display(),
+                        adoption.file_count,
+                        adoption.content_bytes,
+                        adoption.view_id
+                    );
+                } else {
+                    println!("added worktree {} without adoption", created.path.display());
+                }
+            }
+        }
+        WorktreeCommand::List { args } => {
+            passthrough_exit(worktree::passthrough(&cwd, &with_subcommand("list", args))?)?;
+        }
+        WorktreeCommand::Remove {
+            force,
+            discard_recovery,
+            worktree,
+        } => {
+            worktree::remove_with_hook(
+                &cwd,
+                worktree,
+                RemoveOptions {
+                    force: *force,
+                    discard_recovery: *discard_recovery,
+                },
+                test_failpoint_hook(),
+                print_archive_notice,
+            )
+            .context("could not remove worktree")?;
+        }
+        WorktreeCommand::Move { args } => {
+            passthrough_exit(worktree::passthrough(&cwd, &with_subcommand("move", args))?)?;
+        }
+        WorktreeCommand::Prune {
+            discard_recovery,
+            args,
+        } => {
+            worktree::prune_with_hook(
+                &cwd,
+                args,
+                PruneOptions {
+                    discard_recovery: *discard_recovery,
+                },
+                test_failpoint_hook(),
+                print_archive_notice,
+            )
+            .context("could not prune worktrees")?;
+        }
+        WorktreeCommand::Lock { args } => {
+            passthrough_exit(worktree::passthrough(&cwd, &with_subcommand("lock", args))?)?;
+        }
+        WorktreeCommand::Unlock { args } => {
+            passthrough_exit(worktree::passthrough(
+                &cwd,
+                &with_subcommand("unlock", args),
+            )?)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn with_subcommand(subcommand: &str, args: &[OsString]) -> Vec<OsString> {
+    let mut command_args = Vec::with_capacity(args.len() + 1);
+    command_args.push(OsString::from(subcommand));
+    command_args.extend(args.iter().cloned());
+    command_args
+}
+
+#[cfg(unix)]
+fn print_archive_notice(archive: &std::path::Path) {
+    println!("archived recovery sidecar to {}", archive.display());
+    println!("restore with: git2 sidecar import {}", archive.display());
 }
 
 #[cfg(unix)]
@@ -316,6 +429,151 @@ pub(crate) fn run_revert(args: &PickArgs) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
+pub(crate) fn run_apply(args: &[OsString]) -> anyhow::Result<()> {
+    if patches::apply_mode(args).context("could not classify apply arguments")?
+        == ApplyMode::Inspect
+    {
+        let cwd = std::env::current_dir().context("could not determine current directory")?;
+        let code = patches::apply_passthrough(&cwd, args).context("read-only git apply failed")?;
+        return passthrough_exit(code);
+    }
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let outcome =
+        run_apply_apply(&repository, args).context("could not apply patch through Git")?;
+    report_apply(&outcome)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_format_patch(args: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current directory")?;
+    let code = patches::format_patch(&cwd, args).context("git format-patch failed")?;
+    passthrough_exit(code)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_am(args: &[OsString]) -> anyhow::Result<()> {
+    match patches::am_action(args).context("could not classify am arguments")? {
+        AmAction::ShowCurrentPatch => {
+            let cwd = std::env::current_dir().context("could not determine current directory")?;
+            let code = patches::am_show_current_patch(&cwd, args)
+                .context("git am --show-current-patch failed")?;
+            passthrough_exit(code)
+        }
+        AmAction::Start => {
+            ensure_no_pending()?;
+            let repository = LocalRepository::discover(".")
+                .context("could not open this supported Git repository")?;
+            let outcome = run_am_start_apply(&repository, args)
+                .context("could not apply mailbox through Git")?;
+            report_am(&outcome)
+        }
+        AmAction::Continue => {
+            let recovery =
+                RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+            let outcome =
+                run_am_continue_apply(&recovery).context("could not continue am through Git")?;
+            report_am(&outcome)
+        }
+        AmAction::Skip => {
+            let recovery =
+                RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+            let outcome =
+                run_am_skip_apply(&recovery).context("could not skip the current am patch")?;
+            report_am(&outcome)
+        }
+        AmAction::Abort => {
+            let recovery =
+                RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+            let outcome = patches::am_abort(&recovery).context("could not abort am")?;
+            report_am(&outcome)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn report_apply(outcome: &DelegateOutcome) -> anyhow::Result<()> {
+    match outcome.status {
+        DelegateStatus::Applied => println!(
+            "applied patch at view {} as operation {}",
+            outcome.after_view,
+            outcome
+                .operation_id
+                .context("applied patch has no operation")?
+        ),
+        DelegateStatus::UpToDate => {
+            println!("apply: no changes at view {}", outcome.after_view);
+        }
+        DelegateStatus::Aborted => println!(
+            "aborted apply; restored pre-operation view {}",
+            outcome.before_view
+        ),
+        DelegateStatus::Stopped => {
+            report_conflicts(outcome, "apply")?;
+            {
+                let mut stderr = io::stderr().lock();
+                writeln!(
+                    stderr,
+                    "Run `git2 recover --rollback` to undo, or resolve the conflicts and run `git2 recover` to finalize."
+                )?;
+            }
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn report_am(outcome: &DelegateOutcome) -> anyhow::Result<()> {
+    match outcome.status {
+        DelegateStatus::Applied => println!(
+            "am at view {} as operation {}",
+            outcome.after_view,
+            outcome
+                .operation_id
+                .context("applied am has no operation")?
+        ),
+        DelegateStatus::UpToDate => {
+            println!("am: no changes at view {}", outcome.after_view);
+        }
+        DelegateStatus::Aborted => println!(
+            "aborted am; restored pre-operation view {}",
+            outcome.before_view
+        ),
+        DelegateStatus::Stopped => {
+            report_conflicts(outcome, "am")?;
+            {
+                let mut stderr = io::stderr().lock();
+                writeln!(
+                    stderr,
+                    "Resolve them with `git add <path>`, then run `git2 am --continue`; run `git2 am --skip` to drop this patch; or run `git2 am --abort` to restore view {}",
+                    outcome.before_view
+                )?;
+            }
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn report_conflicts(outcome: &DelegateOutcome, label: &str) -> anyhow::Result<()> {
+    let mut stderr = io::stderr().lock();
+    if outcome.conflicts.is_empty() {
+        writeln!(stderr, "{label} stopped with conflicts")?;
+    } else {
+        writeln!(stderr, "{label} stopped with conflicts in:")?;
+        for path in &outcome.conflicts {
+            stderr.write_all(b"  ")?;
+            stderr.write_all(path.as_slice())?;
+            stderr.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn history_action(
     action: &ContinueAbortArgs,
     kind: HistoryKind,
@@ -481,6 +739,58 @@ fn run_history_continue_apply(
 }
 
 #[cfg(all(unix, debug_assertions))]
+fn run_apply_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<DelegateOutcome> {
+    patches::apply_with_hook(repository, args, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_apply_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<DelegateOutcome> {
+    patches::apply(repository, args)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_am_start_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<DelegateOutcome> {
+    patches::am_start_with_hook(repository, args, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_am_start_apply(
+    repository: &LocalRepository,
+    args: &[OsString],
+) -> git2_core::Result<DelegateOutcome> {
+    patches::am_start(repository, args)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_am_continue_apply(recovery: &RecoveryRepository) -> git2_core::Result<DelegateOutcome> {
+    patches::am_continue_with_hook(recovery, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_am_continue_apply(recovery: &RecoveryRepository) -> git2_core::Result<DelegateOutcome> {
+    patches::am_continue(recovery)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_am_skip_apply(recovery: &RecoveryRepository) -> git2_core::Result<DelegateOutcome> {
+    patches::am_skip_with_hook(recovery, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_am_skip_apply(recovery: &RecoveryRepository) -> git2_core::Result<DelegateOutcome> {
+    patches::am_skip(recovery)
+}
+
+#[cfg(all(unix, debug_assertions))]
 fn run_remote_apply(
     repository: &LocalRepository,
     action: &RemoteAction,
@@ -542,4 +852,86 @@ fn run_push_apply(
     options: &PushOptions,
 ) -> git2_core::Result<PushOutcome> {
     network::push(repository, options)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_bisect(args: BisectArgs) -> anyhow::Result<()> {
+    match args.command {
+        BisectCommand::Log(args) => run_bisect_query(BisectQuery::Log, &args.args),
+        BisectCommand::Terms(args) => run_bisect_query(BisectQuery::Terms, &args.args),
+        BisectCommand::Visualize(args) => run_bisect_query(BisectQuery::Visualize, &args.args),
+        BisectCommand::View(args) => run_bisect_query(BisectQuery::View, &args.args),
+        BisectCommand::Start(args) => {
+            let mut revisions = args.revisions.into_iter();
+            let start = BisectStart {
+                bad: revisions.next(),
+                good: revisions.collect(),
+                term_old: args.term_old,
+                term_new: args.term_new,
+                first_parent: args.first_parent,
+                no_checkout: args.no_checkout,
+            };
+            run_bisect_mutation(&BisectAction::Start(start))
+        }
+        BisectCommand::Good(args) => run_bisect_mutation(&BisectAction::Mark {
+            term: BisectTerm::Good,
+            revisions: args.revisions,
+        }),
+        BisectCommand::Bad(args) => run_bisect_mutation(&BisectAction::Mark {
+            term: BisectTerm::Bad,
+            revisions: args.revisions,
+        }),
+        BisectCommand::Old(args) => run_bisect_mutation(&BisectAction::Mark {
+            term: BisectTerm::Old,
+            revisions: args.revisions,
+        }),
+        BisectCommand::New(args) => run_bisect_mutation(&BisectAction::Mark {
+            term: BisectTerm::New,
+            revisions: args.revisions,
+        }),
+        BisectCommand::Skip(args) => run_bisect_mutation(&BisectAction::Skip(args.revisions)),
+        BisectCommand::Reset(args) => run_bisect_mutation(&BisectAction::Reset(args.commit)),
+        BisectCommand::Replay(args) => run_bisect_mutation(&BisectAction::Replay(args.file)),
+        BisectCommand::Run(args) => {
+            let mut command = args.command;
+            // A leading `--` is the caller's option barrier, not part of the script argv.
+            if command.first().is_some_and(|argument| argument == "--") {
+                command.remove(0);
+            }
+            run_bisect_mutation(&BisectAction::Run(command))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_bisect_query(query: BisectQuery, args: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let code = bisect::query(&cwd, query, args)
+        .context("could not run delegated git bisect inspection")?;
+    passthrough_exit(code)
+}
+
+#[cfg(unix)]
+fn run_bisect_mutation(action: &BisectAction) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    run_bisect_apply(&repository, action).context("could not run delegated git bisect")?;
+    Ok(())
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_bisect_apply(
+    repository: &LocalRepository,
+    action: &BisectAction,
+) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
+    bisect::execute_with_hook(repository, action, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_bisect_apply(
+    repository: &LocalRepository,
+    action: &BisectAction,
+) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
+    bisect::execute(repository, action)
 }

@@ -7,12 +7,13 @@ mod failpoints;
 #[cfg(unix)]
 mod json_out;
 
-#[cfg(unix)]
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use git2_core::Error as CoreError;
+use git2_core::context::{self, ConfigOverride, Context, PagerChoice};
 
 #[cfg(unix)]
 use self::cli::HookCliFlags;
@@ -20,16 +21,20 @@ use self::cli::{Cli, Command};
 use self::commands::debug::run_debug;
 #[cfg(unix)]
 use self::commands::delegated::{
-    run_cherry_pick, run_clone, run_fetch, run_merge, run_pull, run_push, run_rebase, run_remote,
-    run_revert,
+    run_am, run_apply, run_bisect, run_cherry_pick, run_clone, run_fetch, run_format_patch,
+    run_merge, run_pull, run_push, run_range_diff, run_rebase, run_remote, run_revert,
+    run_worktree,
 };
+use self::commands::docs::{run_completion, run_manpage};
 #[cfg(unix)]
 use self::commands::init::run_init;
 #[cfg(unix)]
 use self::commands::local::{
-    run_add, run_branch, run_clean, run_commit, run_diff, run_log, run_reset, run_show, run_stash,
-    run_status, run_switch, run_tag,
+    run_add, run_branch, run_checkout, run_clean, run_commit, run_diff, run_log, run_mv, run_reset,
+    run_rm, run_show, run_stash, run_status, run_switch, run_tag,
 };
+#[cfg(unix)]
+use self::commands::plumbing::run_plumbing;
 #[cfg(unix)]
 use self::commands::recovery::{
     run_adopt, run_checkpoint, run_gc, run_oplog, run_recover, run_redo, run_restore, run_sidecar,
@@ -40,41 +45,22 @@ use self::commands::{
     CliHandledError, EXIT_CONFLICT, EXIT_CORRUPT, EXIT_DIVERGED, EXIT_HORIZON, EXIT_PENDING,
 };
 
-#[cfg(unix)]
-fn normalized_argv() -> Vec<OsString> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let mut args: Vec<OsString> = std::env::args_os().collect();
-    let mut after_separator = false;
-    for arg in args.iter_mut().skip(1) {
-        let bytes = arg.as_bytes();
-        if after_separator {
-            continue;
-        }
-        if bytes == b"--" {
-            after_separator = true;
-            continue;
-        }
-        if bytes.len() > 1
-            && bytes[0] == b'-'
-            && bytes[1..].iter().all(u8::is_ascii_digit)
-            && let Ok(value) = std::str::from_utf8(&bytes[1..])
-        {
-            // Git accepts `-<n>` as shorthand for `--max-count=<n>`.
-            *arg = OsString::from(format!("--max-count={value}"));
-        }
-    }
-    args
-}
-
 fn main() -> ExitCode {
+    let cli = Cli::parse_from(normalized_args(std::env::args_os().collect()));
+    if let Err(message) = initialize_globals(&cli) {
+        eprintln!("git2: {message}");
+        return ExitCode::from(1);
+    }
+    let cli = match resolve_alias(cli) {
+        Ok(cli) => cli,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(1);
+        }
+    };
     #[cfg(unix)]
-    let cli = Cli::parse_from(normalized_argv());
-    #[cfg(not(unix))]
-    let cli = Cli::parse();
-    #[cfg(unix)]
-    let (cmd_name, wants_json) = command_json_meta(&cli);
-    match dispatch(cli) {
+    let (cmd_name, wants_json) = command_json_meta(&cli.command);
+    match dispatch(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             #[cfg(unix)]
@@ -88,6 +74,148 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// Apply `-C`, `-c`, `--git-dir`, `--work-tree`, and pager choices to the process context.
+fn initialize_globals(cli: &Cli) -> Result<(), String> {
+    for directory in &cli.change_directory {
+        if directory.is_empty() {
+            continue;
+        }
+        std::env::set_current_dir(directory).map_err(|error| {
+            format!(
+                "cannot change to '{}': {error}",
+                Path::new(directory).display()
+            )
+        })?;
+    }
+
+    let mut overrides = Vec::with_capacity(cli.config.len());
+    for raw in &cli.config {
+        let Some(parsed) = config_override_from_os(raw) else {
+            return Err("empty configuration name in -c".to_owned());
+        };
+        overrides.push(parsed);
+    }
+
+    let git_dir = cli.git_dir.as_deref().map(absolute_path).transpose()?;
+    let work_tree = cli.work_tree.as_deref().map(absolute_path).transpose()?;
+    let pager = if cli.no_pager {
+        PagerChoice::Never
+    } else if cli.paginate {
+        PagerChoice::Always
+    } else {
+        PagerChoice::Default
+    };
+    if !context::set(Context::new(overrides, git_dir, work_tree, pager)) {
+        return Err("internal error: command context was already initialized".to_owned());
+    }
+    Ok(())
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Ok(path.to_path_buf());
+    }
+    std::path::absolute(path)
+        .map_err(|error| format!("cannot resolve '{}': {error}", path.display()))
+}
+
+#[cfg(unix)]
+fn config_override_from_os(value: &OsStr) -> Option<ConfigOverride> {
+    use std::os::unix::ffi::OsStrExt as _;
+    ConfigOverride::parse(value.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn config_override_from_os(value: &OsStr) -> Option<ConfigOverride> {
+    ConfigOverride::parse(value.to_string_lossy().as_bytes())
+}
+
+/// Replace an unknown subcommand with its `[alias]` expansion, recursively.
+fn resolve_alias(cli: Cli) -> Result<Cli, String> {
+    let Command::External(tokens) = cli.command else {
+        return Ok(cli);
+    };
+    let tokens = expand_alias_tokens(tokens)?;
+    let mut argv = Vec::with_capacity(tokens.len() + 1);
+    argv.push(OsString::from("git2"));
+    argv.extend(tokens);
+    match Cli::try_parse_from(normalized_args(argv)) {
+        Ok(cli) => Ok(cli),
+        Err(error) => error.exit(),
+    }
+}
+
+#[cfg(unix)]
+fn expand_alias_tokens(mut tokens: Vec<OsString>) -> Result<Vec<OsString>, String> {
+    let mut seen: Vec<OsString> = Vec::new();
+    loop {
+        let Some(first) = tokens.first() else {
+            return Err(unknown_command(None));
+        };
+        let Some(name) = first.to_str() else {
+            return Err(unknown_command(Some(first)));
+        };
+        if Cli::command().find_subcommand(name).is_some() {
+            return Ok(tokens);
+        }
+        if seen.iter().any(|seen| seen == first) || seen.len() >= 100 {
+            return Err(format!(
+                "git2: alias loop detected: expansion of '{name}' does not terminate"
+            ));
+        }
+        let Some(value) = alias_value(name) else {
+            return Err(unknown_command(Some(first)));
+        };
+        if value.starts_with(b"!") {
+            return Err(format!(
+                "git2: alias '{name}' is a shell alias; git2 does not run shell aliases because they bypass recovery. Use 'git {name}' instead."
+            ));
+        }
+        let expanded = crate::cli::split_alias(&value)
+            .ok_or_else(|| format!("git2: alias '{name}' has an unterminated quote"))?;
+        if expanded.is_empty() {
+            return Err(unknown_command(Some(first)));
+        }
+        if expanded
+            .first()
+            .and_then(|token| token.as_encoded_bytes().first())
+            == Some(&b'-')
+        {
+            return Err(format!(
+                "git2: alias '{name}' starts with a global option, which git2 cannot apply; place the global option before the alias name"
+            ));
+        }
+        seen.push(first.clone());
+        let mut next = expanded;
+        next.extend(tokens.into_iter().skip(1));
+        tokens = next;
+    }
+}
+
+#[cfg(not(unix))]
+fn expand_alias_tokens(tokens: Vec<OsString>) -> Result<Vec<OsString>, String> {
+    Err(unknown_command(tokens.first()))
+}
+
+#[cfg(unix)]
+fn alias_value(name: &str) -> Option<Vec<u8>> {
+    let key = format!("alias.{name}");
+    if let Some(value) = context::global().config_override(key.as_bytes()) {
+        return Some(value.to_vec());
+    }
+    if let Ok(repository) = git2_core::repository::LocalRepository::discover(".")
+        && let Some(value) = repository.config_string(&key)
+    {
+        return Some(value.as_slice().to_vec());
+    }
+    git2_core::repository::global_config_string(&key).map(|value| value.as_slice().to_vec())
+}
+
+fn unknown_command(command: Option<&OsStr>) -> String {
+    let rendered = command.map_or_else(String::new, |value| value.to_string_lossy().into_owned());
+    format!("git2: '{rendered}' is not a git2 command. See 'git2 --help'.")
 }
 
 #[cfg(unix)]
@@ -129,18 +257,21 @@ fn classify_exit_code(err: &anyhow::Error) -> u8 {
 }
 
 #[cfg(unix)]
-fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
-    match &cli.command {
+fn command_json_meta(command: &Command) -> (&'static str, bool) {
+    match command {
         Command::Adopt { .. } => ("adopt", false),
         Command::Init(_) => ("init", false),
         Command::Checkpoint(args) => ("checkpoint", args.json),
         Command::Add { .. } => ("add", false),
+        Command::Rm { .. } => ("rm", false),
         Command::Clean { .. } => ("clean", false),
+        Command::Mv { .. } => ("mv", false),
         Command::Stash(_) => ("stash", false),
         Command::Commit { .. } => ("commit", false),
         Command::Log(_) => ("log", false),
         Command::Branch(_) => ("branch", false),
         Command::Switch(_) => ("switch", false),
+        Command::Checkout(_) => ("checkout", false),
         Command::Tag(_) => ("tag", false),
         Command::Restore(args) => ("restore", args.json),
         Command::Reset { .. } => ("reset", false),
@@ -155,6 +286,8 @@ fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
         Command::Status { json, .. } => ("status", *json),
         Command::Diff { json, .. } => ("diff", *json),
         Command::Show { json, .. } => ("show", *json),
+        Command::RangeDiff { .. } => ("range-diff", false),
+        Command::Worktree(_) => ("worktree", false),
         Command::Remote(_) => ("remote", false),
         Command::Clone { .. } => ("clone", false),
         Command::Fetch { .. } => ("fetch", false),
@@ -164,14 +297,38 @@ fn command_json_meta(cli: &Cli) -> (&'static str, bool) {
         Command::Rebase(args) => ("rebase", args.json),
         Command::CherryPick(args) => ("cherry-pick", args.json),
         Command::Revert(args) => ("revert", args.json),
+        Command::Bisect(_) => ("bisect", false),
+        Command::Config(_) => ("config", false),
+        Command::RevParse(_) => ("rev-parse", false),
+        Command::Reflog(_) => ("reflog", false),
+        Command::Grep(_) => ("grep", false),
+        Command::Blame(_) => ("blame", false),
+        Command::Describe(_) => ("describe", false),
+        Command::CheckIgnore(_) => ("check-ignore", false),
+        Command::MergeBase(_) => ("merge-base", false),
+        Command::LsFiles(_) => ("ls-files", false),
+        Command::LsRemote(_) => ("ls-remote", false),
+        Command::Shortlog(_) => ("shortlog", false),
+        Command::Fsck(_) => ("fsck", false),
+        Command::Archive(_) => ("archive", false),
+        Command::Completion(_) => ("completion", false),
+        Command::Manpage(_) => ("manpage", false),
+        Command::Apply { .. } => ("apply", false),
+        Command::FormatPatch { .. } => ("format-patch", false),
+        Command::Am { .. } => ("am", false),
         Command::Debug(_) => ("debug", false),
+        Command::External(_) => ("", false),
     }
 }
 
 // One arm per subcommand: the dispatch table is long by nature.
 #[allow(clippy::too_many_lines)]
-fn dispatch(cli: Cli) -> anyhow::Result<()> {
-    match cli.command {
+fn dispatch(command: Command) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if let Some((name, args)) = command.plumbing_name() {
+        return run_plumbing(name, args);
+    }
+    match command {
         #[cfg(unix)]
         Command::Adopt { max_file_mib } => run_adopt(max_file_mib),
         #[cfg(unix)]
@@ -181,6 +338,24 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Add { all, paths } => run_add(all, &paths),
         #[cfg(unix)]
+        Command::Rm {
+            recursive,
+            force,
+            cached,
+            dry_run,
+            quiet,
+            ignore_unmatch,
+            paths,
+        } => run_rm(
+            recursive,
+            force,
+            cached,
+            dry_run,
+            quiet,
+            ignore_unmatch,
+            &paths,
+        ),
+        #[cfg(unix)]
         Command::Clean {
             dry_run,
             force,
@@ -188,20 +363,42 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
             paths,
         } => run_clean(dry_run, force, dirs, &paths),
         #[cfg(unix)]
+        Command::Mv {
+            force,
+            keep_going,
+            dry_run,
+            verbose,
+            paths,
+        } => run_mv(
+            &git2_core::mv::MvOptions {
+                force,
+                keep_going,
+                dry_run,
+                paths,
+            },
+            verbose,
+        ),
+        #[cfg(unix)]
         Command::Stash(args) => run_stash(args),
         #[cfg(unix)]
         Command::Commit {
             amend,
             message,
+            file,
+            edit,
             no_edit,
+            cleanup,
             gpg_sign,
             no_gpg_sign,
             run_hooks,
             no_verify,
         } => run_commit(
             amend,
-            message.as_deref(),
+            &message,
+            file.as_deref(),
+            edit,
             no_edit,
+            cleanup.as_deref(),
             gpg_sign.as_ref(),
             no_gpg_sign,
             HookCliFlags {
@@ -215,6 +412,8 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Command::Branch(args) => run_branch(&args),
         #[cfg(unix)]
         Command::Switch(args) => run_switch(args),
+        #[cfg(unix)]
+        Command::Checkout(args) => run_checkout(&args),
         #[cfg(unix)]
         Command::Tag(args) => run_tag(&args),
         #[cfg(unix)]
@@ -263,20 +462,98 @@ fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Command::Diff {
             staged,
             view,
-            stat,
+            format,
             json,
             args,
             paths,
-        } => run_diff(staged, view.as_deref(), stat, json, &args, &paths),
+        } => run_diff(staged, view.as_deref(), &format, json, &args, &paths),
         #[cfg(unix)]
-        Command::Show { view, json, object } => run_show(view.as_deref(), json, object.as_deref()),
+        Command::Show {
+            view,
+            json,
+            format,
+            oneline,
+            pretty,
+            separate,
+            first_parent,
+            cc,
+            object,
+        } => run_show(
+            view.as_deref(),
+            &format,
+            oneline,
+            pretty.as_deref(),
+            separate,
+            first_parent,
+            cc,
+            json,
+            object.as_deref(),
+        ),
+        #[cfg(unix)]
+        Command::RangeDiff { op, args } => run_range_diff(op.as_deref(), &args),
+        Command::Completion(args) => run_completion(&args),
+        Command::Manpage(args) => run_manpage(&args),
         other => run_remote_and_native(other),
     }
+}
+
+/// Rewrite bare optional-value rename flags so a following revision is not swallowed as a value.
+///
+/// Only tokens after a `diff`/`show` subcommand are touched; the subcommand is found by skipping
+/// the global options first, so the global `-C <dir>` is never mistaken for `--find-copies`.
+fn normalized_args(args: Vec<OsString>) -> Vec<OsString> {
+    let mut index = 1;
+    while let Some(arg) = args.get(index).and_then(|arg| arg.to_str()) {
+        match arg {
+            "-C" | "-c" | "--git-dir" | "--work-tree" => index += 2,
+            "--no-pager" | "-p" | "--paginate" => index += 1,
+            _ if arg.starts_with("--git-dir=") || arg.starts_with("--work-tree=") => index += 1,
+            _ => break,
+        }
+    }
+    let Some(subcommand) = args.get(index).and_then(|arg| arg.to_str()) else {
+        return args;
+    };
+    let rename_flags = matches!(subcommand, "diff" | "show");
+    let log_max_count = subcommand == "log";
+    if !rename_flags && !log_max_count {
+        return args;
+    }
+    let mut out = Vec::with_capacity(args.len());
+    let mut after_separator = false;
+    for (position, arg) in args.into_iter().enumerate() {
+        if position > index && !after_separator {
+            if arg == "--" {
+                after_separator = true;
+            } else if rename_flags && (arg == "-M" || arg == "--find-renames") {
+                out.push(OsString::from("--find-renames=50"));
+                continue;
+            } else if rename_flags && (arg == "-C" || arg == "--find-copies") {
+                out.push(OsString::from("--find-copies=50"));
+                continue;
+            } else if log_max_count && (arg == "-M" || arg == "--find-renames") {
+                out.push(OsString::from("--find-renames=50"));
+                continue;
+            } else if log_max_count
+                && let Some(value) = arg.to_str()
+                && let Some(digits) = value.strip_prefix('-')
+                && !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                out.push(OsString::from(format!("--max-count={digits}")));
+                continue;
+            }
+        }
+        out.push(arg);
+    }
+    out
 }
 
 /// Dispatch the remote-protocol commands and the always-available debug command.
 fn run_remote_and_native(command: Command) -> anyhow::Result<()> {
     match command {
+        #[cfg(unix)]
+        Command::Worktree(args) => run_worktree(&args),
         #[cfg(unix)]
         Command::Remote(args) => run_remote(args),
         #[cfg(unix)]
@@ -308,7 +585,59 @@ fn run_remote_and_native(command: Command) -> anyhow::Result<()> {
         Command::CherryPick(args) => run_cherry_pick(&args),
         #[cfg(unix)]
         Command::Revert(args) => run_revert(&args),
+        #[cfg(unix)]
+        Command::Apply { args } => run_apply(&args),
+        #[cfg(unix)]
+        Command::FormatPatch { args } => run_format_patch(&args),
+        #[cfg(unix)]
+        Command::Am { args } => run_am(&args),
+        Command::Bisect(args) => run_bisect(args),
         Command::Debug(args) => run_debug(args.command),
         _ => unreachable!("main handles every other command"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn rename_flags_are_normalized_only_after_the_subcommand() {
+        assert_eq!(
+            normalized_args(os(&[
+                "git2", "-C", "dir", "diff", "-M", "HEAD", "-C", "--", "-M"
+            ])),
+            os(&[
+                "git2",
+                "-C",
+                "dir",
+                "diff",
+                "--find-renames=50",
+                "HEAD",
+                "--find-copies=50",
+                "--",
+                "-M"
+            ])
+        );
+        assert_eq!(
+            normalized_args(os(&["git2", "status", "-M"])),
+            os(&["git2", "status", "-M"])
+        );
+    }
+
+    #[test]
+    fn log_count_shorthand_is_normalized_only_for_log_before_the_separator() {
+        assert_eq!(
+            normalized_args(os(&["git2", "-C", "dir", "log", "-3", "--", "-4"])),
+            os(&["git2", "-C", "dir", "log", "--max-count=3", "--", "-4"])
+        );
+        assert_eq!(
+            normalized_args(os(&["git2", "grep", "-3", "x"])),
+            os(&["git2", "grep", "-3", "x"])
+        );
     }
 }

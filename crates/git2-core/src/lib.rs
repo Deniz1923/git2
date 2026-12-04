@@ -8,17 +8,24 @@
 #[cfg(unix)]
 pub mod amend;
 #[cfg(unix)]
+pub mod bisect;
+#[cfg(unix)]
 pub mod branch;
+#[cfg(unix)]
+pub mod checkout;
 #[cfg(unix)]
 pub mod clean;
 #[cfg(unix)]
 pub mod commit;
 #[cfg(unix)]
 pub mod consistency;
+pub mod context;
 #[cfg(unix)]
 pub mod delegate;
 #[cfg(unix)]
 pub mod diff;
+#[cfg(unix)]
+pub mod editor;
 #[doc(hidden)]
 pub mod fuzz_targets;
 pub mod gc;
@@ -33,14 +40,22 @@ pub mod json;
 pub mod log;
 mod log_graph;
 #[cfg(unix)]
+pub mod mv;
+#[cfg(unix)]
 pub mod network;
 pub mod object;
 #[cfg(unix)]
 pub mod oplog;
 #[cfg(unix)]
+pub mod patches;
+#[cfg(unix)]
 pub mod paths;
 #[cfg(unix)]
 pub mod pathspec;
+#[cfg(unix)]
+pub mod plumbing;
+#[cfg(unix)]
+pub mod range_diff;
 #[cfg(unix)]
 pub mod recovery;
 #[cfg(unix)]
@@ -63,6 +78,8 @@ pub mod restore_path;
 pub mod restore_view_path;
 #[cfg(unix)]
 pub mod retention;
+#[cfg(unix)]
+pub mod rm;
 #[cfg(unix)]
 pub mod show;
 #[cfg(unix)]
@@ -93,6 +110,8 @@ pub mod undo;
 pub mod verify;
 #[cfg(unix)]
 pub mod view_inspect;
+#[cfg(unix)]
+pub mod worktree;
 
 #[cfg(unix)]
 pub use commit::CommitOptions;

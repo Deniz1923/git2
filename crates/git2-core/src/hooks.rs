@@ -15,8 +15,9 @@
 //! change that would block `git2 undo`; the hook changes are removed first, then the commit or
 //! switch itself can be undone.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
@@ -168,6 +169,14 @@ fn invoke(
         .env("GIT_PREFIX", "")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args);
+    let context = crate::context::global();
+    if let Some(git_dir) = context.git_dir() {
+        cmd.env("GIT_DIR", git_dir);
+    }
+    if let Some(work_tree) = context.work_tree() {
+        cmd.env("GIT_WORK_TREE", work_tree);
+    }
+    add_config_overrides(&mut cmd, context);
     if commit_environment {
         cmd.env("GIT_INDEX_FILE", git_relative(repo, "index"))
             .env("GIT_EDITOR", ":");
@@ -179,6 +188,33 @@ fn invoke(
         ))
     })?;
     Ok(Some(status))
+}
+
+/// Pass `-c` overrides to hooks through Git's environment-based config protocol.
+fn add_config_overrides(cmd: &mut Command, context: &crate::context::Context) {
+    let overrides = context.config_overrides();
+    if overrides.is_empty() {
+        return;
+    }
+    let inherited = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    for (offset, entry) in overrides.iter().enumerate() {
+        let index = inherited + offset;
+        cmd.env(
+            format!("GIT_CONFIG_KEY_{index}"),
+            OsStr::from_bytes(entry.name()),
+        );
+        cmd.env(
+            format!("GIT_CONFIG_VALUE_{index}"),
+            OsStr::from_bytes(entry.value()),
+        );
+    }
+    cmd.env(
+        "GIT_CONFIG_COUNT",
+        (inherited + overrides.len()).to_string(),
+    );
 }
 
 fn hook_failure(name: &str, status: ExitStatus) -> Error {

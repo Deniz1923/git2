@@ -457,8 +457,45 @@ pub fn push_with_hook(
 ///
 /// Returns an error if the Git executable cannot be started or the working directory is missing.
 pub fn run_git_passthrough(cwd: &Path, args: &[OsString]) -> Result<i32> {
+    run_git_passthrough_impl(cwd, args, true)
+}
+
+/// Run `git` without the protocol override for commands that cannot invoke a transport.
+///
+/// `git config` never executes a remote helper, and the override would otherwise appear as an
+/// extra command-scope entry in `config --list`, breaking byte-for-byte Git output parity.
+pub(crate) fn run_git_passthrough_unrestricted(cwd: &Path, args: &[OsString]) -> Result<i32> {
+    run_git_passthrough_impl(cwd, args, false)
+}
+
+/// A `git` command carrying the process context: user `-c` overrides first (so git2's own safety
+/// overrides added later win) and any explicit `GIT_DIR`/`GIT_WORK_TREE`.
+fn git_command() -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-c").arg("protocol.ext.allow=never").args(args);
+    let context = crate::context::global();
+    for entry in context.config_overrides() {
+        let argument = entry.as_argument();
+        cmd.arg("-c").arg(OsStr::from_bytes(argument.as_slice()));
+    }
+    if let Some(git_dir) = context.git_dir() {
+        cmd.env("GIT_DIR", git_dir);
+    }
+    if let Some(work_tree) = context.work_tree() {
+        cmd.env("GIT_WORK_TREE", work_tree);
+    }
+    cmd
+}
+
+fn run_git_passthrough_impl(
+    cwd: &Path,
+    args: &[OsString],
+    guard_ext_protocol: bool,
+) -> Result<i32> {
+    let mut cmd = git_command();
+    if guard_ext_protocol {
+        cmd.arg("-c").arg("protocol.ext.allow=never");
+    }
+    cmd.args(args);
     cmd.current_dir(cwd);
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -493,7 +530,7 @@ pub(crate) fn run_git_command_with_env(
     capture_stdout: bool,
     extra_env: &[(&str, &str)],
 ) -> Result<GitCommandOutput> {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-c").arg("protocol.ext.allow=never").args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -580,7 +617,12 @@ pub(crate) fn reject_leading_dash(label: &str, value: &OsStr) -> Result<()> {
 }
 
 pub(crate) fn reject_ext_protocol(url: &str) -> Result<()> {
-    if url.len() >= 5 && url[..5].eq_ignore_ascii_case("ext::") {
+    reject_ext_protocol_os(OsStr::new(url))
+}
+
+pub(crate) fn reject_ext_protocol_os(url: &OsStr) -> Result<()> {
+    let bytes = url.as_bytes();
+    if bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"ext::") {
         return Err(Error::UnsupportedRepository(
             "`ext::` remote helpers are forbidden".to_owned(),
         ));

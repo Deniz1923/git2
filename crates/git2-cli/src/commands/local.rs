@@ -1,20 +1,26 @@
 //! Native local Git workflow commands.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 
 use anyhow::{Context, bail};
 use git2_core::amend::{self, AmendMessage};
 use git2_core::branch::{self, BranchOutcome};
+use git2_core::checkout as checkout_core;
 use git2_core::clean::{self, CleanOptions};
 use git2_core::commit::{self, CommitOptions, CommitOutcome};
-use git2_core::diff::{self, DiffOptions};
+use git2_core::diff::{self, DiffOptions, RewriteMode};
 use git2_core::hooks::HookOptions;
 use git2_core::log::{self, DateMode, Decorate, LogFormat, LogQuery};
+use git2_core::mv::{self, MvOptions};
+use git2_core::pathspec::looks_like_pathspec;
 use git2_core::recovery::RecoveryStore;
 use git2_core::repository::LocalRepository;
 use git2_core::reset::{self, ResetMode, ResetOutcome};
-use git2_core::show;
+use git2_core::rm::{self, RmOptions, RmOutcome};
+use git2_core::show::{self, ShowOptions};
 use git2_core::signing::SignRequest;
 use git2_core::stage::{self, AddOutcome};
 use git2_core::stash::{self, StashOptions};
@@ -22,11 +28,13 @@ use git2_core::status::StatusOptions;
 use git2_core::switch::{self, SwitchOutcome, SwitchTarget};
 use git2_core::tag::{self, TagOutcome};
 use git2_core::transaction::RecoveryRepository;
-use git2_core::view_inspect::{self, ViewDiffOptions};
+use git2_core::view_inspect::{self, ViewDiffOptions, ViewRenderOptions};
 
-use super::ensure_no_pending;
+use super::recovery::run_restore;
+use super::{CliHandledError, ensure_no_pending};
 use crate::cli::{
-    BranchArgs, HookCliFlags, RenameThreshold, StashArgs, StashCommand, SwitchArgs, TagArgs,
+    BranchArgs, CheckoutArgs, DiffCliArgs, HookCliFlags, RenameThreshold, RestoreArgs, StashArgs,
+    StashCommand, SwitchArgs, TagArgs,
 };
 use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
@@ -75,7 +83,7 @@ pub(crate) fn run_status(
 pub(crate) fn run_diff(
     staged: bool,
     view: Option<&str>,
-    stat: bool,
+    format: &DiffCliArgs,
     json: bool,
     args: &[OsString],
     paths: &[OsString],
@@ -93,11 +101,33 @@ pub(crate) fn run_diff(
             &recovery, &cwd, base_view, args, paths, separator,
         )
         .context("could not resolve view diff arguments")?;
+        let mut render_options = DiffOptions::default();
+        format
+            .apply(&mut render_options)
+            .map_err(anyhow::Error::msg)?;
+        let renames = format
+            .explicit_renames()
+            .unwrap_or_else(|| apply_rename_config(&recovery));
+        let render = ViewRenderOptions {
+            stat_width: render_options.stat_width,
+            format: render_options.format,
+            patch: render_options.patch,
+            summary: render_options.summary,
+            shortstat: render_options.shortstat,
+            unified: render_options.unified,
+            renames,
+            rename_threshold: render_options.rename_threshold,
+            copy_threshold: render_options.copy_threshold,
+            word_diff: render_options.word_diff,
+            word_diff_regex: render_options.word_diff_regex,
+            algorithm: render_options.algorithm,
+        };
         let options = ViewDiffOptions {
             base_view,
             target_view,
-            stat,
+            stat: render_options.stat,
             paths: &resolved_paths,
+            render,
         };
         if json {
             let report = view_inspect::diff_views_stat(&recovery, &cwd, &options)
@@ -116,12 +146,16 @@ pub(crate) fn run_diff(
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let (commits, paths) = diff::resolve_diff_args(&repository, &cwd, args, paths, separator)
         .context("could not resolve diff arguments")?;
-    let options = DiffOptions {
+    let mut options = DiffOptions {
         staged,
-        stat,
         commits: &commits,
         paths: &paths,
+        ..DiffOptions::default()
     };
+    format.apply(&mut options).map_err(anyhow::Error::msg)?;
+    options.renames = format
+        .explicit_renames()
+        .unwrap_or_else(|| diff::configured_rewrites(&repository));
     if json {
         let report =
             diff::diff_stat(&repository, &cwd, &options).context("could not calculate diff")?;
@@ -135,9 +169,22 @@ pub(crate) fn run_diff(
         .context("could not write diff to standard output")
 }
 
+fn apply_rename_config(recovery: &RecoveryRepository) -> git2_core::diff::RewriteMode {
+    LocalRepository::discover(recovery.workdir())
+        .map(|repo| diff::configured_rewrites(&repo))
+        .unwrap_or_default()
+}
+
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub(crate) fn run_show(
     view: Option<&str>,
+    format: &DiffCliArgs,
+    oneline: bool,
+    pretty: Option<&str>,
+    separate: bool,
+    first_parent: bool,
+    cc: bool,
     json: bool,
     object: Option<&OsStr>,
 ) -> anyhow::Result<()> {
@@ -196,7 +243,24 @@ pub(crate) fn run_show(
         .transpose()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    let output = show::show(&repository, object_str).context("could not show object")?;
+    let mut diff_options = DiffOptions::default();
+    format
+        .apply(&mut diff_options)
+        .map_err(anyhow::Error::msg)?;
+    diff_options.renames = format
+        .explicit_renames()
+        .unwrap_or_else(|| diff::configured_rewrites(&repository));
+    let options = ShowOptions {
+        oneline,
+        format: pretty,
+        separate,
+        first_parent,
+        no_patch: format.no_patch,
+        cc,
+        diff: diff_options,
+    };
+    let output =
+        show::show_with(&repository, object_str, &options).context("could not show object")?;
     io::stdout()
         .lock()
         .write_all(&output)
@@ -243,6 +307,85 @@ pub(crate) fn run_add(all: bool, paths: &[OsString]) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn run_rm(
+    recursive: bool,
+    force: bool,
+    cached: bool,
+    dry_run: bool,
+    quiet: bool,
+    ignore_unmatch: bool,
+    paths: &[OsString],
+) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let options = RmOptions {
+        recursive,
+        force,
+        cached,
+        dry_run,
+        quiet,
+        ignore_unmatch,
+        paths: paths.to_vec(),
+    };
+    if dry_run {
+        let plan = rm_git_error(rm::plan(&repository, &cwd, &options))?;
+        return write_rm_entries(
+            plan.entries.iter().map(|entry| entry.path.as_slice()),
+            quiet,
+        );
+    }
+    let outcome = rm_git_error(run_rm_apply(&repository, &cwd, &options))?;
+    write_rm_entries(
+        outcome.entries.iter().map(|entry| entry.path.as_slice()),
+        quiet,
+    )
+}
+
+#[cfg(unix)]
+fn write_rm_entries<'a>(
+    entries: impl Iterator<Item = &'a [u8]>,
+    quiet: bool,
+) -> anyhow::Result<()> {
+    if quiet {
+        return Ok(());
+    }
+    let mut stdout = io::stdout().lock();
+    for path in entries {
+        stdout.write_all(&rm::format_rm_line(path))?;
+    }
+    Ok(())
+}
+
+/// Print Git-format rm refusals without the generic `Error:` prefix and preserve Git's exit
+/// status: `fatal:` pathspec/recursion errors use 128, safety refusals use 1.
+#[cfg(unix)]
+fn rm_git_error<T>(result: git2_core::Result<T>) -> anyhow::Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(git2_core::Error::UnsupportedRepository(message))
+            if message.starts_with("fatal:") || message.starts_with("error:") =>
+        {
+            let code = if message.starts_with("fatal:") {
+                128
+            } else {
+                1
+            };
+            eprintln!("{message}");
+            Err(CliHandledError {
+                code,
+                message,
+                already_printed: true,
+            }
+            .into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn run_clean(
     dry_run: bool,
     force: bool,
@@ -283,6 +426,66 @@ pub(crate) fn run_clean(
         )?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_mv(options: &MvOptions, verbose: bool) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let dry_run = options.dry_run;
+    let plan = mv::plan(&repository, &cwd, options).context("could not plan move")?;
+    let mut stdout = io::stdout().lock();
+    if dry_run {
+        for moved in &plan.checked {
+            write_checking_line(&mut stdout, moved)?;
+        }
+    }
+    if let Some(issue) = &plan.issue {
+        let mut stderr = io::stderr().lock();
+        stderr.write_all(b"fatal: ")?;
+        stderr.write_all(issue)?;
+        stderr.write_all(b"\n")?;
+        stderr.flush()?;
+        return Err(super::CliHandledError {
+            code: 128,
+            message: String::new(),
+            already_printed: true,
+        }
+        .into());
+    }
+    if dry_run {
+        for moved in &plan.renamed {
+            write_renaming_line(&mut stdout, moved)?;
+        }
+        return Ok(());
+    }
+    let outcome = run_mv_apply(&repository, &cwd, options).context("could not move files")?;
+    if verbose {
+        for moved in &outcome.moves {
+            write_renaming_line(&mut stdout, moved)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_checking_line(out: &mut impl Write, moved: &git2_core::mv::MvMove) -> std::io::Result<()> {
+    out.write_all(b"Checking rename of '")?;
+    out.write_all(&moved.source)?;
+    out.write_all(b"' to '")?;
+    out.write_all(&moved.destination)?;
+    out.write_all(b"'\n")
+}
+
+#[cfg(unix)]
+fn write_renaming_line(out: &mut impl Write, moved: &git2_core::mv::MvMove) -> std::io::Result<()> {
+    out.write_all(b"Renaming ")?;
+    out.write_all(&moved.source)?;
+    out.write_all(b" to ")?;
+    out.write_all(&moved.destination)?;
+    out.write_all(b"\n")
 }
 
 #[cfg(unix)]
@@ -350,10 +553,14 @@ pub(crate) fn run_stash(args: StashArgs) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 pub(crate) fn run_commit(
     amend: bool,
-    message: Option<&str>,
+    messages: &[String],
+    file: Option<&OsStr>,
+    edit: bool,
     no_edit: bool,
+    cleanup: Option<&str>,
     gpg_sign: Option<&Option<String>>,
     no_gpg_sign: bool,
     flags: HookCliFlags,
@@ -366,11 +573,37 @@ pub(crate) fn run_commit(
         hooks: HookOptions::resolve(&repository, flags.run_hooks, flags.no_verify)
             .context("could not resolve hook policy")?,
     };
+    if no_edit && !amend {
+        bail!("--no-edit requires --amend");
+    }
+    let cleanup = cleanup
+        .map(commit::CleanupMode::parse)
+        .transpose()
+        .context("invalid --cleanup mode")?;
+    let has_message = !messages.is_empty() || file.is_some();
+
     if amend {
-        let selection = match (message, no_edit) {
-            (Some(message), false) => AmendMessage::Message(message),
-            (None, true) => AmendMessage::NoEdit,
-            _ => bail!("--amend requires exactly one of -m <message> or --no-edit"),
+        let prepared = if no_edit && !has_message && !edit {
+            None
+        } else {
+            let initial = if !messages.is_empty() {
+                join_messages(messages)
+            } else if let Some(file) = file {
+                read_message_source(file)?
+            } else {
+                amend::head_message(&repository)
+                    .context("could not read the current commit message")?
+                    .to_vec()
+            };
+            let open_editor = edit || (!has_message && !no_edit);
+            let message =
+                commit::prepare_commit_message(&repository, &initial, true, open_editor, cleanup)
+                    .context("could not prepare the commit message")?;
+            Some(message)
+        };
+        let selection = match prepared.as_ref() {
+            Some(message) => AmendMessage::Bytes(message.as_slice()),
+            None => AmendMessage::NoEdit,
         };
         let outcome = run_commit_amend_apply(&repository, selection, options)
             .context("could not amend commit")?;
@@ -382,12 +615,19 @@ pub(crate) fn run_commit(
             eprintln!("{warning}");
         }
     } else {
-        if no_edit {
-            bail!("--no-edit requires --amend");
-        }
-        let message = message.ok_or_else(|| anyhow::anyhow!("commit requires -m <message>"))?;
-        let outcome =
-            run_commit_apply(&repository, message, options).context("could not create commit")?;
+        let initial = if !messages.is_empty() {
+            join_messages(messages)
+        } else if let Some(file) = file {
+            read_message_source(file)?
+        } else {
+            Vec::new()
+        };
+        let open_editor = edit || !has_message;
+        let message =
+            commit::prepare_commit_message(&repository, &initial, false, open_editor, cleanup)
+                .context("could not prepare the commit message")?;
+        let outcome = run_commit_apply(&repository, message.as_slice(), options)
+            .context("could not create commit")?;
         println!(
             "committed {} (tree {}) at view {} as operation {}",
             outcome.commit_oid, outcome.tree_oid, outcome.after_view, outcome.operation_id
@@ -397,6 +637,33 @@ pub(crate) fn run_commit(
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn join_messages(messages: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if index > 0 {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(message.as_bytes());
+        if !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn read_message_source(path: &OsStr) -> anyhow::Result<Vec<u8>> {
+    if path == OsStr::new("-") {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut bytes)
+            .context("could not read the commit message from standard input")?;
+        return Ok(bytes);
+    }
+    std::fs::read(path).with_context(|| format!("could not read message file {}", path.display()))
 }
 
 #[cfg(unix)]
@@ -479,6 +746,12 @@ pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
         ignore_case: args.ignore_case,
         since: args.since.clone(),
         until: args.until.clone(),
+        renames: if args.no_renames {
+            RewriteMode::Off
+        } else {
+            RewriteMode::Renames
+        },
+        rename_threshold: args.find_renames.map(|value| value.0),
     };
     let mut stdout = io::stdout().lock();
     log::run(&repository, &cwd, &query, &mut stdout).context("could not walk commit history")?;
@@ -679,6 +952,376 @@ pub(crate) fn run_switch(args: SwitchArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A strict, unambiguous `git2 checkout` compatibility shim.
+///
+/// Only forms with one obvious `switch`/`restore` equivalent are forwarded. Everything else is
+/// refused with exit code 2 and a runnable hint before any repository state is touched.
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn run_checkout(args: &CheckoutArgs) -> anyhow::Result<()> {
+    let mut tokens = args.args.clone();
+    let Some((split, separator_was_parsed)) = checkout_separator(&tokens) else {
+        strip_quiet(&mut tokens);
+        return run_checkout_arguments(&tokens);
+    };
+    if separator_was_parsed && tokens.get(split).is_some_and(|token| token == "--") {
+        tokens.remove(split);
+    }
+    let paths = tokens.split_off(split);
+    forward_checkout_paths(&tokens, &paths)
+}
+
+/// Locate the `--` barrier in the argument list clap produced and in the raw process arguments.
+///
+/// Clap sometimes consumes the first `--` and sometimes keeps it beside a variadic positional,
+/// so the raw process arguments provide the authoritative count of values after the barrier.
+#[cfg(unix)]
+fn checkout_separator(tokens: &[OsString]) -> Option<(usize, bool)> {
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let position = raw
+        .iter()
+        .position(|argument| argument == OsStr::new("--"))?;
+    let after = raw.len() - position - 1;
+    if let Some(separator) = tokens.iter().position(|token| token == OsStr::new("--"))
+        && tokens.len() - separator - 1 == after
+    {
+        return Some((separator, true));
+    }
+    Some((tokens.len().saturating_sub(after), false))
+}
+
+#[cfg(unix)]
+fn forward_checkout_paths(head: &[OsString], paths: &[OsString]) -> anyhow::Result<()> {
+    if paths.is_empty() {
+        return Err(checkout_refusal(
+            "usage: git2 checkout [<tree-ish>] -- <pathspec>... (nothing specified)",
+        ));
+    }
+    let mut head = head.to_vec();
+    strip_quiet(&mut head);
+    match head.as_slice() {
+        [] => run_restore(&RestoreArgs {
+            view: None,
+            staged: false,
+            worktree: true,
+            source: None,
+            dry_run: false,
+            json: false,
+            paths: paths.to_vec(),
+        }),
+        [source] => {
+            if source.as_bytes().starts_with(b"-") {
+                return Err(unsupported_checkout_option(source));
+            }
+            let Some(source) = source.to_str() else {
+                return Err(checkout_refusal(
+                    "checkout <tree-ish> must be valid UTF-8; use `git2 restore --source <tree-ish> --staged --worktree -- <path>...`",
+                ));
+            };
+            run_restore(&RestoreArgs {
+                view: None,
+                staged: true,
+                worktree: true,
+                source: Some(source.to_owned()),
+                dry_run: false,
+                json: false,
+                paths: paths.to_vec(),
+            })
+        }
+        _ => Err(checkout_refusal(
+            "checkout accepts at most one <tree-ish> before `--`; use `git2 restore --source <tree-ish> --staged --worktree -- <path>...`",
+        )),
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+fn run_checkout_arguments(tokens: &[OsString]) -> anyhow::Result<()> {
+    if tokens.is_empty() {
+        return Err(checkout_refusal(
+            "usage: git2 checkout (<branch> | - | <commit-ish> | -b <new> [<start>] | -B <new> [<start>] | --detach [<commit>] | [<tree-ish>] -- <path>...)",
+        ));
+    }
+    if tokens.len() == 1 && tokens[0] == OsStr::new("-") {
+        return checkout_previous();
+    }
+
+    let mut create: Option<(String, bool)> = None;
+    let mut detach = false;
+    let mut positional = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        let bytes = token.as_bytes();
+        if bytes.starts_with(b"-") && bytes != b"-" {
+            match bytes {
+                b"-b" | b"-B" => {
+                    let Some(name) = tokens.get(index + 1) else {
+                        return Err(checkout_refusal(
+                            "checkout -b/-B requires a new branch name",
+                        ));
+                    };
+                    let Some(name) = name.to_str() else {
+                        return Err(checkout_refusal(
+                            "checkout branch names must be valid UTF-8; use `git2 switch -c <name>`",
+                        ));
+                    };
+                    if create.is_some() {
+                        return Err(checkout_refusal("checkout accepts only one of -b and -B"));
+                    }
+                    create = Some((name.to_owned(), bytes == b"-B"));
+                    index += 2;
+                    continue;
+                }
+                b"--detach" => {
+                    detach = true;
+                    index += 1;
+                    continue;
+                }
+                _ => return Err(unsupported_checkout_option(token)),
+            }
+        }
+        positional.push(token.clone());
+        index += 1;
+    }
+
+    if detach && create.is_some() {
+        return Err(checkout_refusal(
+            "cannot combine -b/-B with --detach; use `git2 switch -c <branch>` or `git2 switch --detach <commit>`",
+        ));
+    }
+    if let Some((name, force)) = create {
+        if positional.len() > 1 {
+            return Err(checkout_refusal(
+                "checkout -b/-B accepts only one start point; use `git2 switch -c <branch> <start>`",
+            ));
+        }
+        let target = positional
+            .first()
+            .map(|token| {
+                token.to_str().map(str::to_owned).ok_or_else(|| {
+                    checkout_refusal(
+                        "checkout start points must be valid UTF-8; use `git2 switch -c <branch> <start>`",
+                    )
+                })
+            })
+            .transpose()?;
+        let (create, force_create) = if force {
+            (None, Some(name))
+        } else {
+            (Some(name), None)
+        };
+        return run_switch(SwitchArgs {
+            run_hooks: false,
+            create,
+            force_create,
+            detach: false,
+            target,
+        });
+    }
+    if detach {
+        if positional.len() > 1 {
+            return Err(checkout_refusal(
+                "checkout --detach accepts at most one commit; use `git2 switch --detach <commit>`",
+            ));
+        }
+        let target = positional
+            .first()
+            .map(|token| {
+                token.to_str().map(str::to_owned).ok_or_else(|| {
+                    checkout_refusal(
+                        "checkout --detach accepts valid UTF-8 revisions; use `git2 switch --detach <commit>`",
+                    )
+                })
+            })
+            .transpose()?;
+        return run_switch(SwitchArgs {
+            run_hooks: false,
+            create: None,
+            force_create: None,
+            detach: true,
+            target,
+        });
+    }
+    match positional.as_slice() {
+        [target] => checkout_single(target),
+        [] => Err(checkout_refusal(
+            "usage: git2 checkout (<branch> | <commit-ish> | [<tree-ish>] -- <path>...)",
+        )),
+        _ => Err(checkout_refusal(
+            "checkout accepts one argument before `--`; use `git2 checkout <tree-ish> -- <path>...` or `git2 restore -- <path>...`",
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let path_like = looks_like_pathspec(target) || checkout_path_exists(&cwd, target);
+    let name = target.to_str();
+    let branch = match name {
+        Some(name) => checkout_core::local_branch_exists(&repository, name)
+            .context("could not inspect local branches")?,
+        None => false,
+    };
+
+    if path_like {
+        let path = quote_checkout_hint(&target.to_string_lossy());
+        if branch {
+            let name = quote_checkout_hint(name.expect("branch names are UTF-8"));
+            return Err(checkout_refusal(format!(
+                "checkout argument {path} is both a path and a local branch; use `git2 restore -- {path}` for the path or `git2 switch {name}` for the branch"
+            )));
+        }
+        return Err(checkout_refusal(format!(
+            "checkout argument {path} is a path; use `git2 restore -- {path}`"
+        )));
+    }
+
+    let Some(name) = name else {
+        return Err(checkout_refusal(
+            "checkout revisions must be valid UTF-8; use `git2 switch --detach <commit>`",
+        ));
+    };
+    if branch {
+        return run_switch(SwitchArgs {
+            run_hooks: false,
+            create: None,
+            force_create: None,
+            detach: false,
+            target: Some(name.to_owned()),
+        });
+    }
+
+    let resolves = git2_core::resolve_revision_oid(&repository, name, false).is_ok();
+    if !resolves && !name.contains('/') {
+        let matches = checkout_core::remote_tracking_matches(&repository, name)
+            .context("could not inspect remote-tracking branches")?;
+        if let Some(remote) = matches.first() {
+            let hint = format!("`git2 switch -c {name} {remote}`");
+            let extra = if matches.len() > 1 {
+                format!(" (candidates: {})", matches.join(", "))
+            } else {
+                String::new()
+            };
+            return Err(checkout_refusal(format!(
+                "branch {name:?} exists only as a remote-tracking branch; Git would create a local tracking branch, but checkout is a strict shim; use {hint}{extra} or `git2 branch {name} {remote}`"
+            )));
+        }
+    }
+
+    run_switch(SwitchArgs {
+        run_hooks: false,
+        create: None,
+        force_create: None,
+        detach: true,
+        target: Some(name.to_owned()),
+    })
+}
+
+#[cfg(unix)]
+fn checkout_previous() -> anyhow::Result<()> {
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    match checkout_core::previous_branch_name(&repository)
+        .context("could not read the HEAD reflog")?
+    {
+        Some(name) if checkout_core::local_branch_exists(&repository, &name)? => {
+            run_switch(SwitchArgs {
+                run_hooks: false,
+                create: None,
+                force_create: None,
+                detach: false,
+                target: Some(name),
+            })
+        }
+        _ => run_switch(SwitchArgs {
+            run_hooks: false,
+            create: None,
+            force_create: None,
+            detach: true,
+            target: Some("@{-1}".to_owned()),
+        }),
+    }
+}
+
+#[cfg(unix)]
+fn checkout_path_exists(cwd: &Path, target: &OsStr) -> bool {
+    let candidate = Path::new(target);
+    let path = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        cwd.join(candidate)
+    };
+    path.symlink_metadata().is_ok()
+}
+
+#[cfg(unix)]
+fn strip_quiet(tokens: &mut Vec<OsString>) {
+    tokens.retain(|token| token != OsStr::new("-q") && token != OsStr::new("--quiet"));
+}
+
+#[cfg(unix)]
+fn checkout_refusal(message: impl Into<String>) -> anyhow::Error {
+    CliHandledError {
+        code: 2,
+        message: message.into(),
+        already_printed: false,
+    }
+    .into()
+}
+
+#[cfg(unix)]
+fn unsupported_checkout_option(option: &OsStr) -> anyhow::Error {
+    let rendered = option.to_string_lossy();
+    let detail = match option.as_bytes() {
+        b"-p" | b"--patch" => {
+            "interactive patch checkout is not implemented; use `git2 restore` for whole paths"
+        }
+        b"-m" | b"--merge" => {
+            "merge checkout is not implemented; `git2 switch` already preserves non-conflicting local changes"
+        }
+        b"--ours" | b"--theirs" => {
+            "conflict-side checkout is not implemented; resolve the conflict and use `git2 restore --staged --worktree`"
+        }
+        b"--orphan" => {
+            "orphan checkout is not implemented; use `git2 switch -c <branch>` after removing tracked paths"
+        }
+        b"-f" | b"--force" => {
+            "forced checkout is not implemented; use `git2 switch -C <branch>` to reset a branch"
+        }
+        option if option.starts_with(b"--conflict") => {
+            "conflict-style checkout is not implemented; use `git2 restore`"
+        }
+        b"--overlay" | b"--no-overlay" => "overlay checkout is not implemented; use `git2 restore`",
+        _ => {
+            "this option is not implemented; use `git2 switch` for branch/HEAD changes or `git2 restore` for paths"
+        }
+    };
+    checkout_refusal(format!(
+        "unsupported checkout option {rendered:?}: {detail}; checkout is a strict shim"
+    ))
+}
+
+#[cfg(unix)]
+fn quote_checkout_hint(value: &str) -> String {
+    let simple = !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'.' | b'_' | b'-' | b'/' | b'+' | b'=' | b':' | b'@' | b'%' | b','
+                )
+        });
+    if simple {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn run_tag(args: &TagArgs) -> anyhow::Result<()> {
     ensure_no_pending()?;
@@ -695,7 +1338,10 @@ pub(crate) fn run_tag(args: &TagArgs) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    if args.list || (args.args.is_empty() && !args.annotate && args.message.is_none()) {
+    let has_message = !args.message.is_empty() || args.file.is_some();
+    let annotated =
+        args.annotate || args.sign || args.local_user.is_some() || has_message || args.edit;
+    if args.list || (args.args.is_empty() && !annotated) {
         if !args.args.is_empty() {
             bail!("`git2 tag -l` does not accept pattern filters yet");
         }
@@ -713,10 +1359,29 @@ pub(crate) fn run_tag(args: &TagArgs) -> anyhow::Result<()> {
         [name, target] => (name.as_str(), Some(target.as_str())),
         _ => bail!("usage: git2 tag [-a|-s|-u <keyid> -m <message>] <tag-name> [<commit>]"),
     };
-    if args.annotate || args.message.is_some() || args.sign || args.local_user.is_some() {
-        let Some(message) = args.message.as_deref() else {
-            bail!("annotated tag requires `-m <message>`");
+    if annotated {
+        let cleanup = args
+            .cleanup
+            .as_deref()
+            .map(commit::CleanupMode::parse)
+            .transpose()
+            .context("invalid --cleanup mode")?;
+        let initial = if !args.message.is_empty() {
+            Some(join_messages(&args.message))
+        } else if let Some(file) = args.file.as_deref() {
+            Some(read_message_source(file)?)
+        } else {
+            None
         };
+        let open_editor = args.edit || initial.is_none();
+        let message = tag::prepare_annotated_message(
+            &repository,
+            name,
+            initial.as_deref(),
+            open_editor,
+            cleanup,
+        )
+        .context("could not prepare the tag message")?;
         let sign = if let Some(key) = args.local_user.as_deref() {
             SignRequest::Sign(Some(key))
         } else if args.sign {
@@ -724,7 +1389,7 @@ pub(crate) fn run_tag(args: &TagArgs) -> anyhow::Result<()> {
         } else {
             SignRequest::Configured
         };
-        let outcome = run_tag_create_annotated(&repository, name, message, target, sign)
+        let outcome = run_tag_create_annotated(&repository, name, &message, target, sign)
             .context("could not create annotated tag")?;
         println!(
             "created annotated tag {name} ({}) at view {} as operation {}",
@@ -835,11 +1500,11 @@ fn run_tag_create_lightweight(
 fn run_tag_create_annotated(
     repository: &LocalRepository,
     name: &str,
-    message: &str,
+    message: &[u8],
     target: Option<&str>,
     sign: SignRequest<'_>,
 ) -> git2_core::Result<TagOutcome> {
-    tag::create_annotated_with_sign_and_hook(
+    tag::create_annotated_bytes_with_sign_and_hook(
         repository,
         name,
         message,
@@ -853,11 +1518,11 @@ fn run_tag_create_annotated(
 fn run_tag_create_annotated(
     repository: &LocalRepository,
     name: &str,
-    message: &str,
+    message: &[u8],
     target: Option<&str>,
     sign: SignRequest<'_>,
 ) -> git2_core::Result<TagOutcome> {
-    tag::create_annotated_with_sign(repository, name, message, target, sign)
+    tag::create_annotated_bytes_with_sign(repository, name, message, target, sign)
 }
 
 #[cfg(all(unix, debug_assertions))]
@@ -891,6 +1556,24 @@ fn run_add_apply(
 }
 
 #[cfg(all(unix, debug_assertions))]
+fn run_rm_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &RmOptions,
+) -> git2_core::Result<RmOutcome> {
+    rm::apply_with_hook(repository, cwd, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_rm_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &RmOptions,
+) -> git2_core::Result<RmOutcome> {
+    rm::apply(repository, cwd, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
 fn run_clean_apply(
     repository: &LocalRepository,
     cwd: &std::path::Path,
@@ -909,21 +1592,39 @@ fn run_clean_apply(
 }
 
 #[cfg(all(unix, debug_assertions))]
+fn run_mv_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &MvOptions,
+) -> git2_core::Result<git2_core::mv::MvOutcome> {
+    mv::apply_with_hook(repository, cwd, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_mv_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &MvOptions,
+) -> git2_core::Result<git2_core::mv::MvOutcome> {
+    mv::apply(repository, cwd, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
 fn run_commit_apply(
     repository: &LocalRepository,
-    message: &str,
+    message: &[u8],
     options: CommitOptions<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    commit::apply_with_options_with_hook(repository, message, options, test_failpoint_hook())
+    commit::apply_bytes_with_options_with_hook(repository, message, options, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_commit_apply(
     repository: &LocalRepository,
-    message: &str,
+    message: &[u8],
     options: CommitOptions<'_>,
 ) -> git2_core::Result<CommitOutcome> {
-    commit::apply_with_options(repository, message, options)
+    commit::apply_bytes_with_options(repository, message, options)
 }
 
 #[cfg(all(unix, debug_assertions))]

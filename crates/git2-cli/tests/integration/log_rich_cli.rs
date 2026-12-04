@@ -164,6 +164,10 @@ fn build_fixture() -> Fixture {
     fixture.write(b"raw_\xff", b"bytes\n");
     fixture.now += 10;
     fixture.commit("non utf8 path");
+
+    fixture.git(&["mv", "base.txt", "renamed.txt"]);
+    fixture.now += 10;
+    fixture.commit("rename base");
     fixture
 }
 
@@ -213,6 +217,10 @@ fn every_supported_flag_matches_git_byte_for_byte() {
         &["log", "-u", "-n", "1"],
         &["log", "--name-only", "-n", "3"],
         &["log", "--name-status", "-n", "3"],
+        &["log", "--name-status", "--no-renames", "-n", "3"],
+        &["log", "-p", "--no-renames", "-n", "3"],
+        &["log", "--name-status", "-M90", "-n", "3"],
+        &["log", "--name-status", "--find-renames=50", "-n", "3"],
         &["log", "--author=Other", "--oneline"],
         &["log", "--committer=Mitter", "--oneline"],
         &["log", "--grep=b1", "--oneline"],

@@ -30,12 +30,7 @@ fn git_cmd(path: &Path, args: &[&OsStr]) -> Output {
 }
 
 fn git(path: &Path, args: &[&str]) -> Vec<u8> {
-    let os_args: Vec<OsString> = vec![
-        OsString::from("-c"),
-        OsString::from("diff.renames=false"),
-        OsString::from("-c"),
-        OsString::from("core.quotePath=true"),
-    ];
+    let os_args: Vec<OsString> = vec![OsString::from("-c"), OsString::from("core.quotePath=true")];
     let mut all: Vec<OsString> = os_args;
     all.extend(args.iter().map(OsString::from));
     let refs: Vec<&OsStr> = all.iter().map(OsString::as_os_str).collect();
@@ -150,6 +145,7 @@ fn worktree_diff_is_byte_identical_to_git() {
             stat: false,
             commits: &[],
             paths: &[],
+            ..DiffOptions::default()
         },
     );
     assert_eq!(actual, expected);
@@ -181,6 +177,7 @@ fn staged_diff_and_unborn_head_match_git() {
                 stat: extra.contains(&"--stat"),
                 commits: &[],
                 paths: &[],
+                ..DiffOptions::default()
             },
         );
         assert_eq!(actual, expected, "args {args:?}");
@@ -199,6 +196,7 @@ fn staged_diff_and_unborn_head_match_git() {
             stat: false,
             commits: &[],
             paths: &[],
+            ..DiffOptions::default()
         },
     );
     assert_eq!(actual, expected);
@@ -249,6 +247,7 @@ fn commit_range_diffs_match_git() {
                 stat: args.contains(&"--stat"),
                 commits: &revisions,
                 paths: &[],
+                ..DiffOptions::default()
             },
         );
         assert_eq!(actual, expected, "{label}");
@@ -283,6 +282,7 @@ fn stat_output_matches_git_for_binary_long_and_mode_only_changes() {
             stat: true,
             commits: &[],
             paths: &[],
+            ..DiffOptions::default()
         },
     );
     assert_eq!(actual, expected);
@@ -349,6 +349,7 @@ fn literal_pathspecs_from_subdirectory_match_git() {
             stat: false,
             commits: &[],
             paths: &specs,
+            ..DiffOptions::default()
         },
     );
     assert_eq!(actual, expected.stdout);
@@ -378,6 +379,7 @@ fn literal_pathspecs_from_subdirectory_match_git() {
             stat: false,
             commits: &[],
             paths: &nested,
+            ..DiffOptions::default()
         },
     );
     assert_eq!(actual, expected.stdout);
@@ -424,6 +426,7 @@ fn diff_arguments_are_disambiguated_like_git() {
                 stat: false,
                 commits: &commits,
                 paths: &paths,
+                ..DiffOptions::default()
             },
         )
         .unwrap();
@@ -445,6 +448,7 @@ fn diff_arguments_are_disambiguated_like_git() {
             stat: false,
             commits: &commits,
             paths: &paths,
+            ..DiffOptions::default()
         },
     )
     .unwrap_err();
@@ -489,6 +493,7 @@ fn crlf_files_are_normalized_before_comparison() {
             stat: false,
             commits: &[],
             paths: &[],
+            ..DiffOptions::default()
         },
     );
     assert_eq!(actual, expected);
@@ -504,6 +509,7 @@ fn crlf_files_are_normalized_before_comparison() {
             stat: false,
             commits: &[],
             paths: &[],
+            ..DiffOptions::default()
         },
     );
     assert_eq!(actual, expected);
@@ -662,6 +668,7 @@ fn diff_and_show_refuse_unsupported_states_before_reading() {
             stat: false,
             commits: &three,
             paths: &[],
+            ..DiffOptions::default()
         },
     )
     .unwrap_err();
@@ -676,6 +683,7 @@ fn diff_and_show_refuse_unsupported_states_before_reading() {
             stat: false,
             commits: &two,
             paths: &[],
+            ..DiffOptions::default()
         },
     )
     .unwrap_err();
@@ -694,6 +702,7 @@ fn diff_and_show_refuse_unsupported_states_before_reading() {
             stat: false,
             commits: &[],
             paths: &outside,
+            ..DiffOptions::default()
         },
     )
     .unwrap_err();
@@ -752,6 +761,7 @@ fn random_patch_applies_cleanly_and_produces_the_target_bytes() {
             stat: false,
             commits: &[],
             paths: &[],
+            ..DiffOptions::default()
         },
     );
     let scratch = tempfile::tempdir().unwrap();
@@ -803,6 +813,7 @@ fn read_only_commands_never_create_recovery_metadata() {
             stat: true,
             commits: &[],
             paths: &[],
+            ..DiffOptions::default()
         },
     );
     assert!(!dir.path().join(".git/git2").exists());
@@ -837,6 +848,7 @@ fn show_and_diff_expand_identical_subtrees_at_each_path() {
         stat: false,
         commits: &[],
         paths: &[],
+        ..DiffOptions::default()
     };
     assert!(diff::diff(&repo, root, &options).unwrap().is_empty());
 }
@@ -862,6 +874,7 @@ fn literal_diff_reads_only_requested_blob_payloads() {
         stat: false,
         commits: &[],
         paths: &paths,
+        ..DiffOptions::default()
     };
     assert_eq!(
         diff::diff(&repo, root, &options).unwrap(),
@@ -912,6 +925,7 @@ fn add_and_diff_honor_core_filemode() {
         stat: false,
         commits: &[],
         paths: &[],
+        ..DiffOptions::default()
     };
     assert!(diff::diff(&repo, root, &options).unwrap().is_empty());
     git2_core::stage::apply(&repo, root, false, &[OsString::from("script")]).unwrap();

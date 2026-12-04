@@ -85,32 +85,21 @@ fn cli_amend_flags_output_and_oplog() {
         .trim()
         .to_owned();
 
-    // Exactly one of -m or --no-edit is required.
-    for (args, expected) in [
-        (
-            vec!["commit", "--amend"],
-            "requires exactly one of -m <message> or --no-edit",
-        ),
-        (
-            vec!["commit", "--amend", "-m", "both", "--no-edit"],
-            "requires exactly one of -m <message> or --no-edit",
-        ),
-        (vec!["commit", "--no-edit"], "--no-edit requires --amend"),
-    ] {
-        let result = git2(dir.path(), &args);
-        assert!(!result.status.success(), "{args:?} should fail");
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains(expected),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(git(dir.path(), &["rev-parse", "HEAD"]).stdout)
-                .unwrap()
-                .trim(),
-            before.as_str()
-        );
-    }
+    // `--no-edit` without `--amend` stays a usage error; an amend without `-m` opens the
+    // configured editor instead (covered end-to-end by editor_cli).
+    let result = git2(dir.path(), &["commit", "--no-edit"]);
+    assert!(!result.status.success(), "commit --no-edit should fail");
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("--no-edit requires --amend"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(git(dir.path(), &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim(),
+        before.as_str()
+    );
 
     // --no-edit keeps the original message and author line.
     let no_edit = git2(dir.path(), &["commit", "--amend", "--no-edit"]);

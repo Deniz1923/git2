@@ -4,6 +4,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::process::{Command, Output};
 
+use git2_core::diff::RewriteMode;
 use git2_core::log::{self, DateMode, Decorate, LogFormat, LogQuery};
 use git2_core::repository::LocalRepository;
 
@@ -175,7 +176,6 @@ fn build_fixture() -> Fixture {
     fixture.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     fixture.git(&["update-ref", "refs/remotes/up/zz", "HEAD~1"]);
 
-    // A commit whose path is not valid UTF-8.
     fixture.write(b"raw_\xff", b"bytes\n");
     let seconds = fixture.now + 10;
     fixture.commit(
@@ -183,6 +183,10 @@ fn build_fixture() -> Fixture {
         seconds,
         ("Other Person", "other@example.invalid"),
     );
+
+    fixture.git(&["mv", "base.txt", "renamed.txt"]);
+    fixture.now += 10;
+    fixture.commit("rename base", fixture.now, AUTHOR);
     fixture
 }
 
@@ -225,6 +229,10 @@ fn parse_date(raw: &str) -> DateMode {
     }
 }
 
+fn parse_rename_score(raw: &str) -> Option<f32> {
+    raw.parse::<f32>().ok().map(|value| value / 100.0)
+}
+
 fn query_from_args(fixture: &Fixture, args: &[&str]) -> LogQuery {
     let mut query = LogQuery {
         decorate: Decorate::None,
@@ -265,6 +273,7 @@ fn query_from_args(fixture: &Fixture, args: &[&str]) -> LogQuery {
             "-p" | "--patch" => query.patch = true,
             "--name-only" => query.name_only = true,
             "--name-status" => query.name_status = true,
+            "--no-renames" => query.renames = RewriteMode::Off,
             "--first-parent" => query.first_parent = true,
             "--merges" => query.merges = true,
             "--no-merges" => query.no_merges = true,
@@ -298,6 +307,18 @@ fn query_from_args(fixture: &Fixture, args: &[&str]) -> LogQuery {
             _ if arg.starts_with("--grep=") => query.grep.push(arg[7..].to_owned()),
             _ if arg.starts_with("--since=") => query.since = Some(arg[8..].to_owned()),
             _ if arg.starts_with("--until=") => query.until = Some(arg[8..].to_owned()),
+            _ if arg == "-M" => {
+                query.renames = RewriteMode::Renames;
+                query.rename_threshold = Some(0.5);
+            }
+            _ if arg.starts_with("-M") => {
+                query.renames = RewriteMode::Renames;
+                query.rename_threshold = parse_rename_score(&arg[2..]);
+            }
+            _ if arg.starts_with("--find-renames=") => {
+                query.renames = RewriteMode::Renames;
+                query.rename_threshold = parse_rename_score(&arg[15..]);
+            }
             _ => target.push(OsString::from(arg)),
         }
     }
@@ -437,6 +458,24 @@ fn pretty_formats_filters_and_dates_match_git() {
 }
 
 #[test]
+fn rename_detection_matches_git_and_honors_flags() {
+    let fixture = build_fixture();
+    for args in [
+        vec!["log", "--name-status", "-n", "3"],
+        vec!["log", "--name-only", "-n", "3"],
+        vec!["log", "-p", "-n", "3"],
+        vec!["log", "--stat", "-n", "3"],
+        vec!["log", "--stat", "-p", "-n", "3"],
+        vec!["log", "--name-status", "--no-renames", "-n", "3"],
+        vec!["log", "-p", "--no-renames", "-n", "3"],
+        vec!["log", "--name-status", "-M90", "-n", "3"],
+        vec!["log", "--name-status", "--find-renames=50", "-n", "3"],
+    ] {
+        compare(&fixture, &args);
+    }
+}
+
+#[test]
 fn decorations_are_exact_and_do_not_leak_into_plain_output() {
     let fixture = build_fixture();
     for args in [
@@ -465,14 +504,13 @@ fn decorations_are_exact_and_do_not_leak_into_plain_output() {
 fn malformed_arguments_and_unsupported_combinations_are_refused() {
     let fixture = build_fixture();
     let repo = LocalRepository::discover(fixture.dir.path()).unwrap();
-    let mut graph_reverse = LogQuery {
+    let graph_reverse = LogQuery {
         graph: true,
         reverse: true,
         ..LogQuery::default()
     };
     let error = log::run_to_vec(&repo, fixture.dir.path(), &graph_reverse).unwrap_err();
     assert!(error.to_string().contains("--graph"));
-    let _ = &mut graph_reverse;
 
     let mut invalid_regex = query_from_args(&fixture, &["log", "--grep=("]);
     invalid_regex.grep = vec!["(".to_owned()];

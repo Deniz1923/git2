@@ -3,10 +3,13 @@
 pub(crate) mod debug;
 #[cfg(unix)]
 pub(crate) mod delegated;
+pub(crate) mod docs;
 #[cfg(unix)]
 pub(crate) mod init;
 #[cfg(unix)]
 pub(crate) mod local;
+#[cfg(unix)]
+pub(crate) mod plumbing;
 #[cfg(unix)]
 pub(crate) mod recovery;
 

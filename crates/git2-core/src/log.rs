@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bstr::{BString, ByteSlice};
 use regex::bytes::Regex;
 
-use crate::diff::{self, EMPTY_TREE, PreparedPatch};
+use crate::diff::{self, DiffFormat, DiffOptions, EMPTY_TREE, RewriteMode};
 use crate::object::{Commit, GitOid, ObjectKind, Signature};
 use crate::oplog::parse_since;
 use crate::pathspec::Pathspec;
@@ -272,6 +272,10 @@ pub struct LogQuery {
     pub since: Option<String>,
     /// Upper commit-date bound, parsed by Git's date parser.
     pub until: Option<String>,
+    /// Rename/copy detection policy for patch, stat, and name output.
+    pub renames: RewriteMode,
+    /// Optional rename similarity threshold in `0.0..=1.0`.
+    pub rename_threshold: Option<f32>,
 }
 
 impl Default for LogQuery {
@@ -311,6 +315,8 @@ impl Default for LogQuery {
             ignore_case: false,
             since: None,
             until: None,
+            renames: RewriteMode::Renames,
+            rename_threshold: None,
         }
     }
 }
@@ -472,7 +478,9 @@ pub fn run<W: Write>(
     let decorations = Decorations::collect(repo, &mut reader, decorate_mode)?;
     let excludes = query_excludes(repo, &mut reader, query)?;
     let mut engine = Engine {
+        repo,
         reader: &mut reader,
+        cwd,
         specs: &specs,
         first_parent: query.first_parent,
         full_history: query.full_history,
@@ -597,7 +605,9 @@ fn resolve_decorate(repo: &LocalRepository, query: &LogQuery) -> Result<Decorate
 }
 
 struct Engine<'a> {
+    repo: &'a LocalRepository,
     reader: &'a mut BoundedReader,
+    cwd: &'a Path,
     specs: &'a Pathspec,
     first_parent: bool,
     full_history: bool,
@@ -698,13 +708,13 @@ impl Engine<'_> {
         if left == right {
             return Ok(true);
         }
-        let left = diff::tree_path_entries(left, self.reader, self.specs)?;
-        let right = diff::tree_path_entries(right, self.reader, self.specs)?;
+        let left = diff::tree_path_ids(left, self.reader, self.specs)?;
+        let right = diff::tree_path_ids(right, self.reader, self.specs)?;
         Ok(left == right)
     }
 
     fn tree_same_empty(&mut self, tree: GitOid) -> Result<bool> {
-        let entries = diff::tree_path_entries(tree, self.reader, self.specs)?;
+        let entries = diff::tree_path_ids(tree, self.reader, self.specs)?;
         Ok(entries.is_empty())
     }
 
@@ -723,24 +733,52 @@ impl Engine<'_> {
             return Ok(Vec::new());
         }
         let old_tree = self.parent_tree_for_diff(commit)?;
-        let old = diff::tree_entries(old_tree, self.reader, self.specs)?;
-        let new = diff::tree_entries(commit.tree, self.reader, self.specs)?;
-        let patches: Vec<PreparedPatch<'_>> = diff::prepare_patches(&old, &new, self.specs)?;
-        let mut out = Vec::new();
-        if query.name_status {
-            out.extend_from_slice(&diff::render_name_status(&patches));
+        let format = if query.name_status {
+            DiffFormat::NameStatus
         } else if query.name_only {
-            out.extend_from_slice(&diff::render_name_only(&patches));
+            DiffFormat::NameOnly
         } else {
-            if query.stat {
-                out.extend_from_slice(&diff::render_stat(&patches));
-                if query.patch {
-                    out.push(b'\n');
-                }
+            DiffFormat::Patch
+        };
+        let names = format != DiffFormat::Patch;
+        let base = DiffOptions {
+            stat: false,
+            patch: false,
+            format,
+            renames: query.renames,
+            rename_threshold: query.rename_threshold,
+            paths: &query.paths,
+            ..DiffOptions::default()
+        };
+        if names {
+            return diff::diff_trees_with_paths(self.repo, self.cwd, old_tree, commit.tree, &base);
+        }
+        let mut out = Vec::new();
+        if query.stat && query.patch {
+            // Git separates a combined stat+patch block from the commit message with `---`.
+            out.extend_from_slice(b"---\n");
+        }
+        if query.stat {
+            let options = DiffOptions { stat: true, ..base };
+            out.extend_from_slice(&diff::diff_trees_with_paths(
+                self.repo,
+                self.cwd,
+                old_tree,
+                commit.tree,
+                &options,
+            )?);
+        }
+        if query.patch {
+            let options = DiffOptions {
+                patch: true,
+                ..base
+            };
+            let patch =
+                diff::diff_trees_with_paths(self.repo, self.cwd, old_tree, commit.tree, &options)?;
+            if !out.is_empty() && !patch.is_empty() {
+                out.push(b'\n');
             }
-            if query.patch {
-                out.extend_from_slice(&diff::render_unified(&patches));
-            }
+            out.extend_from_slice(&patch);
         }
         Ok(out)
     }
@@ -1571,7 +1609,8 @@ fn render_commit_parts(
     Ok((
         out,
         sections,
-        !matches!(query.format, LogFormat::Oneline | LogFormat::OnelinePretty),
+        !(matches!(query.format, LogFormat::Oneline | LogFormat::OnelinePretty)
+            || query.stat && query.patch),
     ))
 }
 

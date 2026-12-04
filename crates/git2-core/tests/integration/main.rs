@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod adoption;
 #[cfg(unix)]
+mod bisect;
+#[cfg(unix)]
 mod branch_switch_tag;
 #[cfg(unix)]
 mod clean;
@@ -12,7 +14,11 @@ mod commit_log;
 #[cfg(unix)]
 mod delegation;
 #[cfg(unix)]
+mod diff_rich;
+#[cfg(unix)]
 mod diff_show;
+#[cfg(unix)]
+mod editor;
 #[cfg(unix)]
 mod history;
 #[cfg(unix)]
@@ -26,8 +32,12 @@ mod log_rich;
 #[cfg(unix)]
 mod machine_cli;
 #[cfg(unix)]
+mod mv;
+#[cfg(unix)]
 mod network;
 mod object_interop;
+#[cfg(unix)]
+mod patches;
 #[cfg(unix)]
 mod pathspec;
 #[cfg(unix)]
@@ -46,6 +56,8 @@ mod restore;
 mod retention;
 #[cfg(unix)]
 mod revparse;
+#[cfg(unix)]
+mod rm;
 #[cfg(unix)]
 mod scan_concurrency;
 #[cfg(unix)]

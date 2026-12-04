@@ -43,7 +43,7 @@ pub(crate) struct DelegatedOutcome {
 /// Git-dir files whose exact pre-command bytes recovery views do not capture.
 ///
 /// The list is bounded and fixed; a later delegation only restores what it captured here.
-const PSEUDO_STATE_FILES: [&[u8]; 11] = [
+const PSEUDO_STATE_FILES: [&[u8]; 12] = [
     b"ORIG_HEAD",
     b"FETCH_HEAD",
     b"BISECT_START",
@@ -55,6 +55,7 @@ const PSEUDO_STATE_FILES: [&[u8]; 11] = [
     b"BISECT_HEAD",
     b"BISECT_FIRST_PARENT",
     b"BISECT_RUN",
+    b"BISECT_RESET_WHEN_FOUND",
 ];
 
 /// Capture the exact bytes of Git pseudo-state files that are absent from recovery views.
@@ -525,6 +526,13 @@ pub(super) fn rollback_delegated(
     }
     clean_git_in_progress_state(&git_meta)?;
     restore_pseudo_state(&git_meta, &record)?;
+
+    // The planner verifies the live index by its CAS content id. An index written by an
+    // interrupted or just-finished delegated child (a bisect checkout, `am` before finalization)
+    // was never captured, so persist those exact bytes; `put_content` deduplicates.
+    if let Some(index_bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? {
+        store.put_content(&index_bytes)?;
+    }
 
     let live_repo = LocalRepository::discover(repo.workdir())?;
     let plan = crate::restore::plan_with_store(

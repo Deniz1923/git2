@@ -14,7 +14,7 @@ use git2_core::sidecar;
 use git2_core::stage;
 use git2_core::transaction::RecoveryRepository;
 use git2_core::verify;
-use git2_core::view_inspect::{self, ViewDiffOptions};
+use git2_core::view_inspect::{self, ViewDiffOptions, ViewRenderOptions};
 
 fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -221,6 +221,7 @@ fn structured_view_inspect_diff_stat_and_json_round_trip() {
             target_view: Some(v2.view_id),
             stat: true,
             paths: &[],
+            render: ViewRenderOptions::default(),
         },
     )
     .unwrap();
@@ -237,6 +238,7 @@ fn structured_view_inspect_diff_stat_and_json_round_trip() {
             stat: true,
             commits: &[],
             paths: &[OsString::from("base.txt")],
+            ..DiffOptions::default()
         },
     )
     .unwrap();

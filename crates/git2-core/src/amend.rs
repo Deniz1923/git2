@@ -212,6 +212,15 @@ fn read_head_message(repo: &LocalRepository) -> Result<BString> {
     Ok(Commit::parse(&object.data)?.message)
 }
 
+/// Read the current `HEAD` commit's raw message bytes for an editor template.
+///
+/// # Errors
+///
+/// Returns an error if `HEAD` is unborn, cannot be read, or is not a commit.
+pub fn head_message(repo: &LocalRepository) -> Result<BString> {
+    read_head_message(repo)
+}
+
 struct AmendedCommit {
     commit_oid: GitOid,
     tree_oid: GitOid,

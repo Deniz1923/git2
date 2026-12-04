@@ -81,7 +81,7 @@ fn cli_diff_matches_git_in_an_unadopted_repository() {
         vec!["diff", "--stat", "HEAD", "HEAD"],
         vec!["diff", "--", "file.txt"],
     ] {
-        let mut git_args = vec!["-c", "diff.renames=false", "-c", "core.quotePath=true"];
+        let mut git_args = vec!["-c", "core.quotePath=true"];
         git_args.extend_from_slice(&args);
         let expected = git(dir.path(), &git_args);
         let actual = git2(dir.path(), &args);
@@ -107,9 +107,7 @@ fn cli_diff_accepts_byte_unsafe_literal_pathspecs() {
         "{}",
         String::from_utf8_lossy(&actual.stderr)
     );
-    let git_args: [&OsStr; 6] = [
-        OsStr::new("-c"),
-        OsStr::new("diff.renames=false"),
+    let git_args: [&OsStr; 4] = [
         OsStr::new("-c"),
         OsStr::new("core.quotePath=true"),
         OsStr::new("diff"),
@@ -129,6 +127,50 @@ fn cli_diff_accepts_byte_unsafe_literal_pathspecs() {
         "path must be C-quoted like git: {}",
         String::from_utf8_lossy(&actual.stdout)
     );
+}
+
+#[test]
+fn cli_diff_rich_flags_match_git() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    fs::write(
+        dir.path().join("old.txt"),
+        b"The quick brown fox\njumps over the lazy dog\nsecond line here\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("copy.txt"), b"alpha\nbeta\ngamma\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "base"]);
+    git(dir.path(), &["mv", "old.txt", "new.txt"]);
+    fs::write(
+        dir.path().join("new.txt"),
+        b"The slow brown fox\njumps over the lazy cat\nsecond line here\nnew line\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("copied.txt"), b"alpha\nbeta\ngamma\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+
+    for args in [
+        vec!["diff", "--cached", "-M"],
+        vec!["diff", "--cached", "-M", "--name-status"],
+        vec!["diff", "--cached", "-M", "--numstat"],
+        vec!["diff", "--cached", "-M", "--raw"],
+        vec!["diff", "--cached", "-M", "--stat"],
+        vec!["diff", "--cached", "-M", "--word-diff=plain"],
+        vec!["diff", "--cached", "-C", "--find-copies-harder"],
+        vec!["diff", "--cached", "--no-renames"],
+        vec!["diff", "--word-diff=porcelain"],
+        vec!["diff", "-U0"],
+    ] {
+        let expected = git(dir.path(), &args);
+        let actual = git2(dir.path(), &args);
+        assert!(
+            actual.status.success(),
+            "git2 {args:?}: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, expected, "git2 {args:?}");
+    }
 }
 
 #[test]
@@ -223,7 +265,7 @@ fn cli_diff_disambiguates_revisions_and_paths_without_separator() {
         vec!["diff", "--staged", "file.txt"],
         vec!["diff", "HEAD", "--", "file.txt"],
     ] {
-        let mut git_args = vec!["-c", "diff.renames=false", "-c", "core.quotePath=true"];
+        let mut git_args = vec!["-c", "core.quotePath=true"];
         git_args.extend_from_slice(&args);
         let expected = git(dir.path(), &git_args);
         let actual = git2(dir.path(), &args);

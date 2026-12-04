@@ -18,6 +18,30 @@ pub(crate) struct HookCliFlags {
 #[derive(Parser)]
 #[command(name = "git2", version, about)]
 pub(crate) struct Cli {
+    /// Run as if git2 was started in <path> (as `-C <path>`); may be repeated (each relative to the previous).
+    #[arg(short = 'C', value_name = "PATH", allow_hyphen_values = true)]
+    pub(crate) change_directory: Vec<OsString>,
+
+    /// Set a configuration value (`name=value`, or `name` meaning `name=true`).
+    #[arg(short = 'c', value_name = "NAME=VALUE", allow_hyphen_values = true)]
+    pub(crate) config: Vec<OsString>,
+
+    /// Use this Git directory instead of discovering one.
+    #[arg(long = "git-dir", value_name = "PATH")]
+    pub(crate) git_dir: Option<PathBuf>,
+
+    /// Use this working tree instead of the one inferred from the repository.
+    #[arg(long = "work-tree", value_name = "PATH")]
+    pub(crate) work_tree: Option<PathBuf>,
+
+    /// Do not pipe output into a pager (accepted now; paging is not implemented yet).
+    #[arg(long = "no-pager", conflicts_with = "paginate")]
+    pub(crate) no_pager: bool,
+
+    /// Pipe output into a pager (accepted now; paging is not implemented yet).
+    #[arg(short = 'p', long = "paginate", conflicts_with = "no_pager")]
+    pub(crate) paginate: bool,
+
     #[command(subcommand)]
     pub(crate) command: Command,
 }
@@ -160,6 +184,20 @@ pub(crate) struct LogArgs {
     #[arg(long = "name-status")]
     pub(crate) name_status: bool,
 
+    /// Detect renames with an optional similarity threshold (default 50%).
+    #[arg(
+        short = 'M',
+        long = "find-renames",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        value_name = "n"
+    )]
+    pub(crate) find_renames: Option<RenameThreshold>,
+
+    /// Disable rename detection.
+    #[arg(long = "no-renames")]
+    pub(crate) no_renames: bool,
+
     /// Limit history to authors matching this regular expression.
     #[arg(long, value_name = "PATTERN")]
     pub(crate) author: Vec<String>,
@@ -242,6 +280,256 @@ pub(crate) struct LogArgs {
     pub(crate) paths: Vec<OsString>,
 }
 
+/// Word-diff rendering mode accepted by `--word-diff`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WordDiffArg {
+    Plain,
+    Porcelain,
+    None,
+}
+
+#[cfg(unix)]
+impl FromStr for WordDiffArg {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "plain" => Ok(Self::Plain),
+            "porcelain" => Ok(Self::Porcelain),
+            "none" => Ok(Self::None),
+            "color" => {
+                Err("--word-diff=color is not implemented; use plain or porcelain".to_owned())
+            }
+            other => Err(format!(
+                "invalid word-diff mode {other:?}; expected plain, porcelain, or none"
+            )),
+        }
+    }
+}
+
+/// Line diff algorithm accepted by `--diff-algorithm`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DiffAlgorithmArg {
+    Myers,
+    Minimal,
+    Histogram,
+}
+
+#[cfg(unix)]
+impl FromStr for DiffAlgorithmArg {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "myers" | "default" => Ok(Self::Myers),
+            "minimal" => Ok(Self::Minimal),
+            "histogram" => Ok(Self::Histogram),
+            "patience" => Err(
+                "--diff-algorithm=patience is not supported by the bundled diff engine".to_owned(),
+            ),
+            other => Err(format!(
+                "invalid diff algorithm {other:?}; expected myers, minimal, or histogram"
+            )),
+        }
+    }
+}
+
+/// Shared `diff`/`show` formatting and rename-detection flags.
+#[cfg(unix)]
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Args, Debug, Clone)]
+pub(crate) struct DiffCliArgs {
+    /// Show a compact diffstat instead of the full patch.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "80",
+        require_equals = true,
+        value_name = "WIDTH"
+    )]
+    pub(crate) stat: Option<usize>,
+
+    /// Show only changed path names.
+    #[arg(long)]
+    pub(crate) name_only: bool,
+
+    /// Show a status letter and path for each change.
+    #[arg(long)]
+    pub(crate) name_status: bool,
+
+    /// Show added and deleted line counts per file.
+    #[arg(long)]
+    pub(crate) numstat: bool,
+
+    /// Show raw mode and object ID records.
+    #[arg(long)]
+    pub(crate) raw: bool,
+
+    /// Show only the one-line diffstat summary.
+    #[arg(long)]
+    pub(crate) shortstat: bool,
+
+    /// Show create, delete, mode-change, rename, and copy summaries.
+    #[arg(long)]
+    pub(crate) summary: bool,
+
+    /// Detect renames with an optional similarity threshold (default 50%).
+    #[arg(
+        short = 'M',
+        long = "find-renames",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        value_name = "n"
+    )]
+    pub(crate) find_renames: Option<RenameThreshold>,
+
+    /// Detect copies with an optional similarity threshold (default 50%).
+    #[arg(
+        short = 'C',
+        long = "find-copies",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        value_name = "n"
+    )]
+    pub(crate) find_copies: Option<RenameThreshold>,
+
+    /// Search every source file for copies, not only modified or deleted files.
+    #[arg(long)]
+    pub(crate) find_copies_harder: bool,
+
+    /// Disable rename and copy detection.
+    #[arg(long = "no-renames")]
+    pub(crate) no_renames: bool,
+
+    /// Number of context lines in unified hunks.
+    #[arg(short = 'U', long = "unified", value_name = "n")]
+    pub(crate) unified: Option<usize>,
+
+    /// Render word-level changes (`plain`, `porcelain`, or `none`).
+    #[arg(
+        long = "word-diff",
+        num_args = 0..=1,
+        default_missing_value = "plain",
+        require_equals = true,
+        value_name = "MODE"
+    )]
+    pub(crate) word_diff: Option<WordDiffArg>,
+
+    /// Regex defining words for `--word-diff`.
+    #[arg(long = "word-diff-regex", value_name = "RE")]
+    pub(crate) word_diff_regex: Option<String>,
+
+    /// Use the minimal Myers diff algorithm.
+    #[arg(long, conflicts_with_all = ["histogram", "diff_algorithm"])]
+    pub(crate) minimal: bool,
+
+    /// Use the patience diff algorithm (unsupported by the bundled engine).
+    #[arg(long, conflicts_with_all = ["minimal", "histogram", "diff_algorithm"])]
+    pub(crate) patience: bool,
+
+    /// Use the histogram diff algorithm.
+    #[arg(long, conflicts_with_all = ["minimal", "diff_algorithm"])]
+    pub(crate) histogram: bool,
+
+    /// Select the line diff algorithm (`myers`, `minimal`, or `histogram`).
+    #[arg(long = "diff-algorithm", value_name = "ALGORITHM", conflicts_with_all = ["minimal", "histogram"])]
+    pub(crate) diff_algorithm: Option<DiffAlgorithmArg>,
+
+    /// Suppress patch and stat output (`-s`).
+    #[arg(short = 's', long = "no-patch")]
+    pub(crate) no_patch: bool,
+}
+
+#[cfg(unix)]
+impl DiffCliArgs {
+    pub(crate) fn has_format(&self) -> bool {
+        self.stat.is_some()
+            || self.name_only
+            || self.name_status
+            || self.numstat
+            || self.raw
+            || self.shortstat
+            || self.summary
+            || self.no_patch
+    }
+
+    pub(crate) fn explicit_renames(&self) -> Option<git2_core::diff::RewriteMode> {
+        use git2_core::diff::RewriteMode;
+        if self.no_renames {
+            Some(RewriteMode::Off)
+        } else if self.find_copies_harder {
+            Some(RewriteMode::CopiesHarder)
+        } else if self.find_copies.is_some() {
+            Some(RewriteMode::Copies)
+        } else if self.find_renames.is_some() {
+            Some(RewriteMode::Renames)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn apply<'a>(
+        &'a self,
+        options: &mut git2_core::diff::DiffOptions<'a>,
+    ) -> Result<(), String> {
+        use git2_core::diff::{DiffAlgorithm, DiffFormat, WordDiffMode};
+        options.stat = self.stat.is_some();
+        options.stat_width = self.stat.unwrap_or(80);
+        options.format = if self.raw {
+            DiffFormat::Raw
+        } else if self.name_status {
+            DiffFormat::NameStatus
+        } else if self.name_only {
+            DiffFormat::NameOnly
+        } else if self.numstat {
+            DiffFormat::Numstat
+        } else {
+            DiffFormat::Patch
+        };
+        options.patch = !self.has_format();
+        options.summary = self.summary;
+        options.shortstat = self.shortstat;
+        if let Some(unified) = self.unified {
+            options.unified = unified;
+        }
+        if let Some(mode) = self.explicit_renames() {
+            options.renames = mode;
+        }
+        options.rename_threshold = self.find_renames.map(|value| value.0);
+        options.copy_threshold = self
+            .find_copies
+            .map(|value| value.0)
+            .or(options.rename_threshold);
+        options.word_diff = match self.word_diff {
+            Some(WordDiffArg::Plain) => WordDiffMode::Plain,
+            Some(WordDiffArg::Porcelain) => WordDiffMode::Porcelain,
+            None if self.word_diff_regex.is_some() => WordDiffMode::Plain,
+            Some(WordDiffArg::None) | None => WordDiffMode::None,
+        };
+        options.word_diff_regex = self.word_diff_regex.as_deref();
+        if self.patience {
+            return Err(
+                "--patience is not supported by the bundled diff engine; use --histogram or --minimal"
+                    .to_owned(),
+            );
+        }
+        options.algorithm = if self.minimal {
+            DiffAlgorithm::Minimal
+        } else if self.histogram {
+            DiffAlgorithm::Histogram
+        } else {
+            match self.diff_algorithm {
+                Some(DiffAlgorithmArg::Minimal) => DiffAlgorithm::Minimal,
+                Some(DiffAlgorithmArg::Histogram) => DiffAlgorithm::Histogram,
+                Some(DiffAlgorithmArg::Myers) | None => DiffAlgorithm::Myers,
+            }
+        };
+        Ok(())
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Capture a recovery baseline for an existing supported Git repository.
@@ -272,6 +560,38 @@ pub(crate) enum Command {
         paths: Vec<OsString>,
     },
 
+    /// Remove tracked files from the index and worktree (journaled and undoable).
+    #[cfg(unix)]
+    Rm {
+        /// Allow removing directories' tracked contents recursively.
+        #[arg(short = 'r')]
+        recursive: bool,
+
+        /// Override the up-to-date safety checks.
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Remove only from the index; leave worktree files untouched.
+        #[arg(long)]
+        cached: bool,
+
+        /// Show what would be removed without changing anything.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+
+        /// Suppress the `rm '<path>'` output.
+        #[arg(short = 'q', long)]
+        quiet: bool,
+
+        /// Succeed even when a pathspec matches no tracked path.
+        #[arg(long)]
+        ignore_unmatch: bool,
+
+        /// Git pathspecs relative to the current directory (use `--` for leading `-`).
+        #[arg(value_name = "PATHSPEC")]
+        paths: Vec<OsString>,
+    },
+
     /// Remove captured non-ignored untracked files (dry run unless `-f` is given).
     #[cfg(unix)]
     Clean {
@@ -292,6 +612,30 @@ pub(crate) enum Command {
         paths: Vec<OsString>,
     },
 
+    /// Move or rename tracked files and directories, journaled and undoable.
+    #[cfg(unix)]
+    Mv {
+        /// Overwrite an existing non-directory destination.
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Skip sources that would fail instead of aborting.
+        #[arg(short = 'k')]
+        keep_going: bool,
+
+        /// Report what would happen without changing anything.
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+
+        /// Print one `Renaming ...` line per moved entry.
+        #[arg(short = 'v', long)]
+        verbose: bool,
+
+        /// Sources followed by the destination (use `--` for leading `-`).
+        #[arg(value_name = "PATH", required = true, num_args = 2..)]
+        paths: Vec<OsString>,
+    },
+
     /// Stash local changes, or manage the stash list (`push`, `list`, `show`, `apply`, `pop`, `drop`).
     #[cfg(unix)]
     Stash(StashArgs),
@@ -304,18 +648,34 @@ pub(crate) enum Command {
         #[arg(long)]
         amend: bool,
 
-        /// Commit message describing the staged snapshot.
+        /// Commit message describing the staged snapshot (repeatable; paragraphs are joined).
         #[arg(
             short = 'm',
             long = "message",
             value_name = "MESSAGE",
-            required_unless_present_any = ["amend", "no_edit"]
+            conflicts_with = "file"
         )]
-        message: Option<String>,
+        message: Vec<String>,
+
+        /// Read the commit message from a file (`-` reads standard input).
+        #[arg(short = 'F', long = "file", value_name = "FILE")]
+        file: Option<OsString>,
+
+        /// Open the message in the configured editor even when `-m`/`-F` was given.
+        #[arg(short = 'e', long)]
+        edit: bool,
 
         /// Reuse the current commit's message without opening an editor (requires --amend).
         #[arg(long)]
         no_edit: bool,
+
+        /// Message cleanup mode: strip, whitespace, verbatim, or scissors.
+        #[arg(
+            long,
+            value_name = "MODE",
+            value_parser = ["strip", "whitespace", "verbatim", "scissors"]
+        )]
+        cleanup: Option<String>,
 
         /// Sign the commit with GPG or SSH, optionally using the given key ID.
         ///
@@ -349,6 +709,10 @@ pub(crate) enum Command {
     /// Switch branches or detach HEAD safely with dirty-worktree overwrite protection.
     #[cfg(unix)]
     Switch(SwitchArgs),
+
+    /// Strict, unambiguous compatibility shim that forwards to `switch`/`restore`.
+    #[cfg(unix)]
+    Checkout(CheckoutArgs),
 
     /// List, create (lightweight or annotated), or delete tags.
     #[cfg(unix)]
@@ -511,9 +875,9 @@ pub(crate) enum Command {
         #[arg(long, value_name = "VIEW", conflicts_with = "staged")]
         view: Option<String>,
 
-        /// Show a compact diffstat instead of the full patch.
-        #[arg(long)]
-        stat: bool,
+        /// Rich patch, rename, and formatting options.
+        #[command(flatten)]
+        format: DiffCliArgs,
 
         /// Emit versioned RFC 8259 JSON diffstat (`--stat` is required).
         #[arg(long, requires = "stat")]
@@ -539,10 +903,68 @@ pub(crate) enum Command {
         #[arg(long, requires = "view")]
         json: bool,
 
+        /// Rich patch, rename, and formatting options for commit diffs.
+        #[command(flatten)]
+        format: DiffCliArgs,
+
+        /// Print the oneline header instead of the medium commit header.
+        #[arg(long)]
+        oneline: bool,
+
+        /// Print a custom commit header (supports `%H`, `%h`, `%s`, `%an`, `%ae`, `%ad`, `%n`, `%%`).
+        #[arg(long = "format", value_name = "FORMAT", conflicts_with = "oneline")]
+        pretty: Option<String>,
+
+        /// Show a separate diff against each parent of a merge commit.
+        #[arg(short = 'm')]
+        separate: bool,
+
+        /// Compare a merge commit only with its first parent.
+        #[arg(long)]
+        first_parent: bool,
+
+        /// Force the default dense combined diff for merge commits (`--cc`).
+        #[arg(long)]
+        cc: bool,
+
         /// Revision/object ID to inspect, or literal file path when `--view` is given.
         #[arg(value_name = "OBJECT")]
         object: Option<OsString>,
     },
+
+    /// Compare two commit ranges, or the before/after of one git2 operation.
+    ///
+    /// Without `--op`, every argument is forwarded unchanged to read-only `git range-diff`.
+    /// With `--op <operation-id|prefix> [<ref>]`, the operation's before/after views supply
+    /// the two tips of `<ref>` (default: the ref `HEAD` pointed to before the operation).
+    ///
+    /// The native implementation is planned for Milestone 30; the diff itself is currently
+    /// delegated to installed Git. The operation's old commits must still exist in the object
+    /// database, which git2 retention normally guarantees because views keep their objects.
+    #[cfg(unix)]
+    RangeDiff {
+        /// Compare the before and after views of this operation (full ID or 8+ hex prefix).
+        #[arg(long, value_name = "OPERATION")]
+        op: Option<String>,
+
+        /// Git `range-diff` arguments, or the optional `<ref>` used with `--op`.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Manage linked worktrees, archiving recovery sidecars before removal.
+    ///
+    /// `add` delegates to Git and adopts every new worktree unless `--no-adopt`.
+    /// `remove` and `prune` export a worktree's sidecar to
+    /// `<common>/git2-archives/worktree-<id>-<unix-ts>.git2a` before Git deletes its
+    /// admin directory; restore it later with `git2 sidecar import <archive>`.
+    /// `list`, `lock`, `unlock`, and `move` are direct Git passthroughs.
+    #[cfg(unix)]
+    Worktree(WorktreeArgs),
 
     /// Manage configured remote repositories (`list`, `add`, `remove`, `rename`, `get-url`, `set-url`).
     #[cfg(unix)]
@@ -624,8 +1046,157 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Revert(PickArgs),
 
+    /// Drive a binary-search session (delegated to Git, interruption-recoverable).
+    #[cfg(unix)]
+    Bisect(BisectArgs),
+
+    /// Read or write Git config (delegated to installed git; changes are not undoable by `git2 undo`).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Config(PlumbingArgs),
+
+    /// Resolve revisions and paths (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    RevParse(PlumbingArgs),
+
+    /// Show reference logs (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Reflog(PlumbingArgs),
+
+    /// Search tracked file contents (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Grep(PlumbingArgs),
+
+    /// Show line-by-line revision attribution (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Blame(PlumbingArgs),
+
+    /// Describe a commit using the most recent tag (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Describe(PlumbingArgs),
+
+    /// Report ignored paths (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    CheckIgnore(PlumbingArgs),
+
+    /// Find common ancestors (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    MergeBase(PlumbingArgs),
+
+    /// List index and worktree files (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    LsFiles(PlumbingArgs),
+
+    /// List references in a remote repository (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    LsRemote(PlumbingArgs),
+
+    /// Summarize commit history by author (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Shortlog(PlumbingArgs),
+
+    /// Verify repository object and ref integrity (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Fsck(PlumbingArgs),
+
+    /// Create an archive of repository files (delegated to installed git (read-only)).
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Archive(PlumbingArgs),
+    /// Print a shell completion script for the full command tree.
+    Completion(CompletionArgs),
+
+    /// Write manpages for `git2` and every subcommand into a directory.
+    Manpage(ManpageArgs),
+    /// Apply a patch to files and/or to the index (delegated to Git; mutating runs are undoable).
+    #[cfg(unix)]
+    Apply {
+        /// `git apply` arguments and patch paths, forwarded unchanged after `--`.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Prepare patches for e-mail submission (delegated to Git, read-only).
+    #[cfg(unix)]
+    FormatPatch {
+        /// `git format-patch` arguments, forwarded unchanged.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Apply a series of patches from a mailbox (delegated to Git, conflict-recoverable).
+    #[cfg(unix)]
+    Am {
+        /// `git am` arguments and mailbox paths, forwarded unchanged after `--`.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
     /// Inspect the object layer while the user-facing commands are built.
     Debug(DebugArgs),
+
+    /// An unknown command, resolved through `[alias]` before reporting an error.
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
+}
+
+/// Arguments passed verbatim to an installed Git plumbing command.
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct PlumbingArgs {
+    /// Arguments forwarded verbatim to installed git.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARG"
+    )]
+    pub(crate) args: Vec<OsString>,
+}
+
+#[cfg(unix)]
+impl Command {
+    /// Return the delegated plumbing command name and verbatim arguments, if this is one.
+    pub(crate) fn plumbing_name(&self) -> Option<(&'static str, &[OsString])> {
+        match self {
+            Self::Config(args) => Some(("config", &args.args)),
+            Self::RevParse(args) => Some(("rev-parse", &args.args)),
+            Self::Reflog(args) => Some(("reflog", &args.args)),
+            Self::Grep(args) => Some(("grep", &args.args)),
+            Self::Blame(args) => Some(("blame", &args.args)),
+            Self::Describe(args) => Some(("describe", &args.args)),
+            Self::CheckIgnore(args) => Some(("check-ignore", &args.args)),
+            Self::MergeBase(args) => Some(("merge-base", &args.args)),
+            Self::LsFiles(args) => Some(("ls-files", &args.args)),
+            Self::LsRemote(args) => Some(("ls-remote", &args.args)),
+            Self::Shortlog(args) => Some(("shortlog", &args.args)),
+            Self::Fsck(args) => Some(("fsck", &args.args)),
+            Self::Archive(args) => Some(("archive", &args.args)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -893,19 +1464,49 @@ pub(crate) struct SwitchArgs {
     pub(crate) target: Option<String>,
 }
 
+/// Raw arguments for the strict `checkout` shim.
+///
+/// The shim deliberately parses its own arguments so it can refuse ambiguous branch-vs-path
+/// forms with one exact `switch`/`restore` hint instead of guessing.
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct CheckoutArgs {
+    /// Checkout arguments (`<branch>`, `-b <new>`, `--detach`, or `[<tree-ish>] -- <path>...`).
+    #[arg(
+        value_name = "ARG",
+        allow_hyphen_values = true,
+        trailing_var_arg = true
+    )]
+    pub(crate) args: Vec<OsString>,
+}
+
+#[derive(Args)]
+pub(crate) struct CompletionArgs {
+    /// Shell whose completion script should be printed.
+    #[arg(value_name = "SHELL", value_enum)]
+    pub(crate) shell: clap_complete::Shell,
+}
+
+#[derive(Args)]
+pub(crate) struct ManpageArgs {
+    /// Destination directory for `git2.1` and `git2-<subcommand>.1`.
+    #[arg(value_name = "DIRECTORY")]
+    pub(crate) directory: PathBuf,
+}
+
 #[cfg(unix)]
 #[derive(Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct TagArgs {
     /// List tags.
-    #[arg(short = 'l', long, conflicts_with_all = ["annotate", "message", "delete"])]
+    #[arg(short = 'l', long, conflicts_with_all = ["annotate", "message", "file", "delete", "edit"])]
     pub(crate) list: bool,
 
-    /// Create an annotated tag object (requires `-m`).
+    /// Create an annotated tag object (opens the editor without -m/-F).
     #[arg(short = 'a', long, conflicts_with = "delete")]
     pub(crate) annotate: bool,
 
-    /// Create a signed annotated tag (implies `-a`; requires `-m`).
+    /// Create a signed annotated tag (implies `-a`; opens the editor without -m/-F).
     #[arg(short = 's', long, conflicts_with_all = ["delete", "list"])]
     pub(crate) sign: bool,
 
@@ -918,17 +1519,33 @@ pub(crate) struct TagArgs {
     )]
     pub(crate) local_user: Option<String>,
 
-    /// Tag message for an annotated tag.
+    /// Tag message for an annotated tag (repeatable; paragraphs are joined).
     #[arg(
         short = 'm',
         long = "message",
         value_name = "MESSAGE",
-        conflicts_with = "delete"
+        conflicts_with_all = ["delete", "file"]
     )]
-    pub(crate) message: Option<String>,
+    pub(crate) message: Vec<String>,
+
+    /// Read the tag message from a file (`-` reads standard input).
+    #[arg(short = 'F', long = "file", value_name = "FILE")]
+    pub(crate) file: Option<OsString>,
+
+    /// Open the tag message in the configured editor.
+    #[arg(short = 'e', long, conflicts_with = "delete")]
+    pub(crate) edit: bool,
+
+    /// Message cleanup mode: strip, whitespace, verbatim, or scissors.
+    #[arg(
+        long,
+        value_name = "MODE",
+        value_parser = ["strip", "whitespace", "verbatim", "scissors"]
+    )]
+    pub(crate) cleanup: Option<String>,
 
     /// Delete a tag.
-    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "list"])]
+    #[arg(short = 'd', long, conflicts_with_all = ["annotate", "message", "file", "list", "edit"])]
     pub(crate) delete: bool,
 
     /// Tag name and optional target commit/object.
@@ -1000,6 +1617,102 @@ pub(crate) struct PushArgs {
     /// Explicit refspecs to push.
     #[arg(value_name = "REFSPEC")]
     pub(crate) refspecs: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct WorktreeArgs {
+    #[command(subcommand)]
+    pub(crate) command: WorktreeCommand,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+pub(crate) enum WorktreeCommand {
+    /// Add a linked worktree and adopt it unless `--no-adopt` is given.
+    Add {
+        /// Skip automatic `.git/git2/` recovery adoption of the new worktree.
+        #[arg(long)]
+        no_adopt: bool,
+
+        /// Git `worktree add` arguments: `[<git args>...] <path> [<commit-ish>]`.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// List worktrees (read-only Git passthrough).
+    List {
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Remove a worktree, archiving its recovery sidecar first.
+    Remove {
+        /// Force removal of a dirty or locked worktree (passed to Git).
+        #[arg(short = 'f', long)]
+        force: bool,
+
+        /// Remove without archiving the worktree's recovery sidecar.
+        #[arg(long)]
+        discard_recovery: bool,
+
+        /// Worktree path.
+        #[arg(value_name = "WORKTREE")]
+        worktree: OsString,
+    },
+
+    /// Move a worktree; its recovery sidecar follows the admin directory.
+    Move {
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Prune stale worktree admin files, archiving their sidecars first.
+    Prune {
+        /// Prune without archiving any recovery sidecars.
+        #[arg(long)]
+        discard_recovery: bool,
+
+        /// Additional Git `worktree prune` arguments.
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Lock a worktree (read-only admin passthrough).
+    Lock {
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+
+    /// Unlock a worktree (read-only admin passthrough).
+    Unlock {
+        #[arg(
+            value_name = "ARG",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
 }
 
 #[cfg(unix)]
@@ -1113,6 +1826,185 @@ pub(crate) struct PickArgs {
     /// Commits or commit ranges to apply, in order.
     #[arg(value_name = "COMMIT", required_unless_present_any = ["continue_op", "abort"])]
     pub(crate) commits: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectArgs {
+    #[command(subcommand)]
+    pub(crate) command: BisectCommand,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+pub(crate) enum BisectCommand {
+    /// Start a bisect session (`start [<bad> [<good>...]]`).
+    Start(BisectStartArgs),
+    /// Mark commits as good.
+    Good(BisectRevisionArgs),
+    /// Mark commits as bad.
+    Bad(BisectRevisionArgs),
+    /// Mark commits as old (custom term for good).
+    Old(BisectRevisionArgs),
+    /// Mark commits as new (custom term for bad).
+    New(BisectRevisionArgs),
+    /// Skip commits that cannot be tested.
+    Skip(BisectRevisionArgs),
+    /// End the session and return to the original branch.
+    Reset(BisectResetArgs),
+    /// Show the session log.
+    Log(BisectPassthroughArgs),
+    /// Show the current old/new terms.
+    Terms(BisectPassthroughArgs),
+    /// Show the remaining candidate commits through `git log`.
+    Visualize(BisectPassthroughArgs),
+    /// Alias for `visualize`.
+    View(BisectPassthroughArgs),
+    /// Replay a saved `bisect log` file.
+    Replay(BisectReplayArgs),
+    /// Run a command for every step of the session.
+    ///
+    /// Interrupting the run (Ctrl-C or kill) leaves `pending/delegated` active; `git2 recover
+    /// --rollback` restores the pre-run state.
+    Run(BisectRunArgs),
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectStartArgs {
+    /// Replacement for the `good`/`old` term.
+    #[arg(long = "term-old", alias = "term-good", value_name = "TERM")]
+    pub(crate) term_old: Option<String>,
+
+    /// Replacement for the `bad`/`new` term.
+    #[arg(long = "term-new", alias = "term-bad", value_name = "TERM")]
+    pub(crate) term_new: Option<String>,
+
+    /// Follow only the first parent when walking merge commits.
+    #[arg(long)]
+    pub(crate) first_parent: bool,
+
+    /// Prepare the bisect without checking out the next commit.
+    #[arg(long)]
+    pub(crate) no_checkout: bool,
+
+    /// `<bad> [<good>...]` revisions; empty starts a session without marks.
+    #[arg(value_name = "REV")]
+    pub(crate) revisions: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectRevisionArgs {
+    /// Revisions to mark; empty marks the current checkout.
+    #[arg(value_name = "REV")]
+    pub(crate) revisions: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectResetArgs {
+    /// Commit or branch to return to instead of the original branch.
+    #[arg(value_name = "COMMIT")]
+    pub(crate) commit: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectPassthroughArgs {
+    /// Arguments forwarded verbatim to `git bisect`.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ARG"
+    )]
+    pub(crate) args: Vec<OsString>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectReplayArgs {
+    /// Saved `git bisect log` file.
+    #[arg(value_name = "LOGFILE", allow_hyphen_values = true)]
+    pub(crate) file: OsString,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct BisectRunArgs {
+    /// Command and arguments to run for each step.
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "CMD",
+        required = true
+    )]
+    pub(crate) command: Vec<OsString>,
+}
+
+/// Split an alias value using Git's `split_cmdline` rules.
+///
+/// Unquoted whitespace separates arguments, single quotes are literal, double quotes allow
+/// backslash escapes, and a backslash outside quotes escapes the next byte. Returns `None` for an
+/// unterminated quote or a trailing backslash, which Git also rejects.
+#[cfg(unix)]
+pub(crate) fn split_alias(value: &[u8]) -> Option<Vec<OsString>> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut arguments = Vec::new();
+    let mut current = Vec::new();
+    let mut quoted: Option<u8> = None;
+    let mut started = false;
+    let mut index = 0;
+    while index < value.len() {
+        let byte = value[index];
+        match quoted {
+            Some(quote) => {
+                if byte == quote {
+                    quoted = None;
+                    index += 1;
+                } else if byte == b'\\' && quote != b'\'' {
+                    index += 1;
+                    let escaped = *value.get(index)?;
+                    current.push(escaped);
+                    index += 1;
+                } else {
+                    current.push(byte);
+                    index += 1;
+                }
+            }
+            None => {
+                if byte.is_ascii_whitespace() {
+                    if started {
+                        arguments.push(OsString::from_vec(std::mem::take(&mut current)));
+                        started = false;
+                    }
+                    index += 1;
+                } else if byte == b'\'' || byte == b'"' {
+                    quoted = Some(byte);
+                    started = true;
+                    index += 1;
+                } else if byte == b'\\' {
+                    index += 1;
+                    let escaped = *value.get(index)?;
+                    current.push(escaped);
+                    started = true;
+                    index += 1;
+                } else {
+                    current.push(byte);
+                    started = true;
+                    index += 1;
+                }
+            }
+        }
+    }
+    if quoted.is_some() {
+        return None;
+    }
+    if started {
+        arguments.push(OsString::from_vec(current));
+    }
+    Some(arguments)
 }
 
 #[derive(Args)]
