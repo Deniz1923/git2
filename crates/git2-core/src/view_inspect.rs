@@ -14,7 +14,10 @@ use std::path::Path;
 
 use bstr::BString;
 
-use crate::diff::{self, DiffStatReport, Side, SideFile};
+use crate::diff::{
+    self, DiffAlgorithm, DiffFormat, DiffStatReport, RenderOptions, RewriteMode, Side, SideFile,
+    WordDiffMode,
+};
 use crate::object::{ObjectFormat, ObjectKind, hash_object_in};
 use crate::oplog::escape_message_bytes;
 use crate::paths::CheckedRoot;
@@ -28,8 +31,56 @@ use crate::store::ObjectStore;
 use crate::transaction::{RecoveryRepository, escape_path_bytes};
 use crate::{Error, Result};
 
+/// Rendering options for `git2 diff --view`.
+#[derive(Debug, Clone)]
+pub struct ViewRenderOptions<'a> {
+    /// Preferred `--stat` width.
+    pub stat_width: usize,
+    /// Primary output format.
+    pub format: DiffFormat,
+    /// Emit a unified patch when no other format suppresses it.
+    pub patch: bool,
+    /// Append `--summary` lines.
+    pub summary: bool,
+    /// Emit only `--shortstat`.
+    pub shortstat: bool,
+    /// Number of context lines.
+    pub unified: usize,
+    /// Rename/copy detection mode.
+    pub renames: RewriteMode,
+    /// Rename similarity threshold.
+    pub rename_threshold: Option<f32>,
+    /// Copy similarity threshold.
+    pub copy_threshold: Option<f32>,
+    /// Word-diff mode.
+    pub word_diff: WordDiffMode,
+    /// Optional custom word regex.
+    pub word_diff_regex: Option<&'a str>,
+    /// Line diff algorithm.
+    pub algorithm: DiffAlgorithm,
+}
+
+impl Default for ViewRenderOptions<'_> {
+    fn default() -> Self {
+        Self {
+            stat_width: 80,
+            format: DiffFormat::Patch,
+            patch: true,
+            summary: false,
+            shortstat: false,
+            unified: 3,
+            renames: RewriteMode::Renames,
+            rename_threshold: None,
+            copy_threshold: None,
+            word_diff: WordDiffMode::None,
+            word_diff_regex: None,
+            algorithm: DiffAlgorithm::Myers,
+        }
+    }
+}
+
 /// Options for one read-only view diff.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ViewDiffOptions<'a> {
     /// The baseline recovery view (`--view <id|prefix>`).
     pub base_view: ContentId,
@@ -39,6 +90,29 @@ pub struct ViewDiffOptions<'a> {
     pub stat: bool,
     /// Optional CWD-relative Git pathspec filters.
     pub paths: &'a [OsString],
+    /// Rich patch/format options.
+    pub render: ViewRenderOptions<'a>,
+}
+
+impl ViewDiffOptions<'_> {
+    fn render_options(&self) -> RenderOptions {
+        RenderOptions {
+            stat: self.stat,
+            stat_width: self.render.stat_width,
+            format: self.render.format,
+            patch: self.render.patch,
+            summary: self.render.summary,
+            shortstat: self.render.shortstat,
+            unified: self.render.unified,
+            renames: self.render.renames,
+            rename_threshold: self.render.rename_threshold,
+            copy_threshold: self.render.copy_threshold,
+            word_diff: self.render.word_diff,
+            word_diff_regex: self.render.word_diff_regex.map(ToOwned::to_owned),
+            algorithm: self.render.algorithm,
+            worktree_new: false,
+        }
+    }
 }
 
 /// Structured file entry inside [`ViewMetadataReport`].
@@ -421,12 +495,14 @@ pub fn diff_views(
         append_metadata_diff(&base, &target_view, &mut out);
     }
 
-    let prepared = diff::prepare_patches(&old_side, &new_side, &Pathspec::default())?;
-    let rendered = if options.stat {
-        diff::render_stat(&prepared)
-    } else {
-        diff::render_unified(&prepared)
-    };
+    let render = options.render_options();
+    let prepared = diff::prepare_patches(
+        &old_side,
+        &new_side,
+        &Pathspec::default(),
+        &render.patch_options(),
+    )?;
+    let rendered = diff::render_output(&prepared, &render)?;
     if !out.is_empty() && !rendered.is_empty() {
         out.push(b'\n');
     }
@@ -465,7 +541,13 @@ pub fn diff_views_stat(
             .map(|(repo, max)| (repo.workdir(), *max)),
         &specs,
     )?;
-    let prepared = diff::prepare_patches(&old_side, &new_side, &Pathspec::default())?;
+    let render = options.render_options();
+    let prepared = diff::prepare_patches(
+        &old_side,
+        &new_side,
+        &Pathspec::default(),
+        &render.patch_options(),
+    )?;
     let diff_stat = diff::report_from_patches(&prepared);
     let meta = if specs.is_empty() {
         collect_metadata_changes(&base, &target_view)
@@ -580,6 +662,7 @@ fn build_sides(
                     mode: file_kind_mode(left.kind),
                     oid: hash_object_in(ObjectKind::Blob, &data, format),
                     data,
+                    binary: None,
                 },
             );
         }
@@ -595,6 +678,7 @@ fn build_sides(
                     mode: file_kind_mode(right.kind),
                     oid: hash_object_in(ObjectKind::Blob, &data, format),
                     data,
+                    binary: None,
                 },
             );
         }

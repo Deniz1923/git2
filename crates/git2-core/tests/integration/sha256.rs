@@ -256,6 +256,7 @@ fn sha256_log_diff_show_render_full_and_abbreviated_ids() {
         stat: false,
         commits: &[],
         paths: &[],
+        ..git2_core::diff::DiffOptions::default()
     };
     let diff = git2_core::diff::diff(&local(dir.path()), dir.path(), &options).unwrap();
     let git_diff = git_command(dir.path(), &["diff"]).output().unwrap().stdout;

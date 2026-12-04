@@ -170,6 +170,8 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     assert!(log_str.contains("offline commit"));
     assert!(log_str.contains("v1"));
 
+    verify_offline_rich_log(dir.path(), &no_path);
+
     verify_offline_diff_show(dir.path(), &no_path);
 
     assert!(git2(dir.path(), &["checkpoint"], &no_path).status.success());
@@ -188,6 +190,8 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     verify_offline_redo(dir.path(), &no_path);
 
     verify_offline_clean(dir.path(), &no_path);
+    verify_offline_rm(dir.path(), &no_path);
+    verify_offline_mv(dir.path(), &no_path);
     verify_offline_stash(dir.path(), &no_path);
     verify_offline_branch_switch_tag(dir.path(), &no_path);
     verify_offline_checkout(dir.path(), &no_path);
@@ -254,6 +258,27 @@ fn verify_offline_init(repo_dir: &Path, no_path: &[(&str, &str)]) {
             .is_none(),
         "git2 init must not copy Git's sample hooks"
     );
+}
+
+fn verify_offline_rich_log(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let output = git2(
+        repo_dir,
+        &[
+            "log",
+            "--graph",
+            "--oneline",
+            "--all",
+            "--decorate=short",
+            "-2",
+        ],
+        no_path,
+    );
+    assert!(
+        output.status.success(),
+        "rich log: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("offline commit"));
 }
 
 fn verify_offline_pathspecs(repo_dir: &Path, no_path: &[(&str, &str)]) {
@@ -396,6 +421,51 @@ fn verify_offline_clean(repo_dir: &Path, no_path: &[(&str, &str)]) {
     );
 }
 
+// `rm` must remove tracked paths and restore them on undo with no installed git on PATH.
+fn verify_offline_rm(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    fs::write(repo_dir.join("offline-rm.txt"), b"offline rm\n").unwrap();
+    assert!(
+        git2(repo_dir, &["add", "--", "offline-rm.txt"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(repo_dir, &["commit", "-m", "offline rm"], no_path)
+            .status
+            .success()
+    );
+
+    let dry = git2(repo_dir, &["rm", "-n", "--", "offline-rm.txt"], no_path);
+    assert!(
+        dry.status.success(),
+        "rm -n: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(dry.stdout).unwrap(),
+        "rm 'offline-rm.txt'\n"
+    );
+    assert!(repo_dir.join("offline-rm.txt").exists());
+
+    let removed = git2(repo_dir, &["rm", "--", "offline-rm.txt"], no_path);
+    assert!(
+        removed.status.success(),
+        "rm: {}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(removed.stdout).unwrap(),
+        "rm 'offline-rm.txt'\n"
+    );
+    assert!(!repo_dir.join("offline-rm.txt").exists());
+
+    assert!(git2(repo_dir, &["undo"], no_path).status.success());
+    assert_eq!(
+        fs::read(repo_dir.join("offline-rm.txt")).unwrap(),
+        b"offline rm\n"
+    );
+}
+
 fn verify_offline_diff_show(repo_dir: &Path, no_path: &[(&str, &str)]) {
     let diff = git2(repo_dir, &["diff"], no_path);
     assert!(
@@ -412,11 +482,29 @@ fn verify_offline_diff_show(repo_dir: &Path, no_path: &[(&str, &str)]) {
     );
     assert!(staged.stdout.is_empty());
 
+    let name_status = git2(repo_dir, &["diff", "--cached", "--name-status"], no_path);
+    assert!(
+        name_status.status.success(),
+        "diff --name-status: {}",
+        String::from_utf8_lossy(&name_status.stderr)
+    );
+    let word_diff = git2(repo_dir, &["diff", "--word-diff=plain"], no_path);
+    assert!(
+        word_diff.status.success(),
+        "diff --word-diff=plain: {}",
+        String::from_utf8_lossy(&word_diff.stderr)
+    );
     let show = git2(repo_dir, &["show", "HEAD"], no_path);
     assert!(
         show.status.success(),
         "show: {}",
         String::from_utf8_lossy(&show.stderr)
+    );
+    let show_stat = git2(repo_dir, &["show", "--stat", "HEAD"], no_path);
+    assert!(
+        show_stat.status.success(),
+        "show --stat: {}",
+        String::from_utf8_lossy(&show_stat.stderr)
     );
     assert!(
         String::from_utf8(show.stdout)
@@ -772,4 +860,64 @@ fn verify_offline_milestone21(repo_dir: &Path, no_path: &[(&str, &str)]) {
         .status
         .success()
     );
+}
+
+// `mv` must rename tracked files and undo them without any installed git on PATH.
+fn verify_offline_mv(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    fs::write(repo_dir.join("offline-mv.txt"), b"offline move\n").unwrap();
+    let added = git2(repo_dir, &["add", "offline-mv.txt"], no_path);
+    assert!(
+        added.status.success(),
+        "add: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let committed = git2(repo_dir, &["commit", "-m", "offline mv"], no_path);
+    assert!(
+        committed.status.success(),
+        "commit: {}",
+        String::from_utf8_lossy(&committed.stderr)
+    );
+
+    let dry = git2(
+        repo_dir,
+        &["mv", "-n", "--", "offline-mv.txt", "offline-moved.txt"],
+        no_path,
+    );
+    assert!(
+        dry.status.success(),
+        "mv -n: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(dry.stdout).unwrap(),
+        "Checking rename of 'offline-mv.txt' to 'offline-moved.txt'\nRenaming offline-mv.txt to offline-moved.txt\n"
+    );
+    assert!(repo_dir.join("offline-mv.txt").exists());
+
+    let moved = git2(
+        repo_dir,
+        &["mv", "-v", "--", "offline-mv.txt", "offline-moved.txt"],
+        no_path,
+    );
+    assert!(
+        moved.status.success(),
+        "mv: {}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(moved.stdout).unwrap(),
+        "Renaming offline-mv.txt to offline-moved.txt\n"
+    );
+    assert!(!repo_dir.join("offline-mv.txt").exists());
+    assert_eq!(
+        fs::read(repo_dir.join("offline-moved.txt")).unwrap(),
+        b"offline move\n"
+    );
+
+    assert!(git2(repo_dir, &["undo"], no_path).status.success());
+    assert_eq!(
+        fs::read(repo_dir.join("offline-mv.txt")).unwrap(),
+        b"offline move\n"
+    );
+    assert!(!repo_dir.join("offline-moved.txt").exists());
 }

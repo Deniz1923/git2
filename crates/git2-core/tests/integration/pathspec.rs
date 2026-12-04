@@ -404,6 +404,7 @@ fn diff_pathspec_magic_matches_git() {
                     stat,
                     commits: &[],
                     paths: &paths,
+                    ..DiffOptions::default()
                 },
             )
             .unwrap();
@@ -429,6 +430,7 @@ fn diff_pathspec_magic_matches_git() {
             stat: false,
             commits: &[],
             paths: &paths,
+            ..DiffOptions::default()
         },
     )
     .unwrap();

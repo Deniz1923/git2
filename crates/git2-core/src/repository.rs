@@ -386,9 +386,9 @@ impl LocalRepository {
         }
 
         // In-progress state is per worktree; shared repository-format state lives below the
-        // common directory.
+        // common directory. A bisect session (`BISECT_*` and `refs/bisect/*`) is a supported
+        // ongoing state: git2 commands must keep working during it, exactly like Git.
         for state in [
-            "BISECT_LOG",
             "CHERRY_PICK_HEAD",
             "MERGE_HEAD",
             "REVERT_HEAD",

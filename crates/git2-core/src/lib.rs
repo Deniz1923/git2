@@ -8,6 +8,8 @@
 #[cfg(unix)]
 pub mod amend;
 #[cfg(unix)]
+pub mod bisect;
+#[cfg(unix)]
 pub mod branch;
 #[cfg(unix)]
 pub mod checkout;
@@ -36,11 +38,16 @@ pub mod init;
 pub mod json;
 #[cfg(unix)]
 pub mod log;
+mod log_graph;
+#[cfg(unix)]
+pub mod mv;
 #[cfg(unix)]
 pub mod network;
 pub mod object;
 #[cfg(unix)]
 pub mod oplog;
+#[cfg(unix)]
+pub mod patches;
 #[cfg(unix)]
 pub mod paths;
 #[cfg(unix)]
@@ -72,6 +79,8 @@ pub mod restore_view_path;
 #[cfg(unix)]
 pub mod retention;
 #[cfg(unix)]
+pub mod rm;
+#[cfg(unix)]
 pub mod show;
 #[cfg(unix)]
 pub mod sidecar;
@@ -89,6 +98,8 @@ pub mod statcache;
 pub mod status;
 pub mod store;
 #[cfg(unix)]
+pub mod submodule;
+#[cfg(unix)]
 pub mod switch;
 #[cfg(unix)]
 pub mod tag;
@@ -101,6 +112,8 @@ pub mod undo;
 pub mod verify;
 #[cfg(unix)]
 pub mod view_inspect;
+#[cfg(unix)]
+pub mod worktree;
 
 #[cfg(unix)]
 pub use commit::CommitOptions;

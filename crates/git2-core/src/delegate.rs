@@ -266,6 +266,16 @@ pub(crate) fn edit_todo_delegated(recovery: &RecoveryRepository, kind: &str) -> 
     }
 }
 
+#[doc(hidden)]
+pub fn skip_delegated_with_hook(
+    recovery: &RecoveryRepository,
+    kind: &str,
+    git_args: &[OsString],
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    skip_delegated_with_mode(recovery, kind, git_args, false, hook)
+}
+
 /// Abort a stopped delegated command by rolling its record back to the original view.
 ///
 /// # Errors

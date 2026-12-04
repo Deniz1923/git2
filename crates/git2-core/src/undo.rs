@@ -23,6 +23,8 @@ use crate::{DivergedDetails, Error, HorizonDetails, PendingDetails, Result};
 pub struct UndoOutcome {
     pub operation_id: ContentId,
     pub restored_view: ContentId,
+    /// Kept `.git/modules/<name>` directories for an undone `submodule add`.
+    pub kept_submodule_modules: Vec<BString>,
 }
 
 /// Plan a read-only preview for `git2 undo` without modifying Git or sidecar state.
@@ -113,10 +115,11 @@ pub fn apply_with_hook(
     repo: &LocalRepository,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<UndoOutcome> {
-    let (operation_id, restored_view) = apply_for(repo, false, hook)?;
+    let (operation_id, restored_view, kept_submodule_modules) = apply_for(repo, false, hook)?;
     Ok(UndoOutcome {
         operation_id,
         restored_view,
+        kept_submodule_modules,
     })
 }
 
@@ -124,15 +127,52 @@ pub(crate) fn apply_for(
     repo: &LocalRepository,
     reapply: bool,
     mut hook: impl FnMut(Failpoint) -> Result<()>,
-) -> Result<(ContentId, ContentId)> {
+) -> Result<(ContentId, ContentId, Vec<BString>)> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     reject_pending(&store)?;
     repo.import_external_changes_locked(&store, &lock)?;
     let plan = plan_with_store(repo, &store, reapply, || hook(Failpoint::BeforeRestorePlan))?;
     restore::ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
+    // Undoing a `submodule add` must also remove the nested worktree that the delegated Git
+    // command created. Nested contents are outside recovery views but a leftover populated
+    // directory would become an untracked nested repository that post-undo capture refuses.
+    // Refuse dirty submodules first so this cleanup never discards uncommitted work.
+    let mut kept_submodule_modules = Vec::new();
+    if !reapply {
+        let created = submodule_cleanup_paths(&store)?;
+        if !created.is_empty() {
+            let artifacts = crate::submodule::module_locations(repo.workdir(), &created);
+            // Prove the absorbed layout before touching anything: a non-absorbed worktree keeps
+            // its only copy of nested history, and `.git/modules/<name>` is always kept.
+            crate::submodule::ensure_removable_submodule_worktrees(
+                repo.workdir(),
+                repo.common_dir(),
+                &artifacts,
+            )?;
+            crate::submodule::ensure_submodules_clean(repo.workdir(), &created)?;
+            crate::submodule::remove_created_submodule_worktrees(
+                repo.workdir(),
+                repo.common_dir(),
+                &artifacts,
+            )?;
+            kept_submodule_modules = artifacts.iter().map(|(_, name)| name.clone()).collect();
+        }
+    }
     let operation = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
-    Ok((operation, plan.target_view))
+    Ok((operation, plan.target_view, kept_submodule_modules))
+}
+
+/// Gitlink paths created by the selected `submodule add` operation, if it is one.
+fn submodule_cleanup_paths(store: &RecoveryStore) -> Result<Vec<BString>> {
+    let operation = store.read_operation(store.head()?)?;
+    let OperationKind::Git2(command) = &operation.kind else {
+        return Ok(Vec::new());
+    };
+    if command.as_slice() != b"submodule add" && !command.starts_with(b"submodule add ") {
+        return Ok(Vec::new());
+    }
+    crate::submodule::added_gitlinks(store, operation.before, operation.after)
 }
 
 /// Pick the operation an `undo`-family command acts on.
