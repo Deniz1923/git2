@@ -366,6 +366,90 @@ pub fn format_message_line(operation: &Operation) -> Option<String> {
         .map(|message| format!("  message: {}", escape_message_bytes(message.as_ref())))
 }
 
+/// Format one `--oneline` record with a small local palette.
+#[must_use]
+pub fn format_oneline_colored(entry: &OplogEntry, palette: &crate::color::Palette) -> Vec<u8> {
+    let hex = entry.id.to_hex();
+    let mut out = Vec::new();
+    crate::color::Palette::paint(
+        &mut out,
+        &palette.oplog_id,
+        &hex.as_bytes()[..SHORT_PREFIX_HEX_LEN],
+    );
+    out.push(b' ');
+    out.extend_from_slice(entry.operation.timestamp_seconds.to_string().as_bytes());
+    out.push(b' ');
+    crate::color::Palette::paint(
+        &mut out,
+        &palette.oplog_kind,
+        kind_label(&entry.operation.kind).as_bytes(),
+    );
+    out.push(b' ');
+    crate::color::Palette::paint(
+        &mut out,
+        &palette.oplog_summary,
+        entry.summary.oneline().as_bytes(),
+    );
+    if let Some(message) = &entry.operation.message {
+        out.extend_from_slice(b" # ");
+        crate::color::Palette::paint(
+            &mut out,
+            &palette.oplog_message,
+            escape_message_bytes(message.as_ref()).as_bytes(),
+        );
+    }
+    out
+}
+
+/// Format the default operation record with a small local palette.
+#[must_use]
+pub fn format_default_line_colored(entry: &OplogEntry, palette: &crate::color::Palette) -> Vec<u8> {
+    let mut out = Vec::new();
+    crate::color::Palette::paint(&mut out, &palette.oplog_id, entry.id.to_hex().as_bytes());
+    out.extend_from_slice(format!(" {} ", entry.operation.timestamp_seconds).as_bytes());
+    crate::color::Palette::paint(
+        &mut out,
+        &palette.oplog_kind,
+        kind_label(&entry.operation.kind).as_bytes(),
+    );
+    out.extend_from_slice(
+        format!(" {} -> {}", entry.operation.before, entry.operation.after).as_bytes(),
+    );
+    out
+}
+
+/// Format the summary line with a small local palette.
+#[must_use]
+pub fn format_summary_line_colored(
+    summary: &ChangeSummary,
+    palette: &crate::color::Palette,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    crate::color::Palette::paint(
+        &mut out,
+        &palette.oplog_summary,
+        format_summary_line(summary).as_bytes(),
+    );
+    out
+}
+
+/// Format the optional message line with a small local palette.
+#[must_use]
+pub fn format_message_line_colored(
+    operation: &Operation,
+    palette: &crate::color::Palette,
+) -> Option<Vec<u8>> {
+    operation.message.as_ref().map(|message| {
+        let mut out = Vec::new();
+        crate::color::Palette::paint(
+            &mut out,
+            &palette.oplog_message,
+            format!("  message: {}", escape_message_bytes(message.as_ref())).as_bytes(),
+        );
+        out
+    })
+}
+
 pub(crate) fn escape_message_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {

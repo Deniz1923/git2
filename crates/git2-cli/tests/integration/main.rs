@@ -9,6 +9,8 @@ mod clean_cli;
 #[cfg(unix)]
 mod cli;
 #[cfg(unix)]
+mod color_pager_cli;
+#[cfg(unix)]
 mod commit_amend_cli;
 #[cfg(unix)]
 mod commit_log_cli;

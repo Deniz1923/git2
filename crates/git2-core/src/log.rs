@@ -249,6 +249,8 @@ pub struct LogQuery {
     pub graph: bool,
     /// Show `--stat` summaries.
     pub stat: bool,
+    /// Diffstat width. `log --graph` subtracts the graph prefix width before rendering.
+    pub stat_width: usize,
     /// Show unified patches.
     pub patch: bool,
     /// Show changed paths only.
@@ -273,6 +275,8 @@ pub struct LogQuery {
     pub renames: RewriteMode,
     /// Optional rename similarity threshold in `0.0..=1.0`.
     pub rename_threshold: Option<f32>,
+    /// Terminal color palette, or `None` for uncolored output.
+    pub palette: Option<crate::color::Palette>,
 }
 
 impl Default for LogQuery {
@@ -302,6 +306,7 @@ impl Default for LogQuery {
             stdout_is_tty: false,
             graph: false,
             stat: false,
+            stat_width: 80,
             patch: false,
             name_only: false,
             name_status: false,
@@ -314,6 +319,7 @@ impl Default for LogQuery {
             until: None,
             renames: RewriteMode::Renames,
             rename_threshold: None,
+            palette: None,
         }
     }
 }
@@ -722,7 +728,12 @@ impl Engine<'_> {
         }
     }
 
-    fn diff_sections(&mut self, commit: &Commit, query: &LogQuery) -> Result<Vec<u8>> {
+    fn diff_sections(
+        &mut self,
+        commit: &Commit,
+        query: &LogQuery,
+        graph_width: Option<usize>,
+    ) -> Result<Vec<u8>> {
         if !(query.stat || query.patch || query.name_only || query.name_status) {
             return Ok(Vec::new());
         }
@@ -742,9 +753,11 @@ impl Engine<'_> {
             stat: false,
             patch: false,
             format,
+            stat_width: query.stat_width.saturating_sub(graph_width.unwrap_or(0)),
             renames: query.renames,
             rename_threshold: query.rename_threshold,
             paths: &query.paths,
+            palette: query.palette.as_ref(),
             ..DiffOptions::default()
         };
         if names {
@@ -1413,7 +1426,13 @@ fn write_graph_entries<W: Write>(
     decorations: &Decorations,
     decorate_mode: Decorate,
 ) -> Result<()> {
-    let mut graph = graph::Graph::new();
+    let mut graph = graph::Graph::with_colors(
+        query
+            .palette
+            .as_ref()
+            .map(|palette| palette.graph_colors.clone())
+            .unwrap_or_default(),
+    );
     let mut previous_missing_newline = false;
     for (index, entry) in entries.iter().enumerate() {
         let parents = engine
@@ -1431,8 +1450,14 @@ fn write_graph_entries<W: Write>(
             }
             out.write_all(b"\n")?;
         }
-        let (text, sections, separator) =
-            render_commit_parts(engine, entry, query, decorations, decorate_mode)?;
+        let (text, sections, separator) = render_commit_parts(
+            engine,
+            entry,
+            query,
+            decorations,
+            decorate_mode,
+            Some(graph.width()),
+        )?;
         write_graph_text(out, &mut graph, &text)?;
         if !sections.is_empty() {
             if separator {
@@ -1510,7 +1535,7 @@ fn write_one<W: Write>(
     decorate_mode: Decorate,
     previous: bool,
 ) -> Result<()> {
-    let rendered = render_commit(engine, entry, query, decorations, decorate_mode)?;
+    let rendered = render_commit(engine, entry, query, decorations, decorate_mode, None)?;
     let multiline = matches!(
         query.format,
         LogFormat::Medium | LogFormat::Short | LogFormat::Full | LogFormat::Fuller | LogFormat::Raw
@@ -1536,39 +1561,50 @@ fn render_commit_parts(
     query: &LogQuery,
     decorations: &Decorations,
     decorate_mode: Decorate,
+    graph_width: Option<usize>,
 ) -> Result<(Vec<u8>, Vec<u8>, bool)> {
     let raw_decoration = decorations.for_commit(entry.oid);
-    let decoration = if decorate_mode == Decorate::None {
-        &b""[..]
+    let decoration: &[DecoPart] = if decorate_mode == Decorate::None {
+        &[]
     } else {
         raw_decoration
     };
     let mut out = Vec::new();
     match &query.format {
         LogFormat::Oneline => {
-            if query.oneline_full {
-                out.extend_from_slice(entry.oid.to_hex().as_bytes());
+            let hex = if query.oneline_full {
+                entry.oid.to_hex()
             } else {
-                out.extend_from_slice(short_hex(entry.oid, query.abbrev).as_bytes());
-            }
-            append_paren_decoration(&mut out, decoration);
+                short_hex(entry.oid, query.abbrev)
+            };
+            append_colored(
+                &mut out,
+                query.palette.as_ref().map(|p| p.diff_commit.as_slice()),
+                hex.as_bytes(),
+            );
+            append_paren_decoration(&mut out, decoration, query.palette.as_ref());
             out.push(b' ');
             out.extend_from_slice(&subject(entry.commit.message.as_slice()));
             out.push(b'\n');
         }
         LogFormat::OnelinePretty => {
-            if query.abbrev_header {
-                out.extend_from_slice(short_hex(entry.oid, query.abbrev).as_bytes());
+            let hex = if query.abbrev_header {
+                short_hex(entry.oid, query.abbrev)
             } else {
-                out.extend_from_slice(entry.oid.to_hex().as_bytes());
-            }
-            append_paren_decoration(&mut out, decoration);
+                entry.oid.to_hex()
+            };
+            append_colored(
+                &mut out,
+                query.palette.as_ref().map(|p| p.diff_commit.as_slice()),
+                hex.as_bytes(),
+            );
+            append_paren_decoration(&mut out, decoration, query.palette.as_ref());
             out.push(b' ');
             out.extend_from_slice(&subject(entry.commit.message.as_slice()));
             out.push(b'\n');
         }
         LogFormat::Short => {
-            append_commit_line(&mut out, entry, query, decoration);
+            append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
             append_merge_line(&mut out, entry, query);
             out.extend_from_slice(b"Author: ");
             out.extend_from_slice(entry.commit.author.name.as_slice());
@@ -1578,7 +1614,7 @@ fn render_commit_parts(
             append_message(&mut out, entry.commit.message.as_slice());
         }
         LogFormat::Medium => {
-            append_commit_line(&mut out, entry, query, decoration);
+            append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
             append_merge_line(&mut out, entry, query);
             out.extend_from_slice(b"Author: ");
             out.extend_from_slice(entry.commit.author.name.as_slice());
@@ -1590,7 +1626,7 @@ fn render_commit_parts(
             append_message(&mut out, entry.commit.message.as_slice());
         }
         LogFormat::Full => {
-            append_commit_line(&mut out, entry, query, decoration);
+            append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
             append_merge_line(&mut out, entry, query);
             out.extend_from_slice(b"Author: ");
             append_identity(&mut out, &entry.commit.author);
@@ -1600,7 +1636,7 @@ fn render_commit_parts(
             append_message(&mut out, entry.commit.message.as_slice());
         }
         LogFormat::Fuller => {
-            append_commit_line(&mut out, entry, query, decoration);
+            append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
             append_merge_line(&mut out, entry, query);
             out.extend_from_slice(b"Author:     ");
             append_identity(&mut out, &entry.commit.author);
@@ -1614,8 +1650,13 @@ fn render_commit_parts(
             append_message(&mut out, entry.commit.message.as_slice());
         }
         LogFormat::Raw => {
-            out.extend_from_slice(b"commit ");
-            out.extend_from_slice(entry.oid.to_hex().as_bytes());
+            let mut line = b"commit ".to_vec();
+            line.extend_from_slice(entry.oid.to_hex().as_bytes());
+            append_colored(
+                &mut out,
+                query.palette.as_ref().map(|p| p.diff_commit.as_slice()),
+                &line,
+            );
             out.push(b'\n');
             out.extend_from_slice(b"tree ");
             out.extend_from_slice(entry.commit.tree.to_hex().as_bytes());
@@ -1643,7 +1684,7 @@ fn render_commit_parts(
         }
     }
 
-    let sections = engine.diff_sections(&entry.commit, query)?;
+    let sections = engine.diff_sections(&entry.commit, query, graph_width)?;
     Ok((
         out,
         sections,
@@ -1658,9 +1699,16 @@ fn render_commit(
     query: &LogQuery,
     decorations: &Decorations,
     decorate_mode: Decorate,
+    graph_width: Option<usize>,
 ) -> Result<Vec<u8>> {
-    let (mut out, sections, separator) =
-        render_commit_parts(engine, entry, query, decorations, decorate_mode)?;
+    let (mut out, sections, separator) = render_commit_parts(
+        engine,
+        entry,
+        query,
+        decorations,
+        decorate_mode,
+        graph_width,
+    )?;
     if !sections.is_empty() {
         if separator {
             out.push(b'\n');
@@ -1670,14 +1718,21 @@ fn render_commit(
     Ok(out)
 }
 
-fn append_commit_line(out: &mut Vec<u8>, entry: &LogEntry, query: &LogQuery, decoration: &[u8]) {
-    out.extend_from_slice(b"commit ");
+fn append_commit_line(
+    out: &mut Vec<u8>,
+    entry: &LogEntry,
+    query: &LogQuery,
+    decoration: &[DecoPart],
+    palette: Option<&crate::color::Palette>,
+) {
+    let mut line = b"commit ".to_vec();
     if query.abbrev_header {
-        out.extend_from_slice(short_hex(entry.oid, query.abbrev).as_bytes());
+        line.extend_from_slice(short_hex(entry.oid, query.abbrev).as_bytes());
     } else {
-        out.extend_from_slice(entry.oid.to_hex().as_bytes());
+        line.extend_from_slice(entry.oid.to_hex().as_bytes());
     }
-    append_paren_decoration(out, decoration);
+    append_colored(out, palette.map(|p| p.diff_commit.as_slice()), &line);
+    append_paren_decoration(out, decoration, palette);
     out.push(b'\n');
 }
 
@@ -1730,13 +1785,51 @@ fn append_message(out: &mut Vec<u8>, message: &[u8]) {
     }
 }
 
-fn append_paren_decoration(out: &mut Vec<u8>, decoration: &[u8]) {
+fn append_colored(out: &mut Vec<u8>, color: Option<&[u8]>, text: &[u8]) {
+    if let Some(color) = color {
+        crate::color::Palette::paint(out, color, text);
+    } else {
+        out.extend_from_slice(text);
+    }
+}
+
+fn plain_decoration(decoration: &[DecoPart]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in decoration {
+        out.extend_from_slice(&part.text);
+    }
+    out
+}
+
+fn append_paren_decoration(
+    out: &mut Vec<u8>,
+    decoration: &[DecoPart],
+    palette: Option<&crate::color::Palette>,
+) {
     if decoration.is_empty() {
+        return;
+    }
+    if let Some(palette) = palette {
+        crate::color::Palette::paint(out, &palette.diff_commit, b" (");
+        for part in decoration {
+            let color = match part.kind {
+                DecoKind::Head => &palette.decorate_head,
+                DecoKind::Branch => &palette.decorate_branch,
+                DecoKind::RemoteBranch => &palette.decorate_remote_branch,
+                DecoKind::Tag | DecoKind::TagPrefix => &palette.decorate_tag,
+                DecoKind::Stash => &palette.decorate_stash,
+                DecoKind::Punct | DecoKind::Other => &palette.diff_commit,
+            };
+            crate::color::Palette::paint(out, color, &part.text);
+        }
+        crate::color::Palette::paint(out, &palette.diff_commit, b")");
         return;
     }
     out.push(b' ');
     out.push(b'(');
-    out.extend_from_slice(decoration);
+    for part in decoration {
+        out.extend_from_slice(&part.text);
+    }
     out.push(b')');
 }
 
@@ -1999,7 +2092,7 @@ fn expand_template(
     template: &str,
     entry: &LogEntry,
     query: &LogQuery,
-    decoration: &[u8],
+    decoration: &[DecoPart],
 ) {
     let bytes = template.as_bytes();
     let mut index = 0;
@@ -2091,8 +2184,8 @@ fn expand_template(
             b's' => out.extend_from_slice(&subject(entry.commit.message.as_slice())),
             b'b' => out.extend_from_slice(body(entry.commit.message.as_slice())),
             b'B' => out.extend_from_slice(entry.commit.message.as_slice()),
-            b'd' => append_paren_decoration(out, decoration),
-            b'D' => out.extend_from_slice(decoration),
+            b'd' => append_paren_decoration(out, decoration, query.palette.as_ref()),
+            b'D' => out.extend_from_slice(&plain_decoration(decoration)),
             b'n' => out.push(b'\n'),
             b'x' => {
                 if let Some(hex) = bytes.get(index..index + 2)
@@ -2115,13 +2208,37 @@ fn expand_template(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecoKind {
+    Head,
+    Branch,
+    RemoteBranch,
+    Tag,
+    TagPrefix,
+    Stash,
+    Other,
+    Punct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecoPart {
+    text: Vec<u8>,
+    kind: DecoKind,
+}
+
+impl DecoPart {
+    fn new(text: Vec<u8>, kind: DecoKind) -> Self {
+        Self { text, kind }
+    }
+}
+
 struct Decorations {
-    map: HashMap<GitOid, Vec<u8>>,
+    map: HashMap<GitOid, Vec<DecoPart>>,
 }
 
 impl Decorations {
     fn collect(repo: &LocalRepository, reader: &mut BoundedReader, mode: Decorate) -> Result<Self> {
-        let mut map: HashMap<GitOid, Vec<Vec<u8>>> = HashMap::new();
+        let mut map: HashMap<GitOid, Vec<DecoPart>> = HashMap::new();
         let meta = repo.meta_root()?;
         let all = refs::read_refs_with_prefix(&meta, b"refs/", repo.object_format())?;
         let mut refs_sorted: Vec<_> = all.into_iter().collect();
@@ -2129,7 +2246,7 @@ impl Decorations {
 
         let raw_head = meta.read_file_raw(b"HEAD", crate::recovery::MAX_CAS_BYTES as u64)?;
         let head_target = raw_head.as_deref().and_then(refs::direct_head_symref);
-        let mut head_label: Option<(GitOid, Vec<u8>)> = None;
+        let mut head_label: Option<(GitOid, Vec<DecoPart>)> = None;
         if let Some(target) = head_target.as_ref() {
             let short = target
                 .as_slice()
@@ -2140,17 +2257,22 @@ impl Decorations {
                 .find(|(name, _)| name.as_slice() == short)
                 && let Ok(commit) = refs::peel_to_commit(reader, *oid)
             {
-                let label = decoration_label(target.as_slice(), mode);
-                let mut value = b"HEAD -> ".to_vec();
-                value.extend_from_slice(&label);
-                head_label = Some((commit, value));
+                let mut label = vec![
+                    DecoPart::new(b"HEAD".to_vec(), DecoKind::Head),
+                    DecoPart::new(b" -> ".to_vec(), DecoKind::Punct),
+                ];
+                label.extend(decoration_label(target.as_slice(), mode));
+                head_label = Some((commit, label));
             }
         } else if let Some(raw) = raw_head.as_deref() {
             let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
             if let Ok(oid) = GitOid::from_hex(trimmed)
                 && let Ok(commit) = refs::peel_to_commit(reader, oid)
             {
-                head_label = Some((commit, b"HEAD".to_vec()));
+                head_label = Some((
+                    commit,
+                    vec![DecoPart::new(b"HEAD".to_vec(), DecoKind::Head)],
+                ));
             }
         }
 
@@ -2175,8 +2297,9 @@ impl Decorations {
             if skipped_head_ref.contains(short.as_slice()) {
                 continue;
             }
-            let label = decoration_label(&full, mode);
-            map.entry(commit).or_default().push(label);
+            map.entry(commit)
+                .or_default()
+                .extend(decoration_label(&full, mode));
         }
 
         let mut result = HashMap::new();
@@ -2185,58 +2308,73 @@ impl Decorations {
         }
         if let Some((commit, label)) = head_label {
             let existing = result.remove(&commit).unwrap_or_default();
-            let mut combined = Vec::new();
-            combined.extend_from_slice(&label);
+            let mut combined = label;
             if !existing.is_empty() {
-                combined.extend_from_slice(b", ");
-                combined.extend_from_slice(&existing);
+                combined.push(DecoPart::new(b", ".to_vec(), DecoKind::Punct));
+                combined.extend(existing);
             }
             result.insert(commit, combined);
         }
         Ok(Self { map: result })
     }
 
-    fn for_commit(&self, oid: GitOid) -> &[u8] {
+    fn for_commit(&self, oid: GitOid) -> &[DecoPart] {
         self.map.get(&oid).map_or(&[], Vec::as_slice)
     }
 }
 
-fn join_decorations(labels: Vec<Vec<u8>>) -> Vec<u8> {
+fn join_decorations(labels: Vec<DecoPart>) -> Vec<DecoPart> {
     let mut out = Vec::new();
-    for (index, label) in labels.into_iter().enumerate() {
-        if index != 0 {
-            out.extend_from_slice(b", ");
+    let mut wrote_ref = false;
+    let mut after_tag_prefix = false;
+    for label in labels {
+        if label.kind == DecoKind::Punct {
+            out.push(label);
+            after_tag_prefix = false;
+            continue;
         }
-        out.extend_from_slice(&label);
+        if label.kind == DecoKind::TagPrefix {
+            if wrote_ref {
+                out.push(DecoPart::new(b", ".to_vec(), DecoKind::Punct));
+            }
+            out.push(label);
+            after_tag_prefix = true;
+            continue;
+        }
+        if !after_tag_prefix && wrote_ref {
+            out.push(DecoPart::new(b", ".to_vec(), DecoKind::Punct));
+        }
+        out.push(label);
+        wrote_ref = true;
+        after_tag_prefix = false;
     }
     out
 }
 
-fn decoration_label(full: &[u8], mode: Decorate) -> Vec<u8> {
+fn decoration_label(full: &[u8], mode: Decorate) -> Vec<DecoPart> {
     let full_mode = mode == Decorate::Full;
     if let Some(name) = full.strip_prefix(b"refs/heads/") {
-        if full_mode {
-            return full.to_vec();
-        }
-        return name.to_vec();
+        let text = if full_mode { full } else { name };
+        return vec![DecoPart::new(text.to_vec(), DecoKind::Branch)];
     }
     if let Some(name) = full.strip_prefix(b"refs/tags/") {
-        let mut out = b"tag: ".to_vec();
-        if full_mode {
-            out.extend_from_slice(full);
-        } else {
-            out.extend_from_slice(name);
-        }
-        return out;
+        let text = if full_mode { full } else { name };
+        return vec![
+            DecoPart::new(b"tag: ".to_vec(), DecoKind::TagPrefix),
+            DecoPart::new(text.to_vec(), DecoKind::Tag),
+        ];
     }
     if let Some(name) = full.strip_prefix(b"refs/remotes/") {
-        if full_mode {
-            return full.to_vec();
-        }
-        return name.to_vec();
+        let text = if full_mode { full } else { name };
+        return vec![DecoPart::new(text.to_vec(), DecoKind::RemoteBranch)];
     }
-    if full_mode {
-        return full.to_vec();
+    if full == b"refs/stash" {
+        return vec![DecoPart::new(b"stash".to_vec(), DecoKind::Stash)];
     }
-    full.strip_prefix(b"refs/").unwrap_or(full).to_vec()
+    let text = if full_mode {
+        full
+    } else {
+        full.strip_prefix(b"refs/").unwrap_or(full)
+    };
+    vec![DecoPart::new(text.to_vec(), DecoKind::Other)]
 }

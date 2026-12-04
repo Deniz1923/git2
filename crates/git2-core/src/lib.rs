@@ -15,6 +15,7 @@ pub mod branch;
 pub mod checkout;
 #[cfg(unix)]
 pub mod clean;
+pub mod color;
 #[cfg(unix)]
 pub mod commit;
 #[cfg(unix)]
