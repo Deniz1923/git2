@@ -931,6 +931,7 @@ fn path_restore_staged_honors_shared_info_exclude_in_linked_worktree() {
             staged: true,
             worktree: false,
             source: Some("HEAD~1".to_owned()),
+            source_only: false,
         },
         &[OsString::from("secret.txt")],
     )

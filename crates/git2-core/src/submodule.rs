@@ -451,7 +451,7 @@ pub(crate) fn ensure_submodules_clean(workdir: &Path, targets: &[BString]) -> Re
             continue;
         }
         let args = [OsString::from("status"), OsString::from("--porcelain")];
-        let output = network::run_git_command(Some(&sub_dir), &args, true)?;
+        let output = network::run_git_command_for_parsing(Some(&sub_dir), &args)?;
         if !output.status.success() {
             return Err(Error::UnsupportedRepository(format!(
                 "could not inspect submodule {:?}: {}",

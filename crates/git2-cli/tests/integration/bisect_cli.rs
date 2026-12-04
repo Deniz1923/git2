@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -330,8 +329,7 @@ fn run_finds_the_same_first_bad_commit_as_git() {
     let script = b"#!/bin/sh\n! grep -q bug state.txt\n";
     for directory in [work.as_path(), oracle.path()] {
         let path = directory.join("check.sh");
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_executable_script(&path, script);
     }
 
     let start = git2(&work, &["bisect", "start", "HEAD", "HEAD~15"], &[]);

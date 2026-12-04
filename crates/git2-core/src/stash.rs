@@ -20,12 +20,14 @@ use crate::diff;
 use crate::object::{
     Commit, GitOid, ObjectFormat, ObjectKind, RawObject, Signature, Tree, TreeMode, hash_object_in,
 };
+use crate::paths::CheckedRoot;
 use crate::recovery::{ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View};
 use crate::reflog::{self, StashLogEntry};
 use crate::repository::{LocalRepository, decode_index};
 use crate::reset::{self, flatten_tree};
 use crate::restore::{
-    decode_view_index_readonly, ensure_no_foreign_locks, plan_prepared, verify_target_view,
+    capture_newly_unignored_files, decode_view_index_readonly, ensure_no_foreign_locks,
+    is_gitignore_path, plan_prepared, verify_target_view,
 };
 use crate::retention::{self, MAX_OBJECT_BYTES};
 use crate::stage::RepoFilter;
@@ -556,29 +558,38 @@ pub fn push_with_hook(
             unchanged_paths.insert(path.clone());
         }
     }
-    let target_files = stashed_worktree_files(
+    let target_files = reconcile_ignore_rules(
         repo,
         &store,
         &live_view,
-        &head_tree_map,
-        &unchanged_paths,
-        &untracked
-            .iter()
-            .map(|(path, _, _)| path.as_slice())
-            .collect::<BTreeSet<_>>(),
-        &live_index
-            .as_ref()
-            .map(|index| {
-                index
-                    .entries()
-                    .iter()
-                    .map(|entry| BString::from(entry.path(index).as_bytes()))
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default(),
-        &skip_worktree,
+        live_index.as_ref(),
+        stashed_worktree_files(
+            repo,
+            &store,
+            &live_view,
+            &head_tree_map,
+            &unchanged_paths,
+            &untracked
+                .iter()
+                .map(|(path, _, _)| path.as_slice())
+                .collect::<BTreeSet<_>>(),
+            &live_index
+                .as_ref()
+                .map(|index| {
+                    index
+                        .entries()
+                        .iter()
+                        .map(|entry| BString::from(entry.path(index).as_bytes()))
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default(),
+            &skip_worktree,
+            &target_index,
+            max_bytes,
+        )?,
         &target_index,
-        max_bytes,
+        policy,
+        &known_cas,
     )?;
 
     let target_view_id = build_target_view(
@@ -823,6 +834,56 @@ fn stashed_worktree_files(
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconcile_ignore_rules(
+    repo: &LocalRepository,
+    store: &RecoveryStore,
+    live_view: &View,
+    live_index: Option<&gix::index::State>,
+    target_files: Vec<FileRecord>,
+    target_index: &gix::index::State,
+    policy: crate::recovery::CapturePolicy,
+    known_cas: &BTreeSet<ContentId>,
+) -> Result<Vec<FileRecord>> {
+    let mut target_map: BTreeMap<BString, FileRecord> = target_files
+        .into_iter()
+        .map(|file| (file.path.clone(), file))
+        .collect();
+    let live_map = crate::restore::file_map(live_view);
+    let changed = live_view
+        .files
+        .iter()
+        .filter(|file| is_gitignore_path(file.path.as_slice()))
+        .any(|file| {
+            target_map
+                .get(&file.path)
+                .is_none_or(|target| target.content != file.content)
+        })
+        || target_map
+            .values()
+            .filter(|file| is_gitignore_path(file.path.as_slice()))
+            .any(|file| live_map.get(&file.path).map(|live| live.content) != Some(file.content));
+    if !changed {
+        return Ok(target_map.into_values().collect());
+    }
+    let worktree = CheckedRoot::open(repo.workdir())?;
+    let payloads = capture_newly_unignored_files(
+        repo,
+        store,
+        &worktree,
+        live_view,
+        live_index,
+        &mut target_map,
+        target_index,
+        policy,
+        None,
+    )?;
+    for payload in &payloads {
+        retention::persist_cas_with_known(store, payload, known_cas)?;
+    }
+    Ok(target_map.into_values().collect())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1157,6 +1218,16 @@ pub fn apply_with_hook(
     target_files.extend(pending_worktree_files);
     target_files.sort_by(|left, right| left.path.cmp(&right.path));
     target_files.dedup_by(|left, right| left.path == right.path);
+    target_files = reconcile_ignore_rules(
+        repo,
+        &store,
+        &live_view,
+        live_index.as_ref(),
+        target_files,
+        &target_index,
+        policy,
+        &known_cas,
+    )?;
 
     let (mut target_refs, command) = if pop {
         let (refs, _) = drop_refs(&live_view, position)?;

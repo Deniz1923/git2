@@ -1,5 +1,7 @@
 //! Native repository initialization command.
 
+use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
 use anyhow::bail;
@@ -54,7 +56,13 @@ pub(crate) fn run_init(args: &InitArgs) -> anyhow::Result<()> {
         } else {
             "Initialized empty"
         };
-        println!("{prefix} Git repository in {}/", outcome.git_dir.display());
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(prefix.as_bytes())?;
+        stdout.write_all(b" Git repository in ")?;
+        stdout.write_all(outcome.git_dir.as_os_str().as_bytes())?;
+        stdout.write_all(b"/\n")?;
+        stdout.flush()?;
+        drop(stdout);
         if let Some(adoption) = &outcome.adoption {
             print_adoption(adoption);
         }

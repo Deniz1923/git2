@@ -49,7 +49,11 @@ The core currently owns:
 - Git object-closure retention and explicit `checkpoint` capture;
 - immutable views, operation records, `.git/git2/horizon`, explicit `storage` reporting, and reachability-verified `gc`;
 - advisory locking, `.git/git2/statcache` incremental scans, multi-phase concurrency checks, and external-change import;
-- native reflog writes, GPG/SSH signing, opt-in client hooks, and deterministic two-column status modeling (with optional `-M` rename detection).
+- native reflog writes, GPG/SSH signing, opt-in client hooks, and deterministic two-column status modeling (with optional `-M` rename detection);
+- process-wide `context` for `-C`/`-c`/`--git-dir`/`--work-tree`/pager choices and `GIT_DIR`/`GIT_WORK_TREE` discovery;
+- the shared gix-backed revision resolver (`refs`) and Git pathspec engine (`pathspec`);
+- native repository initialization (`init`), journaled `rm`/`mv`, the strict `checkout` shim helpers, and editor/message preparation (`editor`);
+- the generic delegated wrapper (`delegate`), read-only plumbing (`plumbing`), patch workflows (`patches`), `range_diff`, worktree administration/archiving (`worktree`), and bisect (`bisect`).
 
 The core is private to this workspace before 1.0. Rust APIs may change freely; Git writes and documented recovery-format compatibility require explicit review.
 
@@ -57,10 +61,10 @@ The core is private to this workspace before 1.0. Rust APIs may change freely; G
 
 The CLI owns:
 
-- command-line parsing;
+- command-line parsing and global option/alias dispatch;
 - human and porcelain output;
 - error context;
-- orchestration such as importing external changes before showing status or operation history.
+- orchestration such as importing external changes before showing status or operation history, and forwarding delegated commands.
 
 Business rules and on-disk encodings do not belong in the CLI.
 
@@ -81,8 +85,11 @@ git2 implements the semantics that teach and distinguish the project, while reus
 | Packed object lookup | `gix` |
 | Index decoding and filter/attribute evaluation | `gix` |
 | Ignore/path traversal and status plumbing | `gix` |
+| Revision resolution | `gix` rev-parse with git2 ambiguity/abbreviation policy |
+| Pathspec matching | `gix` pathspec with git2 magic/escape policy |
 | SHA-1 and SHA-256 compression/digests | focused Rust crates |
 | Clone, fetch, pull, push, remote transport, and multi-step history (`merge`, `rebase`, `cherry-pick`, `revert`) | installed `git` via strict argv (local history moves to native Rust in M32) |
+| Patch workflows (`apply`, `format-patch`, `am`), `worktree`, `bisect`, `range-diff`, and read-only plumbing | installed `git` via strict argv (native replacements in M30–M32) |
 
 Subprocesses use explicit argument vectors with `-c protocol.ext.allow=never` and `--` argument barriers—never shell interpolation. Native local commands retain zero runtime dependency on an installed `git` binary (verified with `PATH=""`, except for opt-in hooks and signing programs).
 
@@ -117,6 +124,18 @@ Ignored files, Git config, hooks, generic reflogs (other than `.git/logs/refs/st
 An operation links a parent operation and before/after view IDs with a kind and Unix timestamp. Existing operation and view records are immutable.
 
 ## Implemented read/capture flows
+
+### Initialization
+
+```text
+validate destination and branch/object format
+  → create missing worktree directory chain
+  → create the Git metadata layout (config, HEAD, description, info/exclude, empty hooks/, objects/, refs/)
+  → write files with create-new/fsync/rename and sync directories
+  → optionally adopt the new repository (same capture path as `adopt`)
+```
+
+Reinitialization discovers an existing repository first, refuses object-format or bare-layout mismatches, preserves existing files, and optionally adopts an as-yet-unadopted repository.
 
 ### Adoption
 
@@ -156,7 +175,7 @@ Status uses `gix` to compare HEAD → index and index → worktree. git2 merges 
 
 ## Implemented mutation protocol
 
-Implemented native Git mutations (`restore` view and path, `reset`, `undo`, `redo`, `add`, `clean`, `stash`, `commit`, `commit --amend`, `branch`, `switch`, `tag`, and recovery via `recover`) run through a constrained 4-phase (`Prepared -> Applying -> Finalizing -> Committed`) state machine over a fixed vocabulary of primitive checked actions:
+Implemented native Git mutations (`restore` view and path, `reset`, `undo`, `redo`, `add`, `rm`, `mv`, `clean`, `stash`, `commit`, `commit --amend`, `branch`, `switch`, `tag`, and recovery via `recover`) run through a constrained 4-phase (`Prepared -> Applying -> Finalizing -> Committed`) state machine over a fixed vocabulary of primitive checked actions. `init` is a repository-creation flow rather than a mutation of an existing repository: it writes the Git layout and optional adoption with create-new/fsync/rename, not a pending plan. The strict `checkout` shim only forwards to `switch`/`restore`, so it inherits their journaling.
 
 1. Validate all repository and command preconditions.
 2. Acquire the git2 recovery lock.
@@ -169,7 +188,7 @@ Implemented native Git mutations (`restore` view and path, `reset`, `undo`, `red
 
 On startup, `git2 recover` reconciles a pending record idempotently before another mutation: aborting cleanly if `Prepared`, resuming and finalizing if `Applying`/`Finalizing`, or cleaning pending state without duplicating history if recovery `HEAD` already selected the deterministic operation ID. (`--rollback` can also revert un-selected `Prepared`/`Applying`/`Finalizing` states.)
 
-Delegated network/remote mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`) and delegated multi-step history commands (`merge`, `rebase`, `cherry-pick`, `revert`) capture and sync `before_view` first, then persist `.git/git2/pending/delegated` (`PendingPhase::Delegated = 5`) before invoking installed `git` via strict argv. If `git pull --merge`/`--rebase` or a delegated history command stops with unresolved conflicts or a process is killed mid-flight, `pending/delegated` remains active: `--abort` / `git2 recover --rollback` removes transient conflict state (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/`, `rebase-apply/`, `sequencer/`, etc.) and restores `before_view`, whereas manually resolving conflicts in Git and running `--continue` / `git2 recover` strips optional `REUC` index extensions and finalizes an undoable operation. `git2:push` records are explicitly refused by `git2 undo`.
+Delegated network/remote mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`), delegated multi-step history commands (`merge`, `rebase`, `cherry-pick`, `revert`), patch workflows (`apply`, `am`), `worktree add/remove/prune`, and `bisect` capture and sync `before_view` first, then persist `.git/git2/pending/delegated` (`PendingPhase::Delegated = 5`) before invoking installed `git` via strict argv. `git2-core::delegate` owns the shared description/continue/skip/abort lifecycle for history, patch, and bisect; worktree uses the same transaction wrapper directly for sidecar archiving and adoption. Delegated record `v4` also snapshots the exact bytes (or absence) of `ORIG_HEAD`, `FETCH_HEAD`, and the bounded `BISECT_*` pseudo-state set, because those files are not part of recovery views. If a command stops with unresolved conflicts or a process is killed mid-flight, `pending/delegated` remains active: `--abort` / `git2 recover --rollback` removes transient conflict state (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/`, `rebase-apply/`, `sequencer/`, etc.), restores pseudo-state and `before_view`, whereas manually resolving conflicts in Git and running `--continue` / `git2 recover` strips optional `REUC` index extensions and finalizes one undoable operation. `git2:push` records are explicitly refused by `git2 undo`; read-only plumbing and `config` writes never open the journal at all.
 
 ## Undo semantics
 

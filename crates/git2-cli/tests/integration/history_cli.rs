@@ -92,6 +92,66 @@ fn setup(root: &Path, name: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn relative_git_dir_survives_a_delegated_cwd_change() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "relative-git-dir");
+    fs::create_dir(work.join("sub")).unwrap();
+    fs::write(work.join("sub/s.txt"), b"s\n").unwrap();
+    git(&work, &["add", "sub/s.txt"]);
+    git(&work, &["commit", "--quiet", "-m", "sub"]);
+    git(&work, &["branch", "topic"]);
+
+    let output = git2(
+        &work.join("sub"),
+        &["merge", "topic"],
+        &[("GIT_DIR", "../.git")],
+    );
+    assert!(
+        output.status.success(),
+        "git2 merge from sub/ with GIT_DIR=../.git failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn abort_and_rollback_work_with_an_explicit_git_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "explicit-git-dir");
+    let git_dir = work.join(".git").to_str().unwrap().to_owned();
+    let env = [("GIT_DIR", git_dir.as_str())];
+
+    git(&work, &["checkout", "--quiet", "-b", "side"]);
+    fs::write(work.join("base.txt"), b"theirs\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "theirs"]);
+    git(&work, &["checkout", "--quiet", "main"]);
+    fs::write(work.join("base.txt"), b"ours\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "ours"]);
+    let before = stdout(&work, &["rev-parse", "HEAD"]);
+
+    let stopped = git2(&work, &["merge", "side"], &env);
+    assert_conflict_stop(&stopped, "merge");
+    let aborted = git2(&work, &["merge", "--abort"], &env);
+    assert!(
+        aborted.status.success(),
+        "merge --abort with GIT_DIR failed: {}",
+        String::from_utf8_lossy(&aborted.stderr)
+    );
+    assert_eq!(fs::read(work.join("base.txt")).unwrap(), b"ours\n");
+    assert_eq!(stdout(&work, &["rev-parse", "HEAD"]), before);
+
+    let stopped = git2(&work, &["merge", "side"], &env);
+    assert_conflict_stop(&stopped, "merge");
+    let rolled_back = git2(&work, &["recover", "--rollback"], &env);
+    assert!(
+        rolled_back.status.success(),
+        "recover --rollback with GIT_DIR failed: {}",
+        String::from_utf8_lossy(&rolled_back.stderr)
+    );
+    assert_eq!(fs::read(work.join("base.txt")).unwrap(), b"ours\n");
+    assert_eq!(stdout(&work, &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
 fn cli_merge_rebase_cherry_pick_and_revert_emit_undoable_operations() {
     let root = tempfile::tempdir().unwrap();
     let work = setup(root.path(), "all");

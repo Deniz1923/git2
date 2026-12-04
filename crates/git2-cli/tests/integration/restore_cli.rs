@@ -347,3 +347,274 @@ fn cli_restore_view_noop_keeps_ignored_directories() {
     );
     git(dir.path(), &["fsck", "--full", "--strict"]);
 }
+
+#[test]
+fn restore_without_adoption_reports_how_to_adopt() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    fs::write(dir.path().join("a.txt"), b"base\n").unwrap();
+    git(dir.path(), &["add", "a.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "base"]);
+    fs::write(dir.path().join("a.txt"), b"changed\n").unwrap();
+
+    let output = git2(dir.path(), &["restore", "--", "a.txt"], None);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("git2 adopt"), "{stderr}");
+}
+
+fn init_ignore_repo(directory: &Path) {
+    git(directory, &["init", "--quiet", "-b", "main"]);
+    fs::write(directory.join(".gitignore"), b"*.log\nbuild/\n").unwrap();
+    fs::write(directory.join("tracked.log"), b"tracked\n").unwrap();
+    fs::write(directory.join("f"), b"f\n").unwrap();
+    git(directory, &["add", "-f", ".gitignore", "tracked.log", "f"]);
+    git(directory, &["commit", "-q", "-m", "initial"]);
+}
+
+fn add_ignore_untracked(directory: &Path) {
+    fs::write(directory.join("secret.log"), b"secret\n").unwrap();
+    fs::create_dir(directory.join("build")).unwrap();
+    fs::write(directory.join("build/o"), b"object\n").unwrap();
+    fs::write(directory.join("x.tmp"), b"temporary\n").unwrap();
+}
+
+fn status(directory: &Path) -> String {
+    git(
+        directory,
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )
+}
+
+fn view_id(output: &str) -> String {
+    output
+        .split("as view ")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn cli_restore_gitignore_reconciles_visibility_and_undo_keeps_untracked_files() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        init_ignore_repo(directory);
+        add_ignore_untracked(directory);
+    }
+    let adopt = stdout(&git2(ours.path(), &["adopt"], None));
+    let _ = view_id(&adopt);
+    for directory in [ours.path(), theirs.path()] {
+        fs::write(directory.join(".gitignore"), b"*.tmp\n").unwrap();
+    }
+
+    let restored = git2(ours.path(), &["restore", ".gitignore"], None);
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    git(theirs.path(), &["restore", ".gitignore"]);
+    assert_eq!(
+        fs::read(ours.path().join(".gitignore")).unwrap(),
+        b"*.log\nbuild/\n"
+    );
+    assert_eq!(status(ours.path()), status(theirs.path()));
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(ours.path().join(path).is_file(), "{path}");
+    }
+    assert!(!ours.path().join(".git/git2/pending/active").exists());
+
+    let undone = git2(ours.path(), &["undo"], None);
+    assert!(
+        undone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(
+        fs::read(ours.path().join(".gitignore")).unwrap(),
+        b"*.tmp\n"
+    );
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(ours.path().join(path).is_file(), "{path}");
+    }
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn cli_checkout_path_from_revision_reconciles_gitignore_visibility() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        init_ignore_repo(directory);
+        git(directory, &["checkout", "-q", "-b", "other"]);
+        fs::write(directory.join(".gitignore"), b"*.tmp\n").unwrap();
+        git(directory, &["add", ".gitignore"]);
+        git(directory, &["commit", "-q", "-m", "other rules"]);
+        git(directory, &["checkout", "-q", "main"]);
+        add_ignore_untracked(directory);
+    }
+    stdout(&git2(ours.path(), &["adopt"], None));
+
+    let checked = git2(
+        ours.path(),
+        &["checkout", "other", "--", ".gitignore"],
+        None,
+    );
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    git(theirs.path(), &["checkout", "other", "--", ".gitignore"]);
+    assert_eq!(
+        fs::read(ours.path().join(".gitignore")).unwrap(),
+        b"*.tmp\n"
+    );
+    assert_eq!(status(ours.path()), status(theirs.path()));
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(ours.path().join(path).is_file(), "{path}");
+    }
+
+    let undone = git2(ours.path(), &["undo"], None);
+    assert!(
+        undone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(
+        fs::read(ours.path().join(".gitignore")).unwrap(),
+        b"*.log\nbuild/\n"
+    );
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(ours.path().join(path).is_file(), "{path}");
+    }
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn cli_restore_source_staged_and_worktree_reconciles_gitignore_visibility() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        init_ignore_repo(directory);
+        git(directory, &["checkout", "-q", "-b", "other"]);
+        fs::write(directory.join(".gitignore"), b"*.tmp\n").unwrap();
+        git(directory, &["add", ".gitignore"]);
+        git(directory, &["commit", "-q", "-m", "other rules"]);
+        git(directory, &["checkout", "-q", "main"]);
+        add_ignore_untracked(directory);
+    }
+    stdout(&git2(ours.path(), &["adopt"], None));
+
+    let restored = git2(
+        ours.path(),
+        &[
+            "restore",
+            "--source",
+            "other",
+            "--staged",
+            "--worktree",
+            ".gitignore",
+        ],
+        None,
+    );
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    git(
+        theirs.path(),
+        &[
+            "restore",
+            "--source",
+            "other",
+            "--staged",
+            "--worktree",
+            ".gitignore",
+        ],
+    );
+    assert_eq!(
+        fs::read(ours.path().join(".gitignore")).unwrap(),
+        b"*.tmp\n"
+    );
+    assert_eq!(
+        git(ours.path(), &["ls-files", "--stage", "-z"]),
+        git(theirs.path(), &["ls-files", "--stage", "-z"])
+    );
+    assert_eq!(status(ours.path()), status(theirs.path()));
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(ours.path().join(path).is_file(), "{path}");
+    }
+
+    let undone = git2(ours.path(), &["undo"], None);
+    assert!(
+        undone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(
+        fs::read(ours.path().join(".gitignore")).unwrap(),
+        b"*.log\nbuild/\n"
+    );
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(ours.path().join(path).is_file(), "{path}");
+    }
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn cli_restore_view_path_reconciles_gitignore_visibility_and_redo() {
+    let dir = tempfile::tempdir().unwrap();
+    init_ignore_repo(dir.path());
+    add_ignore_untracked(dir.path());
+    let adopt = stdout(&git2(dir.path(), &["adopt"], None));
+    let old_view = view_id(&adopt);
+    fs::write(dir.path().join(".gitignore"), b"*.tmp\n").unwrap();
+    let checkpoint = stdout(&git2(dir.path(), &["checkpoint"], None));
+    let new_view = view_id(&checkpoint);
+    git(dir.path(), &["checkout", "--", ".gitignore"]);
+
+    let restored = git2(
+        dir.path(),
+        &["restore", "--view", &new_view, "--", ".gitignore"],
+        None,
+    );
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    assert_eq!(fs::read(dir.path().join(".gitignore")).unwrap(), b"*.tmp\n");
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(dir.path().join(path).is_file(), "{path}");
+    }
+    assert!(!dir.path().join(".git/git2/pending/active").exists());
+
+    let undone = git2(dir.path(), &["undo"], None);
+    assert!(
+        undone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(
+        fs::read(dir.path().join(".gitignore")).unwrap(),
+        b"*.log\nbuild/\n"
+    );
+    let redone = git2(dir.path(), &["redo"], None);
+    assert!(
+        redone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&redone.stderr)
+    );
+    assert_eq!(fs::read(dir.path().join(".gitignore")).unwrap(), b"*.tmp\n");
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(dir.path().join(path).is_file(), "{path}");
+    }
+    let _ = old_view;
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}

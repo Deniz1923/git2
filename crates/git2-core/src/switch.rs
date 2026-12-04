@@ -1153,6 +1153,7 @@ fn materialize_written_blobs(
         let state = EntryState {
             kind: file_kind,
             content: ContentId::for_bytes(&worktree_bytes),
+            mode: None,
         };
         if file_kind != FileKind::Symlink && is_gitignore_path(path.as_slice()) {
             gitignores.push((path.clone(), worktree_bytes.clone()));
@@ -1302,6 +1303,7 @@ fn inspect_switch_worktree(
                         let disk_state = EntryState {
                             kind: captured.kind,
                             content: ContentId::for_bytes(&captured.bytes),
+                            mode: None,
                         };
                         scan.newly_exposed_ignored
                             .push((rel.clone(), disk_state, captured.bytes));

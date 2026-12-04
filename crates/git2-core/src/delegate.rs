@@ -11,7 +11,7 @@ use bstr::BString;
 
 use crate::network::{
     format_delegated_argv, format_git_failure, reject_ext_protocol, reject_leading_dash,
-    run_git_command, run_git_command_with_env,
+    run_git_command_for_parsing, run_git_command_with_env,
 };
 use crate::recovery::{ContentId, RecoveryStore};
 use crate::repository::LocalRepository;
@@ -427,7 +427,7 @@ fn verify_revisions(workdir: &Path, revisions: &[String]) -> Result<()> {
             OsString::from("--end-of-options"),
             target,
         ];
-        let output = run_git_command(Some(workdir), &args, true)?;
+        let output = run_git_command_for_parsing(Some(workdir), &args)?;
         if !output.status.success() {
             return Err(Error::UnsupportedRepository(format!(
                 "revision {revision:?} does not name a commit"
@@ -444,7 +444,7 @@ fn conflicted_paths(workdir: &Path) -> Result<Vec<BString>> {
         OsString::from("--diff-filter=U"),
         OsString::from("-z"),
     ];
-    let output = run_git_command(Some(workdir), &args, true)?;
+    let output = run_git_command_for_parsing(Some(workdir), &args)?;
     if !output.status.success() {
         return Ok(Vec::new());
     }

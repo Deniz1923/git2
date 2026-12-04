@@ -18,7 +18,7 @@ use std::path::Path;
 
 use bstr::BString;
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, fstat, fsync, mkdirat, open, openat, readlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, fchmod, fstat, fsync, mkdirat, open, openat, readlinkat,
     renameat, statat, symlinkat, unlinkat,
 };
 use rustix::io::{Errno, read};
@@ -439,6 +439,7 @@ impl CheckedRoot {
         &self,
         path: &[u8],
         executable: bool,
+        explicit_mode: Option<Mode>,
         temp_name: &str,
         fill: impl FnOnce(&mut File) -> Result<()>,
     ) -> Result<()> {
@@ -462,11 +463,13 @@ impl CheckedRoot {
             name: temp_os,
             active: false,
         };
-        let mode = if executable {
-            Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH
-        } else {
-            Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH
-        };
+        let mode = explicit_mode.unwrap_or_else(|| {
+            if executable {
+                Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH
+            } else {
+                Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH
+            }
+        });
         let fd = openat(
             parent.as_fd(),
             temp_os,
@@ -475,13 +478,35 @@ impl CheckedRoot {
         )
         .map_err(io::Error::from)?;
         guard.active = true;
-        let mut staged_file = File::from(fd);
+        let staged_file = File::from(fd);
+        if explicit_mode.is_some() {
+            // `openat` mode is masked by the umask; a move must preserve the exact bits.
+            fchmod(&staged_file, mode).map_err(io::Error::from)?;
+        }
+        let mut staged_file = staged_file;
         fill(&mut staged_file)?;
         staged_file.sync_all()?;
         drop(staged_file);
         renameat(parent.as_fd(), temp_os, parent.as_fd(), leaf_os).map_err(io::Error::from)?;
         guard.active = false;
         fsync(parent.as_fd()).map_err(io::Error::from)?;
+        Ok(())
+    }
+
+    /// Replace a directory's permission bits with exact `mode` bits (not umask-masked).
+    pub(crate) fn set_dir_mode(&self, path: &[u8], mode: u32) -> Result<()> {
+        let (parents, leaf) = checked_split(path)?;
+        let Some(parent) = traverse_parents_ro(self.fd_for(path), path, &parents, false)? else {
+            return Ok(());
+        };
+        let directory = openat(
+            parent.as_fd(),
+            OsStr::from_bytes(leaf),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        fchmod(&directory, Mode::from_bits_truncate(mode & 0o7777)).map_err(io::Error::from)?;
         Ok(())
     }
 
@@ -515,6 +540,23 @@ impl CheckedRoot {
             Err(error) => return Err(io::Error::from(error).into()),
         };
         Ok(Some(entry_kind_from_mode(stat.st_mode)))
+    }
+
+    /// Inspect the permission bits of `path` without following a final symlink.
+    pub(crate) fn entry_permissions(&self, path: &[u8]) -> Result<Option<u32>> {
+        let (parents, leaf) = checked_split(path)?;
+        let Some(parent) = traverse_parents_ro(self.fd_for(path), path, &parents, false)? else {
+            return Ok(None);
+        };
+        match statat(
+            parent.as_fd(),
+            OsStr::from_bytes(leaf),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(stat) => Ok(Some(stat.st_mode & 0o7777)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(io::Error::from(error).into()),
+        }
     }
 
     /// Inspect `(st_dev, st_ino)` for `path` without following symlinks, refusing non-regular files.

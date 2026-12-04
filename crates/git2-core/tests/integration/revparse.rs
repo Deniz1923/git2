@@ -325,6 +325,15 @@ fn assert_refusals(dir: &Path, repo: &LocalRepository) {
         "{ambiguous}"
     );
     assert!(resolve_revision_oid(repo, "dup^", false).is_err());
+    for bad in ["dup..HEAD", "HEAD..dup", "dup...HEAD"] {
+        let error = resolve_revision_set(repo, &[bad]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("matches both a branch and a tag"),
+            "{bad}: {error}"
+        );
+    }
     let branch = rev_parse(dir, "refs/heads/dup");
     assert_eq!(
         resolve_revision_oid(repo, "refs/heads/dup", false)
@@ -352,6 +361,7 @@ fn revision_grammar_matches_git_for_sha1() {
     let repo = repo(dir.path());
     assert_single_cases(dir.path(), &repo);
     assert_range_cases(dir.path(), &repo);
+    assert_abbreviated_ranges(dir.path(), &repo);
     assert_refusals(dir.path(), &repo);
 }
 
@@ -361,7 +371,20 @@ fn revision_grammar_matches_git_for_sha256() {
     let repo = repo(dir.path());
     assert_single_cases(dir.path(), &repo);
     assert_range_cases(dir.path(), &repo);
+    assert_abbreviated_ranges(dir.path(), &repo);
     assert_refusals(dir.path(), &repo);
+}
+
+fn assert_abbreviated_ranges(dir: &Path, repo: &LocalRepository) {
+    let short = String::from_utf8(git(dir, &["rev-parse", "--short=8", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    for expression in [format!("{short}..HEAD"), format!("HEAD...{short}")] {
+        let expected = expected_set(dir, &[expression.as_str()]);
+        let actual = set_hex(&resolve_revision_set(repo, &[expression.as_str()]).unwrap());
+        assert_eq!(actual, expected, "abbreviated range {expression}");
+    }
 }
 
 #[test]

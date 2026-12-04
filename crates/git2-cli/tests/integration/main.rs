@@ -82,3 +82,35 @@ mod submodules_sparse_cli;
 mod surgical_view_cli;
 #[cfg(unix)]
 mod worktree_cli;
+
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+
+/// Write an executable script without ever holding a writable descriptor for it in this process.
+///
+/// A forked test thread could otherwise inherit that descriptor and make a later `exec` fail with
+/// `ETXTBSY` until the forked process reaches its own `exec`.
+#[cfg(unix)]
+pub(crate) fn write_executable_script(path: &Path, body: &[u8]) {
+    let mut child = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("spawn script writer for {}: {error}", path.display()));
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(body)
+        .unwrap_or_else(|error| panic!("write script {}: {error}", path.display()));
+    assert!(
+        child.wait().expect("wait for script writer").success(),
+        "script writer failed for {}",
+        path.display()
+    );
+}

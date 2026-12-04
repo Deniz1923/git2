@@ -3,8 +3,10 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
 
 use git2_core::clean::{self, CleanOptions};
 use git2_core::diff::{self, DiffOptions};
@@ -106,6 +108,16 @@ fn worktree_bytes(directory: &Path, path: &str) -> Option<Vec<u8>> {
     fs::read(directory.join(path)).ok()
 }
 
+/// Align a fixture to a fresh wall-clock second so stat writes stay in one whole second.
+fn wait_for_next_second() {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let remaining =
+        Duration::from_secs(1).saturating_sub(Duration::from_nanos(u64::from(now.subsec_nanos())));
+    std::thread::sleep(remaining + Duration::from_millis(5));
+}
+
 fn prepare_changes(directory: &Path) {
     for path in [
         "top.txt",
@@ -188,6 +200,53 @@ fn add_unmatched_pathspec_is_refused_before_mutation_and_undo_round_trips() {
 }
 
 #[test]
+fn status_rehashes_same_size_same_second_edit_after_later_index_write() {
+    // A same-size edit inside the index entry's whole second leaves the seconds unchanged. Git's
+    // index refresh marks that untouched entry by clearing its cached size; git2 must do the same
+    // so the next status re-hashes instead of trusting stale stat data.
+    for _ in 0..10 {
+        wait_for_next_second();
+        let directory = tempfile::tempdir().unwrap();
+        init(directory.path());
+        let path = directory.path().join("a*b");
+        fs::write(&path, b"literal\n").unwrap();
+        git(directory.path(), &["add", "a*b"]);
+        git(directory.path(), &["commit", "--quiet", "-m", "base"]);
+        let entry = fs::metadata(&path).unwrap();
+        let repo = LocalRepository::discover(directory.path()).unwrap();
+        repo.adopt(AdoptOptions::default()).unwrap();
+
+        fs::write(&path, b"changed\n").unwrap();
+        let edited = fs::metadata(&path).unwrap();
+        if edited.mtime() != entry.mtime() || edited.ctime() != entry.ctime() {
+            continue;
+        }
+
+        // Rewrite the index in the next whole second so gix's racy-clean fallback cannot hide the
+        // edit merely because the index timestamp is newer. The writer must preserve Git's
+        // "cleared size" marker for the untouched racily-clean entry.
+        wait_for_next_second();
+        fs::write(directory.path().join("other.txt"), b"other\n").unwrap();
+        stage::apply(&repo, directory.path(), false, &os_args(&["other.txt"])).unwrap();
+
+        let actual = repo.status().unwrap().porcelain_v1(true);
+        let expected = git(
+            directory.path(),
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        );
+        assert_eq!(actual, expected, "a same-second edit must be rehashed");
+        assert!(
+            actual
+                .windows(b" M a*b".len())
+                .any(|window| window == b" M a*b"),
+            "the edit was not reported: {actual:?}"
+        );
+        return;
+    }
+    panic!("could not keep the fixture's stat changes inside one whole second");
+}
+
+#[test]
 fn restore_pathspec_magic_matches_git_in_worktree_and_index_modes() {
     let (left, right) = twin();
     let repo = LocalRepository::discover(left.path()).unwrap();
@@ -222,6 +281,7 @@ fn restore_pathspec_magic_matches_git_in_worktree_and_index_modes() {
                 staged: false,
                 worktree: true,
                 source: None,
+                source_only: false,
             },
             &left_specs,
         )
@@ -266,6 +326,7 @@ fn restore_pathspec_magic_matches_git_in_worktree_and_index_modes() {
             staged: true,
             worktree: false,
             source: None,
+            source_only: false,
         },
         &specs,
     )
@@ -289,6 +350,7 @@ fn restore_pathspec_unmatched_is_refused_without_mutation() {
             staged: false,
             worktree: true,
             source: None,
+            source_only: false,
         },
         &os_args(&["*.zzz"]),
     )

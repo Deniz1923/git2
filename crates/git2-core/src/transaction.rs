@@ -14,7 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use bstr::{BString, ByteSlice};
-use rustix::fs::{AtFlags, fsync, renameat, unlinkat};
+use rustix::fs::{AtFlags, Mode, fsync, renameat, unlinkat};
 use rustix::io::Errno;
 
 use crate::consistency;
@@ -886,7 +886,7 @@ fn validate_plan_inputs(store: &RecoveryStore, actions: &[Action]) -> Result<()>
                 // incrementally by the streaming writer before publication.
                 checked_split(path.as_slice())?;
             }
-            Action::EnsureDir { path } | Action::RemoveEmptyDir { path } => {
+            Action::EnsureDir { path, .. } | Action::RemoveEmptyDir { path, .. } => {
                 checked_split(path.as_slice())?;
             }
             Action::WriteIndex {
@@ -1335,12 +1335,23 @@ fn apply_unlocked_action(
             }
             ctx.worktree.remove_entry(path.as_slice())
         }
-        Action::EnsureDir { path } => match ctx.worktree.entry_kind(path.as_slice())? {
-            Some(PathEntryKind::Directory) => Ok(()),
-            None => ctx.worktree.ensure_dir(path.as_slice()),
+        Action::EnsureDir { path, mode } => match ctx.worktree.entry_kind(path.as_slice())? {
+            Some(PathEntryKind::Directory) => {
+                apply_dir_mode(ctx, path.as_slice(), *mode)?;
+                Ok(())
+            }
+            None => {
+                match mode {
+                    Some(bits) => ctx
+                        .worktree
+                        .ensure_dir_with_mode(path.as_slice(), mode_bits(*bits))?,
+                    None => ctx.worktree.ensure_dir(path.as_slice())?,
+                }
+                apply_dir_mode(ctx, path.as_slice(), *mode)
+            }
             Some(_) => Err(divergence_error(path.as_slice())),
         },
-        Action::RemoveEmptyDir { path } => match ctx.worktree.entry_kind(path.as_slice())? {
+        Action::RemoveEmptyDir { path, .. } => match ctx.worktree.entry_kind(path.as_slice())? {
             None => Ok(()),
             Some(PathEntryKind::Directory) => ctx.worktree.remove_empty_dir(path.as_slice()),
             Some(_) => Err(divergence_error(path.as_slice())),
@@ -1399,10 +1410,15 @@ fn action_completed(
                     .is_none(),
             )
         }
-        Action::EnsureDir { path } => {
-            Ok(ctx.worktree.entry_kind(path.as_slice())? == Some(PathEntryKind::Directory))
+        Action::EnsureDir { .. } => {
+            // The action cursor has not advanced past this action, so the directory may
+            // predate the transaction. Rollback must never remove a directory it cannot prove
+            // it created; producers only emit this action for missing directories.
+            Ok(false)
         }
-        Action::RemoveEmptyDir { path } => Ok(ctx.worktree.entry_kind(path.as_slice())?.is_none()),
+        Action::RemoveEmptyDir { path, .. } => {
+            Ok(ctx.worktree.entry_kind(path.as_slice())?.is_none())
+        }
         Action::RehydrateObject { .. }
         | Action::AppendReflog { .. }
         | Action::RemoveReflog { .. } => Ok(false),
@@ -1485,14 +1501,35 @@ fn rollback_action(ctx: &TxContext<'_>, idx: usize, action: &Action) -> Result<(
                 usize::try_from(ctx.policy.max_file_bytes).unwrap_or(usize::MAX),
             )
         }
-        Action::EnsureDir { path } => match ctx.worktree.entry_kind(path.as_slice())? {
+        Action::EnsureDir { path, .. } => match ctx.worktree.entry_kind(path.as_slice())? {
             None => Ok(()),
-            Some(PathEntryKind::Directory) => ctx.worktree.remove_empty_dir(path.as_slice()),
+            Some(PathEntryKind::Directory) => {
+                match ctx.worktree.remove_empty_dir(path.as_slice()) {
+                    Ok(()) => Ok(()),
+                    // A non-empty directory cannot be removed safely; leave it rather than
+                    // failing the rollback (empty directories are outside recovery views).
+                    Err(Error::Io(error))
+                        if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                            || error.raw_os_error() == Some(Errno::NOTEMPTY.raw_os_error()) =>
+                    {
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             Some(_) => Err(divergence_error(path.as_slice())),
         },
-        Action::RemoveEmptyDir { path } => match ctx.worktree.entry_kind(path.as_slice())? {
+        Action::RemoveEmptyDir { path, mode } => match ctx.worktree.entry_kind(path.as_slice())? {
             Some(PathEntryKind::Directory) => Ok(()),
-            None => ctx.worktree.ensure_dir(path.as_slice()),
+            None => {
+                match mode {
+                    Some(bits) => ctx
+                        .worktree
+                        .ensure_dir_with_mode(path.as_slice(), mode_bits(*bits))?,
+                    None => ctx.worktree.ensure_dir(path.as_slice())?,
+                }
+                apply_dir_mode(ctx, path.as_slice(), *mode)
+            }
             Some(_) => Err(divergence_error(path.as_slice())),
         },
         _ => {
@@ -1547,7 +1584,22 @@ fn rollback_locked_metadata(
 fn read_entry_state(root: &CheckedRoot, path: &[u8], limit: u64) -> Result<Option<EntryState>> {
     Ok(root
         .hash_entry(path, limit)?
-        .map(|(kind, content)| EntryState { kind, content }))
+        .map(|(kind, content)| EntryState {
+            kind,
+            content,
+            mode: None,
+        }))
+}
+
+fn mode_bits(bits: u32) -> Mode {
+    Mode::from_bits_truncate(bits & 0o7777)
+}
+
+fn apply_dir_mode(ctx: &TxContext<'_>, path: &[u8], mode: Option<u32>) -> Result<()> {
+    match mode {
+        Some(bits) => ctx.worktree.set_dir_mode(path, bits),
+        None => Ok(()),
+    }
 }
 
 /// Restore one worktree entry from the CAS without buffering its content in memory.
@@ -1567,6 +1619,7 @@ fn write_entry_from_cas(
     worktree.write_regular_with(
         path,
         target.kind == FileKind::Executable,
+        target.mode.map(mode_bits),
         temp_name,
         |file| {
             store
@@ -1696,6 +1749,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn pending_and_plan_records_round_trip_and_reject_corruption() {
         let actions = vec![
             Action::RehydrateObject {
@@ -1708,6 +1762,7 @@ mod tests {
                 target: EntryState {
                     kind: FileKind::Executable,
                     content: ContentId::for_bytes(b"exec"),
+                    mode: None,
                 },
             },
             Action::RemoveWorktreeEntry {
@@ -1715,13 +1770,16 @@ mod tests {
                 expected_before: EntryState {
                     kind: FileKind::Regular,
                     content: ContentId::for_bytes(b"old"),
+                    mode: None,
                 },
             },
             Action::EnsureDir {
                 path: BString::from(b"dir".to_vec()),
+                mode: None,
             },
             Action::RemoveEmptyDir {
                 path: BString::from(b"gone".to_vec()),
+                mode: None,
             },
             Action::WriteIndex {
                 expected_before: Some(ContentId::for_bytes(b"idx1")),

@@ -1,7 +1,6 @@
 //! End-to-end coverage for Git global options, discovery context, and `[alias]` expansion.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -467,15 +466,14 @@ fn hooks_see_config_overrides() {
 
     let observed = directory.path().join("hook-name.txt");
     let hook = directory.path().join(".git/hooks/pre-commit");
-    fs::write(
+    crate::write_executable_script(
         &hook,
         format!(
             "#!/bin/sh\ngit config user.name > '{}'\n",
             observed.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        )
+        .as_bytes(),
+    );
 
     let output = git2(
         directory.path(),
@@ -601,6 +599,56 @@ fn global_aliases_work_outside_a_repository() {
         stdout(&output).trim(),
         "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
     );
+}
+
+#[test]
+fn alias_expanded_checkout_separator_is_honored() {
+    let directory = tempfile::tempdir().unwrap();
+    init_repo(directory.path());
+    fs::write(directory.path().join("tracked.txt"), b"base\n").unwrap();
+    git(directory.path(), &["add", "tracked.txt"]);
+    git(directory.path(), &["commit", "--quiet", "-m", "base"]);
+    assert_success(&git2(directory.path(), &["adopt"]), "adopt");
+    git(directory.path(), &["config", "alias.co", "checkout --"]);
+    fs::write(directory.path().join("tracked.txt"), b"changed\n").unwrap();
+
+    let output = git2(directory.path(), &["co", "tracked.txt"]);
+    assert_success(&output, "alias expanding to `checkout --`");
+    assert_eq!(
+        fs::read(directory.path().join("tracked.txt")).unwrap(),
+        b"base\n"
+    );
+}
+
+#[test]
+fn work_tree_pathspec_works_from_outside_the_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let repository = root.path().join("repo");
+    fs::create_dir(&repository).unwrap();
+    init_repo(&repository);
+    fs::write(repository.join("a.txt"), b"base\n").unwrap();
+    git(&repository, &["add", "a.txt"]);
+    git(&repository, &["commit", "--quiet", "-m", "base"]);
+    fs::write(repository.join("a.txt"), b"changed\n").unwrap();
+    assert_success(&git2(&repository, &["adopt"]), "adopt");
+
+    let elsewhere = root.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let git_dir = format!("--git-dir={}", repository.join(".git").display());
+    let work_tree = format!("--work-tree={}", repository.display());
+    let arguments = [
+        git_dir.as_str(),
+        work_tree.as_str(),
+        "status",
+        "-z",
+        "--",
+        ".",
+    ];
+
+    let expected = git(&elsewhere, &arguments);
+    let actual = git2(&elsewhere, &arguments);
+    assert_success(&actual, "git2 status --work-tree from outside");
+    assert_eq!(actual.stdout, expected.stdout);
 }
 
 #[test]
