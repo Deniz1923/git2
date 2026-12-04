@@ -18,7 +18,7 @@ pub(crate) struct HookCliFlags {
 #[derive(Parser)]
 #[command(name = "git2", version, about)]
 pub(crate) struct Cli {
-    /// Run as if git2 was started in <path> (as `-C <path>`); may be repeated (each relative to the previous).
+    /// Run as if git2 was started in `<path>` (as `-C <path>`); may be repeated (each relative to the previous).
     #[arg(short = 'C', value_name = "PATH", allow_hyphen_values = true)]
     pub(crate) change_directory: Vec<OsString>,
 

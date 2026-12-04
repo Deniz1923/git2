@@ -6,7 +6,7 @@ The recovery sidecar format is currently version 4 and is experimental. Formats 
 
 The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 4 keeps the format-3 binary view, operation, policy, pending, and CAS record layouts intact; it changes the top-level marker and the linked-worktree private-ref semantics. Format-3 views captured in a linked worktree could include another worktree's `refs/worktree/*`, `refs/bisect/*`, or `refs/rewritten/*`; format 4 captures only the current worktree's own private refs. Formats 1–3 are refused. The additive `.git/git2/horizon` pointer, the two reflog action tags below, and the additive `git2-operation\0\x02` labeled operation header do not change the format marker or existing record layouts; `v1` operations and tags 1–11 decode unchanged. Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
 
-SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x01`, operation `git2-operation\0\x01` (or `\x02` when a label message is attached). Delegated pending records always carry an explicit object-format byte after `git2-delegated\0\x04` (`0x01` = SHA-1, `0x02` = SHA-256). SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x02` + `0x02`, and operation v1/v2 records. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
+SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x03`, operation `git2-operation\0\x01` (or `\x02` when a label message is attached). Delegated pending records always carry an explicit object-format byte after `git2-delegated\0\x04` (`0x01` = SHA-1, `0x02` = SHA-256). SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x04` + `0x02`, and operation v1/v2 records. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
 
 If initialization or adoption is interrupted and the store has no format, policy, or HEAD, git2 reports the missing entry. Preserve the incomplete directory separately before trying adoption again; git2 does not automatically remove it.
 
@@ -399,7 +399,7 @@ Version map for the three record kinds:
 | Record | SHA-1 (written) | SHA-256 (written) | Decode also |
 | --- | --- | --- | --- |
 | `pending/active` | `git2-pending\0\x01` | `git2-pending\0\x02` + `0x02` | both versions |
-| `pending/plan` | `git2-plan\0\x01` | `git2-plan\0\x02` + `0x02` | both versions |
+| `pending/plan` | `git2-plan\0\x03` | `git2-plan\0\x04` + `0x02` | both versions |
 | `pending/delegated` | `git2-delegated\0\x04` + `0x01` | `git2-delegated\0\x04` + `0x02` | v4 only |
 
 Readers reject unknown record versions and any delegated object-format code other than `0x01` or `0x02`; older delegated versions have no compatible pseudo-state section and are refused rather than reinterpreted. CAS IDs, policy, `HEAD`, `horizon`, fanout, timestamps, and all other fields are unchanged; only record headers and Git-object-ID widths differ.
@@ -429,12 +429,12 @@ lock_owner_marker:  u8 (0=None, 1=Present)
 end of record
 ```
 
-### `pending/plan` (`b"git2-plan\0\x01"` / `b"git2-plan\0\x02"`)
+### `pending/plan` (`b"git2-plan\0\x03"` / `b"git2-plan\0\x04"`)
 
 Whole record limit: 64 MiB (`MAX_VIEW_BYTES`). Written and synced before `pending/active` is published.
 
 ```text
-magic:              11 bytes ("git2-plan\0\x01"; v2 is the same 11 bytes with \x02) + one format byte for v2
+magic:              11 bytes ("git2-plan\0\x03" for SHA-1; SHA-256 uses \x04 + one format byte)
 action_count:       u64
 actions[action_count]:
   tag:              u8
@@ -447,10 +447,10 @@ Action tags:
 | Tag | Variant | Payload |
 | --- | --- | --- |
 | `1` | `RehydrateObject` | `oid: 20 bytes (SHA-1 v1) or 32 bytes (SHA-256 v2)`, `content: 32 bytes` |
-| `2` | `WriteWorktreeEntry` | `path: bytes`, `expected_before: u8 marker + (kind: u8, content: 32B)`, `target: (kind: u8, content: 32B)` |
-| `3` | `RemoveWorktreeEntry` | `path: bytes`, `expected_before: (kind: u8, content: 32B)` |
-| `4` | `EnsureDir` | `path: bytes` |
-| `5` | `RemoveEmptyDir` | `path: bytes` |
+| `2` | `WriteWorktreeEntry` | `path: bytes`, `expected_before: u8 marker + (kind: u8, content: 32B, mode: u32 LE)`, `target: (kind: u8, content: 32B, mode: u32 LE)` |
+| `3` | `RemoveWorktreeEntry` | `path: bytes`, `expected_before: (kind: u8, content: 32B, mode: u32 LE)` |
+| `4` | `EnsureDir` | `path: bytes`, `mode: u32 LE` |
+| `5` | `RemoveEmptyDir` | `path: bytes`, `mode: u32 LE` |
 | `6` | `WriteIndex` | `expected_before: u8 marker + optional 32B`, `target: 32 bytes` |
 | `7` | `RemoveIndex` | `expected_before: 32 bytes` |
 | `8` | `WriteRef` | `name: bytes`, `expected_before: u8 marker + optional bytes`, `target: bytes` |
@@ -459,6 +459,8 @@ Action tags:
 | `11` | `WriteHead` | `expected_before: bytes`, `target: bytes` |
 | `12` | `AppendReflog` | `path: bytes`, `line: bytes`, `move_marker: u8` (`0`=none, `1`=source follows), `move_source: bytes` only when marker = `1` |
 | `13` | `RemoveReflog` | `path: bytes` |
+
+Every `mode` holds exact Unix permission bits (`0..=0o7777`), or `0xffffffff` when the default mode applies. It is a write hint used by `mv`, not part of an entry's identity. Plans written with the earlier `\x01`/`\x02` headers are refused.
 
 Tag 12 is executed immediately before the corresponding ref write. The line is the exact Git reflog record `<old-hex> <new-hex> <Name <email>> <unix-ts> <tz>\t<message>\n`; a created ref uses 40 zero hex in SHA-1 stores and 64 zero hex in SHA-256 stores. The append uses `O_APPEND` + `write_all` + file `fsync` + parent-directory `fsync`. Appends are replay-aware: when the pending cursor still points at the append, a fully written identical line is skipped and a partial line that byte-prefixes it is completed from the exact offset; independently of replay, any other unterminated tail is truncated back to the last `\n` (`set_len` + `sync_all` + parent `fsync`) before appending. There is no fixed prefix-length threshold, so the same logic handles 40-hex and 64-hex lines. A fresh invocation always appends its own line even when the previous line is byte-identical (same identity and whole-second timestamp). When `move_marker = 1`, an existing log is moved from `move_source` to `path` first (branch rename / D/F ref layout). Tag 13 removes a deleted branch or tag reflog and prunes empty log directories. Reflog lines are append-only history: rollback restores refs but keeps lines already appended, and `undo`/`redo`/`restore` append new lines instead of rewinding old ones. Reflogs are not captured in recovery views.
 
