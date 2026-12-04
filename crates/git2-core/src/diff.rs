@@ -1938,10 +1938,15 @@ fn collect_entry_pair(
                     old_ancestors,
                 )?;
             }
-            push_tree_file(new_side, path, new, reader, attributes, need_data)
+            if specs.matches(path, false) {
+                push_tree_file(new_side, path, new, reader, attributes, need_data)?;
+            }
+            Ok(())
         }
         (false, true) => {
-            push_tree_file(old_side, path, old, reader, attributes, need_data)?;
+            if specs.matches(path, false) {
+                push_tree_file(old_side, path, old, reader, attributes, need_data)?;
+            }
             let mut directory = path.clone();
             if specs.could_match_dir(&directory) {
                 directory.push(b'/');
@@ -1959,6 +1964,9 @@ fn collect_entry_pair(
             Ok(())
         }
         (false, false) => {
+            if !specs.matches(path, false) {
+                return Ok(());
+            }
             if old.oid == new.oid && old.mode == new.mode {
                 if load_unchanged {
                     push_tree_file(old_side, path, old, reader, attributes, true)?;
@@ -1996,8 +2004,10 @@ fn collect_entry_single(
         collect_single_tree(
             entry.oid, &directory, reader, specs, attributes, need_data, side, ancestors,
         )
-    } else {
+    } else if specs.matches(path, false) {
         push_tree_file(side, path, entry, reader, attributes, load && need_data)
+    } else {
+        Ok(())
     }
 }
 
@@ -3213,11 +3223,13 @@ fn append_added_content(out: &mut Vec<u8>, content: &[u8], palette: &crate::colo
     while end > 0 && matches!(rest[end - 1], b' ' | b'\t') {
         end -= 1;
     }
-    if end == rest.len() {
-        crate::color::Palette::paint(out, &palette.diff_new, rest);
-    } else {
-        crate::color::Palette::paint(out, &palette.diff_new, &rest[..end]);
-        crate::color::Palette::paint(out, &palette.diff_whitespace, &rest[end..]);
+    for (color, text) in [
+        (&palette.diff_new, &rest[..end]),
+        (&palette.diff_whitespace, &rest[end..]),
+    ] {
+        if !text.is_empty() {
+            crate::color::Palette::paint(out, color, text);
+        }
     }
 }
 

@@ -415,6 +415,26 @@ fn init_pair() -> (tempfile::TempDir, tempfile::TempDir) {
 }
 
 #[test]
+fn tree_diff_pathspec_limits_files_present_on_both_sides() {
+    let dir = setup();
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    for name in ["top.txt", "sub/in.txt"] {
+        fs::write(dir.path().join(name), b"old\n").unwrap();
+    }
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "both"]);
+    for name in ["top.txt", "sub/in.txt"] {
+        fs::write(dir.path().join(name), b"new\n\nend\n").unwrap();
+    }
+    git(dir.path(), &["commit", "--quiet", "-am", "change"]);
+    for spec in ["sub", "top.txt", "missing", ":(exclude)sub"] {
+        let args = ["diff", "--color=always", "HEAD~1", "HEAD", "--", spec];
+        let actual = git2(dir.path(), &args);
+        assert_eq!(actual.stdout, git(dir.path(), &args), "{spec}");
+    }
+}
+
+#[test]
 fn type_change_diff_is_delete_plus_add_and_applies() {
     let (real, ours) = init_pair();
     for dir in [real.path(), ours.path()] {
