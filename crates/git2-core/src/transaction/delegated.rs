@@ -43,7 +43,7 @@ pub(crate) struct DelegatedOutcome {
 /// Git-dir files whose exact pre-command bytes recovery views do not capture.
 ///
 /// The list is bounded and fixed; a later delegation only restores what it captured here.
-const PSEUDO_STATE_FILES: [&[u8]; 11] = [
+const PSEUDO_STATE_FILES: [&[u8]; 12] = [
     b"ORIG_HEAD",
     b"FETCH_HEAD",
     b"BISECT_START",
@@ -55,6 +55,7 @@ const PSEUDO_STATE_FILES: [&[u8]; 11] = [
     b"BISECT_HEAD",
     b"BISECT_FIRST_PARENT",
     b"BISECT_RUN",
+    b"BISECT_RESET_WHEN_FOUND",
 ];
 
 /// Capture the exact bytes of Git pseudo-state files that are absent from recovery views.
@@ -493,6 +494,15 @@ pub(super) fn rollback_delegated(
     ensure_no_git_lock_files(&repo.layout())?;
 
     let git_meta = repo.meta_root()?;
+    let created_submodules = delegated_submodule_cleanup(store, &record, &git_meta)?;
+    let created_submodule_artifacts =
+        crate::submodule::module_locations(repo.workdir(), &created_submodules);
+    crate::submodule::ensure_removable_submodule_worktrees(
+        repo.workdir(),
+        repo.common_dir(),
+        &created_submodule_artifacts,
+    )?;
+    crate::submodule::ensure_submodules_clean(repo.workdir(), &created_submodules)?;
     // Conflict state can prevent discovery, but ref checks must precede any rollback writes.
     let live_metadata = crate::recovery::View {
         object_format: record.object_format,
@@ -526,6 +536,13 @@ pub(super) fn rollback_delegated(
     clean_git_in_progress_state(&git_meta)?;
     restore_pseudo_state(&git_meta, &record)?;
 
+    // The planner verifies the live index by its CAS content id. An index written by an
+    // interrupted or just-finished delegated child (a bisect checkout, `am` before finalization)
+    // was never captured, so persist those exact bytes; `put_content` deduplicates.
+    if let Some(index_bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? {
+        store.put_content(&index_bytes)?;
+    }
+
     let live_repo = LocalRepository::discover(repo.workdir())?;
     let plan = crate::restore::plan_with_store(
         &live_repo,
@@ -544,6 +561,16 @@ pub(super) fn rollback_delegated(
         }
     }
     cleanup_worktree_temps(&context, &plan.actions)?;
+    if !created_submodules.is_empty() {
+        // Nested submodule contents are outside recovery views, but leaving a created worktree
+        // behind after restoring the superproject would turn it into an uncapturable untracked
+        // nested repository.
+        crate::submodule::remove_created_submodule_worktrees(
+            repo.workdir(),
+            repo.common_dir(),
+            &created_submodule_artifacts,
+        )?;
+    }
 
     let actual_before = live_repo.capture_and_persist_view(store)?;
     if actual_before != record.before_view {
@@ -557,6 +584,26 @@ pub(super) fn rollback_delegated(
     Ok(RecoveryOutcome::RolledBack {
         before_view: record.before_view,
     })
+}
+
+/// Gitlink paths that a pending `submodule add` created and rollback must remove.
+fn delegated_submodule_cleanup(
+    store: &RecoveryStore,
+    record: &DelegatedRecord,
+    git_meta: &CheckedRoot,
+) -> Result<Vec<BString>> {
+    if record.command.as_slice() != b"submodule add"
+        && !record.command.starts_with(b"submodule add ")
+    {
+        return Ok(Vec::new());
+    }
+    let Some(bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
+        return Ok(Vec::new());
+    };
+    let Ok(index) = decode_index_in(&bytes, record.object_format) else {
+        return Ok(Vec::new());
+    };
+    crate::submodule::added_gitlinks_from_index(store, record.before_view, Some(&index))
 }
 
 fn emit_delegated(

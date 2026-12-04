@@ -21,16 +21,17 @@ use self::cli::{Cli, Command};
 use self::commands::debug::run_debug;
 #[cfg(unix)]
 use self::commands::delegated::{
-    run_cherry_pick, run_clone, run_fetch, run_merge, run_pull, run_push, run_range_diff,
-    run_rebase, run_remote, run_revert,
+    run_am, run_apply, run_bisect, run_cherry_pick, run_clone, run_fetch, run_format_patch,
+    run_merge, run_pull, run_push, run_range_diff, run_rebase, run_remote, run_revert,
+    run_submodule, run_worktree,
 };
 use self::commands::docs::{run_completion, run_manpage};
 #[cfg(unix)]
 use self::commands::init::run_init;
 #[cfg(unix)]
 use self::commands::local::{
-    run_add, run_branch, run_checkout, run_clean, run_commit, run_diff, run_log, run_reset,
-    run_show, run_stash, run_status, run_switch, run_tag,
+    run_add, run_branch, run_checkout, run_clean, run_commit, run_diff, run_log, run_mv, run_reset,
+    run_rm, run_show, run_stash, run_status, run_switch, run_tag,
 };
 #[cfg(unix)]
 use self::commands::plumbing::run_plumbing;
@@ -45,7 +46,7 @@ use self::commands::{
 };
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalized_args(std::env::args_os().collect()));
     if let Err(message) = initialize_globals(&cli) {
         eprintln!("git2: {message}");
         return ExitCode::from(1);
@@ -140,7 +141,7 @@ fn resolve_alias(cli: Cli) -> Result<Cli, String> {
     let mut argv = Vec::with_capacity(tokens.len() + 1);
     argv.push(OsString::from("git2"));
     argv.extend(tokens);
-    match Cli::try_parse_from(argv) {
+    match Cli::try_parse_from(normalized_args(argv)) {
         Ok(cli) => Ok(cli),
         Err(error) => error.exit(),
     }
@@ -262,10 +263,12 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Init(_) => ("init", false),
         Command::Checkpoint(args) => ("checkpoint", args.json),
         Command::Add { .. } => ("add", false),
+        Command::Rm { .. } => ("rm", false),
         Command::Clean { .. } => ("clean", false),
+        Command::Mv { .. } => ("mv", false),
         Command::Stash(_) => ("stash", false),
         Command::Commit { .. } => ("commit", false),
-        Command::Log { .. } => ("log", false),
+        Command::Log(_) => ("log", false),
         Command::Branch(_) => ("branch", false),
         Command::Switch(_) => ("switch", false),
         Command::Checkout(_) => ("checkout", false),
@@ -284,6 +287,7 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Diff { json, .. } => ("diff", *json),
         Command::Show { json, .. } => ("show", *json),
         Command::RangeDiff { .. } => ("range-diff", false),
+        Command::Worktree(_) => ("worktree", false),
         Command::Remote(_) => ("remote", false),
         Command::Clone { .. } => ("clone", false),
         Command::Fetch { .. } => ("fetch", false),
@@ -293,6 +297,8 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Rebase(args) => ("rebase", args.json),
         Command::CherryPick(args) => ("cherry-pick", args.json),
         Command::Revert(args) => ("revert", args.json),
+        Command::Bisect(_) => ("bisect", false),
+        Command::Submodule(_) => ("submodule", false),
         Command::Config(_) => ("config", false),
         Command::RevParse(_) => ("rev-parse", false),
         Command::Reflog(_) => ("reflog", false),
@@ -308,6 +314,9 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Archive(_) => ("archive", false),
         Command::Completion(_) => ("completion", false),
         Command::Manpage(_) => ("manpage", false),
+        Command::Apply { .. } => ("apply", false),
+        Command::FormatPatch { .. } => ("format-patch", false),
+        Command::Am { .. } => ("am", false),
         Command::Debug(_) => ("debug", false),
         Command::External(_) => ("", false),
     }
@@ -330,12 +339,46 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Add { all, patch, paths } => run_add(all, patch, &paths),
         #[cfg(unix)]
+        Command::Rm {
+            recursive,
+            force,
+            cached,
+            dry_run,
+            quiet,
+            ignore_unmatch,
+            paths,
+        } => run_rm(
+            recursive,
+            force,
+            cached,
+            dry_run,
+            quiet,
+            ignore_unmatch,
+            &paths,
+        ),
+        #[cfg(unix)]
         Command::Clean {
             dry_run,
             force,
             dirs,
             paths,
         } => run_clean(dry_run, force, dirs, &paths),
+        #[cfg(unix)]
+        Command::Mv {
+            force,
+            keep_going,
+            dry_run,
+            verbose,
+            paths,
+        } => run_mv(
+            &git2_core::mv::MvOptions {
+                force,
+                keep_going,
+                dry_run,
+                paths,
+            },
+            verbose,
+        ),
         #[cfg(unix)]
         Command::Stash(args) => run_stash(args),
         #[cfg(unix)]
@@ -365,7 +408,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             },
         ),
         #[cfg(unix)]
-        Command::Log { max_count } => run_log(max_count),
+        Command::Log(args) => run_log(&args),
         #[cfg(unix)]
         Command::Branch(args) => run_branch(&args),
         #[cfg(unix)]
@@ -420,24 +463,100 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         Command::Diff {
             staged,
             view,
-            stat,
+            format,
             json,
             args,
             paths,
-        } => run_diff(staged, view.as_deref(), stat, json, &args, &paths),
+        } => run_diff(staged, view.as_deref(), &format, json, &args, &paths),
         #[cfg(unix)]
-        Command::Show { view, json, object } => run_show(view.as_deref(), json, object.as_deref()),
+        Command::Show {
+            view,
+            json,
+            format,
+            oneline,
+            pretty,
+            separate,
+            first_parent,
+            cc,
+            object,
+        } => run_show(
+            view.as_deref(),
+            &format,
+            oneline,
+            pretty.as_deref(),
+            separate,
+            first_parent,
+            cc,
+            json,
+            object.as_deref(),
+        ),
         #[cfg(unix)]
         Command::RangeDiff { op, args } => run_range_diff(op.as_deref(), &args),
         Command::Completion(args) => run_completion(&args),
         Command::Manpage(args) => run_manpage(&args),
+        #[cfg(unix)]
+        Command::Submodule(args) => run_submodule(args),
         other => run_remote_and_native(other),
     }
+}
+
+/// Rewrite bare optional-value rename flags so a following revision is not swallowed as a value.
+///
+/// Only tokens after a `diff`/`show` subcommand are touched; the subcommand is found by skipping
+/// the global options first, so the global `-C <dir>` is never mistaken for `--find-copies`.
+fn normalized_args(args: Vec<OsString>) -> Vec<OsString> {
+    let mut index = 1;
+    while let Some(arg) = args.get(index).and_then(|arg| arg.to_str()) {
+        match arg {
+            "-C" | "-c" | "--git-dir" | "--work-tree" => index += 2,
+            "--no-pager" | "-p" | "--paginate" => index += 1,
+            _ if arg.starts_with("--git-dir=") || arg.starts_with("--work-tree=") => index += 1,
+            _ => break,
+        }
+    }
+    let Some(subcommand) = args.get(index).and_then(|arg| arg.to_str()) else {
+        return args;
+    };
+    let rename_flags = matches!(subcommand, "diff" | "show");
+    let log_max_count = subcommand == "log";
+    if !rename_flags && !log_max_count {
+        return args;
+    }
+    let mut out = Vec::with_capacity(args.len());
+    let mut after_separator = false;
+    for (position, arg) in args.into_iter().enumerate() {
+        if position > index && !after_separator {
+            if arg == "--" {
+                after_separator = true;
+            } else if rename_flags && (arg == "-M" || arg == "--find-renames") {
+                out.push(OsString::from("--find-renames=50"));
+                continue;
+            } else if rename_flags && (arg == "-C" || arg == "--find-copies") {
+                out.push(OsString::from("--find-copies=50"));
+                continue;
+            } else if log_max_count && (arg == "-M" || arg == "--find-renames") {
+                out.push(OsString::from("--find-renames=50"));
+                continue;
+            } else if log_max_count
+                && let Some(value) = arg.to_str()
+                && let Some(digits) = value.strip_prefix('-')
+                && !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                out.push(OsString::from(format!("--max-count={digits}")));
+                continue;
+            }
+        }
+        out.push(arg);
+    }
+    out
 }
 
 /// Dispatch the remote-protocol commands and the always-available debug command.
 fn run_remote_and_native(command: Command) -> anyhow::Result<()> {
     match command {
+        #[cfg(unix)]
+        Command::Worktree(args) => run_worktree(&args),
         #[cfg(unix)]
         Command::Remote(args) => run_remote(args),
         #[cfg(unix)]
@@ -469,7 +588,59 @@ fn run_remote_and_native(command: Command) -> anyhow::Result<()> {
         Command::CherryPick(args) => run_cherry_pick(&args),
         #[cfg(unix)]
         Command::Revert(args) => run_revert(&args),
+        #[cfg(unix)]
+        Command::Apply { args } => run_apply(&args),
+        #[cfg(unix)]
+        Command::FormatPatch { args } => run_format_patch(&args),
+        #[cfg(unix)]
+        Command::Am { args } => run_am(&args),
+        Command::Bisect(args) => run_bisect(args),
         Command::Debug(args) => run_debug(args.command),
         _ => unreachable!("main handles every other command"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn rename_flags_are_normalized_only_after_the_subcommand() {
+        assert_eq!(
+            normalized_args(os(&[
+                "git2", "-C", "dir", "diff", "-M", "HEAD", "-C", "--", "-M"
+            ])),
+            os(&[
+                "git2",
+                "-C",
+                "dir",
+                "diff",
+                "--find-renames=50",
+                "HEAD",
+                "--find-copies=50",
+                "--",
+                "-M"
+            ])
+        );
+        assert_eq!(
+            normalized_args(os(&["git2", "status", "-M"])),
+            os(&["git2", "status", "-M"])
+        );
+    }
+
+    #[test]
+    fn log_count_shorthand_is_normalized_only_for_log_before_the_separator() {
+        assert_eq!(
+            normalized_args(os(&["git2", "-C", "dir", "log", "-3", "--", "-4"])),
+            os(&["git2", "-C", "dir", "log", "--max-count=3", "--", "-4"])
+        );
+        assert_eq!(
+            normalized_args(os(&["git2", "grep", "-3", "x"])),
+            os(&["git2", "grep", "-3", "x"])
+        );
     }
 }

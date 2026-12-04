@@ -4,7 +4,7 @@
 //! parent. Annotated tags print their own header and message before recursing into the target,
 //! trees list immediate entries, and blobs print raw payload bytes.
 
-use crate::diff::{self, EMPTY_TREE};
+use crate::diff::{self, DiffOptions, EMPTY_TREE};
 use crate::log::format_git_date;
 use crate::object::{Commit, GitOid, ObjectKind, Tag, Tree};
 use crate::refs;
@@ -14,6 +14,26 @@ use crate::store::{BoundedReader, ObjectStore};
 use crate::{Error, Result};
 
 const MAX_TAG_DEPTH: usize = 32;
+
+/// Options for `git2 show`.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Default)]
+pub struct ShowOptions<'a> {
+    /// Replace the commit header with `--oneline`.
+    pub oneline: bool,
+    /// Replace the commit header with a `--format` string.
+    pub format: Option<&'a str>,
+    /// Show a separate patch against every parent of a merge (`-m`).
+    pub separate: bool,
+    /// Compare a merge only with its first parent (`--first-parent`).
+    pub first_parent: bool,
+    /// Suppress all patch, stat, and format output for commits.
+    pub no_patch: bool,
+    /// Force the default dense combined diff for merges (`--cc`).
+    pub cc: bool,
+    /// Diff rendering options (format, stat, renames, context, ...).
+    pub diff: DiffOptions<'a>,
+}
 
 /// Inspect an object and return its exact Git-compatible byte output.
 ///
@@ -25,6 +45,19 @@ const MAX_TAG_DEPTH: usize = 32;
 /// Returns an error if `HEAD` is unborn, the revision is unknown or ambiguous, an object is
 /// missing or corrupt, or an annotated tag chain exceeds the indirection limit.
 pub fn show(repo: &LocalRepository, object: Option<&str>) -> Result<Vec<u8>> {
+    show_with(repo, object, &ShowOptions::default())
+}
+
+/// Inspect an object with rich `git2 show` formatting options.
+///
+/// # Errors
+///
+/// Returns the same errors as [`show`], plus invalid `--format` escapes.
+pub fn show_with(
+    repo: &LocalRepository,
+    object: Option<&str>,
+    options: &ShowOptions<'_>,
+) -> Result<Vec<u8>> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let mut out = Vec::new();
@@ -51,7 +84,10 @@ pub fn show(repo: &LocalRepository, object: Option<&str>) -> Result<Vec<u8>> {
             }
             ObjectKind::Commit => {
                 let commit = Commit::parse(&raw.data)?;
-                format_commit(repo, current, &commit, &mut out)?;
+                format_commit(repo, current, &commit, options, &mut out)?;
+                if options.no_patch && out.ends_with(b"\n\n") {
+                    out.pop();
+                }
                 return Ok(out);
             }
             ObjectKind::Tree => {
@@ -124,10 +160,116 @@ fn format_commit(
     repo: &LocalRepository,
     oid: GitOid,
     commit: &Commit,
+    options: &ShowOptions<'_>,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    if options.separate && commit.parents.len() > 1 {
+        for (index, parent) in commit.parents.iter().enumerate() {
+            if index != 0 {
+                out.push(b'\n');
+            }
+            append_commit_header(out, oid, commit, Some(*parent), options);
+            if !options.no_patch {
+                let parent_tree = parent_tree(repo, *parent)?;
+                out.extend_from_slice(&diff::diff_trees_with(
+                    repo,
+                    parent_tree,
+                    commit.tree,
+                    &options.diff,
+                )?);
+            }
+        }
+        return Ok(());
+    }
+
+    append_commit_header(out, oid, commit, None, options);
+    if options.no_patch {
+        return Ok(());
+    }
+    if commit.parents.len() > 1 && !options.first_parent {
+        let mut parent_trees = Vec::with_capacity(commit.parents.len());
+        for parent in &commit.parents {
+            parent_trees.push(parent_tree(repo, *parent)?);
+        }
+        if matches!(
+            options.diff.format,
+            crate::diff::DiffFormat::NameOnly | crate::diff::DiffFormat::NameStatus
+        ) {
+            out.extend_from_slice(&diff::diff_trees_combined_names(
+                repo,
+                &parent_trees,
+                commit.tree,
+                options.diff.format == crate::diff::DiffFormat::NameStatus,
+            )?);
+            return Ok(());
+        }
+        if options.cc || wants_combined(&options.diff) {
+            out.extend_from_slice(&diff::diff_trees_combined(
+                repo,
+                &parent_trees,
+                commit.tree,
+                &options.diff,
+            )?);
+            return Ok(());
+        }
+        let parent_tree = parent_trees
+            .first()
+            .copied()
+            .ok_or_else(|| Error::UnsupportedRepository("merge has no parents".to_owned()))?;
+        out.extend_from_slice(&diff::diff_trees_with(
+            repo,
+            parent_tree,
+            commit.tree,
+            &options.diff,
+        )?);
+    } else {
+        let parent_tree = match commit.parents.first() {
+            Some(parent) => parent_tree(repo, *parent)?,
+            None => GitOid::from_hex(EMPTY_TREE.as_bytes())?,
+        };
+        out.extend_from_slice(&diff::diff_trees_with(
+            repo,
+            parent_tree,
+            commit.tree,
+            &options.diff,
+        )?);
+    }
+    Ok(())
+}
+
+fn append_commit_header(
+    out: &mut Vec<u8>,
+    oid: GitOid,
+    commit: &Commit,
+    from: Option<GitOid>,
+    options: &ShowOptions<'_>,
+) {
+    if let Some(format) = options.format {
+        append_format(out, format, oid, commit);
+        if !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        out.push(b'\n');
+        return;
+    }
+    if options.oneline {
+        out.extend_from_slice(&oid.to_hex().as_bytes()[..7]);
+        out.push(b' ');
+        out.extend_from_slice(subject(commit));
+        out.push(b'\n');
+        if !options.no_patch && commit.parents.len() > 1 && !options.separate {
+            out.push(b'\n');
+        }
+        return;
+    }
+
     out.extend_from_slice(b"commit ");
     out.extend_from_slice(oid.to_hex().as_bytes());
+    if let Some(parent) = from {
+        out.extend_from_slice(b" (from ");
+        out.extend_from_slice(parent.to_hex().as_bytes());
+        out.push(b')');
+    }
     out.push(b'\n');
     if commit.parents.len() > 1 {
         out.extend_from_slice(b"Merge:");
@@ -163,28 +305,102 @@ fn format_commit(
         }
     }
     out.push(b'\n');
+}
 
-    // Git omits the combined diff for merges; show the header and message only.
-    if commit.parents.len() > 1 {
-        return Ok(());
-    }
-    let parent_tree = match commit.parents.first() {
-        Some(parent) => {
-            let objects = ObjectStore::open(repo.git_dir())?;
-            let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-            let raw = reader.read(*parent)?;
-            if raw.kind != ObjectKind::Commit {
-                return Err(Error::CorruptObject(format!(
-                    "parent {parent} is a {}, expected commit",
-                    raw.kind
-                )));
-            }
-            Commit::parse(&raw.data)?.tree
+fn subject(commit: &Commit) -> &[u8] {
+    commit
+        .message
+        .split(|&byte| byte == b'\n')
+        .next()
+        .unwrap_or_default()
+}
+
+fn append_format(out: &mut Vec<u8>, format: &str, oid: GitOid, commit: &Commit) {
+    let mut chars = format.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '%' {
+            out.push(character as u8);
+            continue;
         }
-        None => GitOid::from_hex(EMPTY_TREE.as_bytes())?,
-    };
-    out.extend_from_slice(&diff::diff_trees(repo, parent_tree, commit.tree)?);
-    Ok(())
+        let Some(next) = chars.next() else {
+            out.push(b'%');
+            break;
+        };
+        match next {
+            '%' => out.push(b'%'),
+            'n' => out.push(b'\n'),
+            'H' => out.extend_from_slice(oid.to_hex().as_bytes()),
+            'h' => out.extend_from_slice(&oid.to_hex().as_bytes()[..7]),
+            'T' => out.extend_from_slice(commit.tree.to_hex().as_bytes()),
+            't' => out.extend_from_slice(&commit.tree.to_hex().as_bytes()[..7]),
+            'P' => {
+                for (index, parent) in commit.parents.iter().enumerate() {
+                    if index != 0 {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(parent.to_hex().as_bytes());
+                }
+            }
+            'p' => {
+                for (index, parent) in commit.parents.iter().enumerate() {
+                    if index != 0 {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(&parent.to_hex().as_bytes()[..7]);
+                }
+            }
+            's' => out.extend_from_slice(subject(commit)),
+            'a' | 'c' => {
+                let identity = if next == 'a' {
+                    &commit.author
+                } else {
+                    &commit.committer
+                };
+                match chars.next() {
+                    Some('n') => out.extend_from_slice(identity.name.as_slice()),
+                    Some('e') => out.extend_from_slice(identity.email.as_slice()),
+                    Some('d') => out.extend_from_slice(
+                        format_git_date(identity.timestamp, identity.timezone_offset_minutes)
+                            .as_bytes(),
+                    ),
+                    Some(other) => {
+                        out.push(b'%');
+                        out.extend_from_slice(next.to_string().as_bytes());
+                        out.extend_from_slice(other.to_string().as_bytes());
+                    }
+                    None => {
+                        out.push(b'%');
+                        out.extend_from_slice(next.to_string().as_bytes());
+                    }
+                }
+            }
+            _ => {
+                out.push(b'%');
+                out.extend_from_slice(next.to_string().as_bytes());
+            }
+        }
+    }
+}
+
+fn wants_combined(diff: &DiffOptions<'_>) -> bool {
+    diff.format == crate::diff::DiffFormat::Patch
+        && diff.patch
+        && !diff.stat
+        && !diff.shortstat
+        && !diff.summary
+}
+
+fn parent_tree(repo: &LocalRepository, parent: GitOid) -> Result<GitOid> {
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let raw = reader.read(parent)?;
+    if raw.kind != ObjectKind::Commit {
+        return Err(Error::CorruptObject(format!(
+            "parent {parent} is a {}, expected commit",
+            raw.kind
+        )));
+    }
+    Ok(Commit::parse(&raw.data)?.tree)
 }
 
 #[cfg(test)]

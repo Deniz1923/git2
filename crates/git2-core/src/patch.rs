@@ -14,7 +14,7 @@ use bstr::{BString, ByteSlice};
 use gix::diff::blob::unified_diff::DiffLineKind;
 use gix::index::entry::{Flags, Mode, Stat};
 
-use crate::diff::{self, CollectedHunk, Side, SideFile};
+use crate::diff::{self, AttrResolver, LineHunk, Side, SideFile};
 use crate::editor::{self, EditorEnv};
 use crate::object::{GitOid, ObjectKind, RawObject, hash_object_in};
 use crate::pathspec::Pathspec;
@@ -194,7 +194,7 @@ struct Hunk {
 }
 
 impl Hunk {
-    fn from_collected(collected: CollectedHunk, old: &[u8]) -> Self {
+    fn from_collected(collected: LineHunk) -> Self {
         let lines: Vec<Line> = collected
             .lines
             .into_iter()
@@ -207,11 +207,10 @@ impl Hunk {
                 content,
             })
             .collect();
-        let section = find_section(old, collected.header.before_hunk_start);
         Self::with_recounted_lengths(
-            collected.header.before_hunk_start,
-            collected.header.after_hunk_start,
-            section,
+            collected.before_start,
+            collected.after_start,
+            collected.function.unwrap_or_default(),
             lines,
         )
     }
@@ -345,29 +344,6 @@ fn change_runs(lines: &[Line]) -> Vec<(usize, usize)> {
     runs
 }
 
-fn find_section(old: &[u8], old_start: u32) -> Vec<u8> {
-    if old_start <= 1 {
-        return Vec::new();
-    }
-    let lines = split_byte_lines(old);
-    let end = usize::try_from(old_start - 1)
-        .unwrap_or(usize::MAX)
-        .min(lines.len());
-    for line in lines[..end].iter().rev() {
-        let Some(&first) = line.first() else {
-            continue;
-        };
-        if first.is_ascii_alphabetic() || first == b'_' || first == b'$' {
-            let mut end = line.len();
-            while end > 0 && line[end - 1].is_ascii_whitespace() {
-                end -= 1;
-            }
-            return line[..end].to_vec();
-        }
-    }
-    Vec::new()
-}
-
 fn hunk_range(start: u32, len: u32) -> String {
     match len {
         0 => format!("{},0", start.saturating_sub(1)),
@@ -423,7 +399,7 @@ impl SessionFile {
             let new_data = new.as_ref().map_or(&[][..], |file| file.data.as_slice());
             diff::collect_hunks(old_data, new_data)?
                 .into_iter()
-                .map(|hunk| Hunk::from_collected(hunk, old_data))
+                .map(Hunk::from_collected)
                 .collect()
         } else {
             Vec::new()
@@ -1214,8 +1190,9 @@ pub fn add_with_hook(
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
 
-    let old = diff::index_side(&mut reader, &base_index, &specs)?;
-    let new = diff::worktree_side(repo, &mut reader, &base_index, &specs)?;
+    let mut attributes = AttrResolver::new(&repo.inner, &base_index);
+    let old = diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?;
+    let new = diff::worktree_side(repo, &mut reader, &base_index, &specs, &mut attributes)?;
     let (files, binary_count) = collect_file_sessions(old, new, Labels::Normal)?;
     refuse_unmatched(&specs)?;
     if files.is_empty() {
@@ -1392,28 +1369,24 @@ pub fn restore_with_hook(
         _ => Flavor::RestoreWorktree,
     };
 
+    let mut attributes = AttrResolver::new(&repo.inner, &base_index);
     let old = if source.is_some() {
         if worktree {
-            diff::worktree_side(repo, &mut reader, &base_index, &specs)?
+            diff::worktree_side(repo, &mut reader, &base_index, &specs, &mut attributes)?
         } else {
-            diff::index_side(&mut reader, &base_index, &specs)?
+            diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?
         }
     } else if staged {
-        if worktree {
-            // The combined mode diffs HEAD against the worktree, like Git.
-            diff::head_tree(&meta, &mut reader, &specs)?
-        } else {
-            diff::head_tree(&meta, &mut reader, &specs)?
-        }
+        diff::head_tree(&meta, &mut reader, &specs, &mut attributes)?
     } else {
-        diff::index_side(&mut reader, &base_index, &specs)?
+        diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?
     };
     let new = if let Some(revision) = source {
-        diff::tree_for_revision(repo, &mut reader, revision, &specs)?
+        diff::tree_for_revision(repo, &mut reader, revision, &specs, &mut attributes)?
     } else if staged && !worktree {
-        diff::index_side(&mut reader, &base_index, &specs)?
+        diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?
     } else {
-        diff::worktree_side(repo, &mut reader, &base_index, &specs)?
+        diff::worktree_side(repo, &mut reader, &base_index, &specs, &mut attributes)?
     };
     let (files, binary_count) = collect_file_sessions(old, new, labels)?;
     refuse_unmatched(&specs)?;
@@ -1653,8 +1626,7 @@ fn collect_file_sessions(
             _ => true,
         };
         if content_changed
-            && (diff::is_binary(old_file.as_ref().map(|file| file.data.as_slice()))
-                || diff::is_binary(new_file.as_ref().map(|file| file.data.as_slice())))
+            && (diff::side_is_binary(old_file.as_ref()) || diff::side_is_binary(new_file.as_ref()))
         {
             binary += 1;
             continue;

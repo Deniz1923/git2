@@ -1,7 +1,7 @@
 //! Native local Git workflow commands.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -11,14 +11,16 @@ use git2_core::branch::{self, BranchOutcome};
 use git2_core::checkout as checkout_core;
 use git2_core::clean::{self, CleanOptions};
 use git2_core::commit::{self, CommitOptions, CommitOutcome};
-use git2_core::diff::{self, DiffOptions};
+use git2_core::diff::{self, DiffOptions, RewriteMode};
 use git2_core::hooks::HookOptions;
-use git2_core::log::{self, LogOptions};
+use git2_core::log::{self, DateMode, Decorate, LogFormat, LogQuery};
+use git2_core::mv::{self, MvOptions};
 use git2_core::pathspec::looks_like_pathspec;
 use git2_core::recovery::RecoveryStore;
 use git2_core::repository::LocalRepository;
 use git2_core::reset::{self, ResetMode, ResetOutcome};
-use git2_core::show;
+use git2_core::rm::{self, RmOptions, RmOutcome};
+use git2_core::show::{self, ShowOptions};
 use git2_core::signing::SignRequest;
 use git2_core::stage::{self, AddOutcome};
 use git2_core::stash::{self, StashOptions};
@@ -26,13 +28,13 @@ use git2_core::status::StatusOptions;
 use git2_core::switch::{self, SwitchOutcome, SwitchTarget};
 use git2_core::tag::{self, TagOutcome};
 use git2_core::transaction::RecoveryRepository;
-use git2_core::view_inspect::{self, ViewDiffOptions};
+use git2_core::view_inspect::{self, ViewDiffOptions, ViewRenderOptions};
 
 use super::recovery::run_restore;
 use super::{CliHandledError, ensure_no_pending};
 use crate::cli::{
-    BranchArgs, CheckoutArgs, HookCliFlags, RenameThreshold, RestoreArgs, StashArgs, StashCommand,
-    SwitchArgs, TagArgs,
+    BranchArgs, CheckoutArgs, DiffCliArgs, HookCliFlags, RenameThreshold, RestoreArgs, StashArgs,
+    StashCommand, SwitchArgs, TagArgs,
 };
 use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
@@ -81,7 +83,7 @@ pub(crate) fn run_status(
 pub(crate) fn run_diff(
     staged: bool,
     view: Option<&str>,
-    stat: bool,
+    format: &DiffCliArgs,
     json: bool,
     args: &[OsString],
     paths: &[OsString],
@@ -99,11 +101,33 @@ pub(crate) fn run_diff(
             &recovery, &cwd, base_view, args, paths, separator,
         )
         .context("could not resolve view diff arguments")?;
+        let mut render_options = DiffOptions::default();
+        format
+            .apply(&mut render_options)
+            .map_err(anyhow::Error::msg)?;
+        let renames = format
+            .explicit_renames()
+            .unwrap_or_else(|| apply_rename_config(&recovery));
+        let render = ViewRenderOptions {
+            stat_width: render_options.stat_width,
+            format: render_options.format,
+            patch: render_options.patch,
+            summary: render_options.summary,
+            shortstat: render_options.shortstat,
+            unified: render_options.unified,
+            renames,
+            rename_threshold: render_options.rename_threshold,
+            copy_threshold: render_options.copy_threshold,
+            word_diff: render_options.word_diff,
+            word_diff_regex: render_options.word_diff_regex,
+            algorithm: render_options.algorithm,
+        };
         let options = ViewDiffOptions {
             base_view,
             target_view,
-            stat,
+            stat: render_options.stat,
             paths: &resolved_paths,
+            render,
         };
         if json {
             let report = view_inspect::diff_views_stat(&recovery, &cwd, &options)
@@ -122,12 +146,16 @@ pub(crate) fn run_diff(
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let (commits, paths) = diff::resolve_diff_args(&repository, &cwd, args, paths, separator)
         .context("could not resolve diff arguments")?;
-    let options = DiffOptions {
+    let mut options = DiffOptions {
         staged,
-        stat,
         commits: &commits,
         paths: &paths,
+        ..DiffOptions::default()
     };
+    format.apply(&mut options).map_err(anyhow::Error::msg)?;
+    options.renames = format
+        .explicit_renames()
+        .unwrap_or_else(|| diff::configured_rewrites(&repository));
     if json {
         let report =
             diff::diff_stat(&repository, &cwd, &options).context("could not calculate diff")?;
@@ -141,9 +169,22 @@ pub(crate) fn run_diff(
         .context("could not write diff to standard output")
 }
 
+fn apply_rename_config(recovery: &RecoveryRepository) -> git2_core::diff::RewriteMode {
+    LocalRepository::discover(recovery.workdir())
+        .map(|repo| diff::configured_rewrites(&repo))
+        .unwrap_or_default()
+}
+
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub(crate) fn run_show(
     view: Option<&str>,
+    format: &DiffCliArgs,
+    oneline: bool,
+    pretty: Option<&str>,
+    separate: bool,
+    first_parent: bool,
+    cc: bool,
     json: bool,
     object: Option<&OsStr>,
 ) -> anyhow::Result<()> {
@@ -202,7 +243,24 @@ pub(crate) fn run_show(
         .transpose()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    let output = show::show(&repository, object_str).context("could not show object")?;
+    let mut diff_options = DiffOptions::default();
+    format
+        .apply(&mut diff_options)
+        .map_err(anyhow::Error::msg)?;
+    diff_options.renames = format
+        .explicit_renames()
+        .unwrap_or_else(|| diff::configured_rewrites(&repository));
+    let options = ShowOptions {
+        oneline,
+        format: pretty,
+        separate,
+        first_parent,
+        no_patch: format.no_patch,
+        cc,
+        diff: diff_options,
+    };
+    let output =
+        show::show_with(&repository, object_str, &options).context("could not show object")?;
     io::stdout()
         .lock()
         .write_all(&output)
@@ -298,6 +356,85 @@ fn run_add_patch(
 }
 
 #[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn run_rm(
+    recursive: bool,
+    force: bool,
+    cached: bool,
+    dry_run: bool,
+    quiet: bool,
+    ignore_unmatch: bool,
+    paths: &[OsString],
+) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let options = RmOptions {
+        recursive,
+        force,
+        cached,
+        dry_run,
+        quiet,
+        ignore_unmatch,
+        paths: paths.to_vec(),
+    };
+    if dry_run {
+        let plan = rm_git_error(rm::plan(&repository, &cwd, &options))?;
+        return write_rm_entries(
+            plan.entries.iter().map(|entry| entry.path.as_slice()),
+            quiet,
+        );
+    }
+    let outcome = rm_git_error(run_rm_apply(&repository, &cwd, &options))?;
+    write_rm_entries(
+        outcome.entries.iter().map(|entry| entry.path.as_slice()),
+        quiet,
+    )
+}
+
+#[cfg(unix)]
+fn write_rm_entries<'a>(
+    entries: impl Iterator<Item = &'a [u8]>,
+    quiet: bool,
+) -> anyhow::Result<()> {
+    if quiet {
+        return Ok(());
+    }
+    let mut stdout = io::stdout().lock();
+    for path in entries {
+        stdout.write_all(&rm::format_rm_line(path))?;
+    }
+    Ok(())
+}
+
+/// Print Git-format rm refusals without the generic `Error:` prefix and preserve Git's exit
+/// status: `fatal:` pathspec/recursion errors use 128, safety refusals use 1.
+#[cfg(unix)]
+fn rm_git_error<T>(result: git2_core::Result<T>) -> anyhow::Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(git2_core::Error::UnsupportedRepository(message))
+            if message.starts_with("fatal:") || message.starts_with("error:") =>
+        {
+            let code = if message.starts_with("fatal:") {
+                128
+            } else {
+                1
+            };
+            eprintln!("{message}");
+            Err(CliHandledError {
+                code,
+                message,
+                already_printed: true,
+            }
+            .into())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn run_clean(
     dry_run: bool,
     force: bool,
@@ -338,6 +475,66 @@ pub(crate) fn run_clean(
         )?;
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_mv(options: &MvOptions, verbose: bool) -> anyhow::Result<()> {
+    ensure_no_pending()?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let dry_run = options.dry_run;
+    let plan = mv::plan(&repository, &cwd, options).context("could not plan move")?;
+    let mut stdout = io::stdout().lock();
+    if dry_run {
+        for moved in &plan.checked {
+            write_checking_line(&mut stdout, moved)?;
+        }
+    }
+    if let Some(issue) = &plan.issue {
+        let mut stderr = io::stderr().lock();
+        stderr.write_all(b"fatal: ")?;
+        stderr.write_all(issue)?;
+        stderr.write_all(b"\n")?;
+        stderr.flush()?;
+        return Err(super::CliHandledError {
+            code: 128,
+            message: String::new(),
+            already_printed: true,
+        }
+        .into());
+    }
+    if dry_run {
+        for moved in &plan.renamed {
+            write_renaming_line(&mut stdout, moved)?;
+        }
+        return Ok(());
+    }
+    let outcome = run_mv_apply(&repository, &cwd, options).context("could not move files")?;
+    if verbose {
+        for moved in &outcome.moves {
+            write_renaming_line(&mut stdout, moved)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_checking_line(out: &mut impl Write, moved: &git2_core::mv::MvMove) -> std::io::Result<()> {
+    out.write_all(b"Checking rename of '")?;
+    out.write_all(&moved.source)?;
+    out.write_all(b"' to '")?;
+    out.write_all(&moved.destination)?;
+    out.write_all(b"'\n")
+}
+
+#[cfg(unix)]
+fn write_renaming_line(out: &mut impl Write, moved: &git2_core::mv::MvMove) -> std::io::Result<()> {
+    out.write_all(b"Renaming ")?;
+    out.write_all(&moved.source)?;
+    out.write_all(b" to ")?;
+    out.write_all(&moved.destination)?;
+    out.write_all(b"\n")
 }
 
 #[cfg(unix)]
@@ -530,19 +727,131 @@ fn commit_sign_request(gpg_sign: Option<&Option<String>>, no_gpg_sign: bool) -> 
 }
 
 #[cfg(unix)]
-pub(crate) fn run_log(max_count: usize) -> anyhow::Result<()> {
+pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    let entries = log::walk(&repository, LogOptions { max_count })
-        .context("could not walk commit history")?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let separator = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == OsStr::new("--"));
+    let (revisions, paths) =
+        log::resolve_log_args(&repository, &cwd, &args.args, &args.paths, separator)
+            .context("could not resolve log arguments")?;
+
+    let format = if let Some(raw) = args.format.as_deref().or(args.pretty.as_deref()) {
+        parse_log_format(raw)?
+    } else if args.oneline {
+        LogFormat::Oneline
+    } else {
+        LogFormat::Medium
+    };
+    let date = parse_date_mode(&args.date)?;
+    let decorate = if args.no_decorate {
+        Decorate::None
+    } else if let Some(raw) = args.decorate.as_deref() {
+        match raw.to_ascii_lowercase().as_str() {
+            "short" | "true" | "yes" | "1" | "on" => Decorate::Short,
+            "full" => Decorate::Full,
+            "no" | "false" | "0" | "off" => Decorate::None,
+            "auto" => Decorate::Auto,
+            other => bail!("invalid --decorate value {other:?}"),
+        }
+    } else {
+        Decorate::Auto
+    };
+    let query = LogQuery {
+        revisions,
+        paths,
+        max_count: args.max_count,
+        skip: args.skip.unwrap_or(0),
+        all: args.all,
+        branches: args.branches,
+        tags: args.tags,
+        remotes: args.remotes,
+        first_parent: args.first_parent,
+        merges: args.merges,
+        no_merges: args.no_merges,
+        reverse: args.reverse,
+        topo_order: args.topo_order,
+        date_order: args.date_order,
+        full_history: args.full_history,
+        format,
+        date,
+        abbrev: args.abbrev.unwrap_or(7),
+        oneline_full: args.no_abbrev_commit,
+        abbrev_header: args.abbrev_commit,
+        decorate,
+        stdout_is_tty: io::stdout().is_terminal(),
+        graph: args.graph,
+        stat: args.stat,
+        patch: args.patch,
+        name_only: args.name_only,
+        name_status: args.name_status,
+        author: args.author.clone(),
+        committer: args.committer.clone(),
+        grep: args.grep.clone(),
+        all_match: args.all_match,
+        ignore_case: args.ignore_case,
+        since: args.since.clone(),
+        until: args.until.clone(),
+        renames: if args.no_renames {
+            RewriteMode::Off
+        } else {
+            RewriteMode::Renames
+        },
+        rename_threshold: args.find_renames.map(|value| value.0),
+    };
     let mut stdout = io::stdout().lock();
-    for entry in entries {
-        stdout
-            .write_all(&entry.format_text())
-            .context("could not write commit log to standard output")?;
-    }
+    log::run(&repository, &cwd, &query, &mut stdout).context("could not walk commit history")?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn parse_log_format(raw: &str) -> anyhow::Result<LogFormat> {
+    if let Some(template) = raw.strip_prefix("format:") {
+        return Ok(LogFormat::Pretty {
+            template: template.to_owned(),
+            separator: true,
+        });
+    }
+    if let Some(template) = raw.strip_prefix("tformat:") {
+        return Ok(LogFormat::Pretty {
+            template: template.to_owned(),
+            separator: false,
+        });
+    }
+    Ok(match raw {
+        "oneline" => LogFormat::OnelinePretty,
+        "short" => LogFormat::Short,
+        "medium" => LogFormat::Medium,
+        "full" => LogFormat::Full,
+        "fuller" => LogFormat::Fuller,
+        "raw" => LogFormat::Raw,
+        "" => LogFormat::Pretty {
+            template: String::new(),
+            separator: false,
+        },
+        other if other.contains('%') => LogFormat::Pretty {
+            template: other.to_owned(),
+            separator: false,
+        },
+        other => bail!("invalid --pretty/--format value {other:?}"),
+    })
+}
+
+#[cfg(unix)]
+fn parse_date_mode(raw: &str) -> anyhow::Result<DateMode> {
+    Ok(match raw {
+        "default" => DateMode::Default,
+        "iso" | "iso8601" => DateMode::Iso,
+        "iso-strict" | "iso8601-strict" => DateMode::IsoStrict,
+        "relative" | "local" => DateMode::Relative,
+        "short" => DateMode::Short,
+        "raw" => DateMode::Raw,
+        "unix" => DateMode::Unix,
+        other => bail!("invalid --date value {other:?}"),
+    })
 }
 
 #[cfg(unix)]
@@ -1298,6 +1607,24 @@ fn run_add_apply(
 }
 
 #[cfg(all(unix, debug_assertions))]
+fn run_rm_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &RmOptions,
+) -> git2_core::Result<RmOutcome> {
+    rm::apply_with_hook(repository, cwd, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_rm_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &RmOptions,
+) -> git2_core::Result<RmOutcome> {
+    rm::apply(repository, cwd, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
 fn run_clean_apply(
     repository: &LocalRepository,
     cwd: &std::path::Path,
@@ -1313,6 +1640,24 @@ fn run_clean_apply(
     options: &CleanOptions,
 ) -> git2_core::Result<git2_core::clean::CleanOutcome> {
     clean::apply(repository, cwd, options)
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_mv_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &MvOptions,
+) -> git2_core::Result<git2_core::mv::MvOutcome> {
+    mv::apply_with_hook(repository, cwd, options, test_failpoint_hook())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_mv_apply(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &MvOptions,
+) -> git2_core::Result<git2_core::mv::MvOutcome> {
+    mv::apply(repository, cwd, options)
 }
 
 #[cfg(all(unix, debug_assertions))]

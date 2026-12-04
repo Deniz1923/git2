@@ -16,7 +16,7 @@ use git2_core::stage;
 use git2_core::transaction::{self, Failpoint, PendingPhase, RecoveryRepository};
 use git2_core::undo;
 use git2_core::verify::{self, PendingAudit};
-use git2_core::view_inspect::{self, ViewDiffOptions};
+use git2_core::view_inspect::{self, ViewDiffOptions, ViewRenderOptions};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -312,6 +312,7 @@ fn diff_view_compares_views_live_and_metadata() {
                 target_view: Some(v3),
                 stat: false,
                 paths: &[],
+                render: ViewRenderOptions::default(),
             },
         )
         .unwrap(),
@@ -331,6 +332,7 @@ fn diff_view_compares_views_live_and_metadata() {
                 target_view: Some(v3),
                 stat: false,
                 paths: &[OsString::from("untracked.txt")],
+                render: ViewRenderOptions::default(),
             },
         )
         .unwrap(),
@@ -350,6 +352,7 @@ fn diff_view_compares_views_live_and_metadata() {
                 target_view: Some(v3),
                 stat: false,
                 paths: &[OsString::from(":!tracked.txt")],
+                render: ViewRenderOptions::default(),
             },
         )
         .unwrap(),
@@ -366,6 +369,7 @@ fn diff_view_compares_views_live_and_metadata() {
                 target_view: Some(v3),
                 stat: false,
                 paths: &[OsString::from(":(literal)untracked.txt")],
+                render: ViewRenderOptions::default(),
             },
         )
         .unwrap(),
@@ -387,6 +391,7 @@ fn diff_view_compares_views_live_and_metadata() {
                 target_view: None,
                 stat: true,
                 paths: &[],
+                render: ViewRenderOptions::default(),
             },
         )
         .unwrap(),
