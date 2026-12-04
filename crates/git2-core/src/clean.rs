@@ -77,10 +77,7 @@ pub struct CleanOutcome {
 /// directory lies outside the repository worktree.
 pub fn cwd_relative(repo: &LocalRepository, cwd: &Path) -> Result<BString> {
     let root = repo.workdir().canonicalize()?;
-    let here = cwd.canonicalize()?;
-    let rel = here.strip_prefix(&root).map_err(|_| {
-        Error::UnsupportedRepository("current directory is outside repository worktree".to_owned())
-    })?;
+    let rel = crate::pathspec::cwd_prefix(&root, cwd)?;
     Ok(BString::from(rel.as_os_str().as_bytes()))
 }
 

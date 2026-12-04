@@ -10,6 +10,7 @@ mod json_out;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use clap::{CommandFactory, Parser};
 use git2_core::Error as CoreError;
@@ -45,19 +46,38 @@ use self::commands::{
     CliHandledError, EXIT_CONFLICT, EXIT_CORRUPT, EXIT_DIVERGED, EXIT_HORIZON, EXIT_PENDING,
 };
 
+static EFFECTIVE_ARGS: OnceLock<Vec<OsString>> = OnceLock::new();
+
+/// Return the argument vector after global-option normalization and `[alias]` expansion.
+///
+/// Commands that need to recover information clap consumed (such as an explicit `--` separator)
+/// must consult this shared source instead of the raw process arguments.
+pub(crate) fn effective_args() -> &'static [OsString] {
+    EFFECTIVE_ARGS.get().map_or(&[], Vec::as_slice)
+}
+
+/// Return true when the effective command line contains an explicit `--` separator.
+pub(crate) fn effective_has_separator() -> bool {
+    effective_args()
+        .iter()
+        .any(|argument| argument == OsStr::new("--"))
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse_from(normalized_args(std::env::args_os().collect()));
+    let args = normalized_args(std::env::args_os().collect());
+    let cli = Cli::parse_from(args.clone());
     if let Err(message) = initialize_globals(&cli) {
         eprintln!("git2: {message}");
         return ExitCode::from(1);
     }
-    let cli = match resolve_alias(cli) {
-        Ok(cli) => cli,
+    let (cli, effective) = match resolve_alias(cli, args) {
+        Ok(resolved) => resolved,
         Err(message) => {
             eprintln!("{message}");
             return ExitCode::from(1);
         }
     };
+    let _ = EFFECTIVE_ARGS.set(effective);
     #[cfg(unix)]
     let (cmd_name, wants_json) = command_json_meta(&cli.command);
     match dispatch(cli.command) {
@@ -133,16 +153,17 @@ fn config_override_from_os(value: &OsStr) -> Option<ConfigOverride> {
 }
 
 /// Replace an unknown subcommand with its `[alias]` expansion, recursively.
-fn resolve_alias(cli: Cli) -> Result<Cli, String> {
+fn resolve_alias(cli: Cli, original: Vec<OsString>) -> Result<(Cli, Vec<OsString>), String> {
     let Command::External(tokens) = cli.command else {
-        return Ok(cli);
+        return Ok((cli, original));
     };
     let tokens = expand_alias_tokens(tokens)?;
-    let mut argv = Vec::with_capacity(tokens.len() + 1);
-    argv.push(OsString::from("git2"));
-    argv.extend(tokens);
-    match Cli::try_parse_from(normalized_args(argv)) {
-        Ok(cli) => Ok(cli),
+    let mut reparsed = Vec::with_capacity(tokens.len() + 1);
+    reparsed.push(OsString::from("git2"));
+    reparsed.extend(tokens);
+    let reparsed = normalized_args(reparsed);
+    match Cli::try_parse_from(reparsed.clone()) {
+        Ok(cli) => Ok((cli, reparsed)),
         Err(error) => error.exit(),
     }
 }

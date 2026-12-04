@@ -311,6 +311,12 @@ pub(crate) fn decode_view_index_readonly(
         return Ok(None);
     };
     let meta = CheckedRoot::open(git_dir)?;
+    // Read before the bytes: an older timestamp only marks more entries as racy.
+    let written_at = std::fs::metadata(git_dir.join("index"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since_epoch| since_epoch.as_secs());
     let Some(bytes) = meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
         return Ok(None);
     };
@@ -319,7 +325,15 @@ pub(crate) fn decode_view_index_readonly(
             "Git index changed concurrently during restore planning".to_owned(),
         ));
     }
-    Ok(Some(decode_index_in(&bytes, view.object_format)?))
+    let mut index = decode_index_in(&bytes, view.object_format)?;
+    // Like Git, drop the cached size of racily clean entries. Their stat data cannot prove they are
+    // unmodified, and a rewritten index with a newer timestamp would hide a same-second edit.
+    for entry in index.entries_mut() {
+        if u64::from(entry.stat.mtime.secs) >= written_at {
+            entry.stat.size = 0;
+        }
+    }
+    Ok(Some(index))
 }
 
 fn verify_target_files_eligible(

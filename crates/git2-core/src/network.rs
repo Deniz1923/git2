@@ -472,6 +472,7 @@ pub(crate) fn run_git_passthrough_unrestricted(cwd: &Path, args: &[OsString]) ->
 /// overrides added later win) and any explicit `GIT_DIR`/`GIT_WORK_TREE`.
 fn git_command() -> Command {
     let mut cmd = Command::new("git");
+    crate::context::anchor_inherited_git_environment(&mut cmd);
     let context = crate::context::global();
     for entry in context.config_overrides() {
         let argument = entry.as_argument();
@@ -518,6 +519,24 @@ pub(crate) fn run_git_command(
     capture_stdout: bool,
 ) -> Result<GitCommandOutput> {
     run_git_command_with_env(cwd, args, capture_stdout, &[])
+}
+
+/// Locale overrides for captured Git output that git2 parses.
+///
+/// `LC_ALL` takes precedence over every other locale variable, and clearing `LANGUAGE` keeps
+/// gettext from translating messages even when a caller set it. User-facing passthrough output
+/// is not routed through this helper.
+const PARSED_OUTPUT_LOCALE: [(&str, &str); 2] = [("LC_ALL", "C"), ("LANGUAGE", "")];
+
+/// Run `git` with captured stdout/stderr for output that git2 parses.
+///
+/// Command output that is shown to the user keeps the caller's locale; only parsed output is
+/// pinned to the C locale.
+pub(crate) fn run_git_command_for_parsing(
+    cwd: Option<&Path>,
+    args: &[OsString],
+) -> Result<GitCommandOutput> {
+    run_git_command_with_env(cwd, args, true, &PARSED_OUTPUT_LOCALE)
 }
 
 /// Run `git` with the standard safety options plus extra environment variables.

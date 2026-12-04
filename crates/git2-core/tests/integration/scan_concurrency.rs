@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use git2_core::Error;
 use git2_core::paths::{capture_read_count, reset_capture_read_count};
@@ -509,10 +509,10 @@ fn concurrent_ordinary_git_never_yields_a_torn_view() {
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let hard_deadline = Instant::now() + Duration::from_secs(10);
     let mut successes = 0_usize;
-    while Instant::now() < deadline || (successes == 0 && Instant::now() < hard_deadline) {
+    // A fixed number of attempts keeps the stress overlap deterministic; wall-clock deadlines
+    // turned scheduling pressure into a spurious "no checkpoint completed" failure.
+    for _ in 0..128 {
         match repo.checkpoint() {
             Ok(result) => {
                 successes += 1;

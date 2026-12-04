@@ -22,7 +22,7 @@ use crate::reset::{
 };
 use crate::restore::{
     self, IgnoreProfile, MAX_SYMLINK_TARGET_BYTES, decode_view_index_readonly,
-    ensure_no_foreign_locks, file_map, tracked_set,
+    ensure_no_foreign_locks, file_map, gitlink_set, tracked_set,
 };
 use crate::retention::{self, MAX_OBJECT_BYTES};
 use crate::stage::RepoFilter;
@@ -42,6 +42,11 @@ pub struct PathRestoreOptions {
     pub worktree: bool,
     /// Revision used as the source (`HEAD` or the index depending on the mode when absent).
     pub source: Option<String>,
+    /// Match only paths present in the source tree instead of the union with the index.
+    ///
+    /// `git checkout <tree-ish> -- <pathspec>` uses this: it never touches index-only paths,
+    /// unlike `git restore --source <tree-ish>`.
+    pub source_only: bool,
 }
 
 /// Summary returned after a durable path-scoped restore.
@@ -91,6 +96,7 @@ pub fn plan(
     options: &PathRestoreOptions,
     paths: &[OsString],
 ) -> Result<MutationPlan> {
+    ensure_adopted(repo)?;
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     reject_pending(&store)?;
     let head = store.head()?;
@@ -132,6 +138,7 @@ pub fn apply_with_hook(
     paths: &[OsString],
     mut hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<PathRestoreOutcome> {
+    ensure_adopted(repo)?;
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     reject_pending(&store)?;
@@ -172,6 +179,15 @@ pub fn apply_with_hook(
         after_view: target,
         matched_paths: prepared.matched_paths,
     })
+}
+
+fn ensure_adopted(repo: &LocalRepository) -> Result<()> {
+    if !RecoveryStore::exists(repo.git_dir())? {
+        return Err(Error::UnsupportedRepository(
+            "run `git2 adopt` before restoring paths".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn reject_pending(store: &RecoveryStore) -> Result<()> {
@@ -221,9 +237,23 @@ fn prepare(
     let tracked = tracked_set(Some(&base_index));
     let live_map = file_map(&live_view);
     let mut matched = BTreeSet::new();
-    for path in source_tree.keys().chain(tracked.iter()) {
+    for path in source_tree
+        .files
+        .keys()
+        .chain(source_tree.gitlinks.keys())
+        .chain(tracked.iter().filter(|_| !options.source_only))
+    {
         if specs.matches(path.as_slice(), false) {
             matched.insert(path.clone());
+        }
+    }
+    let index_gitlinks = gitlink_set(Some(&base_index));
+    for path in &matched {
+        if source_tree.gitlinks.contains_key(path) || index_gitlinks.contains(path) {
+            return Err(Error::UnsupportedRepository(format!(
+                "path-scoped restore of submodule {} is not supported; use `git2 restore --view` instead",
+                escape_path_bytes(path.as_slice())
+            )));
         }
     }
     if let Some(unmatched) = specs.unmatched().next() {
@@ -270,10 +300,10 @@ fn prepare(
         }
     }
 
-    let mut new_index = extract_index_map(&base_index, repo.object_format())?;
+    let mut new_index = extract_index_map_preserving_gitlinks(&base_index, repo.object_format())?;
     let mut written_paths = BTreeSet::new();
     for path in &matched {
-        if let Some((kind, oid)) = source_tree.get(path) {
+        if let Some((kind, oid)) = source_tree.files.get(path) {
             written_paths.insert(path.clone());
             if staged {
                 // Git keeps index flags (for example ASSUME_VALID) when replacing the entry.
@@ -317,7 +347,7 @@ fn prepare(
         let filter_index = decoded_index.as_ref().unwrap_or(&base_index);
         let mut smudge = RepoFilter::new_smudge(repo, filter_index)?;
         for path in &matched {
-            if let Some((kind, oid)) = source_tree.get(path) {
+            if let Some((kind, oid)) = source_tree.files.get(path) {
                 let obj = reader.read(*oid)?;
                 if obj.kind != ObjectKind::Blob {
                     return Err(Error::CorruptObject(format!(
@@ -514,11 +544,30 @@ pub(crate) fn extract_index_map(
     index: &gix::index::State,
     format: ObjectFormat,
 ) -> Result<BTreeMap<BString, IndexInfo>> {
+    extract_index_map_impl(index, format, false)
+}
+
+/// Extract every index entry, retaining opaque gitlink entries for callers that must preserve
+/// unselected submodules while restoring other paths.
+fn extract_index_map_preserving_gitlinks(
+    index: &gix::index::State,
+    format: ObjectFormat,
+) -> Result<BTreeMap<BString, IndexInfo>> {
+    extract_index_map_impl(index, format, true)
+}
+
+fn extract_index_map_impl(
+    index: &gix::index::State,
+    format: ObjectFormat,
+    preserve_gitlinks: bool,
+) -> Result<BTreeMap<BString, IndexInfo>> {
     let mut map = BTreeMap::new();
     for entry in index.entries() {
         let path = BString::from(entry.path(index).as_bytes());
         let mode = entry.mode;
-        if !matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE | Mode::SYMLINK) {
+        let preserved_gitlink = preserve_gitlinks && mode == Mode::COMMIT;
+        if !matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE | Mode::SYMLINK) && !preserved_gitlink
+        {
             return Err(Error::UnsupportedRepository(format!(
                 "unsupported staged entry mode {mode:?} for {}",
                 escape_path_bytes(path.as_slice())
@@ -564,52 +613,54 @@ pub(crate) fn index_bytes_from_map(
     serialize_index(&mut state, format)
 }
 
-fn index_tree(
-    index: &gix::index::State,
-    format: ObjectFormat,
-) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
-    let mut out = BTreeMap::new();
+fn index_tree(index: &gix::index::State, format: ObjectFormat) -> Result<TreeContents> {
+    let mut files = BTreeMap::new();
+    let mut gitlinks = BTreeMap::new();
     for entry in index.entries() {
         let path = BString::from(entry.path(index).as_bytes());
-        let kind = match entry.mode {
-            Mode::FILE => FileKind::Regular,
-            Mode::FILE_EXECUTABLE => FileKind::Executable,
-            Mode::SYMLINK => FileKind::Symlink,
+        let oid = GitOid::from_raw(entry.id.as_slice(), format)?;
+        match entry.mode {
+            Mode::FILE => {
+                files.insert(path, (FileKind::Regular, oid));
+            }
+            Mode::FILE_EXECUTABLE => {
+                files.insert(path, (FileKind::Executable, oid));
+            }
+            Mode::SYMLINK => {
+                files.insert(path, (FileKind::Symlink, oid));
+            }
+            Mode::COMMIT => {
+                gitlinks.insert(path, oid);
+            }
             other => {
                 return Err(Error::UnsupportedRepository(format!(
                     "unsupported staged entry mode {other:?} for {}",
                     escape_path_bytes(path.as_slice())
                 )));
             }
-        };
-        let oid = GitOid::from_raw(entry.id.as_slice(), format)?;
-        out.insert(path, (kind, oid));
+        }
     }
-    Ok(out)
+    Ok(TreeContents { files, gitlinks })
 }
 
-/// Path-scoped restore does not recurse into submodules; whole-snapshot recovery covers gitlinks.
-fn refuse_gitlinks(gitlinks: &BTreeMap<BString, GitOid>) -> Result<()> {
-    if let Some(path) = gitlinks.keys().next() {
-        return Err(Error::UnsupportedRepository(format!(
-            "path-scoped restore of submodule {} is not supported; use `git2 restore --view` instead",
-            escape_path_bytes(path.as_slice())
-        )));
-    }
-    Ok(())
+/// Flattened files and opaque gitlinks from a commit, tree, or index.
+struct TreeContents {
+    files: BTreeMap<BString, (FileKind, GitOid)>,
+    gitlinks: BTreeMap<BString, GitOid>,
 }
 
-fn head_tree(
-    meta: &CheckedRoot,
-    reader: &mut BoundedReader,
-    view: &View,
-) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
+fn head_tree(meta: &CheckedRoot, reader: &mut BoundedReader, view: &View) -> Result<TreeContents> {
     let trimmed = trim_newline(view.head.as_slice());
     let commit = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
         let (_, oid) = resolve_ref_chain(meta, target, view.object_format)?;
         match oid {
             Some(oid) => refs::peel_to_commit(reader, oid)?,
-            None => return Ok(BTreeMap::new()),
+            None => {
+                return Ok(TreeContents {
+                    files: BTreeMap::new(),
+                    gitlinks: BTreeMap::new(),
+                });
+            }
         }
     } else {
         let oid = GitOid::from_hex(trimmed)?;
@@ -618,10 +669,7 @@ fn head_tree(
     commit_tree(reader, commit)
 }
 
-fn commit_tree(
-    reader: &mut BoundedReader,
-    commit: GitOid,
-) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
+fn commit_tree(reader: &mut BoundedReader, commit: GitOid) -> Result<TreeContents> {
     let obj = reader.read(commit)?;
     if obj.kind != ObjectKind::Commit {
         return Err(Error::CorruptObject(format!(
@@ -630,25 +678,23 @@ fn commit_tree(
         )));
     }
     let parsed = Commit::parse(&obj.data)?;
-    let mut out = BTreeMap::new();
+    let mut files = BTreeMap::new();
     let mut gitlinks = BTreeMap::new();
-    flatten_tree(reader, parsed.tree, b"", &mut out, &mut gitlinks)?;
-    refuse_gitlinks(&gitlinks)?;
-    Ok(out)
+    flatten_tree(reader, parsed.tree, b"", &mut files, &mut gitlinks)?;
+    Ok(TreeContents { files, gitlinks })
 }
 
 fn resolve_source_tree(
     repo: &LocalRepository,
     reader: &mut BoundedReader,
     revision: &str,
-) -> Result<BTreeMap<BString, (FileKind, GitOid)>> {
+) -> Result<TreeContents> {
     let oid = refs::resolve_revision_oid_with_reader(repo, reader, revision, false)?;
     let tree = peel_to_tree(reader, oid)?;
-    let mut out = BTreeMap::new();
+    let mut files = BTreeMap::new();
     let mut gitlinks = BTreeMap::new();
-    flatten_tree(reader, tree, b"", &mut out, &mut gitlinks)?;
-    refuse_gitlinks(&gitlinks)?;
-    Ok(out)
+    flatten_tree(reader, tree, b"", &mut files, &mut gitlinks)?;
+    Ok(TreeContents { files, gitlinks })
 }
 
 fn peel_to_tree(reader: &mut BoundedReader, mut oid: GitOid) -> Result<GitOid> {

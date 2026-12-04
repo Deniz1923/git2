@@ -426,16 +426,10 @@ pub(crate) fn resolve_revision_oid_with_reader(
     rev: &str,
     peel_commit: bool,
 ) -> Result<GitOid> {
-    let expanded = expand_abbreviated_anchor(repo, rev)?;
-    if expanded.is_none() {
-        refuse_ambiguous_short_name(repo, rev)?;
-    }
-    let candidate = expanded.as_deref().unwrap_or(rev);
-    let normalized = insert_tag_peel_for_navigation(repo, candidate);
-    let spec_rev = normalized.as_deref().unwrap_or(candidate);
+    let candidate = prepare_revision_expression(repo, rev)?;
     let spec = repo
         .inner
-        .rev_parse(spec_rev.as_bytes().as_bstr())
+        .rev_parse(candidate.as_bytes().as_bstr())
         .map_err(|error| revision_error(repo, rev, error))?;
     let oid = spec.single().ok_or_else(|| {
         Error::UnsupportedRepository(format!(
@@ -462,16 +456,10 @@ pub(crate) fn resolve_revision_oid_with_reader(
 pub fn resolve_revision_set(repo: &LocalRepository, args: &[&str]) -> Result<RevisionSet> {
     let mut set = RevisionSet::default();
     for arg in args {
-        let expanded = expand_abbreviated_anchor(repo, arg)?;
-        if expanded.is_none() {
-            refuse_ambiguous_short_name(repo, arg)?;
-        }
-        let candidate = expanded.as_deref().unwrap_or(arg);
-        let normalized = insert_tag_peel_for_navigation(repo, candidate);
-        let spec_rev = normalized.as_deref().unwrap_or(candidate);
+        let candidate = prepare_revision_expression(repo, arg)?;
         let spec = repo
             .inner
-            .rev_parse(spec_rev.as_bytes().as_bstr())
+            .rev_parse(candidate.as_bytes().as_bstr())
             .map_err(|error| revision_error(repo, arg, error))?
             .detach();
         match spec {
@@ -639,8 +627,85 @@ fn is_full_oid(value: &str, format: ObjectFormat) -> bool {
     value.len() == format.hex_len() && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// Resolve abbreviated OIDs, branch/tag ambiguity, and tag-navigation peeling for one revision
+/// expression, including both sides of `A..B` and `A...B`.
+fn prepare_revision_expression(repo: &LocalRepository, rev: &str) -> Result<String> {
+    let candidate = if let Some((separator, position)) = range_separator(rev) {
+        let left = &rev[..position];
+        let right = &rev[position + separator.len()..];
+        let left = if left.is_empty() {
+            String::new()
+        } else {
+            prepare_revision_anchor(repo, left)?
+        };
+        let right = if right.is_empty() {
+            String::new()
+        } else {
+            prepare_revision_anchor(repo, right)?
+        };
+        format!("{left}{separator}{right}")
+    } else {
+        prepare_revision_anchor(repo, rev)?
+    };
+    Ok(insert_tag_peel_for_navigation(repo, &candidate).unwrap_or(candidate))
+}
+
+fn prepare_revision_anchor(repo: &LocalRepository, rev: &str) -> Result<String> {
+    let expanded = expand_abbreviated_anchor(repo, rev)?;
+    if expanded.is_none() {
+        refuse_ambiguous_short_name(repo, rev)?;
+    }
+    Ok(expanded.unwrap_or_else(|| rev.to_owned()))
+}
+
+/// Find a top-level `..`/`...` range separator. Dots inside `@{...}`/`^{...}` (including
+/// `:/<text>` message searches) are not range separators.
+fn range_separator(rev: &str) -> Option<(&'static str, usize)> {
+    if rev.starts_with(':') {
+        return None;
+    }
+    let bytes = rev.as_bytes();
+    let mut braces = 0_usize;
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'{' => braces += 1,
+            b'}' => braces = braces.saturating_sub(1),
+            b'.' if braces == 0 && bytes.get(index + 1) == Some(&b'.') => {
+                return if bytes.get(index + 2) == Some(&b'.') {
+                    Some(("...", index))
+                } else {
+                    Some(("..", index))
+                };
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn anchor_names_ref(repo: &LocalRepository, anchor: &str) -> bool {
+    let candidates = [
+        anchor.to_owned(),
+        format!("refs/{anchor}"),
+        format!("refs/tags/{anchor}"),
+        format!("refs/heads/{anchor}"),
+        format!("refs/remotes/{anchor}"),
+        format!("refs/remotes/{anchor}/HEAD"),
+    ];
+    candidates.iter().any(|name| {
+        repo.inner
+            .try_find_reference(name.as_str())
+            .ok()
+            .flatten()
+            .is_some()
+    })
+}
+
 /// gix infers an abbreviated OID's hash kind from its length, which cannot represent a SHA-256
-/// prefix. Expand a unique hex anchor ourselves before handing the expression to gix.
+/// prefix. Expand a unique hex anchor ourselves before handing the expression to gix, but only
+/// when it does not also name a reference: Git prefers an existing ref over an object prefix.
 fn expand_abbreviated_anchor(repo: &LocalRepository, rev: &str) -> Result<Option<String>> {
     let Some(anchor) = revision_anchor(rev) else {
         return Ok(None);
@@ -649,6 +714,7 @@ fn expand_abbreviated_anchor(repo: &LocalRepository, rev: &str) -> Result<Option
     if anchor.len() < 4
         || anchor.len() >= format.hex_len()
         || !anchor.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || anchor_names_ref(repo, anchor)
     {
         return Ok(None);
     }

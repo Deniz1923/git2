@@ -63,12 +63,7 @@ impl Pathspec {
     /// attribute filter, a path that escapes the worktree, or a literal `.git` path.
     pub fn parse(workdir: &Path, cwd: &Path, args: &[OsString]) -> Result<Self> {
         let canonical_root = workdir.canonicalize()?;
-        let canonical_cwd = cwd.canonicalize()?;
-        let cwd_rel = canonical_cwd.strip_prefix(&canonical_root).map_err(|_| {
-            Error::UnsupportedRepository(
-                "current directory is outside repository worktree".to_owned(),
-            )
-        })?;
+        let cwd_rel = cwd_prefix(&canonical_root, cwd)?;
         let defaults =
             Defaults::from_environment(&mut |name| std::env::var_os(name)).unwrap_or_default();
 
@@ -95,7 +90,7 @@ impl Pathspec {
             }
             let excluded = pattern.is_excluded();
             pattern
-                .normalize(cwd_rel, &canonical_root)
+                .normalize(&cwd_rel, &canonical_root)
                 .map_err(|error| match error {
                     gix::pathspec::normalize::Error::AbsolutePathOutsideOfWorktree { .. }
                     | gix::pathspec::normalize::Error::OutsideOfWorktree { .. } => {
@@ -153,14 +148,24 @@ impl Pathspec {
         let mut excluded = false;
         for entry in &self.entries {
             let found = match &entry.kind {
-                EntryKind::All { prefix } => {
-                    prefix_matches(prefix.as_ref(), path).then_some((false, MatchKind::Always))
-                }
+                EntryKind::All { prefix } => prefix_matches(prefix.as_ref(), path)
+                    .then_some((entry.excluded, MatchKind::Always)),
                 EntryKind::Search(search) => {
+                    // Git matches directory names with a trailing slash, so a pattern such as
+                    // `*.txt` does not match the directory `logs.txt` while `logs*` does.
+                    let with_slash;
+                    let relative = if is_dir && !path.is_empty() && !path.ends_with(b"/") {
+                        let mut bytes = path.to_vec();
+                        bytes.push(b'/');
+                        with_slash = BString::from(bytes);
+                        with_slash.as_bstr()
+                    } else {
+                        BStr::new(path)
+                    };
                     let mut search = search.borrow_mut();
                     search
                         .pattern_matching_relative_path(
-                            path.as_bstr(),
+                            relative,
                             Some(is_dir),
                             &mut |_, _, _, _| false,
                         )
@@ -227,6 +232,26 @@ impl Pathspec {
     }
 }
 
+/// Resolve `cwd` relative to the repository worktree.
+///
+/// When the caller selected the worktree explicitly (`--work-tree` or `GIT_WORK_TREE`), Git accepts
+/// a current directory outside it and interprets pathspecs relative to the worktree root.
+pub(crate) fn cwd_prefix(canonical_root: &Path, cwd: &Path) -> Result<std::path::PathBuf> {
+    let canonical_cwd = cwd.canonicalize()?;
+    match canonical_cwd.strip_prefix(canonical_root) {
+        Ok(relative) => Ok(relative.to_path_buf()),
+        Err(_) if explicit_worktree() => Ok(std::path::PathBuf::new()),
+        Err(_) => Err(Error::UnsupportedRepository(
+            "current directory is outside repository worktree".to_owned(),
+        )),
+    }
+}
+
+fn explicit_worktree() -> bool {
+    crate::context::global().work_tree().is_some()
+        || std::env::var_os("GIT_WORK_TREE").is_some_and(|value| !value.is_empty())
+}
+
 /// Return true when `arg` contains pathspec syntax that Git treats as a path even when the
 /// literal path does not exist (wildcards or magic prefixes).
 #[must_use]
@@ -264,10 +289,7 @@ pub(crate) fn resolve_literal_args(
     paths: &[OsString],
 ) -> Result<Vec<BString>> {
     let canonical_root = workdir.canonicalize()?;
-    let canonical_cwd = cwd.canonicalize()?;
-    let cwd_rel = canonical_cwd.strip_prefix(&canonical_root).map_err(|_| {
-        Error::UnsupportedRepository("current directory is outside repository worktree".to_owned())
-    })?;
+    let cwd_rel = cwd_prefix(&canonical_root, cwd)?;
     let cwd_components: Vec<&[u8]> = cwd_rel
         .as_os_str()
         .as_bytes()

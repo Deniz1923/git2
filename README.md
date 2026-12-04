@@ -5,7 +5,7 @@
 The project uses ordinary Git repositories as its interchange format. It adds a private, clone-local operation history under `.git/git2/` and is being developed as a learning-first, portfolio-grade implementation of Git’s local mechanics.
 
 > [!WARNING]
-> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11–22 (`v0.2`–`v0.5`); Milestones 23–37 (`v0.6`–`v1.1+`) remain Planned or Future. Always evaluate in disposable clones and keep external backups.
+> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11–23 (`v0.2`–`v0.6`); Milestones 24–25 (`v0.6`) are **in progress**, and Milestones 26–37 (`v0.7`–`v1.1+`) remain Planned or Future. Always evaluate in disposable clones and keep external backups.
 
 ## Current status
 
@@ -35,6 +35,10 @@ The project uses ordinary Git repositories as its interchange format. It adds a 
 | Surgical view recovery & archiving | Implemented | `restore --view <id|prefix|tag> -- <path>...`, `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, read-only `verify`, and SHA-256-verified `sidecar export|import` |
 | Machine-readable CLI & tags | Implemented | Versioned `--json` output (`schema_version: 1`, lossless `{utf8, hex}` bytes), named `.git/git2/tags/<name>` checkpoint tags, and structured exit codes (`0`–`6`) |
 | Formal verification & fuzzing | Implemented | 4 TLC-checked TLA+ protocol specs, runtime trace validation (`scripts/verify-tla.sh`), 9 `cargo-fuzz` codec targets (`fuzz/`), deterministic CI smoke tests, and a scheduled instrumented fuzz run |
+| Global context & aliases | Implemented | `-C`, `-c`, `--git-dir`, `--work-tree`, `--no-pager`/`-p` (paging inert), `GIT_DIR`/`GIT_WORK_TREE`, and safe `[alias]` expansion (shell/leading-option aliases refused) |
+| Native daily plumbing | Implemented | `init` (auto-adopt), journaled `rm`/`mv`, strict `checkout` shim, `completion` for 5 shells, and `manpage` generation; release archives ship completions/manpages |
+| Rich inspection | Implemented | Editor-driven `commit`/amend/tag (`-F`, `-e`, `--cleanup`), rich `diff`/`show` (renames/copies, name-status, numstat, raw, word diff, binary attributes, combined merge diffs), and delegated `range-diff --op` |
+| Delegated tail & plumbing | Implemented | 13 read-only/script plumbing passthroughs with destructive-form refusals, `apply`/`format-patch`/`am`, `worktree` with verified sidecar archiving, and interruption-safe `bisect` |
 
 See the [full roadmap](docs/roadmap.md) (`v0.1` through `v1.1+`) for completed work, upcoming milestones, and exit criteria.
 
@@ -47,13 +51,13 @@ Git already has reflogs and recoverable objects, but recovery is fragmented acro
 3. Record the before/after transition in an immutable local operation log.
 4. Let the user restore an earlier view without rewriting or deleting that history.
 
-The current build implements all of `v0.1` plus Milestones 11–22: private format-4 storage, external-change import, the 4-phase pending-transaction journal, verified whole-view and surgical path `restore --view`, `recover`, `reset`, `undo`/`redo`, `add`, `commit`/`commit --amend`, bounded `log`, `branch`, `switch`, `tag`, `diff` (and `diff --view`), `show` (and `show --view`), path-scoped `restore`, `clean`, `stash`, `storage`, `gc`, `verify`, `sidecar export`/`import`, `checkpoint -m --tag`, `oplog` filters (including `--path`), machine-readable `--json` schemas with structured exit codes, TLA+ protocol specifications with runtime failpoint trace validation and continuous codec fuzz targets, delegated `merge`/`rebase`/`cherry-pick`/`revert`, plus delegated `remote`, `clone`, `fetch`, `pull`, and `push`. Git reflog writes, GPG/SSH signing, and opt-in client hooks are integrated with native mutations. M16 adds the stat cache and concurrent-Git consistency checks; M18 adds linked worktrees, submodule gitlinks/sparse checkouts, and SHA-256 repositories. Milestones 23–37 remain Planned or Future.
+The current build implements all of `v0.1` plus Milestones 11–23: private format-4 storage, external-change import, the 4-phase pending-transaction journal, verified whole-view and surgical path `restore --view`, `recover`, `reset`, `undo`/`redo`, `add`, `rm`, `mv`, `commit`/`commit --amend` (including editor/message-file flows), bounded `log`, `branch`, `switch`, strict `checkout`, `tag`, `diff` (and rich formats/`diff --view`), `show` (and `show --view`), path-scoped `restore`, `clean`, `stash`, `storage`, `gc`, `verify`, `sidecar export`/`import`, `checkpoint -m --tag`, `oplog` filters (including `--path`), machine-readable `--json` schemas with structured exit codes, TLA+ protocol specifications with runtime failpoint trace validation and continuous codec fuzz targets, delegated `merge`/`rebase`/`cherry-pick`/`revert`, and the M25 tail: read-only plumbing passthroughs, `apply`/`format-patch`/`am`, `worktree` with verified sidecar archives, and `bisect`. It also provides global `-C`/`-c`/`--git-dir`/`--work-tree` context, environment overrides, safe `[alias]` expansion, native `init`, shell completions, and manpage generation. Delegated `remote`, `clone`, `fetch`, `pull`, and `push` remain the network path. Git reflog writes, GPG/SSH signing, and opt-in client hooks are integrated with native mutations. M16 adds the stat cache and concurrent-Git consistency checks; M18 adds linked worktrees, submodule gitlinks/sparse checkouts, and SHA-256 repositories. M24's remaining color/pager, rich `log`, and interactive staging, plus M25's `submodule` and `rebase -i`, are still Future.
 
 ## Supported environment
 
-Linux is the tested target. git2 supports non-bare SHA-1 and SHA-256 repositories, linked worktrees and `git init --separate-git-dir` layouts, sparse checkouts with a regular (non-sparse) index, and submodule gitlinks treated as opaque pinned pointers. It still refuses bare repositories, symlinked or unrecognized `.git` entries, sparse indexes, partial clones, mixed-hash repositories (`extensions.compatObjectFormat`), nested/uninitialized submodules, unresolved conflicts, and in-progress merge/rebase-like operations left by ordinary Git. Delegated `merge`/`rebase`/`cherry-pick`/`revert` manage their own `pending/delegated` conflict state instead. A mutation refuses before writing if it would move a branch checked out in another worktree.
+Linux is the tested target. git2 supports non-bare SHA-1 and SHA-256 repositories, linked worktrees and `git init --separate-git-dir` layouts, sparse checkouts with a regular (non-sparse) index, and submodule gitlinks treated as opaque pinned pointers. It still refuses bare repositories, symlinked or unrecognized `.git` entries, sparse indexes, partial clones, mixed-hash repositories (`extensions.compatObjectFormat`), nested/uninitialized submodules, unresolved conflicts, and in-progress merge/rebase-like operations left by ordinary Git. Delegated history, patch, worktree, and bisect commands manage their own `pending/delegated` state; a bisect session is supported and native commands keep working during it. A mutation refuses before writing if it would move a branch checked out in another worktree.
 
-Each worktree keeps its own sidecar at `<git_dir>/git2/` — `.git/git2/` for the main worktree and `.git/worktrees/<id>/git2/` for a linked one — while refs and objects resolve through the common dir. **`git worktree remove` deletes that worktree's sidecar**, so archive it first if its local history is still needed.
+Each worktree keeps its own sidecar at `<git_dir>/git2/` — `.git/git2/` for the main worktree and `.git/worktrees/<id>/git2/` for a linked one — while refs and objects resolve through the common dir. Plain **`git worktree remove` deletes that worktree's sidecar**; use `git2 worktree remove`/`prune`, which archive it first (or pass `--discard-recovery`), or export it with `git2 sidecar export <archive>`.
 
 Ignored files and repository-local Git configuration are outside the recovery guarantee, though ignored directories are never removed by restore, undo, reset, switch, or clean. Native reflogs are written by ref mutations and are not captured in recovery views, except that `.git/logs/refs/stash` is captured verbatim as a named view ref entry for stash recovery. The default eligible regular-file limit is 100 MiB; `adopt --max-file-mib` accepts up to 1024 MiB and persists the choice for future imports. New sidecars use format 4 with owner-private permissions and zlib-compressed CAS records. Formats 1–3 are refused and left unchanged; see [recovery format](docs/recovery-format.md) before starting a new store.
 
@@ -118,16 +122,21 @@ bash scripts/demo.sh
 ## Implemented commands
 
 ```text
+git2 [-C <path>]... [-c <name>=<value>]... [--git-dir <path>] [--work-tree <path>] [--no-pager | -p|--paginate] <command>
 git2 adopt [--max-file-mib <MiB>]
+git2 init [-q] [-b|--initial-branch <name>] [--object-format sha1|sha256] [--no-adopt] [<dir>]
 git2 checkpoint [-m|--message <label>] [--tag <name> [--force]] [--list-tags] [--delete-tag <name>] [--json]
 git2 add [--all] [--] [<pathspec>...]
+git2 rm [-r] [-f|--force] [--cached] [-n|--dry-run] [-q|--quiet] [--ignore-unmatch] [--] <pathspec>...
+git2 mv [-f|--force] [-k] [-n|--dry-run] [-v|--verbose] [--] <source>... <destination>
 git2 clean [-n|--dry-run] [-f] [-d] [--] [<pathspec>...]
 git2 stash [push [-u|--include-untracked] [-m <msg>]] | list | show [-p] [<stash>] | apply [<stash>] | pop [<stash>] | drop [<stash>]
-git2 commit [-m <message> | --amend [-m <message> | --no-edit]] [-S[<keyid>]] [--no-gpg-sign] [--run-hooks] [--no-verify]
+git2 commit [-m <message>]... [-F <file>] [-e|--edit] [--cleanup <mode>] [--amend] [-S[<keyid>]] [--no-gpg-sign] [--run-hooks] [--no-verify]
 git2 log [-n|--max-count <n>]
 git2 branch [-v] | <name> [<start-point>] | -d|-D <name> | -m [<old>] <new>
 git2 switch [--run-hooks] [-c|-C <new-branch>] [-d|--detach] [<target>]
-git2 tag [-l] | <name> [<target>] | -a -m <message> [-s|-u <keyid>] <name> [<target>] | -d <name>
+git2 checkout [<branch> | - | -b|-B <new> [<start>] | --detach [<commit>] | [<tree-ish>] -- <pathspec>...]
+git2 tag [-l] | <name> [<target>] | (-a|-s|-u <keyid>) [-m <msg>]... [-F <file>] [-e] [--cleanup <mode>] <name> [<target>] | -d <name>
 git2 reset [--soft | --mixed | --hard] [<commit>]
 git2 undo [--dry-run] [--json]
 git2 redo [--dry-run] [--json]
@@ -140,14 +149,25 @@ git2 storage [--porcelain | --json]
 git2 gc [--dry-run] [--keep-last <N> | --keep-days <days>] [--porcelain | --json]
 git2 verify [--json]
 git2 sidecar export <archive> | import <archive>
-git2 diff [--staged|--cached] [--stat] [--json] [<commit> [<commit>]] [--] [<pathspec>...]
-git2 diff --view <id|prefix|tag> [<id|prefix|tag>] [--stat] [--json] [--] [<pathspec>...]
-git2 show [<object>]
+git2 diff [--staged|--cached] [--stat[=<width>]] [--name-only|--name-status|--numstat|--raw] [--shortstat] [--summary] [-M[<n>]] [-C[<n>]] [--no-renames] [-U<n>] [--word-diff[=plain|porcelain|none]] [--minimal|--histogram] [-s] [--json] [<commit> [<commit>]] [--] [<pathspec>...]
+git2 diff --view <id|prefix|tag> [<id|prefix|tag>] [<format flags>] [--] [<pathspec>...]
+git2 show [<object>] [<format flags>]
 git2 show --view <id|prefix|tag> [<path>] [--json]
+git2 range-diff [<git-range-diff args>...]
+git2 range-diff --op <operation-id|prefix> [<ref>]
 git2 merge [--ff-only | --no-ff] [-m <msg>] [--json] <commit> | --continue | --abort
 git2 rebase [--onto <newbase>] [--json] <upstream> | --continue | --abort
 git2 cherry-pick [--json] <commit>... | --continue | --abort
 git2 revert [--json] <commit>... | --continue | --abort
+git2 worktree add [--no-adopt] [<git args>...] <path> [<commit-ish>] | list | remove [-f] [--discard-recovery] <path> | move | prune [--discard-recovery] | lock | unlock
+git2 bisect start [--term-old <term>] [--term-new <term>] [--first-parent] [--no-checkout] [<bad> [<good>...]]
+git2 bisect good|bad|old|new|skip [<rev>...] | reset [<commit>] | log|terms|visualize|view | replay <logfile> | run <cmd>...
+git2 apply [<git-apply args>...]
+git2 format-patch [<git-format-patch args>...]
+git2 am [<git-am args>...] | --continue | --skip | --abort | --show-current-patch
+git2 config|rev-parse|reflog|grep|blame|describe|check-ignore|merge-base|ls-files|ls-remote|shortlog|fsck|archive [<args>...]
+git2 completion bash|zsh|fish|elvish|powershell
+git2 manpage <directory>
 git2 remote [-v] | add | remove | rename | get-url | set-url
 git2 clone [--branch <name>] [--origin <name>] [--no-adopt] [--max-file-mib <MiB>] [--] <url> [<dir>]
 git2 fetch [--all] [-p|--prune] [-t|--tags] [--] [<remote>] [<refspec>...]
@@ -168,7 +188,7 @@ The workspace deliberately contains two crates:
 | `git2-core` | Git object model, repository validation, recovery store, snapshots, object retention, operation history, and status |
 | `git2-cli` | Argument parsing, output, and command orchestration |
 
-`git2` owns its local semantics (with zero runtime `git` binary dependency for local operations, except for opt-in signing programs and hooks). `gix` supplies difficult plumbing such as packed-object reads, index parsing, ignores/path traversal, status machinery, and rename detection. Network/remote commands (`clone`, `fetch`, `pull`, `push`, `remote`) and multi-step history commands (`merge`, `rebase`, `cherry-pick`, `revert`) delegate transport and/or conflict-prone work to the installed `git` executable via strict argument vectors (`-c protocol.ext.allow=never`, non-interactive editors) while `git2` owns recovery snapshots, `pending/delegated` conflict rollback, `oplog`, and privacy guarantees.
+`git2` owns its local semantics (with zero runtime `git` binary dependency for local operations, except for opt-in signing programs and hooks). `gix` supplies difficult plumbing such as packed-object reads, index parsing, ignores/path traversal, status machinery, rename detection, revision resolution, and pathspec matching. Network/remote commands (`clone`, `fetch`, `pull`, `push`, `remote`), multi-step history commands (`merge`, `rebase`, `cherry-pick`, `revert`), patch workflows (`apply`, `format-patch`, `am`), `worktree`, `bisect`, `range-diff`, and the 13 read-only plumbing passthroughs delegate to the installed `git` executable via strict argument vectors (`-c protocol.ext.allow=never`, non-interactive editors) while `git2` owns recovery snapshots, `pending/delegated` conflict rollback, `oplog`, and privacy guarantees. Native local commands never need `git` on `PATH` (verified by the offline smoke test).
 
 Read the [architecture](docs/design.md) and [recovery format](docs/recovery-format.md) for details.
 

@@ -190,8 +190,7 @@ fn cli_add_patch_editor_edit_and_invalid_reprompt() {
 
     let good = tempfile::tempdir().unwrap();
     let good_script = good.path().join("edit.sh");
-    fs::write(&good_script, b"#!/bin/sh\nsed -i '/^+B$/d' \"$1\"\n").unwrap();
-    fs::set_permissions(&good_script, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable_script(&good_script, b"#!/bin/sh\nsed -i '/^+B$/d' \"$1\"\n");
     let envs = [("GIT_EDITOR", good_script.as_os_str())];
     let args: Vec<&OsStr> = vec![OsStr::new("add"), OsStr::new("-p")];
 
@@ -215,8 +214,7 @@ fn cli_add_patch_editor_edit_and_invalid_reprompt() {
     }
     let bad = tempfile::tempdir().unwrap();
     let bad_script = bad.path().join("edit.sh");
-    fs::write(&bad_script, b"#!/bin/sh\nsed -i 's/^ a$/ zzz/' \"$1\"\n").unwrap();
-    fs::set_permissions(&bad_script, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable_script(&bad_script, b"#!/bin/sh\nsed -i 's/^ a$/ zzz/' \"$1\"\n");
     let envs = [("GIT_EDITOR", bad_script.as_os_str())];
 
     let before = fs::read(dir_git2.path().join(".git/index")).unwrap();

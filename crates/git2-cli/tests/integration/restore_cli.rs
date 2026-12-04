@@ -347,3 +347,18 @@ fn cli_restore_view_noop_keeps_ignored_directories() {
     );
     git(dir.path(), &["fsck", "--full", "--strict"]);
 }
+
+#[test]
+fn restore_without_adoption_reports_how_to_adopt() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    fs::write(dir.path().join("a.txt"), b"base\n").unwrap();
+    git(dir.path(), &["add", "a.txt"]);
+    git(dir.path(), &["commit", "-q", "-m", "base"]);
+    fs::write(dir.path().join("a.txt"), b"changed\n").unwrap();
+
+    let output = git2(dir.path(), &["restore", "--", "a.txt"], None);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("git2 adopt"), "{stderr}");
+}

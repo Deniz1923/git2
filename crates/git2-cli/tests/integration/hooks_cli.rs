@@ -1,7 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -65,8 +64,7 @@ fn init_adopted() -> tempfile::TempDir {
 fn write_hook(dir: &Path, name: &str, script: &str) {
     let path = dir.join(".git/hooks").join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable_script(&path, script.as_bytes());
 }
 
 fn head(dir: &Path) -> String {
@@ -373,4 +371,67 @@ fn cli_non_utf8_path_is_committed_verbatim_with_hooks() {
         "raw path bytes missing from NUL-delimited ls-files output"
     );
     git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn hooks_receive_git_prefix_from_the_invoking_directory() {
+    let dir = init_adopted();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    fs::write(dir.path().join("sub/g.txt"), b"g\n").unwrap();
+    git(dir.path(), &["add", "sub/g.txt"]);
+
+    let observed = dir.path().join("prefix.txt");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s' \"$GIT_PREFIX\" > '{}'\n",
+        observed.display()
+    );
+    write_hook(dir.path(), "pre-commit", &script);
+
+    let output = git2(
+        &dir.path().join("sub"),
+        &["commit", "--run-hooks", "-m", "hook prefix"],
+    );
+    assert!(
+        output.status.success(),
+        "commit from a subdirectory failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read_to_string(observed).unwrap(), "sub/");
+}
+
+#[test]
+fn hooks_resolve_a_relative_git_dir_from_the_worktree_root() {
+    let dir = init_adopted();
+    fs::write(dir.path().join("h.txt"), b"h\n").unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    git(dir.path(), &["add", "h.txt"]);
+
+    let observed = dir.path().join("hook-git-dir.txt");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s' \"$GIT_DIR\" > '{}'\n",
+        observed.display()
+    );
+    write_hook(dir.path(), "pre-commit", &script);
+
+    let output = git2_isolated(
+        &dir.path().join("sub"),
+        &["commit", "--run-hooks", "-m", "relative git dir"],
+        &[
+            ("GIT_DIR", "../.git"),
+            ("GIT_AUTHOR_NAME", "CLI Hook Test"),
+            ("GIT_AUTHOR_EMAIL", "cli-hooks@example.invalid"),
+            ("GIT_COMMITTER_NAME", "CLI Hook Test"),
+            ("GIT_COMMITTER_EMAIL", "cli-hooks@example.invalid"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "commit with a relative GIT_DIR failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let observed = fs::read_to_string(observed).unwrap();
+    assert!(
+        std::path::Path::new(&observed).is_absolute(),
+        "hook GIT_DIR must be anchored to an absolute path, got {observed:?}"
+    );
 }
