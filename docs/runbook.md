@@ -184,7 +184,7 @@ If ordinary `git` left a stale `.git/index.lock` or ref `.lock`, or edited files
   git2 verify
   git2 verify --json
   ```
-- Verify the formal TLA+ protocol safety models (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`) and runtime failpoint/recovery trace validation locally (requires Java 21+ and pinned `tla2tools.jar` `v1.8.0`):
+- Verify the formal TLA+ protocol safety models (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`) and runtime failpoint/recovery trace validation locally (requires Java 21+ and pinned `tla2tools.jar` `v1.7.4`):
   ```sh
   TLA2TOOLS_JAR=/tmp/tla2tools.jar bash scripts/verify-tla.sh
   ```

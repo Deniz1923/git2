@@ -239,7 +239,7 @@ Unlock the full value of `.git/git2/` views beyond whole-repo `undo`, add struct
 **Status: Done**
 
 - **Deliverables:**
-  - **TLA+ specifications** (`spec/tla/`, checked by pinned `v1.8.0` TLC in CI via `scripts/verify-tla.sh`):
+  - **TLA+ specifications** (`spec/tla/`, checked by pinned `v1.7.4` TLC in CI via `scripts/verify-tla.sh`):
     - `PendingTransaction.tla`: the 4-phase pending transaction journal (`Prepared -> Applying -> Finalizing -> Committed`) and crash/recovery/rollback idempotence at every step; **Delivered.**
     - `DelegatedHistory.tla`: `pending/delegated` conflict, continue, finalization, and rollback lifecycles; **Delivered.**
     - `GcHorizon.tla`: reachability-verified `gc` and `horizon` publication invariants (proving no record reachable from `HEAD`, named tags, or active `pending/` is deleted under crashes or restarts); **Delivered.**

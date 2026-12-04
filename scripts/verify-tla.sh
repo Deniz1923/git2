@@ -4,12 +4,12 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TLA_DIR="$ROOT/spec/tla"
 JAR="${TLA2TOOLS_JAR:-/tmp/tla2tools.jar}"
-EXPECTED_SHA256="71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7"
+EXPECTED_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TLC_METADIR="${TLC_METADIR:-/tmp/tlc-states}"
 
 if [[ ! -f "$JAR" ]]; then
   echo "error: missing tla2tools.jar at $JAR" >&2
-  echo "Download pinned TLA+ v1.8.0 release and verify sha256 == $EXPECTED_SHA256" >&2
+  echo "Download pinned TLA+ v1.7.4 release and verify sha256 == $EXPECTED_SHA256" >&2
   exit 1
 fi
 

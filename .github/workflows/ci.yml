@@ -44,10 +44,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Download pinned TLA+ v1.8.0 tools
+      - name: Download pinned TLA+ v1.7.4 tools
         run: |
           curl -fsSL \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar \
             -o /tmp/tla2tools.jar
       - name: Verify TLA+ specifications and runtime trace
         run: TLA2TOOLS_JAR=/tmp/tla2tools.jar bash scripts/verify-tla.sh
