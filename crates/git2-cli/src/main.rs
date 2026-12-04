@@ -268,7 +268,7 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Mv { .. } => ("mv", false),
         Command::Stash(_) => ("stash", false),
         Command::Commit { .. } => ("commit", false),
-        Command::Log { .. } => ("log", false),
+        Command::Log(_) => ("log", false),
         Command::Branch(_) => ("branch", false),
         Command::Switch(_) => ("switch", false),
         Command::Checkout(_) => ("checkout", false),
@@ -408,7 +408,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             },
         ),
         #[cfg(unix)]
-        Command::Log { max_count } => run_log(max_count),
+        Command::Log(args) => run_log(&args),
         #[cfg(unix)]
         Command::Branch(args) => run_branch(&args),
         #[cfg(unix)]
@@ -514,10 +514,12 @@ fn normalized_args(args: Vec<OsString>) -> Vec<OsString> {
             _ => break,
         }
     }
-    if !matches!(
-        args.get(index).and_then(|arg| arg.to_str()),
-        Some("diff" | "show")
-    ) {
+    let Some(subcommand) = args.get(index).and_then(|arg| arg.to_str()) else {
+        return args;
+    };
+    let rename_flags = matches!(subcommand, "diff" | "show");
+    let log_max_count = subcommand == "log";
+    if !rename_flags && !log_max_count {
         return args;
     }
     let mut out = Vec::with_capacity(args.len());
@@ -526,11 +528,22 @@ fn normalized_args(args: Vec<OsString>) -> Vec<OsString> {
         if position > index && !after_separator {
             if arg == "--" {
                 after_separator = true;
-            } else if arg == "-M" || arg == "--find-renames" {
+            } else if rename_flags && (arg == "-M" || arg == "--find-renames") {
                 out.push(OsString::from("--find-renames=50"));
                 continue;
-            } else if arg == "-C" || arg == "--find-copies" {
+            } else if rename_flags && (arg == "-C" || arg == "--find-copies") {
                 out.push(OsString::from("--find-copies=50"));
+                continue;
+            } else if log_max_count && (arg == "-M" || arg == "--find-renames") {
+                out.push(OsString::from("--find-renames=50"));
+                continue;
+            } else if log_max_count
+                && let Some(value) = arg.to_str()
+                && let Some(digits) = value.strip_prefix('-')
+                && !digits.is_empty()
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                out.push(OsString::from(format!("--max-count={digits}")));
                 continue;
             }
         }
@@ -616,6 +629,18 @@ mod tests {
         assert_eq!(
             normalized_args(os(&["git2", "status", "-M"])),
             os(&["git2", "status", "-M"])
+        );
+    }
+
+    #[test]
+    fn log_count_shorthand_is_normalized_only_for_log_before_the_separator() {
+        assert_eq!(
+            normalized_args(os(&["git2", "-C", "dir", "log", "-3", "--", "-4"])),
+            os(&["git2", "-C", "dir", "log", "--max-count=3", "--", "-4"])
+        );
+        assert_eq!(
+            normalized_args(os(&["git2", "grep", "-3", "x"])),
+            os(&["git2", "grep", "-3", "x"])
         );
     }
 }

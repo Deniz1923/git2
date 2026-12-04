@@ -353,6 +353,13 @@ pub fn resolve_diff_args(
     Ok((commits, paths))
 }
 
+pub(crate) fn existing_path_arg(repo: &LocalRepository, cwd: &Path, arg: &OsString) -> bool {
+    let Ok(worktree) = CheckedRoot::open(repo.workdir()) else {
+        return false;
+    };
+    existing_literal_path(repo.workdir(), cwd, &worktree, arg)
+}
+
 fn existing_literal_path(
     workdir: &Path,
     cwd: &Path,
@@ -402,6 +409,36 @@ pub fn diff_trees_with(
     options: &DiffOptions<'_>,
 ) -> Result<Vec<u8>> {
     render_tree_diff(repo, old_tree, new_tree, options)
+}
+
+/// Render a tree-to-tree diff with pathspecs and explicit rendering options.
+///
+/// `git2 log` uses this for each commit so rename detection, pathspec filtering, and rendering
+/// match the ordinary diff pipeline.
+///
+/// # Errors
+///
+/// Returns an error if a pathspec is invalid or either tree or any referenced blob is missing or
+/// corrupt.
+pub fn diff_trees_with_paths(
+    repo: &LocalRepository,
+    cwd: &Path,
+    old_tree: GitOid,
+    new_tree: GitOid,
+    options: &DiffOptions<'_>,
+) -> Result<Vec<u8>> {
+    let options = resolved_diff_options(repo, options);
+    let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let index = read_index(&repo.meta_root()?, repo.object_format())
+        .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
+    let mut attributes = AttrResolver::new(&repo.inner, &index);
+    let old = tree_entries(old_tree, &mut reader, &specs, &mut attributes)?;
+    let new = tree_entries(new_tree, &mut reader, &specs, &mut attributes)?;
+    let rendering = RenderOptions::from_diff(&options, false);
+    let prepared = prepare_patches(&old, &new, &specs, &rendering.patch_options())?;
+    render_output(&prepared, &rendering)
 }
 
 fn resolved_diff_options<'a>(repo: &LocalRepository, options: &DiffOptions<'a>) -> DiffOptions<'a> {
@@ -1255,6 +1292,48 @@ fn tree_entries(
                             binary,
                         },
                     );
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Cheap tree walk for TREESAME checks: paths with their mode bits and object IDs.
+pub(crate) fn tree_path_ids(
+    root: GitOid,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+) -> Result<BTreeMap<BString, (u32, GitOid)>> {
+    let mut out = BTreeMap::new();
+    let mut queue = vec![(BString::default(), root, Vec::new())];
+    while let Some((prefix, tree_oid, mut ancestors)) = queue.pop() {
+        if ancestors.contains(&tree_oid) {
+            return Err(Error::CorruptObject(format!(
+                "cycle in tree graph at {tree_oid}"
+            )));
+        }
+        ancestors.push(tree_oid);
+        let raw = reader.read(tree_oid)?;
+        if raw.kind != ObjectKind::Tree {
+            return Err(Error::CorruptObject(format!(
+                "object {tree_oid} is a {}, expected tree",
+                raw.kind
+            )));
+        }
+        for entry in Tree::parse_in(&raw.data, reader.format())?.entries {
+            let mut path = prefix.clone();
+            path.extend_from_slice(entry.name.as_slice());
+            match entry.mode {
+                TreeMode::Directory => {
+                    if specs.could_match_dir(&path) {
+                        path.push(b'/');
+                        queue.push((path, entry.oid, ancestors.clone()));
+                    }
+                }
+                _ if !specs.matches(&path, false) => {}
+                _ => {
+                    out.insert(path, (mode_bits(entry.mode), entry.oid));
                 }
             }
         }

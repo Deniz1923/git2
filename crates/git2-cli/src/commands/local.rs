@@ -1,7 +1,7 @@
 //! Native local Git workflow commands.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
@@ -11,9 +11,9 @@ use git2_core::branch::{self, BranchOutcome};
 use git2_core::checkout as checkout_core;
 use git2_core::clean::{self, CleanOptions};
 use git2_core::commit::{self, CommitOptions, CommitOutcome};
-use git2_core::diff::{self, DiffOptions};
+use git2_core::diff::{self, DiffOptions, RewriteMode};
 use git2_core::hooks::HookOptions;
-use git2_core::log::{self, LogOptions};
+use git2_core::log::{self, DateMode, Decorate, LogFormat, LogQuery};
 use git2_core::mv::{self, MvOptions};
 use git2_core::pathspec::looks_like_pathspec;
 use git2_core::recovery::RecoveryStore;
@@ -678,19 +678,131 @@ fn commit_sign_request(gpg_sign: Option<&Option<String>>, no_gpg_sign: bool) -> 
 }
 
 #[cfg(unix)]
-pub(crate) fn run_log(max_count: usize) -> anyhow::Result<()> {
+pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    let entries = log::walk(&repository, LogOptions { max_count })
-        .context("could not walk commit history")?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let separator = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == OsStr::new("--"));
+    let (revisions, paths) =
+        log::resolve_log_args(&repository, &cwd, &args.args, &args.paths, separator)
+            .context("could not resolve log arguments")?;
+
+    let format = if let Some(raw) = args.format.as_deref().or(args.pretty.as_deref()) {
+        parse_log_format(raw)?
+    } else if args.oneline {
+        LogFormat::Oneline
+    } else {
+        LogFormat::Medium
+    };
+    let date = parse_date_mode(&args.date)?;
+    let decorate = if args.no_decorate {
+        Decorate::None
+    } else if let Some(raw) = args.decorate.as_deref() {
+        match raw.to_ascii_lowercase().as_str() {
+            "short" | "true" | "yes" | "1" | "on" => Decorate::Short,
+            "full" => Decorate::Full,
+            "no" | "false" | "0" | "off" => Decorate::None,
+            "auto" => Decorate::Auto,
+            other => bail!("invalid --decorate value {other:?}"),
+        }
+    } else {
+        Decorate::Auto
+    };
+    let query = LogQuery {
+        revisions,
+        paths,
+        max_count: args.max_count,
+        skip: args.skip.unwrap_or(0),
+        all: args.all,
+        branches: args.branches,
+        tags: args.tags,
+        remotes: args.remotes,
+        first_parent: args.first_parent,
+        merges: args.merges,
+        no_merges: args.no_merges,
+        reverse: args.reverse,
+        topo_order: args.topo_order,
+        date_order: args.date_order,
+        full_history: args.full_history,
+        format,
+        date,
+        abbrev: args.abbrev.unwrap_or(7),
+        oneline_full: args.no_abbrev_commit,
+        abbrev_header: args.abbrev_commit,
+        decorate,
+        stdout_is_tty: io::stdout().is_terminal(),
+        graph: args.graph,
+        stat: args.stat,
+        patch: args.patch,
+        name_only: args.name_only,
+        name_status: args.name_status,
+        author: args.author.clone(),
+        committer: args.committer.clone(),
+        grep: args.grep.clone(),
+        all_match: args.all_match,
+        ignore_case: args.ignore_case,
+        since: args.since.clone(),
+        until: args.until.clone(),
+        renames: if args.no_renames {
+            RewriteMode::Off
+        } else {
+            RewriteMode::Renames
+        },
+        rename_threshold: args.find_renames.map(|value| value.0),
+    };
     let mut stdout = io::stdout().lock();
-    for entry in entries {
-        stdout
-            .write_all(&entry.format_text())
-            .context("could not write commit log to standard output")?;
-    }
+    log::run(&repository, &cwd, &query, &mut stdout).context("could not walk commit history")?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn parse_log_format(raw: &str) -> anyhow::Result<LogFormat> {
+    if let Some(template) = raw.strip_prefix("format:") {
+        return Ok(LogFormat::Pretty {
+            template: template.to_owned(),
+            separator: true,
+        });
+    }
+    if let Some(template) = raw.strip_prefix("tformat:") {
+        return Ok(LogFormat::Pretty {
+            template: template.to_owned(),
+            separator: false,
+        });
+    }
+    Ok(match raw {
+        "oneline" => LogFormat::OnelinePretty,
+        "short" => LogFormat::Short,
+        "medium" => LogFormat::Medium,
+        "full" => LogFormat::Full,
+        "fuller" => LogFormat::Fuller,
+        "raw" => LogFormat::Raw,
+        "" => LogFormat::Pretty {
+            template: String::new(),
+            separator: false,
+        },
+        other if other.contains('%') => LogFormat::Pretty {
+            template: other.to_owned(),
+            separator: false,
+        },
+        other => bail!("invalid --pretty/--format value {other:?}"),
+    })
+}
+
+#[cfg(unix)]
+fn parse_date_mode(raw: &str) -> anyhow::Result<DateMode> {
+    Ok(match raw {
+        "default" => DateMode::Default,
+        "iso" | "iso8601" => DateMode::Iso,
+        "iso-strict" | "iso8601-strict" => DateMode::IsoStrict,
+        "relative" | "local" => DateMode::Relative,
+        "short" => DateMode::Short,
+        "raw" => DateMode::Raw,
+        "unix" => DateMode::Unix,
+        other => bail!("invalid --date value {other:?}"),
+    })
 }
 
 #[cfg(unix)]

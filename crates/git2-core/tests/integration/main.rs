@@ -28,6 +28,8 @@ mod init;
 #[cfg(unix)]
 mod linked_worktrees;
 #[cfg(unix)]
+mod log_rich;
+#[cfg(unix)]
 mod machine_cli;
 #[cfg(unix)]
 mod mv;

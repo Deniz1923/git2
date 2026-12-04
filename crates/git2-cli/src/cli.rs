@@ -5,8 +5,6 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::{Args, Parser, Subcommand};
-#[cfg(unix)]
-use git2_core::log::DEFAULT_LOG_COUNT;
 use git2_core::object::GitOid;
 
 #[cfg(unix)]
@@ -105,6 +103,181 @@ impl FromStr for RenameThreshold {
         let permille = if permille == 0 { 500 } else { permille };
         Ok(Self(f32::from(permille) / 1000.0))
     }
+}
+
+/// Options for the rich `git2 log` command.
+#[cfg(unix)]
+#[allow(clippy::struct_excessive_bools)] // Each field mirrors an independent Git CLI flag.
+#[derive(Args)]
+pub(crate) struct LogArgs {
+    /// Limit the number of commits shown.
+    #[arg(short = 'n', long = "max-count", value_name = "N")]
+    pub(crate) max_count: Option<usize>,
+
+    /// Skip this many selected commits before showing output.
+    #[arg(long, value_name = "N")]
+    pub(crate) skip: Option<usize>,
+
+    /// Include all refs under refs/ plus HEAD.
+    #[arg(long)]
+    pub(crate) all: bool,
+
+    /// Include local branches.
+    #[arg(long)]
+    pub(crate) branches: bool,
+
+    /// Include tags.
+    #[arg(long)]
+    pub(crate) tags: bool,
+
+    /// Include remote-tracking branches.
+    #[arg(long)]
+    pub(crate) remotes: bool,
+
+    /// One line per commit.
+    #[arg(long)]
+    pub(crate) oneline: bool,
+
+    /// Show abbreviated commit IDs.
+    #[arg(long = "abbrev-commit")]
+    pub(crate) abbrev_commit: bool,
+
+    /// Show full commit IDs on the oneline header.
+    #[arg(long = "no-abbrev-commit", conflicts_with = "abbrev_commit")]
+    pub(crate) no_abbrev_commit: bool,
+
+    /// Abbreviation width for abbreviated IDs.
+    #[arg(long, value_name = "N")]
+    pub(crate) abbrev: Option<usize>,
+
+    /// Decorate commits with ref names (short, full, auto, or no).
+    #[arg(
+        long,
+        value_name = "WHEN",
+        num_args = 0..=1,
+        default_missing_value = "short",
+        conflicts_with = "no_decorate"
+    )]
+    pub(crate) decorate: Option<String>,
+
+    /// Do not decorate commits with ref names.
+    #[arg(long = "no-decorate")]
+    pub(crate) no_decorate: bool,
+
+    /// Draw an ASCII history graph.
+    #[arg(long)]
+    pub(crate) graph: bool,
+
+    /// Show a diffstat.
+    #[arg(long)]
+    pub(crate) stat: bool,
+
+    /// Show unified patches.
+    #[arg(short = 'p', short_alias = 'u', long = "patch")]
+    pub(crate) patch: bool,
+
+    /// Show changed path names.
+    #[arg(long = "name-only")]
+    pub(crate) name_only: bool,
+
+    /// Show changed path names with status letters.
+    #[arg(long = "name-status")]
+    pub(crate) name_status: bool,
+
+    /// Detect renames with an optional similarity threshold (default 50%).
+    #[arg(
+        short = 'M',
+        long = "find-renames",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        value_name = "n"
+    )]
+    pub(crate) find_renames: Option<RenameThreshold>,
+
+    /// Disable rename detection.
+    #[arg(long = "no-renames")]
+    pub(crate) no_renames: bool,
+
+    /// Limit history to authors matching this regular expression.
+    #[arg(long, value_name = "PATTERN")]
+    pub(crate) author: Vec<String>,
+
+    /// Limit history to committers matching this regular expression.
+    #[arg(long, value_name = "PATTERN")]
+    pub(crate) committer: Vec<String>,
+
+    /// Limit history to commit messages matching this regular expression.
+    #[arg(long, value_name = "PATTERN")]
+    pub(crate) grep: Vec<String>,
+
+    /// Require every grep/author/committer pattern to match.
+    #[arg(long = "all-match")]
+    pub(crate) all_match: bool,
+
+    /// Match regexes case-insensitively.
+    #[arg(short = 'i', long = "regexp-ignore-case")]
+    pub(crate) ignore_case: bool,
+
+    /// Show commits newer than this date.
+    #[arg(long, visible_alias = "after", value_name = "DATE")]
+    pub(crate) since: Option<String>,
+
+    /// Show commits older than this date.
+    #[arg(long, visible_alias = "before", value_name = "DATE")]
+    pub(crate) until: Option<String>,
+
+    /// Follow only first parents.
+    #[arg(long = "first-parent")]
+    pub(crate) first_parent: bool,
+
+    /// Show only merge commits.
+    #[arg(long, conflicts_with = "no_merges")]
+    pub(crate) merges: bool,
+
+    /// Skip merge commits.
+    #[arg(long = "no-merges")]
+    pub(crate) no_merges: bool,
+
+    /// Reverse the final output order.
+    #[arg(long)]
+    pub(crate) reverse: bool,
+
+    /// Show no parent before all of its children.
+    #[arg(long = "topo-order")]
+    pub(crate) topo_order: bool,
+
+    /// Show commits in commit-date order with children before parents.
+    #[arg(long = "date-order")]
+    pub(crate) date_order: bool,
+
+    /// Use the given pretty format (oneline, short, medium, full, fuller, raw, format:...).
+    #[arg(
+        long,
+        value_name = "FORMAT",
+        num_args = 0..=1,
+        default_missing_value = "medium"
+    )]
+    pub(crate) pretty: Option<String>,
+
+    /// Use the given pretty format (same values as --pretty).
+    #[arg(long, value_name = "FORMAT")]
+    pub(crate) format: Option<String>,
+
+    /// Date format (default, iso, iso-strict, relative, short, raw, unix).
+    #[arg(long, value_name = "FORMAT", default_value = "default")]
+    pub(crate) date: String,
+
+    /// Keep every parent instead of simplifying TREESAME merges.
+    #[arg(long = "full-history")]
+    pub(crate) full_history: bool,
+
+    /// Revisions, ranges, or pathspecs; disambiguation applies without an explicit --.
+    #[arg(value_name = "ARG")]
+    pub(crate) args: Vec<OsString>,
+
+    /// Git pathspecs relative to the current directory (after --).
+    #[arg(last = true, value_name = "PATHSPEC")]
+    pub(crate) paths: Vec<OsString>,
 }
 
 /// Word-diff rendering mode accepted by `--word-diff`.
@@ -525,13 +698,9 @@ pub(crate) enum Command {
         no_verify: bool,
     },
 
-    /// Show bounded first-parent commit history reachable from HEAD.
+    /// Show commit history with Git-compatible formatting, filtering, and graph options.
     #[cfg(unix)]
-    Log {
-        /// Limit the number of commits shown (default 50, max 10000).
-        #[arg(short = 'n', long = "max-count", default_value_t = DEFAULT_LOG_COUNT)]
-        max_count: usize,
-    },
+    Log(LogArgs),
 
     /// List, create, rename, or delete local branches.
     #[cfg(unix)]
