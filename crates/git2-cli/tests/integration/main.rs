@@ -35,6 +35,8 @@ mod network_cli;
 mod plumbing_cli;
 #[cfg(unix)]
 mod range_diff_cli;
+#[cfg(unix)]
+mod rebase_interactive_cli;
 #[cfg(all(unix, debug_assertions))]
 mod recovery_ux_cli;
 #[cfg(unix)]

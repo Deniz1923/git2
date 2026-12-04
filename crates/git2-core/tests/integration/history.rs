@@ -437,7 +437,7 @@ fn abort_restores_preexisting_pseudo_refs_and_removes_new_ones() {
         history::rebase(
             &repo(&clean),
             &RebaseOptions {
-                upstream: "topic".to_owned(),
+                upstream: Some("topic".to_owned()),
                 ..RebaseOptions::default()
             },
         )
@@ -498,7 +498,7 @@ fn abort_removes_transient_conflict_state_but_preserves_rr_cache() {
         history::rebase(
             &repo(&work),
             &RebaseOptions {
-                upstream: "topic".to_owned(),
+                upstream: Some("topic".to_owned()),
                 ..RebaseOptions::default()
             },
         )
@@ -607,7 +607,7 @@ fn rebase_two_conflicts_continue_twice_and_undo_restores_original_view() {
     let stopped = history::rebase(
         &repo(&work),
         &RebaseOptions {
-            upstream: "upstream".to_owned(),
+            upstream: Some("upstream".to_owned()),
             ..RebaseOptions::default()
         },
     )
@@ -664,7 +664,7 @@ fn rebase_onto_replays_onto_the_requested_newbase_and_is_undoable() {
         &repo(&work),
         &RebaseOptions {
             onto: Some("alt".to_owned()),
-            upstream: "main".to_owned(),
+            upstream: Some("main".to_owned()),
             ..RebaseOptions::default()
         },
     )
