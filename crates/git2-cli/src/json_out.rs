@@ -137,6 +137,8 @@ pub(crate) fn storage_json(report: &StorageReport) -> JsonValue {
         ("pending_bytes", JsonValue::Uint(report.pending_bytes)),
         ("tags_count", JsonValue::Uint(report.tags_count)),
         ("tags_bytes", JsonValue::Uint(report.tags_bytes)),
+        ("pseudo_count", JsonValue::Uint(report.pseudo_count)),
+        ("pseudo_bytes", JsonValue::Uint(report.pseudo_bytes)),
         ("top_count", JsonValue::Uint(report.top_count)),
         ("top_bytes", JsonValue::Uint(report.top_bytes)),
         ("total_count", JsonValue::Uint(report.total_count)),
@@ -194,14 +196,21 @@ pub(crate) fn recover_status_json<T: AsRef<[u8]>>(
 }
 
 pub(crate) fn recover_outcome_json(outcome: &RecoveryOutcome) -> JsonValue {
-    let (label, before_view, after_view, operation_id) = match outcome {
-        RecoveryOutcome::Clean => ("clean", None, None, None),
+    let (label, before_view, after_view, operation_id, rescue_view) = match outcome {
+        RecoveryOutcome::Clean => ("clean", None, None, None, None),
         RecoveryOutcome::Aborted { before_view } => {
-            ("aborted", Some(before_view.to_hex()), None, None)
+            ("aborted", Some(before_view.to_hex()), None, None, None)
         }
-        RecoveryOutcome::RolledBack { before_view } => {
-            ("rolled_back", Some(before_view.to_hex()), None, None)
-        }
+        RecoveryOutcome::RolledBack {
+            before_view,
+            rescue_view,
+        } => (
+            "rolled_back",
+            Some(before_view.to_hex()),
+            None,
+            None,
+            rescue_view.map(git2_core::recovery::ContentId::to_hex),
+        ),
         RecoveryOutcome::Finalized {
             operation_id,
             after_view,
@@ -210,6 +219,7 @@ pub(crate) fn recover_outcome_json(outcome: &RecoveryOutcome) -> JsonValue {
             None,
             Some(after_view.to_hex()),
             Some(operation_id.to_hex()),
+            None,
         ),
     };
     JsonValue::obj([
@@ -220,6 +230,7 @@ pub(crate) fn recover_outcome_json(outcome: &RecoveryOutcome) -> JsonValue {
         ("before_view", opt_str_owned(before_view)),
         ("after_view", opt_str_owned(after_view)),
         ("operation_id", opt_str_owned(operation_id)),
+        ("rescue_view", opt_str_owned(rescue_view)),
     ])
 }
 

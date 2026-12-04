@@ -15,7 +15,7 @@ use crate::recovery::{
 };
 use crate::repository::{LocalRepository, decode_index, validate_index};
 use crate::restore;
-use crate::transaction::{self, Failpoint, MutationPlan};
+use crate::transaction::{self, Failpoint, MutationPlan, PseudoState};
 use crate::{DivergedDetails, Error, HorizonDetails, PendingDetails, Result};
 
 /// Summary returned after a durable `git2 undo`.
@@ -41,7 +41,7 @@ pub fn plan(repo: &LocalRepository) -> Result<MutationPlan> {
 pub(crate) fn plan_for(repo: &LocalRepository, reapply: bool) -> Result<MutationPlan> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     reject_pending(&store)?;
-    plan_with_store(repo, &store, reapply, || Ok(()))
+    Ok(plan_with_store(repo, &store, reapply, || Ok(()))?.0)
 }
 
 fn reject_pending(store: &RecoveryStore) -> Result<()> {
@@ -63,7 +63,7 @@ fn plan_with_store(
     store: &RecoveryStore,
     reapply: bool,
     before_plan: impl FnOnce() -> Result<()>,
-) -> Result<MutationPlan> {
+) -> Result<(MutationPlan, ContentId, Option<PseudoState>)> {
     let head = store.head()?;
     let (live_view_id, live_view) = repo.capture_live_view_readonly(store.policy()?)?;
     let live_index_bytes = repo
@@ -90,14 +90,19 @@ fn plan_with_store(
         &cursor.to_hex()[..crate::reflog::REFLOG_ID_HEX_LEN]
     );
     before_plan()?;
-    restore::plan_with_store(
+    let pseudo = store
+        .read_pseudo_snapshot(cursor)?
+        .map(|bytes| PseudoState::decode(&bytes))
+        .transpose()?;
+    let plan = restore::plan_with_store(
         repo,
         store,
         operation.before,
         BString::from(command),
         Some(message.as_bytes()),
     )?
-    .require_source(head, live_view_id)
+    .require_source(head, live_view_id)?;
+    Ok((plan, cursor, pseudo))
 }
 
 /// Undo the latest eligible completed `git2` operation cleanly without failure injection.
@@ -132,7 +137,8 @@ pub(crate) fn apply_for(
     let lock = store.try_lock()?;
     reject_pending(&store)?;
     repo.import_external_changes_locked(&store, &lock)?;
-    let plan = plan_with_store(repo, &store, reapply, || hook(Failpoint::BeforeRestorePlan))?;
+    let (plan, _cursor, target_pseudo) =
+        plan_with_store(repo, &store, reapply, || hook(Failpoint::BeforeRestorePlan))?;
     restore::ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
     // Undoing a `submodule add` must also remove the nested worktree that the delegated Git
     // command created. Nested contents are outside recovery views but a leftover populated
@@ -159,7 +165,19 @@ pub(crate) fn apply_for(
             kept_submodule_modules = artifacts.iter().map(|(_, name)| name.clone()).collect();
         }
     }
+    let current_pseudo = if target_pseudo.is_some() {
+        Some(transaction::capture_pseudo_state(&repo.meta_root()?)?)
+    } else {
+        None
+    };
     let operation = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
+    if let Some(state) = current_pseudo {
+        // An empty snapshot is meaningful: redo must remove pseudo files that undo restored.
+        store.put_pseudo_snapshot(operation, &state.encode()?)?;
+    }
+    if let Some(state) = target_pseudo {
+        transaction::write_pseudo_state(&repo.meta_root()?, &state, operation)?;
+    }
     Ok((operation, plan.target_view, kept_submodule_modules))
 }
 

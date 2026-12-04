@@ -21,9 +21,11 @@ const PLAN_MAGIC_V2: &[u8] = b"git2-plan\0\x04";
 const PENDING_MAGIC: &[u8] = b"git2-pending\0\x01";
 const PENDING_MAGIC_V2: &[u8] = b"git2-pending\0\x02";
 /// Current delegated record: an object-format byte follows, then body and pseudo-state section.
-pub(super) const DELEGATED_MAGIC_V4: &[u8] = b"git2-delegated\0\x04";
+pub(super) const DELEGATED_MAGIC_V5: &[u8] = b"git2-delegated\0\x05";
 /// Upper bound on named Git-dir files captured in one delegated record.
 pub(super) const MAX_PSEUDO_FILES: usize = 16;
+/// Upper bound on paths a delegated command may create and rollback may remove.
+pub(super) const MAX_CREATED_PATHS: usize = 16;
 
 /// Expected or target state of one captured worktree entry.
 ///
@@ -356,6 +358,8 @@ pub enum RecoveryOutcome {
     },
     RolledBack {
         before_view: ContentId,
+        /// Live view persisted before a delegated rollback removed anything.
+        rescue_view: Option<ContentId>,
     },
     Finalized {
         operation_id: ContentId,
@@ -404,6 +408,148 @@ pub(crate) struct PseudoState {
     pub(crate) files: Vec<PseudoFile>,
 }
 
+const PSEUDO_MAGIC: &[u8] = b"git2-pseudo\0\x01";
+
+/// A worktree path that a delegated command is about to create.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreatedKind {
+    /// A linked worktree created by `worktree add`; `path` is absolute.
+    Worktree = 1,
+    /// A submodule worktree created by `submodule add`; `path` is worktree-relative.
+    SubmoduleWorktree = 2,
+}
+
+impl CreatedKind {
+    fn code(self) -> u8 {
+        self as u8
+    }
+
+    fn from_code(code: u8) -> Result<Self> {
+        match code {
+            1 => Ok(Self::Worktree),
+            2 => Ok(Self::SubmoduleWorktree),
+            _ => Err(Error::CorruptRecovery(format!(
+                "unknown delegated created-path kind {code}"
+            ))),
+        }
+    }
+}
+
+/// One path that did not exist before the delegated command and may be removed by rollback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CreatedPath {
+    pub(crate) path: BString,
+    pub(crate) absolute: bool,
+    pub(crate) kind: CreatedKind,
+}
+
+fn validate_created_path(created: &CreatedPath) -> Result<()> {
+    let bytes = created.path.as_slice();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(Error::CorruptRecovery(
+            "delegated created path is empty or contains NUL".to_owned(),
+        ));
+    }
+    match created.kind {
+        CreatedKind::Worktree if !created.absolute => {
+            return Err(Error::CorruptRecovery(
+                "delegated linked-worktree path must be absolute".to_owned(),
+            ));
+        }
+        CreatedKind::SubmoduleWorktree if created.absolute => {
+            return Err(Error::CorruptRecovery(
+                "delegated submodule path must be worktree-relative".to_owned(),
+            ));
+        }
+        _ => {}
+    }
+    let components = if created.absolute {
+        if !bytes.starts_with(b"/") {
+            return Err(Error::CorruptRecovery(
+                "delegated absolute created path has no root".to_owned(),
+            ));
+        }
+        &bytes[1..]
+    } else {
+        if bytes.starts_with(b"/") {
+            return Err(Error::CorruptRecovery(
+                "delegated relative created path starts with `/`".to_owned(),
+            ));
+        }
+        bytes
+    };
+    for component in components.split(|byte| *byte == b'/') {
+        if component.is_empty() || component == b"." || component == b".." {
+            return Err(Error::CorruptRecovery(format!(
+                "invalid delegated created path {:?}",
+                BString::from(bytes)
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl PseudoState {
+    /// Encode the snapshot kept alongside an operation for `undo`/`redo`.
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        if self.files.len() > MAX_PSEUDO_FILES {
+            return Err(Error::CorruptRecovery(format!(
+                "pseudo-state snapshot captures {} files, above the {MAX_PSEUDO_FILES} file limit",
+                self.files.len()
+            )));
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(PSEUDO_MAGIC);
+        write_count(&mut out, self.files.len());
+        for file in &self.files {
+            validate_pseudo_file_name(file.name.as_ref())?;
+            write_bytes(&mut out, file.name.as_ref());
+            encode_opt_bytes(&mut out, file.bytes.as_ref());
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_OPERATION_BYTES {
+            return Err(Error::CorruptRecovery(format!(
+                "pseudo-state snapshot of {} bytes exceeds the {MAX_OPERATION_BYTES} byte limit",
+                bytes.len()
+            )));
+        }
+        let mut input = bytes;
+        if take_exact(&mut input, PSEUDO_MAGIC.len()) != Some(PSEUDO_MAGIC) {
+            return Err(Error::CorruptRecovery(
+                "invalid pseudo-state snapshot header".to_owned(),
+            ));
+        }
+        let count = read_count(&mut input)?;
+        if count > MAX_PSEUDO_FILES {
+            return Err(Error::CorruptRecovery(format!(
+                "pseudo-state snapshot captures {count} files, above the {MAX_PSEUDO_FILES} file limit"
+            )));
+        }
+        check_count(
+            count,
+            size_of::<u64>() + 1,
+            input.len(),
+            "pseudo-state file",
+        )?;
+        let mut files = Vec::new();
+        for _ in 0..count {
+            let name = read_bytes(&mut input)?;
+            validate_pseudo_file_name(name.as_ref())?;
+            let bytes = decode_opt_bytes(&mut input, "pseudo-state bytes")?;
+            files.push(PseudoFile { name, bytes });
+        }
+        if !input.is_empty() {
+            return Err(Error::CorruptRecovery(
+                "trailing bytes after pseudo-state snapshot".to_owned(),
+            ));
+        }
+        Ok(Self { files })
+    }
+}
+
 fn write_record_header(out: &mut Vec<u8>, v1: &[u8], v2: &[u8], format: ObjectFormat) {
     if format == ObjectFormat::Sha1 {
         out.extend_from_slice(v1);
@@ -434,19 +580,19 @@ fn read_record_header(input: &mut &[u8], v1: &[u8], v2: &[u8], noun: &str) -> Re
 
 /// Read the delegated record header.
 ///
-/// Only `git2-delegated\0\x04` followed by an object-format byte is accepted. Older versions
-/// have no compatible pseudo-state section and are refused rather than reinterpreted.
+/// Only `git2-delegated\0\x05` followed by an object-format byte is accepted. Older versions
+/// have no compatible created-path section and are refused rather than reinterpreted.
 ///
 /// # Errors
 ///
 /// Returns [`Error::CorruptRecovery`] for a truncated or old header or an unknown format code.
 fn read_delegated_header(input: &mut &[u8]) -> Result<ObjectFormat> {
     const NOUN: &str = "delegated pending record";
-    let magic = take_exact(input, DELEGATED_MAGIC_V4.len())
+    let magic = take_exact(input, DELEGATED_MAGIC_V5.len())
         .ok_or_else(|| Error::CorruptRecovery(format!("{NOUN} header is truncated")))?;
-    if magic != DELEGATED_MAGIC_V4 {
+    if magic != DELEGATED_MAGIC_V5 {
         return Err(Error::CorruptRecovery(format!(
-            "unsupported {NOUN} version; only git2-delegated\\0\\x04 is accepted"
+            "unsupported {NOUN} version; only git2-delegated\\0\\x05 is accepted"
         )));
     }
     ObjectFormat::from_code(take_byte(input)?)
@@ -489,6 +635,8 @@ pub(crate) struct DelegatedRecord {
     pub(crate) command: BString,
     pub(crate) allow_conflict_rollback: bool,
     pub(crate) pseudo_state: PseudoState,
+    /// Paths this command was about to create, recorded before Git ran.
+    pub(crate) created_paths: Vec<CreatedPath>,
     pub(crate) object_format: ObjectFormat,
 }
 
@@ -509,7 +657,7 @@ impl DelegatedRecord {
     }
 
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-        let mut total = DELEGATED_MAGIC_V4.len()
+        let mut total = DELEGATED_MAGIC_V5.len()
             + 1
             + DIGEST_LEN * 3
             + size_of::<i64>()
@@ -517,6 +665,7 @@ impl DelegatedRecord {
             + checked_field(self.command.len(), "delegated command")?
             + 1
             + 1
+            + size_of::<u64>()
             + size_of::<u64>();
         if self.pseudo_state.files.len() > MAX_PSEUDO_FILES {
             return Err(Error::CorruptRecovery(format!(
@@ -540,13 +689,28 @@ impl DelegatedRecord {
                 )?;
             }
         }
+        if self.created_paths.len() > MAX_CREATED_PATHS {
+            return Err(Error::CorruptRecovery(format!(
+                "delegated pending record captures {} created paths, above the {MAX_CREATED_PATHS} path limit",
+                self.created_paths.len()
+            )));
+        }
+        for created in &self.created_paths {
+            validate_created_path(created)?;
+            total = add_sizes(total, size_of::<u64>())?;
+            total = add_sizes(
+                total,
+                checked_field(created.path.len(), "delegated created path")?,
+            )?;
+            total = add_sizes(total, 2)?;
+        }
         if total > MAX_OPERATION_BYTES {
             return Err(Error::CorruptRecovery(format!(
                 "delegated pending record is {total} bytes, above the {MAX_OPERATION_BYTES} byte limit"
             )));
         }
         let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(DELEGATED_MAGIC_V4);
+        out.extend_from_slice(DELEGATED_MAGIC_V5);
         out.push(self.object_format.code());
         out.extend_from_slice(self.tx_id.as_bytes());
         out.extend_from_slice(self.parent.as_bytes());
@@ -560,10 +724,17 @@ impl DelegatedRecord {
             write_bytes(&mut out, file.name.as_ref());
             encode_opt_bytes(&mut out, file.bytes.as_ref());
         }
+        write_count(&mut out, self.created_paths.len());
+        for created in &self.created_paths {
+            write_bytes(&mut out, created.path.as_ref());
+            out.push(u8::from(created.absolute));
+            out.push(created.kind.code());
+        }
         debug_assert_eq!(out.len(), total);
         Ok(out)
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_OPERATION_BYTES {
             return Err(Error::CorruptRecovery(format!(
@@ -620,6 +791,39 @@ impl DelegatedRecord {
             let bytes = decode_opt_bytes(&mut input, "delegated pseudo-state bytes")?;
             files.push(PseudoFile { name, bytes });
         }
+        let created_count = read_count(&mut input)?;
+        if created_count > MAX_CREATED_PATHS {
+            return Err(Error::CorruptRecovery(format!(
+                "delegated pending record captures {created_count} created paths, above the {MAX_CREATED_PATHS} path limit"
+            )));
+        }
+        check_count(
+            created_count,
+            size_of::<u64>() + 2,
+            input.len(),
+            "created path",
+        )?;
+        let mut created_paths = Vec::new();
+        for _ in 0..created_count {
+            let path = read_bytes(&mut input)?;
+            let absolute = match take_byte(&mut input)? {
+                0 => false,
+                1 => true,
+                marker => {
+                    return Err(Error::CorruptRecovery(format!(
+                        "invalid delegated created-path absolute marker {marker}"
+                    )));
+                }
+            };
+            let kind = CreatedKind::from_code(take_byte(&mut input)?)?;
+            let created = CreatedPath {
+                path,
+                absolute,
+                kind,
+            };
+            validate_created_path(&created)?;
+            created_paths.push(created);
+        }
         if !input.is_empty() {
             return Err(Error::CorruptRecovery(
                 "trailing bytes after delegated pending record".to_owned(),
@@ -633,6 +837,7 @@ impl DelegatedRecord {
             command,
             allow_conflict_rollback,
             pseudo_state: PseudoState { files },
+            created_paths,
             object_format,
         })
     }

@@ -20,8 +20,8 @@ use crate::retention;
 use crate::statcache::{MAX_STAT_CACHE_BYTES, StatCache};
 use crate::store::ObjectStore;
 use crate::transaction::{
-    Action, DelegatedRecord, PendingPhase, PendingRecord, RecoveryRepository, decode_plan,
-    escape_path_bytes,
+    Action, DelegatedRecord, PendingPhase, PendingRecord, PseudoState, RecoveryRepository,
+    decode_plan, escape_path_bytes,
 };
 use crate::{Error, Result};
 
@@ -152,6 +152,7 @@ pub(crate) fn verify_store(
         &mut report,
     )?;
     scan_cas(store, &mut cas, &mut report)?;
+    audit_pseudo(store, &operations, &mut report)?;
 
     report.object_format = expected_format.or(inferred_format);
     report.operations_checked = operations.len();
@@ -235,7 +236,7 @@ fn audit_top_level(store: &RecoveryStore, report: &mut VerifyReport) -> Result<(
     let entries = root.entries()?;
     for (name, kind) in entries {
         match name.as_str() {
-            "cas" | "views" | "operations" | "pending" | "tags" => {
+            "cas" | "views" | "operations" | "pending" | "pseudo" | "tags" => {
                 if !kind.is_dir() {
                     push_issue(
                         report,
@@ -453,6 +454,35 @@ fn validate_view_paths(view: &View) -> Result<()> {
                     escape_path_bytes(path)
                 )));
             }
+        }
+    }
+    Ok(())
+}
+
+fn audit_pseudo(
+    store: &RecoveryStore,
+    operations: &BTreeMap<ContentId, Operation>,
+    report: &mut VerifyReport,
+) -> Result<()> {
+    if !store.root_dir().exists("pseudo")? {
+        return Ok(());
+    }
+    for id in scan_namespace_ids(store, "pseudo", report)? {
+        match store.read_pseudo_snapshot(id) {
+            Ok(Some(bytes)) => match PseudoState::decode(&bytes) {
+                Ok(_) => {
+                    if !operations.contains_key(&id) {
+                        push_issue(report, "pseudo", format!("snapshot {id} has no operation"));
+                    }
+                }
+                Err(error) => push_issue(report, "pseudo", format!("snapshot {id}: {error}")),
+            },
+            Ok(None) => push_issue(
+                report,
+                "pseudo",
+                format!("snapshot {id} disappeared during verification"),
+            ),
+            Err(error) => push_issue(report, "pseudo", format!("snapshot {id}: {error}")),
         }
     }
     Ok(())

@@ -1,6 +1,9 @@
 //! Delegated Git-subprocess transaction wrapper, conflict detection, and rollback.
 
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 
 use bstr::BString;
 use sha1::{Digest, Sha1};
@@ -10,15 +13,15 @@ use super::codec::{
     DelegatedRecord, Failpoint, PseudoFile, PseudoState, RecoveryOutcome, command_matches_kind,
 };
 use super::{
-    ACTIVE_RECORD, DELEGATED_RECORD, RecoveryRepository, TxContext, apply_unlocked_action,
-    cleanup_orphan_pending, cleanup_worktree_temps, foreign_lock_error, metadata_spec,
-    rollback_locked_metadata, worktree_temp_name,
+    ACTIVE_RECORD, Action, CreatedKind, CreatedPath, DELEGATED_RECORD, RecoveryRepository,
+    TxContext, apply_unlocked_action, cleanup_orphan_pending, cleanup_worktree_temps,
+    foreign_lock_error, metadata_spec, rollback_locked_metadata, worktree_temp_name,
 };
 use crate::object::ObjectFormat;
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::recovery::{
-    ContentId, FileKind, MAX_CAS_BYTES, MAX_FIELD_BYTES, MAX_OPERATION_BYTES, Operation,
-    OperationKind, RecoveryStore,
+    ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_FIELD_BYTES, MAX_OPERATION_BYTES,
+    Operation, OperationKind, RecoveryStore,
 };
 use crate::repository::{
     GitLayout, LocalRepository, current_timestamp_seconds, decode_index_in, known_cas_for_view,
@@ -38,6 +41,8 @@ pub(crate) struct DelegatedOutcome {
     pub(crate) operation_id: Option<ContentId>,
     pub(crate) before_view: ContentId,
     pub(crate) after_view: ContentId,
+    /// Git stopped successfully at an interactive `edit`/`break` with no conflicts.
+    pub(crate) stopped_clean: bool,
 }
 
 /// Git-dir files whose exact pre-command bytes recovery views do not capture.
@@ -62,7 +67,7 @@ const PSEUDO_STATE_FILES: [&[u8]; 12] = [
 ///
 /// Every file is optional; a present-but-unsafe entry is refused before the pending record
 /// exists, so no Git state has been touched when this fails.
-fn capture_pseudo_state(git_meta: &CheckedRoot) -> Result<PseudoState> {
+pub(crate) fn capture_pseudo_state(git_meta: &CheckedRoot) -> Result<PseudoState> {
     let mut files = Vec::with_capacity(PSEUDO_STATE_FILES.len());
     for name in PSEUDO_STATE_FILES {
         files.push(PseudoFile {
@@ -81,6 +86,7 @@ pub(crate) fn run_delegated_with_hook(
     repo: &LocalRepository,
     command: BString,
     allow_conflict_rollback: bool,
+    created_paths: Vec<CreatedPath>,
     mut hook: impl FnMut(Failpoint) -> Result<()>,
     op: impl FnOnce() -> Result<DelegatedExit>,
 ) -> Result<DelegatedOutcome> {
@@ -117,6 +123,7 @@ pub(crate) fn run_delegated_with_hook(
         command,
         allow_conflict_rollback,
         pseudo_state,
+        created_paths,
         object_format: repo.object_format(),
     };
     hook(Failpoint::BeforePendingWrite)?;
@@ -143,6 +150,19 @@ fn finalize_delegated_success(
     hook: &mut impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<DelegatedOutcome> {
     hook(Failpoint::BeforeFinalize)?;
+    // An interactive rebase exits 0 when it stops at `edit` or `break`, but it is not finished.
+    // Keep the pending record and report a clean stop; only an exec failure reaches the error
+    // path below.
+    let git_meta = repo.meta_root()?;
+    if has_git_operation_markers(&git_meta)? {
+        let unmerged = index_has_unmerged(&git_meta, record.object_format)?;
+        return Ok(DelegatedOutcome {
+            operation_id: None,
+            before_view: record.before_view,
+            after_view: record.before_view,
+            stopped_clean: !unmerged,
+        });
+    }
     let Ok(live_repo) = LocalRepository::discover(repo.workdir()) else {
         return Err(Error::UnsupportedRepository(format!(
             "`{}` left the repository in a state git2 cannot adopt automatically; run `git2 recover --rollback` to restore the pre-operation view {}",
@@ -158,6 +178,7 @@ fn finalize_delegated_success(
             operation_id: None,
             before_view: record.before_view,
             after_view,
+            stopped_clean: false,
         });
     }
     let operation = Operation {
@@ -169,6 +190,9 @@ fn finalize_delegated_success(
         message: None,
     };
     let operation_id = store.put_operation(&operation)?;
+    // Always keep the pre-command pseudo-state snapshot: an empty snapshot is how undo knows to
+    // remove files such as BISECT_* or ORIG_HEAD that this operation created.
+    store.put_pseudo_snapshot(operation_id, &record.pseudo_state.encode()?)?;
     hook(Failpoint::AfterOperationWrite)?;
     store.set_head(operation_id)?;
     emit_delegated("commit", "Committed", true, false);
@@ -180,6 +204,7 @@ fn finalize_delegated_success(
         operation_id: Some(operation_id),
         before_view: record.before_view,
         after_view,
+        stopped_clean: false,
     })
 }
 
@@ -247,6 +272,8 @@ pub(crate) struct DelegatedContinueOutcome {
     pub(crate) operation_id: Option<ContentId>,
     pub(crate) after_view: ContentId,
     pub(crate) still_conflicted: bool,
+    /// Git stopped successfully at an interactive `edit`/`break` with no conflicts.
+    pub(crate) stopped_clean: bool,
 }
 
 /// Run a delegated Git `--continue` step inside the original `pending/delegated` record.
@@ -291,15 +318,29 @@ pub(crate) fn run_delegated_continue_with_hook(
     // stops again. That is a normal partial result, not a failed continuation: keep the original
     // record active and report the new conflicts.
     let op_result = op();
-    if has_git_conflict_state(repo.git_dir(), record.object_format)? {
-        emit_delegated("continue_conflict", "Conflicted", true, true);
-        return Ok(DelegatedContinueOutcome {
-            command: record.command,
-            before_view: record.before_view,
-            operation_id: None,
-            after_view: record.before_view,
-            still_conflicted: true,
-        });
+    let git_meta = repo.meta_root()?;
+    if has_git_operation_markers(&git_meta)? {
+        if index_has_unmerged(&git_meta, record.object_format)? {
+            emit_delegated("continue_conflict", "Conflicted", true, true);
+            return Ok(DelegatedContinueOutcome {
+                command: record.command,
+                before_view: record.before_view,
+                operation_id: None,
+                after_view: record.before_view,
+                still_conflicted: true,
+                stopped_clean: false,
+            });
+        }
+        if op_result.is_ok() {
+            return Ok(DelegatedContinueOutcome {
+                command: record.command,
+                before_view: record.before_view,
+                operation_id: None,
+                after_view: record.before_view,
+                still_conflicted: false,
+                stopped_clean: true,
+            });
+        }
     }
     if let Err(error) = op_result {
         return Err(Error::UnsupportedRepository(format!(
@@ -318,16 +359,17 @@ pub(crate) fn run_delegated_continue_with_hook(
             operation_id: Some(operation_id),
             after_view,
             still_conflicted: false,
+            stopped_clean: false,
         }),
-        RecoveryOutcome::Aborted { before_view } | RecoveryOutcome::RolledBack { before_view } => {
-            Ok(DelegatedContinueOutcome {
-                command: record.command,
-                before_view,
-                operation_id: None,
-                after_view: before_view,
-                still_conflicted: false,
-            })
-        }
+        RecoveryOutcome::Aborted { before_view }
+        | RecoveryOutcome::RolledBack { before_view, .. } => Ok(DelegatedContinueOutcome {
+            command: record.command,
+            before_view,
+            operation_id: None,
+            after_view: before_view,
+            still_conflicted: false,
+            stopped_clean: false,
+        }),
         RecoveryOutcome::Clean => Err(Error::CorruptRecovery(
             "delegated continue completed without a pending record".to_owned(),
         )),
@@ -372,6 +414,16 @@ pub(crate) fn has_git_conflict_state(git_dir: &Path, format: ObjectFormat) -> Re
         }
     }
     Ok(false)
+}
+
+fn index_has_unmerged(git_meta: &CheckedRoot, format: ObjectFormat) -> Result<bool> {
+    let Some(index_bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
+        return Ok(false);
+    };
+    let Ok(index) = decode_index_in(&index_bytes, format) else {
+        return Ok(true);
+    };
+    Ok(index.entries().iter().any(|entry| entry.stage_raw() != 0))
 }
 
 fn has_git_operation_markers(git_meta: &CheckedRoot) -> Result<bool> {
@@ -460,6 +512,7 @@ fn finish_delegated(
         message: None,
     };
     let operation_id = store.put_operation(&operation)?;
+    store.put_pseudo_snapshot(operation_id, &record.pseudo_state.encode()?)?;
     hook(Failpoint::RecoverAfterOperationWrite)?;
     store.set_head(operation_id)?;
     emit_delegated("commit", "Committed", true, false);
@@ -472,10 +525,12 @@ fn finish_delegated(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn rollback_delegated(
     repo: &RecoveryRepository,
     store: &RecoveryStore,
     pending_dir: &crate::recovery::disk::Directory,
+    preserve_untracked: bool,
 ) -> Result<RecoveryOutcome> {
     let record =
         DelegatedRecord::decode(&pending_dir.read(DELEGATED_RECORD, MAX_OPERATION_BYTES)?)?;
@@ -494,15 +549,39 @@ pub(super) fn rollback_delegated(
     ensure_no_git_lock_files(&repo.layout())?;
 
     let git_meta = repo.meta_root()?;
-    let created_submodules = delegated_submodule_cleanup(store, &record, &git_meta)?;
-    let created_submodule_artifacts =
-        crate::submodule::module_locations(repo.workdir(), &created_submodules);
-    crate::submodule::ensure_removable_submodule_worktrees(
-        repo.workdir(),
-        repo.common_dir(),
-        &created_submodule_artifacts,
-    )?;
-    crate::submodule::ensure_submodules_clean(repo.workdir(), &created_submodules)?;
+    // The record proves these paths did not exist before the child ran. Validate every one
+    // before removing any, so a refusal leaves the whole live state intact.
+    let mut worktree_removals = Vec::new();
+    let mut submodule_removals = Vec::new();
+    for created in &record.created_paths {
+        match created.kind {
+            CreatedKind::Worktree => {
+                let target = PathBuf::from(OsStr::from_bytes(created.path.as_slice()));
+                if let Some(id) = crate::worktree::validate_created_worktree(
+                    repo.workdir(),
+                    repo.common_dir(),
+                    &target,
+                )? {
+                    worktree_removals.push((target, id));
+                }
+            }
+            CreatedKind::SubmoduleWorktree => {
+                if crate::submodule::validate_created_submodule(
+                    repo.workdir(),
+                    repo.common_dir(),
+                    &created.path,
+                )? {
+                    submodule_removals.push(created.path.clone());
+                }
+            }
+        }
+    }
+    for (target, id) in &worktree_removals {
+        crate::worktree::remove_created_worktree(repo.common_dir(), target, id)?;
+    }
+    for path in &submodule_removals {
+        crate::submodule::remove_created_submodule(repo.workdir(), path)?;
+    }
     // Conflict state can prevent discovery, but ref checks must precede any rollback writes.
     let live_metadata = crate::recovery::View {
         object_format: record.object_format,
@@ -528,13 +607,30 @@ pub(super) fn rollback_delegated(
         &metadata_actions,
     )?;
 
-    // Restore an uncapturable index before clearing conflict state so normal discovery can
-    // plan the rest of the rollback.
+    // Capture the live index before restoring it: this is the only proof of which extra worktree
+    // files were untracked user files rather than files staged by the interrupted command.
+    let live_tracked = if preserve_untracked {
+        live_index_paths(&git_meta, record.object_format)?
+    } else {
+        BTreeSet::new()
+    };
+
+    // Restore an uncapturable index before clearing conflict state so normal discovery can plan
+    // the rest of the rollback.
     if index_needs_restore(&git_meta, record.object_format)? {
         restore_index_from_view(&git_meta, store, &before_view, record.tx_id)?;
     }
     clean_git_in_progress_state(&git_meta)?;
     restore_pseudo_state(&git_meta, &record)?;
+
+    // An explicit `--abort` keeps files the user created while resolving conflicts, matching
+    // Git. Only paths that were untracked in the live index and absent from the before view are
+    // preserved; tracked conflict bytes are still restored exactly.
+    let kept_untracked = if preserve_untracked {
+        untracked_created_files(repo, store, &before_view, &live_tracked)?
+    } else {
+        Vec::new()
+    };
 
     // The planner verifies the live index by its CAS content id. An index written by an
     // interrupted or just-finished delegated child (a bisect checkout, `am` before finalization)
@@ -544,6 +640,24 @@ pub(super) fn rollback_delegated(
     }
 
     let live_repo = LocalRepository::discover(repo.workdir())?;
+    // A crash rollback may delete files that exist nowhere else. Persist the live view first and
+    // pin it with a checkpoint tag so `git2 restore --view <id>` and `gc` keep it reachable.
+    let rescue_view = if preserve_untracked {
+        None
+    } else {
+        let live_id = live_repo.capture_and_persist_view(store)?;
+        if live_id == record.before_view {
+            None
+        } else {
+            let name = format!("rollback-{}", &record.tx_id.to_hex()[..16]);
+            if let Some(existing) = store.read_tag(&name)? {
+                Some(existing)
+            } else {
+                store.write_tag(&name, live_id, false)?;
+                Some(live_id)
+            }
+        }
+    };
     let plan = crate::restore::plan_with_store(
         &live_repo,
         store,
@@ -553,27 +667,21 @@ pub(super) fn rollback_delegated(
     )?;
     crate::restore::ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
 
+    let actions = preserve_kept_actions(plan.actions, &kept_untracked);
     let mut context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, record.tx_id)?;
-    for (idx, action) in plan.actions.iter().enumerate() {
+    for (idx, action) in actions.iter().enumerate() {
         match metadata_spec(store, action)? {
             Some(spec) => rollback_locked_metadata(&context, idx, &spec)?,
             None => apply_unlocked_action(&mut context, idx, action, false)?,
         }
     }
-    cleanup_worktree_temps(&context, &plan.actions)?;
-    if !created_submodules.is_empty() {
-        // Nested submodule contents are outside recovery views, but leaving a created worktree
-        // behind after restoring the superproject would turn it into an uncapturable untracked
-        // nested repository.
-        crate::submodule::remove_created_submodule_worktrees(
-            repo.workdir(),
-            repo.common_dir(),
-            &created_submodule_artifacts,
-        )?;
-    }
+    cleanup_worktree_temps(&context, &actions)?;
 
     let actual_before = live_repo.capture_and_persist_view(store)?;
-    if actual_before != record.before_view {
+    if preserve_untracked {
+        let actual_view = store.read_view(actual_before)?;
+        verify_preserved_untracked(&actual_view, &before_view, &kept_untracked)?;
+    } else if actual_before != record.before_view {
         return Err(Error::CorruptRecovery(format!(
             "rolled-back state hashes to view {actual_before}, expected {}",
             record.before_view
@@ -583,27 +691,119 @@ pub(super) fn rollback_delegated(
     emit_delegated("rollback_cleanup", "None", false, false);
     Ok(RecoveryOutcome::RolledBack {
         before_view: record.before_view,
+        rescue_view,
     })
 }
 
-/// Gitlink paths that a pending `submodule add` created and rollback must remove.
-fn delegated_submodule_cleanup(
+fn untracked_created_files(
+    repo: &RecoveryRepository,
     store: &RecoveryStore,
-    record: &DelegatedRecord,
-    git_meta: &CheckedRoot,
-) -> Result<Vec<BString>> {
-    if record.command.as_slice() != b"submodule add"
-        && !record.command.starts_with(b"submodule add ")
-    {
-        return Ok(Vec::new());
-    }
+    before_view: &crate::recovery::View,
+    tracked: &BTreeSet<BString>,
+) -> Result<Vec<FileRecord>> {
+    let live_repo = LocalRepository::discover(repo.workdir())?;
+    let (_, live_view) = live_repo.capture_live_view_readonly(store.policy()?)?;
+    let before_paths: BTreeSet<&[u8]> = before_view
+        .files
+        .iter()
+        .map(|file| file.path.as_slice())
+        .collect();
+    Ok(live_view
+        .files
+        .into_iter()
+        .filter(|file| {
+            !before_paths.contains(file.path.as_slice()) && !tracked.contains(file.path.as_slice())
+        })
+        .collect())
+}
+
+fn live_index_paths(git_meta: &CheckedRoot, format: ObjectFormat) -> Result<BTreeSet<BString>> {
     let Some(bytes) = git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
-        return Ok(Vec::new());
+        return Ok(BTreeSet::new());
     };
-    let Ok(index) = decode_index_in(&bytes, record.object_format) else {
-        return Ok(Vec::new());
+    let Ok(index) = decode_index_in(&bytes, format) else {
+        // An unreadable index means we cannot prove any extra file is tracked; keep them all.
+        return Ok(BTreeSet::new());
     };
-    crate::submodule::added_gitlinks_from_index(store, record.before_view, Some(&index))
+    Ok(index
+        .entries()
+        .iter()
+        .map(|entry| BString::from(entry.path(&index).to_vec()))
+        .collect())
+}
+
+fn preserve_kept_actions(actions: Vec<Action>, kept: &[FileRecord]) -> Vec<Action> {
+    let kept_paths: BTreeSet<&[u8]> = kept.iter().map(|file| file.path.as_slice()).collect();
+    actions
+        .into_iter()
+        .filter(|action| match action {
+            Action::RemoveWorktreeEntry { path, .. } => !kept_paths.contains(path.as_slice()),
+            Action::RemoveEmptyDir { path, .. } => !kept_paths.iter().any(|kept| {
+                kept.len() > path.len()
+                    && kept.starts_with(path.as_slice())
+                    && kept.get(path.len()) == Some(&b'/')
+            }),
+            _ => true,
+        })
+        .collect()
+}
+
+fn verify_preserved_untracked(
+    actual: &crate::recovery::View,
+    before: &crate::recovery::View,
+    kept: &[FileRecord],
+) -> Result<()> {
+    if actual.head != before.head
+        || actual.refs != before.refs
+        || actual.index != before.index
+        || actual.retained_objects != before.retained_objects
+        || actual.object_format != before.object_format
+    {
+        return Err(Error::CorruptRecovery(
+            "aborted state does not match the pre-command view outside kept untracked files"
+                .to_owned(),
+        ));
+    }
+    let before_map: BTreeMap<&[u8], &FileRecord> = before
+        .files
+        .iter()
+        .map(|file| (file.path.as_slice(), file))
+        .collect();
+    let kept_map: BTreeMap<&[u8], &FileRecord> = kept
+        .iter()
+        .map(|file| (file.path.as_slice(), file))
+        .collect();
+    let actual_map: BTreeMap<&[u8], &FileRecord> = actual
+        .files
+        .iter()
+        .map(|file| (file.path.as_slice(), file))
+        .collect();
+    for (path, file) in &before_map {
+        if actual_map.get(path) != Some(file) {
+            return Err(Error::CorruptRecovery(format!(
+                "aborted state lost tracked path {}",
+                crate::transaction::escape_path_bytes(path)
+            )));
+        }
+    }
+    for (path, file) in &actual_map {
+        if before_map.contains_key(path) {
+            continue;
+        }
+        let Some(expected) = kept_map.get(path) else {
+            return Err(Error::CorruptRecovery(format!(
+                "aborted state gained unexpected path {}",
+                crate::transaction::escape_path_bytes(path)
+            )));
+        };
+        if expected != file {
+            return Err(Error::CorruptRecovery(format!(
+                "aborted state changed kept path {}",
+                crate::transaction::escape_path_bytes(path)
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn emit_delegated(
@@ -727,7 +927,15 @@ pub(super) fn restore_index_from_view(
 ///
 /// Captured bytes are written back atomically; a file absent before the command is removed.
 fn restore_pseudo_state(git_meta: &CheckedRoot, record: &DelegatedRecord) -> Result<()> {
-    for (idx, file) in record.pseudo_state.files.iter().enumerate() {
+    write_pseudo_state(git_meta, &record.pseudo_state, record.tx_id)
+}
+
+pub(crate) fn write_pseudo_state(
+    git_meta: &CheckedRoot,
+    state: &PseudoState,
+    tx_id: ContentId,
+) -> Result<()> {
+    for (idx, file) in state.files.iter().enumerate() {
         let path = file.name.as_slice();
         match &file.bytes {
             Some(bytes) => {
@@ -738,7 +946,7 @@ fn restore_pseudo_state(git_meta: &CheckedRoot, record: &DelegatedRecord) -> Res
                 {
                     continue;
                 }
-                let temp = worktree_temp_name(record.tx_id, usize::MAX - idx);
+                let temp = worktree_temp_name(tx_id, usize::MAX - idx);
                 git_meta.write_entry_atomic(path, FileKind::Regular, bytes.as_slice(), &temp)?;
             }
             None => {

@@ -683,7 +683,8 @@ fn amend_failpoints_recover_and_rollback_cleanly() {
                 assert_eq!(
                     rollback(&recovery_repo).unwrap(),
                     RecoveryOutcome::RolledBack {
-                        before_view: summary.before_view
+                        before_view: summary.before_view,
+                        rescue_view: None,
                     }
                 );
                 assert_eq!(rev_parse(dir.path(), "HEAD"), before);

@@ -560,34 +560,20 @@ fn sanitize_target_files(
     Ok(())
 }
 
-pub(crate) fn extract_index_map(
-    index: &gix::index::State,
-    format: ObjectFormat,
-) -> Result<BTreeMap<BString, IndexInfo>> {
-    extract_index_map_impl(index, format, false)
-}
-
 /// Extract every index entry, retaining opaque gitlink entries for callers that must preserve
 /// unselected submodules while restoring other paths.
-fn extract_index_map_preserving_gitlinks(
+pub(crate) fn extract_index_map_preserving_gitlinks(
     index: &gix::index::State,
     format: ObjectFormat,
-) -> Result<BTreeMap<BString, IndexInfo>> {
-    extract_index_map_impl(index, format, true)
-}
-
-fn extract_index_map_impl(
-    index: &gix::index::State,
-    format: ObjectFormat,
-    preserve_gitlinks: bool,
 ) -> Result<BTreeMap<BString, IndexInfo>> {
     let mut map = BTreeMap::new();
     for entry in index.entries() {
         let path = BString::from(entry.path(index).as_bytes());
         let mode = entry.mode;
-        let preserved_gitlink = preserve_gitlinks && mode == Mode::COMMIT;
-        if !matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE | Mode::SYMLINK) && !preserved_gitlink
-        {
+        if !matches!(
+            mode,
+            Mode::FILE | Mode::FILE_EXECUTABLE | Mode::SYMLINK | Mode::COMMIT
+        ) {
             return Err(Error::UnsupportedRepository(format!(
                 "unsupported staged entry mode {mode:?} for {}",
                 escape_path_bytes(path.as_slice())

@@ -692,3 +692,228 @@ fn remove_refuses_a_target_with_a_pending_transaction() {
     assert!(archives(&main.path).is_empty());
     fsck(&main.path);
 }
+
+#[test]
+fn remove_from_a_subdirectory_uses_the_callers_relative_path() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("a/b");
+    fs::create_dir_all(&base).unwrap();
+    let repo = base.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--quiet", "-b", "main"]);
+    git(&repo, &["config", "user.name", "CLI Test"]);
+    git(&repo, &["config", "user.email", "cli@example.invalid"]);
+    fs::write(repo.join("root.txt"), b"root\n").unwrap();
+    git(&repo, &["add", "root.txt"]);
+    git(&repo, &["commit", "--quiet", "-m", "base"]);
+    let adopt = git2(&repo, &["adopt"], &[]);
+    assert!(adopt.status.success(), "{}", stderr(&adopt));
+    git(&repo, &["branch", "t"]);
+
+    let intended = base.join("t");
+    let other = base.parent().unwrap().join("t");
+    let added = git2(
+        &repo,
+        &["worktree", "add", intended.to_str().unwrap(), "t"],
+        &[],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    let added = git2(
+        &repo,
+        &["worktree", "add", other.to_str().unwrap(), "-b", "other"],
+        &[],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+
+    fs::create_dir(repo.join("sub")).unwrap();
+    let removed = git2(&repo.join("sub"), &["worktree", "remove", "../../t"], &[]);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    assert!(
+        !intended.exists(),
+        "the caller-relative worktree was not removed"
+    );
+    assert!(
+        other.exists(),
+        "the repository-root-relative worktree was removed"
+    );
+}
+
+#[test]
+fn remove_with_relative_paths_still_archives_the_sidecar() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--quiet", "-b", "main"]);
+    git(&repo, &["config", "user.name", "CLI Test"]);
+    git(&repo, &["config", "user.email", "cli@example.invalid"]);
+    fs::write(repo.join("root.txt"), b"root\n").unwrap();
+    git(&repo, &["add", "root.txt"]);
+    git(&repo, &["commit", "--quiet", "-m", "base"]);
+    git(&repo, &["config", "worktree.useRelativePaths", "true"]);
+    git(&repo, &["branch", "side"]);
+    let adopt = git2(&repo, &["adopt"], &[]);
+    assert!(adopt.status.success(), "{}", stderr(&adopt));
+
+    let worktree = root.path().join("wt-side");
+    let added = git2(&repo, &["worktree", "add", "../wt-side", "side"], &[]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let admin = fs::read_dir(repo.join(".git/worktrees"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(admin.join("git2").is_dir(), "worktree was not adopted");
+
+    let removed = git2(
+        &repo,
+        &["worktree", "remove", worktree.to_str().unwrap()],
+        &[],
+    );
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    assert_eq!(
+        archives(&repo).len(),
+        1,
+        "relative gitdir paths skipped sidecar archiving"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn rollback_after_a_killed_add_removes_the_created_worktree() {
+    let main = main_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let worktree = parent.path().join("topic");
+    let crashed = git2(
+        &main.path,
+        &["worktree", "add", "-b", "topic", worktree.to_str().unwrap()],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_operation_write")],
+    );
+    assert!(!crashed.status.success(), "failpoint should abort");
+    assert!(main.path.join(".git/git2/pending/delegated").exists());
+    assert!(worktree.exists());
+    assert!(branch_exists(&main.path, "topic"));
+
+    let rolled = git2(&main.path, &["recover", "--rollback"], &[]);
+    assert!(rolled.status.success(), "{}", stderr(&rolled));
+    assert!(!main.path.join(".git/git2/pending/delegated").exists());
+    assert!(!worktree.exists(), "created worktree survived rollback");
+    assert!(!branch_exists(&main.path, "topic"));
+    fsck(&main.path);
+}
+
+#[test]
+fn prune_dry_run_writes_no_archive() {
+    let main = main_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let worktree = parent.path().join("dry-run");
+    let added = git2(
+        &main.path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "dry-run",
+            worktree.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    fs::remove_dir_all(&worktree).unwrap();
+    let before = archives(&main.path).len();
+
+    let preview = git2(&main.path, &["worktree", "prune", "--dry-run"], &[]);
+    assert!(preview.status.success(), "{}", stderr(&preview));
+    assert_eq!(
+        archives(&main.path).len(),
+        before,
+        "prune --dry-run exported a sidecar archive"
+    );
+    assert!(!main.path.join(".git/git2/pending/delegated").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn rollback_uses_the_recorded_path_and_refuses_user_edits() {
+    let main = main_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let target = parent.path().join("my dir");
+    let sibling = parent.path().join("my");
+    fs::create_dir(&sibling).unwrap();
+    git(&sibling, &["init", "--quiet", "-b", "main"]);
+    git(&sibling, &["config", "user.name", "CLI Test"]);
+    git(&sibling, &["config", "user.email", "cli@example.invalid"]);
+    fs::write(sibling.join("keep.txt"), b"keep\n").unwrap();
+    git(&sibling, &["add", "keep.txt"]);
+    git(&sibling, &["commit", "--quiet", "-m", "sibling"]);
+
+    let crashed = git2(
+        &main.path,
+        &["worktree", "add", "-b", "topic", target.to_str().unwrap()],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_operation_write")],
+    );
+    assert!(!crashed.status.success());
+    assert!(target.exists());
+
+    fs::write(target.join("base.txt"), b"user edit\n").unwrap();
+    let refused = git2(&main.path, &["recover", "--rollback"], &[]);
+    assert!(!refused.status.success(), "user edit must refuse rollback");
+    assert!(target.exists());
+    assert!(main.path.join(".git/git2/pending/delegated").exists());
+
+    fs::write(target.join("base.txt"), b"base\n").unwrap();
+    fs::create_dir(main.path.join("sub")).unwrap();
+    let rolled = git2(&main.path.join("sub"), &["recover", "--rollback"], &[]);
+    assert!(rolled.status.success(), "{}", stderr(&rolled));
+    assert!(!target.exists(), "recorded target was not removed");
+    assert!(
+        sibling.join("keep.txt").exists(),
+        "sibling repository was deleted"
+    );
+    assert!(!main.path.join(".git/git2/pending/delegated").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn crash_rollback_saves_a_gc_protected_rescue_view() {
+    let main = main_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let worktree = parent.path().join("rescue");
+    let crashed = git2(
+        &main.path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "rescue",
+            worktree.to_str().unwrap(),
+        ],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_operation_write")],
+    );
+    assert!(!crashed.status.success());
+    fs::write(main.path.join("keep.txt"), b"only copy\n").unwrap();
+
+    let rolled = git2(&main.path, &["recover", "--rollback"], &[]);
+    assert!(rolled.status.success(), "{}", stderr(&rolled));
+    assert!(!main.path.join("keep.txt").exists());
+    let text = stdout(&rolled);
+    let rescue = text
+        .lines()
+        .find(|line| line.contains("saved the pre-rollback live state"))
+        .expect("rollback did not print a rescue view")
+        .split_whitespace()
+        .skip_while(|word| *word != "view")
+        .nth(1)
+        .expect("rescue line has no view id")
+        .trim_end_matches(';')
+        .to_owned();
+
+    let gc = git2(&main.path, &["gc"], &[]);
+    assert!(gc.status.success(), "{}", stderr(&gc));
+    let restored = git2(&main.path, &["restore", "--view", &rescue], &[]);
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    assert_eq!(
+        fs::read(main.path.join("keep.txt")).unwrap(),
+        b"only copy\n"
+    );
+}

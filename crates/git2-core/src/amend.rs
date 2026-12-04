@@ -44,9 +44,10 @@ pub enum AmendMessage<'a> {
 /// # Errors
 ///
 /// Returns an error if `HEAD` is unborn, the resulting tree would be empty relative to the first
-/// parent, the repository activates an unopted-in commit hook, identity is missing, staged entries
-/// are unsupported, a foreign lock exists, the signer fails, or durable execution fails. An
-/// existing `gpgsig` header is dropped: a new one is added only when signing is requested.
+/// parent of a non-merge commit, the repository activates an unopted-in commit hook, identity is
+/// missing, staged entries are unsupported, a foreign lock exists, the signer fails, or durable
+/// execution fails. An existing `gpgsig` header is dropped: a new one is added only when signing
+/// is requested.
 pub fn apply(repo: &LocalRepository, message: AmendMessage<'_>) -> Result<CommitOutcome> {
     apply_with_options(repo, message, CommitOptions::for_repo(repo)?)
 }
@@ -263,7 +264,7 @@ fn build_amended_commit(
     };
     let mut generated = build_trees_from_index(live_index, repo.object_format())?;
     let root_tree_oid = generated.last().expect("root tree is always produced").0;
-    ensure_amend_not_empty(baseline_tree, root_tree_oid)?;
+    ensure_amend_not_empty(original.parents.len() > 1, baseline_tree, root_tree_oid)?;
 
     // An existing signature belongs to the old bytes and is never carried over. Git drops it
     // when amending without signing, and replaces it when amending with `-S` / gpgSign. The
@@ -321,8 +322,10 @@ fn is_signature_header(name: &[u8]) -> bool {
     name.eq_ignore_ascii_case(b"gpgsig") || name.eq_ignore_ascii_case(b"gpgsig-sha256")
 }
 
-fn ensure_amend_not_empty(baseline_tree: GitOid, tree: GitOid) -> Result<()> {
-    if baseline_tree == tree {
+fn ensure_amend_not_empty(is_merge: bool, baseline_tree: GitOid, tree: GitOid) -> Result<()> {
+    // Git only rejects an amend that would make the commit empty when it is not a merge; a merge
+    // whose tree matches its first parent still records the merge parents.
+    if !is_merge && baseline_tree == tree {
         return Err(Error::UnsupportedRepository(
             "nothing to amend; the resulting tree matches the first parent and would make the commit empty"
                 .to_owned(),

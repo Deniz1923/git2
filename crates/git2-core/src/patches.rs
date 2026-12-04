@@ -11,6 +11,7 @@ use std::path::Path;
 
 use crate::delegate::{self, DelegateCommand, DelegateOutcome};
 use crate::network::run_git_passthrough;
+use crate::options::{long_option, option_segment, short_option};
 use crate::repository::LocalRepository;
 use crate::transaction::{Failpoint, RecoveryRepository};
 use crate::{Error, Result};
@@ -56,13 +57,14 @@ pub enum AmAction {
 pub fn apply_mode(args: &[OsString]) -> Result<ApplyMode> {
     reject_apply_refused_flags(args)?;
     let options = option_segment(args);
-    if options.iter().any(|arg| is_flag(arg, "--apply")) {
+    if options.iter().any(|arg| long_option(arg, "--apply")) {
         return Ok(ApplyMode::Mutate);
     }
-    if options
-        .iter()
-        .any(|arg| APPLY_INSPECTION_FLAGS.iter().any(|flag| is_flag(arg, flag)))
-    {
+    if options.iter().any(|arg| {
+        APPLY_INSPECTION_FLAGS
+            .iter()
+            .any(|flag| long_option(arg, flag))
+    }) {
         return Ok(ApplyMode::Inspect);
     }
     Ok(ApplyMode::Mutate)
@@ -96,11 +98,30 @@ pub fn apply_passthrough(cwd: &Path, args: &[OsString]) -> Result<i32> {
 /// Returns an error if the repository is unadopted, another transaction or Git operation is in
 /// progress, the arguments request a refused mode, or Git fails without leaving a conflict.
 pub fn apply(repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
-    apply_with_hook(repo, args, |_| Ok(()))
+    apply_in(repo.workdir(), repo, args)
+}
+
+/// Apply a patch with the child running in the caller's directory.
+///
+/// # Errors
+///
+/// Returns the same errors as [`apply`].
+pub fn apply_in(cwd: &Path, repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
+    apply_in_with_hook(cwd, repo, args, |_| Ok(()))
 }
 
 #[doc(hidden)]
 pub fn apply_with_hook(
+    repo: &LocalRepository,
+    args: &[OsString],
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    apply_in_with_hook(repo.workdir(), repo, args, hook)
+}
+
+#[doc(hidden)]
+pub fn apply_in_with_hook(
+    cwd: &Path,
     repo: &LocalRepository,
     args: &[OsString],
     hook: impl FnMut(Failpoint) -> Result<()>,
@@ -114,6 +135,7 @@ pub fn apply_with_hook(
     let command = DelegateCommand {
         kind: "apply".to_owned(),
         args: with_subcommand("apply", args),
+        cwd: Some(cwd.to_path_buf()),
         revisions_to_verify: Vec::new(),
         interactive: false,
         conflict_capable: true,
@@ -139,8 +161,8 @@ pub fn format_patch(cwd: &Path, args: &[OsString]) -> Result<i32> {
 /// extra arguments next to `--continue`/`--skip`/`--abort`.
 pub fn am_action(args: &[OsString]) -> Result<AmAction> {
     let options = option_segment(args);
-    if options.iter().any(is_short_interactive)
-        || options.iter().any(|arg| is_flag(arg, "--interactive"))
+    if options.iter().any(|arg| short_option(arg, b'i'))
+        || options.iter().any(|arg| long_option(arg, "--interactive"))
     {
         return Err(Error::UnsupportedRepository(
             "interactive `git2 am -i` is not supported; run it with ordinary git".to_owned(),
@@ -149,22 +171,50 @@ pub fn am_action(args: &[OsString]) -> Result<AmAction> {
 
     let mut action = None;
     for arg in options {
-        let bytes = arg.as_os_str().as_encoded_bytes();
-        let found = if bytes == b"--continue" {
-            Some(AmAction::Continue)
-        } else if bytes == b"--skip" {
-            Some(AmAction::Skip)
-        } else if bytes == b"--abort" {
-            Some(AmAction::Abort)
-        } else if bytes == b"--quit" {
+        let lifecycle = [
+            (AmAction::Continue, "--continue"),
+            (AmAction::Skip, "--skip"),
+            (AmAction::Abort, "--abort"),
+            (AmAction::ShowCurrentPatch, "--show-current-patch"),
+        ];
+        let matches: Vec<_> = lifecycle
+            .into_iter()
+            .filter(|(_, flag)| long_option(arg, flag))
+            .collect();
+        if long_option(arg, "--quit") {
             return Err(Error::UnsupportedRepository(
                 "`git2 am --quit` is refused because it would orphan the pending recovery record; use `git2 am --abort` to restore the pre-command view"
                     .to_owned(),
             ));
-        } else if bytes == b"--show-current-patch" || bytes.starts_with(b"--show-current-patch=") {
-            Some(AmAction::ShowCurrentPatch)
-        } else {
-            None
+        }
+        let found = match matches.as_slice() {
+            [] => None,
+            [(action, _)] => {
+                // Short prefixes can name options outside the lifecycle set (for example
+                // `--a` is also a prefix of `--autostash`). Refuse rather than guess.
+                let name_len = arg
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .strip_prefix(b"--")
+                    .map_or(0, |rest| {
+                        rest.iter()
+                            .position(|byte| *byte == b'=')
+                            .unwrap_or(rest.len())
+                    });
+                if name_len < 3 {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "`git2 am {}` is an ambiguous lifecycle abbreviation; spell the option out",
+                        arg.to_string_lossy()
+                    )));
+                }
+                Some(*action)
+            }
+            _ => {
+                return Err(Error::UnsupportedRepository(format!(
+                    "`git2 am {}` is an ambiguous lifecycle abbreviation; spell the option out",
+                    arg.to_string_lossy()
+                )));
+            }
         };
         if let Some(found) = found {
             if action.is_some() {
@@ -203,11 +253,34 @@ pub fn am_action(args: &[OsString]) -> Result<AmAction> {
 /// `rebase-apply/` and the pending record active and reports
 /// [`delegate::DelegateStatus::Stopped`].
 pub fn am_start(repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
-    am_start_with_hook(repo, args, |_| Ok(()))
+    am_start_in(repo.workdir(), repo, args)
+}
+
+/// Start a mailbox series with the child running in the caller's directory.
+///
+/// # Errors
+///
+/// Returns the same errors as [`am_start`].
+pub fn am_start_in(
+    cwd: &Path,
+    repo: &LocalRepository,
+    args: &[OsString],
+) -> Result<DelegateOutcome> {
+    am_start_in_with_hook(cwd, repo, args, |_| Ok(()))
 }
 
 #[doc(hidden)]
 pub fn am_start_with_hook(
+    repo: &LocalRepository,
+    args: &[OsString],
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    am_start_in_with_hook(repo.workdir(), repo, args, hook)
+}
+
+#[doc(hidden)]
+pub fn am_start_in_with_hook(
+    cwd: &Path,
     repo: &LocalRepository,
     args: &[OsString],
     hook: impl FnMut(Failpoint) -> Result<()>,
@@ -220,6 +293,7 @@ pub fn am_start_with_hook(
     let command = DelegateCommand {
         kind: "am".to_owned(),
         args: with_subcommand("am", args),
+        cwd: Some(cwd.to_path_buf()),
         revisions_to_verify: Vec::new(),
         interactive: false,
         conflict_capable: true,
@@ -298,14 +372,14 @@ fn reject_apply_refused_flags(args: &[OsString]) -> Result<()> {
     let options = option_segment(args);
     for arg in options {
         for flag in APPLY_PARTIAL_FLAGS {
-            if is_flag(arg, flag) {
+            if long_option(arg, flag) {
                 return Err(Error::UnsupportedRepository(format!(
                     "`git2 apply {flag}` can leave partial or inconsistent results; commit the result or use ordinary git if you accept that risk"
                 )));
             }
         }
         for flag in APPLY_UNSAFE_FLAGS {
-            if is_flag(arg, flag) {
+            if long_option(arg, flag) {
                 return Err(Error::UnsupportedRepository(format!(
                     "`git2 apply {flag}` would let a patch touch paths outside the worktree; refusing"
                 )));
@@ -320,21 +394,4 @@ fn with_subcommand(subcommand: &str, args: &[OsString]) -> Vec<OsString> {
     command_argv.push(OsString::from(subcommand));
     command_argv.extend_from_slice(args);
     command_argv
-}
-
-fn option_segment(args: &[OsString]) -> &[OsString] {
-    let end = args
-        .iter()
-        .position(|arg| arg.as_os_str().as_encoded_bytes() == b"--")
-        .unwrap_or(args.len());
-    &args[..end]
-}
-
-fn is_flag(arg: &OsString, flag: &str) -> bool {
-    arg.as_os_str().as_encoded_bytes() == flag.as_bytes()
-}
-
-fn is_short_interactive(arg: &OsString) -> bool {
-    let bytes = arg.as_os_str().as_encoded_bytes();
-    bytes.len() > 1 && bytes[0] == b'-' && bytes[1] != b'-' && bytes.contains(&b'i')
 }

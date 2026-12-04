@@ -254,6 +254,7 @@ fn command_for(action: &BisectAction, quiet: bool) -> Result<DelegateCommand> {
     Ok(DelegateCommand {
         kind: "bisect".to_owned(),
         args,
+        cwd: None,
         revisions_to_verify,
         interactive: false,
         conflict_capable: false,
