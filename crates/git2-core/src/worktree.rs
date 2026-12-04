@@ -135,7 +135,7 @@ pub fn add_with_hook(
     let mut command_args = vec![OsString::from("worktree"), OsString::from("add")];
     command_args.extend(args.iter().cloned());
     let command = format_delegated_argv("worktree", &command_args);
-    let created = vec![worktree_add_created_path(cwd, args)?];
+    let created = worktree_add_created_path(cwd, args)?;
     let child_cwd = cwd.to_path_buf();
     let delegated =
         transaction::run_delegated_with_hook(&repo, command, false, created, hook, move || {
@@ -490,7 +490,10 @@ fn prunable_ids(cwd: &Path, args: &[OsString]) -> Result<Vec<OsString>> {
 }
 
 /// Record the exact absolute path `worktree add` is about to create.
-fn worktree_add_created_path(cwd: &Path, args: &[OsString]) -> Result<CreatedPath> {
+///
+/// A path that already exists is never recorded: Git accepts an empty directory there, and rollback
+/// must not remove anything that predates the command.
+fn worktree_add_created_path(cwd: &Path, args: &[OsString]) -> Result<Vec<CreatedPath>> {
     let raw = worktree_add_path_arg(args)?;
     let path = Path::new(raw);
     let absolute = if path.is_absolute() {
@@ -500,16 +503,13 @@ fn worktree_add_created_path(cwd: &Path, args: &[OsString]) -> Result<CreatedPat
     };
     let absolute = normalize_absolute(&absolute);
     if fs::symlink_metadata(&absolute).is_ok() {
-        return Err(Error::UnsupportedRepository(format!(
-            "worktree path {} already exists",
-            absolute.display()
-        )));
+        return Ok(Vec::new());
     }
-    Ok(CreatedPath {
+    Ok(vec![CreatedPath {
         path: BString::from(absolute.as_os_str().as_bytes()),
         absolute: true,
         kind: CreatedKind::Worktree,
-    })
+    }])
 }
 
 fn worktree_add_path_arg(args: &[OsString]) -> Result<&OsStr> {
@@ -525,10 +525,7 @@ fn worktree_add_path_arg(args: &[OsString]) -> Result<&OsStr> {
         if bytes.starts_with(b"--") {
             let name = bytes.split(|byte| *byte == b'=').next().unwrap_or(bytes);
             let name = OsStr::from_bytes(name);
-            if !bytes.contains(&b'=')
-                && (long_option_takes_next(name, "--reason")
-                    || long_option_takes_next(name, "--orphan"))
-            {
+            if !bytes.contains(&b'=') && long_option_takes_next(name, "--reason") {
                 index += 2;
             } else {
                 index += 1;
@@ -605,7 +602,7 @@ pub(crate) fn validate_created_worktree(
     }
     if !checkout_is_disposable(&target_canon)? {
         return Err(Error::UnsupportedRepository(format!(
-            "refusing to remove {} during rollback: it holds local changes or commits that are not safely elsewhere",
+            "refusing to remove {} during rollback: it holds local changes or commits that are not safely elsewhere; save what you need, run `git worktree remove --force` on it, and run the rollback again",
             target.display()
         )));
     }
@@ -629,41 +626,62 @@ pub(crate) fn remove_created_worktree(common: &Path, target: &Path, id: &OsStr) 
 
 /// Whether a checkout can be removed without losing user work.
 ///
-/// An unfinished clone or checkout has no valid `HEAD`; its files are child leftovers and the
-/// command that created it may be rolled back. Once `HEAD` exists, every tracked and untracked
-/// change must be absent.
+/// Files missing from an unfinished checkout are fine. Any added, changed, untracked, or ignored
+/// file, and any commit that only this checkout's `HEAD` reaches, is treated as user work.
 pub(crate) fn checkout_is_disposable(target: &Path) -> Result<bool> {
-    let head = run_git_command(
-        Some(target),
-        &[
-            OsString::from("rev-parse"),
-            OsString::from("--verify"),
-            OsString::from("--quiet"),
-            OsString::from("HEAD"),
-        ],
-        true,
-    )?;
-    if !head.status.success() {
+    let run = |args: &[&str]| {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        run_git_command_for_parsing(Some(target), &args)
+    };
+    if !run(&["rev-parse", "--verify", "--quiet", "HEAD"])?
+        .status
+        .success()
+    {
+        // Git sets HEAD before it writes files, so files beside `.git` are not its leftovers.
+        for entry in fs::read_dir(target)? {
+            if entry?.file_name() != ".git" {
+                return Ok(false);
+            }
+        }
         return Ok(true);
     }
-    let status = run_git_command(
-        Some(target),
+    for args in [
         &[
-            OsString::from("status"),
-            OsString::from("--porcelain=v1"),
-            OsString::from("-z"),
-            OsString::from("--untracked-files=all"),
-        ],
-        true,
-    )?;
-    if !status.status.success() {
-        return Err(Error::UnsupportedRepository(format_git_failure(
-            "git status",
-            status.status,
-            &status.stderr,
-        )));
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored",
+        ][..],
+        &[
+            "rev-list",
+            "--max-count=1",
+            "HEAD",
+            "--not",
+            "--branches",
+            "--tags",
+            "--remotes",
+        ][..],
+    ] {
+        let output = run(args)?;
+        if !output.status.success() {
+            return Err(Error::UnsupportedRepository(format_git_failure(
+                &format!("git {}", args[0]),
+                output.status,
+                &output.stderr,
+            )));
+        }
+        let only_missing_files = args[0] == "status"
+            && output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|record| !record.is_empty())
+                .all(|record| matches!(record.get(..3), Some(b" D " | b"D  ")));
+        if !output.stdout.is_empty() && !only_missing_files {
+            return Ok(false);
+        }
     }
-    Ok(status.stdout.is_empty())
+    Ok(true)
 }
 
 fn archive_sidecar(

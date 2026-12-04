@@ -685,7 +685,18 @@ fn killed_add_rollback_removes_partial_nested_worktree() {
         b"gitdir: ../.git/modules/sub\n",
     )
     .unwrap();
-    fs::write(superproject.join("sub/partial.txt"), b"partial\n").unwrap();
+    // A file beside `.git` without any commit cannot be told apart from user work.
+    let file = superproject.join("sub/partial.txt");
+    fs::write(&file, b"partial\n").unwrap();
+    let refused = git2_os(
+        &superproject,
+        &[OsString::from("recover"), OsString::from("--rollback")],
+        &[],
+    );
+    assert!(!refused.status.success());
+    assert_eq!(fs::read(&file).unwrap(), b"partial\n");
+    assert!(superproject.join(".git/git2/pending/delegated").exists());
+    fs::remove_file(&file).unwrap();
 
     ok(&superproject, &["recover", "--rollback"]);
     assert!(!superproject.join(".git/git2/pending/delegated").exists());

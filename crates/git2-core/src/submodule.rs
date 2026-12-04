@@ -635,6 +635,9 @@ pub(crate) fn validate_created_submodule(
             BString::from(path.as_slice())
         )));
     }
+    if fs::read_dir(&target)?.next().is_none() {
+        return Ok(true);
+    }
     let marker = target.join(".git");
     let marker_metadata = match fs::symlink_metadata(&marker) {
         Ok(metadata) => metadata,
@@ -693,7 +696,7 @@ pub(crate) fn validate_created_submodule(
     }
     if !crate::worktree::checkout_is_disposable(&target)? {
         return Err(Error::UnsupportedRepository(format!(
-            "refusing to remove {:?} during rollback: it holds local changes or commits that are not safely elsewhere",
+            "refusing to remove {:?} during rollback: it holds local changes or commits that are not safely elsewhere; save what you need, delete the directory, and run the rollback again",
             BString::from(path.as_slice())
         )));
     }
