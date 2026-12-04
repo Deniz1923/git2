@@ -1,8 +1,9 @@
 //! Delegated Git-subprocess transaction wrapper, conflict detection, and rollback.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
 
 use bstr::BString;
 use sha1::{Digest, Sha1};
@@ -12,9 +13,9 @@ use super::codec::{
     DelegatedRecord, Failpoint, PseudoFile, PseudoState, RecoveryOutcome, command_matches_kind,
 };
 use super::{
-    ACTIVE_RECORD, Action, DELEGATED_RECORD, RecoveryRepository, TxContext, apply_unlocked_action,
-    cleanup_orphan_pending, cleanup_worktree_temps, foreign_lock_error, metadata_spec,
-    rollback_locked_metadata, worktree_temp_name,
+    ACTIVE_RECORD, Action, CreatedKind, CreatedPath, DELEGATED_RECORD, RecoveryRepository,
+    TxContext, apply_unlocked_action, cleanup_orphan_pending, cleanup_worktree_temps,
+    foreign_lock_error, metadata_spec, rollback_locked_metadata, worktree_temp_name,
 };
 use crate::object::ObjectFormat;
 use crate::paths::{CheckedRoot, PathEntryKind};
@@ -85,6 +86,7 @@ pub(crate) fn run_delegated_with_hook(
     repo: &LocalRepository,
     command: BString,
     allow_conflict_rollback: bool,
+    created_paths: Vec<CreatedPath>,
     mut hook: impl FnMut(Failpoint) -> Result<()>,
     op: impl FnOnce() -> Result<DelegatedExit>,
 ) -> Result<DelegatedOutcome> {
@@ -121,6 +123,7 @@ pub(crate) fn run_delegated_with_hook(
         command,
         allow_conflict_rollback,
         pseudo_state,
+        created_paths,
         object_format: repo.object_format(),
     };
     hook(Failpoint::BeforePendingWrite)?;
@@ -358,16 +361,15 @@ pub(crate) fn run_delegated_continue_with_hook(
             still_conflicted: false,
             stopped_clean: false,
         }),
-        RecoveryOutcome::Aborted { before_view } | RecoveryOutcome::RolledBack { before_view } => {
-            Ok(DelegatedContinueOutcome {
-                command: record.command,
-                before_view,
-                operation_id: None,
-                after_view: before_view,
-                still_conflicted: false,
-                stopped_clean: false,
-            })
-        }
+        RecoveryOutcome::Aborted { before_view }
+        | RecoveryOutcome::RolledBack { before_view, .. } => Ok(DelegatedContinueOutcome {
+            command: record.command,
+            before_view,
+            operation_id: None,
+            after_view: before_view,
+            still_conflicted: false,
+            stopped_clean: false,
+        }),
         RecoveryOutcome::Clean => Err(Error::CorruptRecovery(
             "delegated continue completed without a pending record".to_owned(),
         )),
@@ -547,36 +549,38 @@ pub(super) fn rollback_delegated(
     ensure_no_git_lock_files(&repo.layout())?;
 
     let git_meta = repo.meta_root()?;
-    // A killed `worktree add` leaves a linked worktree whose branch is checked out elsewhere,
-    // which would otherwise block removing that branch from the before view.
-    crate::worktree::rollback_created_worktree(repo.workdir(), repo.common_dir(), &record.command)?;
-    let (gitlink_submodules, command_submodules) =
-        delegated_submodule_cleanup(store, &record, &git_meta, repo.workdir())?;
-    let mut created_submodules = gitlink_submodules.clone();
-    for path in command_submodules {
-        if !created_submodules.contains(&path) {
-            created_submodules.push(path);
+    // The record proves these paths did not exist before the child ran. Validate every one
+    // before removing any, so a refusal leaves the whole live state intact.
+    let mut worktree_removals = Vec::new();
+    let mut submodule_removals = Vec::new();
+    for created in &record.created_paths {
+        match created.kind {
+            CreatedKind::Worktree => {
+                let target = PathBuf::from(OsStr::from_bytes(created.path.as_slice()));
+                if let Some(id) = crate::worktree::validate_created_worktree(
+                    repo.workdir(),
+                    repo.common_dir(),
+                    &target,
+                )? {
+                    worktree_removals.push((target, id));
+                }
+            }
+            CreatedKind::SubmoduleWorktree => {
+                if crate::submodule::validate_created_submodule(
+                    repo.workdir(),
+                    repo.common_dir(),
+                    &created.path,
+                )? {
+                    submodule_removals.push(created.path.clone());
+                }
+            }
         }
     }
-    let created_submodule_artifacts =
-        crate::submodule::module_locations(repo.workdir(), &created_submodules);
-    crate::submodule::ensure_removable_submodule_worktrees(
-        repo.workdir(),
-        repo.common_dir(),
-        &created_submodule_artifacts,
-    )?;
-    // Command-derived worktrees were created from nothing; their contents are leftovers of the
-    // interrupted command, not pre-existing user work. Gitlink-derived paths still get the
-    // cleanliness check because the submodule may have existed before the command.
-    crate::submodule::ensure_submodules_clean(repo.workdir(), &gitlink_submodules)?;
-    if !created_submodules.is_empty() {
-        // Remove before planning: the restore planner refuses an untracked nested repository,
-        // and the module directory that holds nested history is deliberately kept.
-        crate::submodule::remove_created_submodule_worktrees(
-            repo.workdir(),
-            repo.common_dir(),
-            &created_submodule_artifacts,
-        )?;
+    for (target, id) in &worktree_removals {
+        crate::worktree::remove_created_worktree(repo.common_dir(), target, id)?;
+    }
+    for path in &submodule_removals {
+        crate::submodule::remove_created_submodule(repo.workdir(), path)?;
     }
     // Conflict state can prevent discovery, but ref checks must precede any rollback writes.
     let live_metadata = crate::recovery::View {
@@ -636,6 +640,24 @@ pub(super) fn rollback_delegated(
     }
 
     let live_repo = LocalRepository::discover(repo.workdir())?;
+    // A crash rollback may delete files that exist nowhere else. Persist the live view first and
+    // pin it with a checkpoint tag so `git2 restore --view <id>` and `gc` keep it reachable.
+    let rescue_view = if preserve_untracked {
+        None
+    } else {
+        let live_id = live_repo.capture_and_persist_view(store)?;
+        if live_id == record.before_view {
+            None
+        } else {
+            let name = format!("rollback-{}", &record.tx_id.to_hex()[..16]);
+            if let Some(existing) = store.read_tag(&name)? {
+                Some(existing)
+            } else {
+                store.write_tag(&name, live_id, false)?;
+                Some(live_id)
+            }
+        }
+    };
     let plan = crate::restore::plan_with_store(
         &live_repo,
         store,
@@ -669,6 +691,7 @@ pub(super) fn rollback_delegated(
     emit_delegated("rollback_cleanup", "None", false, false);
     Ok(RecoveryOutcome::RolledBack {
         before_view: record.before_view,
+        rescue_view,
     })
 }
 
@@ -715,7 +738,7 @@ fn preserve_kept_actions(actions: Vec<Action>, kept: &[FileRecord]) -> Vec<Actio
         .into_iter()
         .filter(|action| match action {
             Action::RemoveWorktreeEntry { path, .. } => !kept_paths.contains(path.as_slice()),
-            Action::RemoveEmptyDir { path } => !kept_paths.iter().any(|kept| {
+            Action::RemoveEmptyDir { path, .. } => !kept_paths.iter().any(|kept| {
                 kept.len() > path.len()
                     && kept.starts_with(path.as_slice())
                     && kept.get(path.len()) == Some(&b'/')
@@ -781,94 +804,6 @@ fn verify_preserved_untracked(
         }
     }
     Ok(())
-}
-
-/// Gitlink paths and command-derived worktrees that a pending `submodule add` created.
-///
-/// The index only knows a submodule after Git staged its gitlink. A killed `add` can leave the
-/// absorbed worktree behind before that point, so fall back to the path in the recorded command.
-fn delegated_submodule_cleanup(
-    store: &RecoveryStore,
-    record: &DelegatedRecord,
-    git_meta: &CheckedRoot,
-    workdir: &Path,
-) -> Result<(Vec<BString>, Vec<BString>)> {
-    if record.command.as_slice() != b"submodule add"
-        && !record.command.starts_with(b"submodule add ")
-    {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let gitlinks = match git_meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? {
-        Some(bytes) => match decode_index_in(&bytes, record.object_format) {
-            Ok(index) => crate::submodule::added_gitlinks_from_index(
-                store,
-                record.before_view,
-                Some(&index),
-            )?,
-            Err(_) => Vec::new(),
-        },
-        None => Vec::new(),
-    };
-    let command_path = submodule_add_command_path(record.command.as_slice())
-        .and_then(|raw| resolve_recorded_path(workdir, raw));
-    Ok((gitlinks, command_path.into_iter().collect()))
-}
-
-fn submodule_add_command_path(command: &[u8]) -> Option<&[u8]> {
-    let rest = command.strip_prefix(b"submodule add")?;
-    if !rest.is_empty() && !rest.starts_with(b" ") {
-        return None;
-    }
-    let tokens: Vec<&[u8]> = rest
-        .split(u8::is_ascii_whitespace)
-        .filter(|token| !token.is_empty())
-        .collect();
-    let mut positionals = 0;
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index];
-        if token == b"--" {
-            index += 1;
-            continue;
-        }
-        if token.starts_with(b"--") {
-            let arg = std::ffi::OsStr::from_bytes(token);
-            if ["--name", "--reference", "--depth", "--branch", "--jobs"]
-                .iter()
-                .any(|name| crate::options::long_option_takes_next(arg, name))
-            {
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if token.starts_with(b"-") && token.len() > 1 {
-            let arg = std::ffi::OsStr::from_bytes(token);
-            if crate::options::short_option_takes_next(arg, b'b')
-                || crate::options::short_option_takes_next(arg, b'j')
-            {
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        positionals += 1;
-        if positionals == 2 {
-            return Some(token);
-        }
-        index += 1;
-    }
-    None
-}
-
-fn resolve_recorded_path(workdir: &Path, raw: &[u8]) -> Option<BString> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| workdir.to_path_buf());
-    let path = std::ffi::OsString::from_vec(raw.to_vec());
-    crate::pathspec::resolve_literal_args(workdir, &cwd, &[path])
-        .ok()
-        .and_then(|mut paths| paths.drain(..).next())
 }
 
 fn emit_delegated(

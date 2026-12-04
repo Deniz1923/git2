@@ -525,7 +525,10 @@ fn signed_commit_failpoints_recover_rollback_and_undo_round_trip() {
                 .before_view;
             assert_eq!(
                 rollback(&recovery).unwrap(),
-                RecoveryOutcome::RolledBack { before_view }
+                RecoveryOutcome::RolledBack {
+                    before_view,
+                    rescue_view: None,
+                }
             );
             assert_eq!(rev_parse(dir.path(), "HEAD"), before);
         } else {
@@ -600,7 +603,10 @@ fn signed_tag_failpoint_recovery_and_undo_round_trip() {
         .before_view;
     assert_eq!(
         rollback(&recovery).unwrap(),
-        RecoveryOutcome::RolledBack { before_view }
+        RecoveryOutcome::RolledBack {
+            before_view,
+            rescue_view: None,
+        }
     );
     assert!(
         !git_maybe(dir.path(), &["rev-parse", "crash-tag"], &[])

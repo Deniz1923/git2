@@ -97,6 +97,15 @@ pub fn run_delegated_command(
 pub fn run_delegated_command_with_hook(
     repo: &LocalRepository,
     command: &DelegateCommand,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    run_delegated_command_with_paths(repo, command, Vec::new(), hook)
+}
+
+pub(crate) fn run_delegated_command_with_paths(
+    repo: &LocalRepository,
+    command: &DelegateCommand,
+    created_paths: Vec<crate::transaction::CreatedPath>,
     mut hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<DelegateOutcome> {
     ensure_adopted(repo)?;
@@ -127,6 +136,7 @@ pub fn run_delegated_command_with_hook(
         repo,
         recorded,
         command.conflict_capable,
+        created_paths,
         &mut hook,
         move || {
             let output = run_git_command_with_env(Some(&workdir), &argv, quiet, env)?;
@@ -298,16 +308,15 @@ pub fn skip_delegated_with_hook(
 pub fn abort_delegated(recovery: &RecoveryRepository, kind: &str) -> Result<DelegateOutcome> {
     pending_for(recovery, kind, "abort")?;
     match transaction::rollback_preserving_untracked(recovery)? {
-        RecoveryOutcome::RolledBack { before_view } | RecoveryOutcome::Aborted { before_view } => {
-            Ok(DelegateOutcome {
-                status: DelegateStatus::Aborted,
-                before_view,
-                after_view: before_view,
-                operation_id: None,
-                conflicts: Vec::new(),
-                stopped_clean: false,
-            })
-        }
+        RecoveryOutcome::RolledBack { before_view, .. }
+        | RecoveryOutcome::Aborted { before_view } => Ok(DelegateOutcome {
+            status: DelegateStatus::Aborted,
+            before_view,
+            after_view: before_view,
+            operation_id: None,
+            conflicts: Vec::new(),
+            stopped_clean: false,
+        }),
         other => Err(Error::UnsupportedRepository(format!(
             "unexpected recovery outcome while aborting {kind}: {other:?}"
         ))),

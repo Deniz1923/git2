@@ -831,3 +831,89 @@ fn prune_dry_run_writes_no_archive() {
     );
     assert!(!main.path.join(".git/git2/pending/delegated").exists());
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn rollback_uses_the_recorded_path_and_refuses_user_edits() {
+    let main = main_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let target = parent.path().join("my dir");
+    let sibling = parent.path().join("my");
+    fs::create_dir(&sibling).unwrap();
+    git(&sibling, &["init", "--quiet", "-b", "main"]);
+    git(&sibling, &["config", "user.name", "CLI Test"]);
+    git(&sibling, &["config", "user.email", "cli@example.invalid"]);
+    fs::write(sibling.join("keep.txt"), b"keep\n").unwrap();
+    git(&sibling, &["add", "keep.txt"]);
+    git(&sibling, &["commit", "--quiet", "-m", "sibling"]);
+
+    let crashed = git2(
+        &main.path,
+        &["worktree", "add", "-b", "topic", target.to_str().unwrap()],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_operation_write")],
+    );
+    assert!(!crashed.status.success());
+    assert!(target.exists());
+
+    fs::write(target.join("base.txt"), b"user edit\n").unwrap();
+    let refused = git2(&main.path, &["recover", "--rollback"], &[]);
+    assert!(!refused.status.success(), "user edit must refuse rollback");
+    assert!(target.exists());
+    assert!(main.path.join(".git/git2/pending/delegated").exists());
+
+    fs::write(target.join("base.txt"), b"base\n").unwrap();
+    fs::create_dir(main.path.join("sub")).unwrap();
+    let rolled = git2(&main.path.join("sub"), &["recover", "--rollback"], &[]);
+    assert!(rolled.status.success(), "{}", stderr(&rolled));
+    assert!(!target.exists(), "recorded target was not removed");
+    assert!(
+        sibling.join("keep.txt").exists(),
+        "sibling repository was deleted"
+    );
+    assert!(!main.path.join(".git/git2/pending/delegated").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn crash_rollback_saves_a_gc_protected_rescue_view() {
+    let main = main_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let worktree = parent.path().join("rescue");
+    let crashed = git2(
+        &main.path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "rescue",
+            worktree.to_str().unwrap(),
+        ],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_operation_write")],
+    );
+    assert!(!crashed.status.success());
+    fs::write(main.path.join("keep.txt"), b"only copy\n").unwrap();
+
+    let rolled = git2(&main.path, &["recover", "--rollback"], &[]);
+    assert!(rolled.status.success(), "{}", stderr(&rolled));
+    assert!(!main.path.join("keep.txt").exists());
+    let text = stdout(&rolled);
+    let rescue = text
+        .lines()
+        .find(|line| line.contains("saved the pre-rollback live state"))
+        .expect("rollback did not print a rescue view")
+        .split_whitespace()
+        .skip_while(|word| *word != "view")
+        .nth(1)
+        .expect("rescue line has no view id")
+        .trim_end_matches(';')
+        .to_owned();
+
+    let gc = git2(&main.path, &["gc"], &[]);
+    assert!(gc.status.success(), "{}", stderr(&gc));
+    let restored = git2(&main.path, &["restore", "--view", &rescue], &[]);
+    assert!(restored.status.success(), "{}", stderr(&restored));
+    assert_eq!(
+        fs::read(main.path.join("keep.txt")).unwrap(),
+        b"only copy\n"
+    );
+}

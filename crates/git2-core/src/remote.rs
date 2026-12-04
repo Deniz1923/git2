@@ -87,18 +87,25 @@ pub fn run_with_hook(
         {
             let command = format_remote_command(action);
             let workdir = repo.workdir().to_path_buf();
-            transaction::run_delegated_with_hook(repo, command, false, hook, move || {
-                let output = run_git_command(Some(&workdir), &args, false)?;
-                if output.status.success() {
-                    Ok(DelegatedExit::Success)
-                } else {
-                    Ok(DelegatedExit::Failed(format_git_failure(
-                        "git remote",
-                        output.status,
-                        &output.stderr,
-                    )))
-                }
-            })?;
+            transaction::run_delegated_with_hook(
+                repo,
+                command,
+                false,
+                Vec::new(),
+                hook,
+                move || {
+                    let output = run_git_command(Some(&workdir), &args, false)?;
+                    if output.status.success() {
+                        Ok(DelegatedExit::Success)
+                    } else {
+                        Ok(DelegatedExit::Failed(format_git_failure(
+                            "git remote",
+                            output.status,
+                            &output.stderr,
+                        )))
+                    }
+                },
+            )?;
             Ok(RemoteOutput::default())
         }
         RemoteAction::List { .. } | RemoteAction::GetUrl { .. } => {

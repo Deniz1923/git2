@@ -40,7 +40,8 @@ pub use self::codec::{
     PendingSummary, RecoveryOutcome, escape_path_bytes, format_change_line,
 };
 pub(crate) use self::codec::{
-    DelegatedRecord, PendingRecord, PseudoState, command_matches_kind, decode_plan,
+    CreatedKind, CreatedPath, DelegatedRecord, PendingRecord, PseudoState, command_matches_kind,
+    decode_plan,
 };
 use self::codec::{LockOwner, encode_plan};
 pub(crate) use self::delegated::{
@@ -728,6 +729,7 @@ fn rollback_with(repo: &RecoveryRepository, preserve_untracked: bool) -> Result<
         crate::trace::tx_rollback_finish(actions.len());
         return Ok(RecoveryOutcome::RolledBack {
             before_view: record.before_view,
+            rescue_view: None,
         });
     }
     if let Some(owner) = &record.lock_owner {
@@ -764,6 +766,7 @@ fn rollback_with(repo: &RecoveryRepository, preserve_untracked: bool) -> Result<
     crate::trace::tx_rollback_finish(actions.len());
     Ok(RecoveryOutcome::RolledBack {
         before_view: record.before_view,
+        rescue_view: None,
     })
 }
 
@@ -1739,7 +1742,10 @@ fn divergence_error(path: &[u8]) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::codec::{DELEGATED_MAGIC_V4, MAX_PSEUDO_FILES, PseudoFile, PseudoState};
+    use super::codec::{
+        CreatedKind, CreatedPath, DELEGATED_MAGIC_V5, MAX_CREATED_PATHS, MAX_PSEUDO_FILES,
+        PseudoFile, PseudoState,
+    };
     use super::*;
 
     #[test]
@@ -1877,6 +1883,18 @@ mod tests {
             command: BString::from("pull --merge origin"),
             allow_conflict_rollback: true,
             pseudo_state,
+            created_paths: vec![
+                CreatedPath {
+                    path: BString::from(b"/tmp/linked \xff worktree".to_vec()),
+                    absolute: true,
+                    kind: CreatedKind::Worktree,
+                },
+                CreatedPath {
+                    path: BString::from("nested/submodule"),
+                    absolute: false,
+                    kind: CreatedKind::SubmoduleWorktree,
+                },
+            ],
             object_format: format,
         }
     }
@@ -1906,8 +1924,8 @@ mod tests {
         for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
             let delegated = sample_delegated(format, pseudo_state.clone());
             let encoded = delegated.encode().unwrap();
-            assert!(encoded.starts_with(DELEGATED_MAGIC_V4));
-            assert_eq!(encoded[DELEGATED_MAGIC_V4.len()], format.code());
+            assert!(encoded.starts_with(DELEGATED_MAGIC_V5));
+            assert_eq!(encoded[DELEGATED_MAGIC_V5.len()], format.code());
             let decoded = DelegatedRecord::decode(&encoded).unwrap();
             assert_eq!(decoded, delegated);
             assert_eq!(decoded.object_format, format);
@@ -1932,12 +1950,12 @@ mod tests {
             .encode()
             .unwrap();
         let mut unknown_version = sha1.clone();
-        unknown_version[DELEGATED_MAGIC_V4.len() - 1] = 0x09;
+        unknown_version[DELEGATED_MAGIC_V5.len() - 1] = 0x09;
         assert!(DelegatedRecord::decode(&unknown_version).is_err());
 
         for version in [1_u8, 2, 3] {
             let mut old = sha1.clone();
-            old[DELEGATED_MAGIC_V4.len() - 1] = version;
+            old[DELEGATED_MAGIC_V5.len() - 1] = version;
             assert!(
                 DelegatedRecord::decode(&old).is_err(),
                 "v{version} must be refused"
@@ -1947,7 +1965,7 @@ mod tests {
         let mut sha256 = sample_delegated(ObjectFormat::Sha256, sample_pseudo_state())
             .encode()
             .unwrap();
-        sha256[DELEGATED_MAGIC_V4.len()] = 0x7f;
+        sha256[DELEGATED_MAGIC_V5.len()] = 0x7f;
         assert!(DelegatedRecord::decode(&sha256).is_err());
     }
 
@@ -1983,5 +2001,55 @@ mod tests {
                 "unsafe pseudo-state name {name:?} was accepted"
             );
         }
+    }
+
+    #[test]
+    fn delegated_created_paths_are_bounded_and_path_safe() {
+        let mut record = sample_delegated(ObjectFormat::Sha1, sample_pseudo_state());
+        record.created_paths = (0..=MAX_CREATED_PATHS)
+            .map(|index| CreatedPath {
+                path: BString::from(format!("nested/{index}")),
+                absolute: false,
+                kind: CreatedKind::SubmoduleWorktree,
+            })
+            .collect();
+        assert!(record.encode().is_err());
+
+        for (path, absolute, kind) in [
+            ("../escape", false, CreatedKind::SubmoduleWorktree),
+            ("/relative", false, CreatedKind::SubmoduleWorktree),
+            ("relative", true, CreatedKind::SubmoduleWorktree),
+            ("/absolute", false, CreatedKind::Worktree),
+            ("/a//b", true, CreatedKind::Worktree),
+            ("/a/../b", true, CreatedKind::Worktree),
+            ("nul\0path", false, CreatedKind::SubmoduleWorktree),
+        ] {
+            let mut record = sample_delegated(ObjectFormat::Sha1, sample_pseudo_state());
+            record.created_paths = vec![CreatedPath {
+                path: BString::from(path),
+                absolute,
+                kind,
+            }];
+            assert!(
+                record.encode().is_err(),
+                "unsafe created path {path:?} was accepted"
+            );
+        }
+
+        let mut record = sample_delegated(ObjectFormat::Sha1, sample_pseudo_state());
+        record.created_paths = vec![
+            CreatedPath {
+                path: BString::from(b"/tmp/linked \xff path".to_vec()),
+                absolute: true,
+                kind: CreatedKind::Worktree,
+            },
+            CreatedPath {
+                path: BString::from(b"- leading/sub".to_vec()),
+                absolute: false,
+                kind: CreatedKind::SubmoduleWorktree,
+            },
+        ];
+        let encoded = record.encode().unwrap();
+        assert_eq!(DelegatedRecord::decode(&encoded).unwrap(), record);
     }
 }

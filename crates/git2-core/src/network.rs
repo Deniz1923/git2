@@ -252,18 +252,19 @@ pub fn fetch_with_hook(
     );
 
     let workdir = repo.workdir().to_path_buf();
-    let outcome = transaction::run_delegated_with_hook(repo, command, false, hook, move || {
-        let output = run_git_command(Some(&workdir), &args, false)?;
-        if output.status.success() {
-            Ok(DelegatedExit::Success)
-        } else {
-            Ok(DelegatedExit::Failed(format_git_failure(
-                "git fetch",
-                output.status,
-                &output.stderr,
-            )))
-        }
-    })?;
+    let outcome =
+        transaction::run_delegated_with_hook(repo, command, false, Vec::new(), hook, move || {
+            let output = run_git_command(Some(&workdir), &args, false)?;
+            if output.status.success() {
+                Ok(DelegatedExit::Success)
+            } else {
+                Ok(DelegatedExit::Failed(format_git_failure(
+                    "git fetch",
+                    output.status,
+                    &output.stderr,
+                )))
+            }
+        })?;
 
     Ok(FetchOutcome {
         operation_id: outcome.operation_id,
@@ -324,6 +325,7 @@ pub fn pull_with_hook(
         repo,
         command,
         allow_conflict_rollback,
+        Vec::new(),
         hook,
         move || {
             let output = run_git_command(Some(&workdir), &args, false)?;
@@ -427,18 +429,19 @@ pub fn push_with_hook(
     );
 
     let workdir = repo.workdir().to_path_buf();
-    let outcome = transaction::run_delegated_with_hook(repo, command, false, hook, move || {
-        let output = run_git_command(Some(&workdir), &args, false)?;
-        if output.status.success() {
-            Ok(DelegatedExit::Success)
-        } else {
-            Ok(DelegatedExit::Failed(format_git_failure(
-                "git push",
-                output.status,
-                &output.stderr,
-            )))
-        }
-    })?;
+    let outcome =
+        transaction::run_delegated_with_hook(repo, command, false, Vec::new(), hook, move || {
+            let output = run_git_command(Some(&workdir), &args, false)?;
+            if output.status.success() {
+                Ok(DelegatedExit::Success)
+            } else {
+                Ok(DelegatedExit::Failed(format_git_failure(
+                    "git push",
+                    output.status,
+                    &output.stderr,
+                )))
+            }
+        })?;
 
     Ok(PushOutcome {
         operation_id: outcome.operation_id,

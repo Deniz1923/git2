@@ -1030,6 +1030,7 @@ fn io_failure_leaves_durable_pre_view() {
         rollback(&rec).unwrap(),
         RecoveryOutcome::RolledBack {
             before_view: fix.plan.before_view,
+            rescue_view: None,
         }
     );
     assert!(pending(&rec).unwrap().is_none());

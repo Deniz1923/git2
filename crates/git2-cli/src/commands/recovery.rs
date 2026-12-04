@@ -494,8 +494,16 @@ pub(crate) fn run_recover(status: bool, rollback: bool, json: bool) -> anyhow::R
         RecoveryOutcome::Aborted { before_view } => {
             println!("aborted unapplied transaction; pre-operation view {before_view} intact");
         }
-        RecoveryOutcome::RolledBack { before_view } => {
+        RecoveryOutcome::RolledBack {
+            before_view,
+            rescue_view,
+        } => {
             println!("rolled back pending transaction to pre-operation view {before_view}");
+            if let Some(rescue) = rescue_view {
+                println!(
+                    "saved the pre-rollback live state as view {rescue}; restore it with `git2 restore --view {rescue}`"
+                );
+            }
         }
         RecoveryOutcome::Finalized {
             operation_id,
@@ -609,6 +617,8 @@ pub(crate) fn run_storage(porcelain: bool, json: bool) -> anyhow::Result<()> {
         println!("retained_objects_bytes {}", report.retained_objects_bytes);
         println!("pending_count {}", report.pending_count);
         println!("pending_bytes {}", report.pending_bytes);
+        println!("pseudo_count {}", report.pseudo_count);
+        println!("pseudo_bytes {}", report.pseudo_bytes);
         println!("top_count {}", report.top_count);
         println!("top_bytes {}", report.top_bytes);
         println!("total_count {}", report.total_count);
@@ -640,6 +650,12 @@ pub(crate) fn run_storage(porcelain: bool, json: bool) -> anyhow::Result<()> {
             println!(
                 "tags: {} files, {} bytes",
                 report.tags_count, report.tags_bytes
+            );
+        }
+        if report.pseudo_count > 0 {
+            println!(
+                "pseudo: {} files, {} bytes",
+                report.pseudo_count, report.pseudo_bytes
             );
         }
         println!(
