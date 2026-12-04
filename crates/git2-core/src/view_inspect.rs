@@ -107,6 +107,7 @@ impl ViewDiffOptions<'_> {
             renames: self.render.renames,
             rename_threshold: self.render.rename_threshold,
             copy_threshold: self.render.copy_threshold,
+            rename_limit: 1000,
             word_diff: self.render.word_diff,
             word_diff_regex: self.render.word_diff_regex.map(ToOwned::to_owned),
             algorithm: self.render.algorithm,
@@ -663,6 +664,7 @@ fn build_sides(
                     oid: hash_object_in(ObjectKind::Blob, &data, format),
                     data,
                     binary: None,
+                    loaded: true,
                 },
             );
         }
@@ -679,6 +681,7 @@ fn build_sides(
                     oid: hash_object_in(ObjectKind::Blob, &data, format),
                     data,
                     binary: None,
+                    loaded: true,
                 },
             );
         }
