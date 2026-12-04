@@ -434,6 +434,26 @@ fn prepare(
         }
     }
 
+    if matched
+        .iter()
+        .any(|path| restore::is_gitignore_path(path.as_slice()))
+    {
+        let worktree_root = CheckedRoot::open(repo.workdir())?;
+        let target_index = decoded_index.as_ref().unwrap_or(&base_index);
+        let payloads = restore::capture_newly_unignored_files(
+            repo,
+            store,
+            &worktree_root,
+            &live_view,
+            Some(&base_index),
+            &mut target_files,
+            target_index,
+            policy,
+            Some(&bytes),
+        )?;
+        cas_writes.extend(payloads);
+    }
+
     if index_changed {
         cas_writes.push(index_bytes.clone().expect("staged index bytes"));
     }

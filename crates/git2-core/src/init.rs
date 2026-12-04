@@ -206,7 +206,7 @@ fn create(workdir: &Path, git_dir: &Path, options: &InitOptions) -> Result<InitO
 }
 
 fn reinitialize(workdir: &Path, git_dir: &Path, options: &InitOptions) -> Result<InitOutcome> {
-    let format = match gix::discover(workdir) {
+    let format = match gix::open(git_dir) {
         Ok(repository) => {
             if repository.workdir().is_none() || repository.is_bare() {
                 return Err(Error::UnsupportedRepository(

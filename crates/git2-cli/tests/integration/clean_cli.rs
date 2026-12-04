@@ -453,3 +453,56 @@ fn ignored_directories_survive_clean_fd_and_undo() {
     assert!(directory.path().join("empty-ignored").is_dir());
     git(directory.path(), &["fsck", "--full", "--strict"]);
 }
+
+#[test]
+fn clean_removing_untracked_gitignore_exposes_hidden_files_and_undo_keeps_them() {
+    let ours = tempfile::tempdir().unwrap();
+    let theirs = tempfile::tempdir().unwrap();
+    for directory in [ours.path(), theirs.path()] {
+        git(directory, &["init", "--quiet", "-b", "main"]);
+        fs::write(directory.join("tracked.txt"), b"tracked\n").unwrap();
+        git(directory, &["add", "tracked.txt"]);
+        git(directory, &["commit", "-q", "-m", "initial"]);
+        fs::create_dir(directory.join("d")).unwrap();
+        fs::write(directory.join("d/.gitignore"), b"*.x\n").unwrap();
+        fs::write(directory.join("d/a.x"), b"hidden\n").unwrap();
+    }
+    assert!(git2(ours.path(), &["adopt"], None).status.success());
+
+    let removed = git2(ours.path(), &["clean", "-fd", "d/.gitignore"], None);
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert_eq!(
+        stdout(&removed),
+        git(theirs.path(), &["clean", "-fd", "d/.gitignore"])
+    );
+    assert!(!ours.path().join("d/.gitignore").exists());
+    assert_eq!(fs::read(ours.path().join("d/a.x")).unwrap(), b"hidden\n");
+    assert_eq!(
+        git(
+            ours.path(),
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        ),
+        git(
+            theirs.path(),
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        )
+    );
+    assert!(!ours.path().join(".git/git2/pending/active").exists());
+
+    let undone = git2(ours.path(), &["undo"], None);
+    assert!(
+        undone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undone.stderr)
+    );
+    assert_eq!(
+        fs::read(ours.path().join("d/.gitignore")).unwrap(),
+        b"*.x\n"
+    );
+    assert_eq!(fs::read(ours.path().join("d/a.x")).unwrap(), b"hidden\n");
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+}

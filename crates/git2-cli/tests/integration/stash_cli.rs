@@ -247,3 +247,59 @@ fn child_abort_during_drop_recovers_byte_identical_reflog() {
         "stash@{0}: On main: keep\n"
     );
 }
+
+#[test]
+fn stash_push_apply_and_pop_reconcile_gitignore_visibility() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    fs::write(dir.path().join(".gitignore"), b"*.log\nbuild/\n").unwrap();
+    fs::write(dir.path().join("tracked.log"), b"tracked\n").unwrap();
+    fs::write(dir.path().join("f"), b"f\n").unwrap();
+    git(dir.path(), &["add", "-f", ".gitignore", "tracked.log", "f"]);
+    git(dir.path(), &["commit", "-q", "-m", "initial"]);
+    fs::write(dir.path().join("secret.log"), b"secret\n").unwrap();
+    fs::create_dir(dir.path().join("build")).unwrap();
+    fs::write(dir.path().join("build/o"), b"object\n").unwrap();
+    fs::write(dir.path().join("x.tmp"), b"temporary\n").unwrap();
+    ok(&git2(dir.path(), &["adopt"], None));
+
+    fs::write(dir.path().join(".gitignore"), b"*.tmp\n").unwrap();
+    ok(&git2(dir.path(), &["stash", "push"], None));
+    assert_eq!(
+        fs::read(dir.path().join(".gitignore")).unwrap(),
+        b"*.log\nbuild/\n"
+    );
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(dir.path().join(path).is_file(), "push removed {path}");
+    }
+    assert!(!dir.path().join(".git/git2/pending/active").exists());
+
+    ok(&git2(dir.path(), &["stash", "apply"], None));
+    assert_eq!(fs::read(dir.path().join(".gitignore")).unwrap(), b"*.tmp\n");
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(dir.path().join(path).is_file(), "apply removed {path}");
+    }
+    assert!(!dir.path().join(".git/git2/pending/active").exists());
+    ok(&git2(dir.path(), &["undo"], None));
+    assert_eq!(
+        fs::read(dir.path().join(".gitignore")).unwrap(),
+        b"*.log\nbuild/\n"
+    );
+
+    ok(&git2(dir.path(), &["stash", "pop"], None));
+    assert_eq!(fs::read(dir.path().join(".gitignore")).unwrap(), b"*.tmp\n");
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(dir.path().join(path).is_file(), "pop removed {path}");
+    }
+    assert!(!dir.path().join(".git/git2/pending/active").exists());
+    ok(&git2(dir.path(), &["undo"], None));
+    assert_eq!(
+        fs::read(dir.path().join(".gitignore")).unwrap(),
+        b"*.log\nbuild/\n"
+    );
+    for path in ["secret.log", "build/o", "x.tmp"] {
+        assert!(dir.path().join(path).is_file(), "undo removed {path}");
+    }
+    assert!(git2(dir.path(), &["status"], None).status.success());
+    git(dir.path(), &["fsck", "--full", "--strict"]);
+}
