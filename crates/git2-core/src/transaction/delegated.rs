@@ -253,7 +253,7 @@ fn handle_delegated_failure(
         || has_git_conflict_state(repo.git_dir(), record.object_format)?
     {
         Err(Error::UnsupportedRepository(format!(
-            "{error}\n`{cmd}` modified or conflicted the working tree; stage resolutions with `git2 add <path>` and run `git2 recover`, or run `git2 recover --rollback` to restore view {}",
+            "{error}\n`{cmd}` modified or conflicted the working tree; stage resolutions with `git2 add <path>`, then run `git2 merge --continue` or `git2 rebase --continue` (`git2 recover` when neither is in progress), or run `git2 recover --rollback` to restore view {}",
             record.before_view
         )))
     } else {
@@ -520,7 +520,7 @@ fn finish_delegated(
     let git_meta = repo.meta_root()?;
     if has_git_operation_markers(&git_meta)? {
         return Err(Error::UnsupportedRepository(format!(
-            "repository has unresolved merge/rebase conflicts from `{}`; stage resolutions with `git2 add <path>` and re-run `git2 recover`, or abort and restore view {} with `git2 recover --rollback`",
+            "repository has unresolved merge/rebase conflicts from `{}`; stage resolutions with `git2 add <path>` and run the matching `git2 ... --continue`, or abort and restore view {} with `git2 recover --rollback`",
             String::from_utf8_lossy(record.command.as_slice()),
             record.before_view
         )));

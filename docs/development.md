@@ -117,7 +117,7 @@ git --version
 │       └── tests/
 │           └── integration/
 │               ├── main.rs
-│               └── ... (44 test modules in one harness binary)
+│               └── ... (45 test modules in one harness binary)
 ├── docs/
 ├── fuzz/
 │   ├── Cargo.toml
@@ -392,7 +392,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
   - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.
   - `init_cli.rs`, `rm_cli.rs`, `mv_cli.rs`, `checkout_cli.rs`, `global_options_cli.rs`, `editor_cli.rs`, `range_diff_cli.rs`, `plumbing_cli.rs`, `patches_cli.rs`, `worktree_cli.rs`, `bisect_cli.rs`, `completion_cli.rs`: native init/rm/mv, strict checkout shims/refusals, global/environment context and alias policy, editor commit/amend/tag, range-diff `--op`, plumbing refusals, patch/worktree/bisect lifecycles, and completion/manpage output.
-  - `color_pager_cli.rs`, `log_rich_cli.rs`, `patch_mode_cli.rs`, `rebase_interactive_cli.rs`, `submodule_cli.rs`: byte-identical color/pager behavior and quiet pipe exits, rich `log` CLI parity, scripted `add -p`/`restore -p`, interactive rebase editor/stops/recovery, and submodule status/add/update/undo flows.
+  - `color_pager_cli.rs`, `conflict_cli.rs`, `log_rich_cli.rs`, `patch_mode_cli.rs`, `rebase_interactive_cli.rs`, `submodule_cli.rs`: byte-identical color/pager behavior and quiet pipe exits, rich `log` CLI parity, scripted `add -p`/`restore -p`, interactive rebase editor/stops/recovery, and submodule status/add/update/undo flows.
   - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`, `surgical_view_cli.rs`, `json_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, SHA-256 64-hex output with failpoint recovery, Milestone 20 surgical recovery/`verify`/`sidecar` workflows, and Milestone 21 `--json`/tags/structured exit codes (`0`–`6`).
   - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `init`, `rm`, `mv`, `checkout`, pathspecs, `add -p`/`restore -p`, rich `log`, `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, surgical `restore --view -- <path>`, `verify`, `sidecar export`/`import`, `clean`, `stash`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
 

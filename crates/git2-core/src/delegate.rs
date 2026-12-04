@@ -149,6 +149,26 @@ pub fn in_progress_kind(git_dir: &Path) -> Result<Option<GitOperationKind>> {
     Ok(None)
 }
 
+/// The git2 commands that finish and undo the stopped operation in `git_dir`.
+///
+/// # Errors
+///
+/// Returns an error if a marker exists but cannot be inspected.
+pub fn finish_and_abort_commands(git_dir: &Path) -> Result<(String, String)> {
+    Ok(
+        match in_progress_kind(git_dir)?.and_then(GitOperationKind::continue_command) {
+            Some(word) => (
+                format!("git2 {word} --continue"),
+                format!("git2 {word} --abort"),
+            ),
+            None => (
+                "git2 recover".to_owned(),
+                "git2 recover --rollback".to_owned(),
+            ),
+        },
+    )
+}
+
 /// How a conflict-started command should be routed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConflictRoute {

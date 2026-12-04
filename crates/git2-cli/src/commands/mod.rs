@@ -83,8 +83,10 @@ pub(crate) fn ensure_no_pending() -> anyhow::Result<()> {
                 .next()
                 .map(String::from_utf8_lossy)
                 .unwrap_or_default();
+            let (finish, abort) =
+                git2_core::delegate::finish_and_abort_commands(recovery.git_dir())?;
             message = format!(
-                "a stopped `{kind}` operation is in progress; stage resolutions with `git2 add <path>` and run `git2 {kind} --continue`, or restore the previous state with `git2 {kind} --abort`"
+                "a stopped `{kind}` operation is in progress; stage resolutions with `git2 add <path>` and run `{finish}`, or restore the previous state with `{abort}`"
             );
         } else if summary.phase == PendingPhase::Delegated && summary.command.starts_with(b"rebase")
         {

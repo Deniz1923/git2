@@ -61,15 +61,15 @@ If `git2 pull --merge` or `git2 pull --rebase` hits a merge/rebase conflict, `.g
   ```sh
   git2 recover --rollback
   ```
-- **Option B — Finish resolving conflicts manually in Git and record the result:**
-  1. Resolve conflict markers, run `git add <files>`, and complete the merge (`git commit`) or rebase (`git rebase --continue`).
-  2. Run `git2 recover`. Note: Git may add an optional `REUC` (resolve-undo) index extension when committing conflict resolutions; `git2 recover` strips `REUC` cleanly while preserving all stage-0 entries so the resulting view stays self-contained and undoable via `git2 undo`.
+- **Option B — Resolve the conflict and record the result:**
+  1. Resolve the conflict markers and run `git2 add <files>`.
+  2. Run `git2 merge --continue` (or `git2 commit`) after `pull --merge`, or `git2 rebase --continue` after `pull --rebase`. If you finished with ordinary Git instead, run `git2 recover`. Note: Git may add an optional `REUC` (resolve-undo) index extension when committing conflict resolutions; `git2 recover` strips `REUC` cleanly while preserving all stage-0 entries so the resulting view stays self-contained and undoable via `git2 undo`.
 
 ### Conflicted `git2 merge` / `rebase` / `cherry-pick` / `revert`
 
 These commands delegate the conflict-prone step to installed Git. A conflict prints the unmerged paths (raw bytes) on standard error with the next steps and **exits 1**; this is an expected intermediate state, not data loss. `git2 recover --status` shows `phase: delegated` and `conflict state: present`.
 
-- **Resolve and record one undoable operation:** resolve conflicts in Git (`git add <path>`, then finish the operation), then run `git2 <kind> --continue`. Multiple `--continue` calls are normal for a multi-commit rebase or cherry-pick range; the original pending record stays active until Git finishes, and the single appended operation keeps the original pre-command `before_view`.
+- **Resolve and record one undoable operation:** resolve the files, stage them with `git2 add <path>`, then run `git2 <kind> --continue`. Multiple `--continue` calls are normal for a multi-commit rebase or cherry-pick range; the original pending record stays active until Git finishes, and the single appended operation keeps the original pre-command `before_view`.
 - **Discard everything:** run `git2 <kind> --abort` (restores the exact pre-command view byte-for-byte without calling `git ... --abort`), or `git2 recover --rollback` if the process died. If you staged a conflict resolution with `git add`, the `REUC` index extension is normalized back to the captured raw index *before* any in-progress file is removed, so the abort cannot get stuck. `REBASE_HEAD`, `MERGE_AUTOSTASH`, `SQUASH_MSG`, `MERGE_RR`, and rebase directories are cleaned; rerere data under `rr-cache/` is preserved; pre-existing `ORIG_HEAD` / `FETCH_HEAD` bytes are restored and Git-created ones removed. `git2 recover` after manual resolution strips an optional `REUC` index extension and finalizes one operation.
 - Verify afterwards with `git fsck --full --strict` and `git2 oplog`.
 
@@ -77,8 +77,8 @@ These commands delegate the conflict-prone step to installed Git. A conflict pri
 
 `rebase -i` uses the same delegated record but keeps your normal `GIT_SEQUENCE_EDITOR` and `GIT_EDITOR` so you can edit the todo list:
 
-- a conflict prints raw paths and exits 1; resolve with `git add`, then `git2 rebase --continue`, or discard with `git2 rebase --abort`;
-- an `edit`/`break` stop exits 0 and leaves `.git/git2/pending/delegated` and `.git/rebase-merge/` active. Native `git2 commit --amend` is refused during this stop; use `git commit --amend`, then `git2 rebase --continue`;
+- a conflict prints raw paths and exits 1; resolve with `git2 add`, then `git2 rebase --continue`, or discard with `git2 rebase --abort`;
+- an `edit`/`break` stop exits 0 and leaves `.git/git2/pending/delegated` and `.git/rebase-merge/` active. amend with `git2 commit --amend`, then run `git2 rebase --continue`;
 - a failed `--exec` command stops like Git; `git2 rebase --edit-todo` opens the sequence editor without finalizing, then `--continue` resumes;
 - `--skip` drops the current patch and continues; `--abort` restores the exact pre-rebase view, including untracked files, without running `git rebase --abort`;
 - `--quit` is refused because it would orphan the pending record. If you really want Git's quit behavior, run `git rebase --quit` and then reconcile the leftover `pending/delegated` explicitly.
@@ -89,7 +89,7 @@ A finished interactive rebase is one undoable `git2:rebase -i ...` operation wit
 
 `git2 apply` with `--3way` and a conflicting mailbox in `git2 am` use the same delegated pending record. A conflict exits 1 with raw conflict paths and keeps `.git/git2/pending/delegated` active:
 
-- **Resolve and record:** resolve the files, stage them with `git add`, then run `git2 recover` (for `apply`) or `git2 am --continue` (for an `am` series). `git2 am --skip` drops the current patch and continues with the next one.
+- **Resolve and record:** resolve the files, stage them with `git2 add`, then run `git2 recover` (for `apply`) or `git2 am --continue` (for an `am` series). `git2 am --skip` drops the current patch and continues with the next one.
 - **Discard:** run `git2 recover --rollback` (or `git2 am --abort`) to restore the exact pre-command view. `git2 am --abort` uses git2 rollback and never runs `git am --abort`; `--quit` is refused because it would orphan the pending record.
 - `git2 format-patch` is read-only; patch files it writes are ordinary untracked files and are not journaled.
 

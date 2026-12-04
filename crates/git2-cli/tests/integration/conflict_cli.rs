@@ -642,3 +642,35 @@ fn apply_conflicts_are_staged_one_file_at_a_time() {
         content("ours")
     );
 }
+
+#[test]
+fn conflicted_pull_finishes_with_git2_alone() {
+    for mode in ["--merge", "--rebase"] {
+        let root = tempfile::tempdir().unwrap();
+        let upstream = setup(root.path(), "upstream");
+        fs::write(upstream.join("p.txt"), b"base\n").unwrap();
+        git(&upstream, &["add", "p.txt"]);
+        git(&upstream, &["commit", "--quiet", "-m", "base"]);
+        git(root.path(), &["clone", "--quiet", "upstream", "work"]);
+        let work = root.path().join("work");
+        fs::write(upstream.join("p.txt"), b"theirs\n").unwrap();
+        git(&upstream, &["commit", "--quiet", "-am", "theirs"]);
+        fs::write(work.join("p.txt"), b"ours\n").unwrap();
+        git(&work, &["commit", "--quiet", "-am", "ours"]);
+        let before = stdout(&work, &["rev-parse", "HEAD"]);
+        assert_success(&git2(&work, &["adopt"], &[]));
+
+        assert!(!git2(&work, &["pull", mode], &[]).status.success());
+        let finish = format!("git2 {} --continue", &mode[2..]);
+        assert_failure_mentions(&git2(&work, &["switch", "-c", "x"], &[]), &finish);
+        fs::write(work.join("p.txt"), b"both\n").unwrap();
+        assert_success(&git2(&work, &["add", "p.txt"], &[]));
+        assert_success(&git2(&work, &[&mode[2..], "--continue"], &[]));
+        assert!(!work.join(".git/git2/pending/delegated").exists());
+        assert_eq!(stdout(&work, &["status", "--porcelain"]), "");
+        assert_eq!(fs::read(work.join("p.txt")).unwrap(), b"both\n");
+
+        assert_success(&git2(&work, &["undo"], &[]));
+        assert_eq!(stdout(&work, &["rev-parse", "HEAD"]), before);
+    }
+}

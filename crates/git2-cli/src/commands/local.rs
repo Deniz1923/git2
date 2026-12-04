@@ -1012,9 +1012,10 @@ fn run_conflict_commit(
             step.after_view
         );
     } else if step.still_active {
+        let (finish, _) = delegate::finish_and_abort_commands(recovery.git_dir())?;
         println!(
-            "commit recorded; the {} is still active; run `git2 {} --continue` when ready",
-            step.kind, step.kind
+            "commit recorded; the {} is still active; run `{finish}` when ready",
+            step.kind
         );
     }
     Ok(())

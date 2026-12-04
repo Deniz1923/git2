@@ -521,10 +521,9 @@ fn am_conflict_skip_continues_with_second_patch() {
     assert!(!has_pending(&work));
 
     git(&twin, &["am", "--skip"]);
-    assert_eq!(
-        git(&work, &["rev-list", "--max-count=1", "HEAD"]).stdout,
-        git(&twin, &["rev-list", "--max-count=1", "HEAD"]).stdout
-    );
+    // Git forgets `--committer-date-is-author-date` on `--skip`, so commit IDs depend on the clock.
+    let commit = ["log", "-1", "--format=%T %P %an %ae %at%n%B"];
+    assert_eq!(git(&work, &commit).stdout, git(&twin, &commit).stdout);
     assert_eq!(status(&work), status(&twin));
 
     undo::apply(&repo(&work)).unwrap();
