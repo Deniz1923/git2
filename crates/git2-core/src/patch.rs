@@ -461,14 +461,36 @@ impl SessionFile {
             }
         }
     }
+}
 
-    fn print_body(&self, item: &Item, out: &mut dyn Write) -> Result<()> {
-        if matches!(item.kind, ItemKind::Special(_)) {
-            out.write_all(&self.p_prefix)?;
-        }
-        out.write_all(&self.body(item))?;
-        Ok(())
+fn write_colored_patch(
+    out: &mut dyn Write,
+    bytes: &[u8],
+    palette: Option<&crate::color::Palette>,
+    body: bool,
+) -> Result<()> {
+    let Some(palette) = palette else {
+        out.write_all(bytes)?;
+        return Ok(());
+    };
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        let content = line.strip_suffix(b"\n").unwrap_or(line);
+        let color = if body {
+            match content.first() {
+                Some(b'@') => &palette.diff_frag,
+                Some(b'+') => &palette.diff_new,
+                Some(b'-') => &palette.diff_old,
+                _ => &palette.diff_context,
+            }
+        } else {
+            &palette.diff_meta
+        };
+        let mut painted = Vec::new();
+        crate::color::Palette::paint(&mut painted, color, content);
+        out.write_all(&painted)?;
+        out.write_all(b"\n")?;
     }
+    Ok(())
 }
 
 fn render_file_header(
@@ -585,27 +607,41 @@ fn item_label(file: &SessionFile, item: &Item, flavor: Flavor) -> &'static str {
     }
 }
 
-fn print_help(file: &SessionFile, item: &Item, flavor: Flavor, out: &mut dyn Write) -> Result<()> {
+fn print_help(
+    file: &SessionFile,
+    item: &Item,
+    flavor: Flavor,
+    out: &mut dyn Write,
+    palette: Option<&crate::color::Palette>,
+) -> Result<()> {
+    let mut text = Vec::new();
     let verb = flavor.help_verb();
-    writeln!(out, "y - {verb}")?;
-    writeln!(out, "n - do not {verb}")?;
-    writeln!(out, "q - quit; do not {verb} or any of the remaining ones")?;
-    writeln!(out, "a - {verb} and all later hunks in the file")?;
+    writeln!(text, "y - {verb}")?;
+    writeln!(text, "n - do not {verb}")?;
+    writeln!(text, "q - quit; do not {verb} or any of the remaining ones")?;
+    writeln!(text, "a - {verb} and all later hunks in the file")?;
     writeln!(
-        out,
+        text,
         "d - do not {verb} or any of the later hunks in the file"
     )?;
     if let ItemKind::Hunk(hunk) = &item.kind
         && hunk.can_split()
     {
-        writeln!(out, "s - split the current hunk into smaller hunks")?;
+        writeln!(text, "s - split the current hunk into smaller hunks")?;
     }
     if item_supports_edit(file, item) {
-        writeln!(out, "e - manually edit the current hunk")?;
+        writeln!(text, "e - manually edit the current hunk")?;
     }
-    writeln!(out, "p - print the current hunk")?;
-    writeln!(out, "P - print the current hunk using the pager")?;
-    writeln!(out, "? - print help")?;
+    writeln!(text, "p - print the current hunk")?;
+    writeln!(text, "P - print the current hunk using the pager")?;
+    writeln!(text, "? - print help")?;
+    if let Some(palette) = palette {
+        let mut painted = Vec::new();
+        crate::color::Palette::paint(&mut painted, &palette.interactive_help, &text);
+        out.write_all(&painted)?;
+    } else {
+        out.write_all(&text)?;
+    }
     Ok(())
 }
 
@@ -613,6 +649,7 @@ struct Session<'a> {
     repo: &'a LocalRepository,
     env: &'a EditorEnv,
     flavor: Flavor,
+    palette: Option<&'a crate::color::Palette>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -623,6 +660,17 @@ enum Decision {
 }
 
 impl Session<'_> {
+    fn write_header(&self, out: &mut dyn Write, header: &[u8]) -> Result<()> {
+        write_colored_patch(out, header, self.palette, false)
+    }
+
+    fn write_body(&self, out: &mut dyn Write, file: &SessionFile, item: &Item) -> Result<()> {
+        if matches!(item.kind, ItemKind::Special(_)) {
+            write_colored_patch(out, &file.p_prefix, self.palette, false)?;
+        }
+        write_colored_patch(out, &file.body(item), self.palette, true)
+    }
+
     fn prompt(
         &self,
         file: &SessionFile,
@@ -631,14 +679,24 @@ impl Session<'_> {
         total: usize,
         out: &mut dyn Write,
     ) -> Result<()> {
-        write!(
-            out,
+        let text = format!(
             "({}/{}) {} [{}]? ",
             index + 1,
             total,
             item_label(file, item, self.flavor),
             prompt_letters(file, item)
-        )?;
+        );
+        if let Some(palette) = self.palette {
+            let mut painted = Vec::new();
+            crate::color::Palette::paint(
+                &mut painted,
+                &palette.interactive_prompt,
+                text.as_bytes(),
+            );
+            out.write_all(&painted)?;
+        } else {
+            out.write_all(text.as_bytes())?;
+        }
         out.flush()?;
         Ok(())
     }
@@ -668,7 +726,7 @@ impl Session<'_> {
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> Result<Decision> {
-        out.write_all(&file.header)?;
+        self.write_header(out, &file.header)?;
         let mut current = 0_usize;
         loop {
             if current >= file.items.len() {
@@ -676,7 +734,7 @@ impl Session<'_> {
                 return Ok(Decision::Continue);
             }
             if !file.items[current].printed {
-                out.write_all(&file.body(&file.items[current]))?;
+                write_colored_patch(out, &file.body(&file.items[current]), self.palette, true)?;
                 file.items[current].printed = true;
             }
             let total = file.items.len();
@@ -752,10 +810,10 @@ impl Session<'_> {
                     }
                 }
                 b'p' | b'P' => {
-                    file.print_body(&file.items[current], out)?;
+                    self.write_body(out, file, &file.items[current])?;
                 }
                 b'?' => {
-                    print_help(file, &file.items[current], self.flavor, out)?;
+                    print_help(file, &file.items[current], self.flavor, out, self.palette)?;
                 }
                 _ => {}
             }
@@ -1174,6 +1232,26 @@ pub fn add_with_hook(
     err: &mut dyn Write,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<PatchOutcome> {
+    add_with_hook_colored(repo, cwd, paths, env, input, out, err, None, hook)
+}
+
+/// Colored variant of [`add_with_hook`] used by the CLI.
+///
+/// # Errors
+///
+/// Same as [`add_with_hook`].
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn add_with_hook_colored(
+    repo: &LocalRepository,
+    cwd: &Path,
+    paths: &[OsString],
+    env: &EditorEnv,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    palette: Option<&crate::color::Palette>,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<PatchOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     reject_pending(&store)?;
@@ -1208,6 +1286,7 @@ pub fn add_with_hook(
         repo,
         env,
         flavor: Flavor::Add,
+        palette,
     };
     let mut sessions: Vec<SessionFile> = files;
     run_session(&session, &mut sessions, input, out, err)?;
@@ -1330,6 +1409,27 @@ pub fn restore_with_hook(
     err: &mut dyn Write,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<PatchOutcome> {
+    restore_with_hook_colored(repo, cwd, options, paths, env, input, out, err, None, hook)
+}
+
+/// Colored variant of [`restore_with_hook`] used by the CLI.
+///
+/// # Errors
+///
+/// Same as [`restore_with_hook`].
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn restore_with_hook_colored(
+    repo: &LocalRepository,
+    cwd: &Path,
+    options: &PatchRestoreOptions,
+    paths: &[OsString],
+    env: &EditorEnv,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    palette: Option<&crate::color::Palette>,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<PatchOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
     let lock = store.try_lock()?;
     reject_pending(&store)?;
@@ -1399,7 +1499,12 @@ pub fn restore_with_hook(
         });
     }
 
-    let session = Session { repo, env, flavor };
+    let session = Session {
+        repo,
+        env,
+        flavor,
+        palette,
+    };
     let mut sessions: Vec<SessionFile> = files;
     run_session(&session, &mut sessions, input, out, err)?;
 
