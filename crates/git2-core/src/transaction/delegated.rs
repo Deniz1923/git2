@@ -342,8 +342,10 @@ fn resume_delegated(
     // record active and report the new conflicts.
     let op_result = op();
     let git_meta = repo.meta_root()?;
-    if has_git_operation_markers(&git_meta)? {
-        if index_has_unmerged(&git_meta, record.object_format)? {
+    let unmerged = index_has_unmerged(&git_meta, record.object_format)?;
+    // `apply --3way` leaves conflict stages without any marker file.
+    if unmerged || has_git_operation_markers(&git_meta)? {
+        if unmerged {
             if let Err(error) = op_result
                 && !stop_is_success
             {

@@ -303,16 +303,16 @@ pub fn run_git_passthrough(cwd: &Path, args: &[OsString]) -> Result<i32> {
     Ok(output.status.code().unwrap_or(1))
 }
 
-/// Refuse an `rm` that would delete worktree bytes not represented by any conflict stage.
+/// Refuse an `rm` that would delete worktree bytes the index does not hold.
 ///
-/// `--cached` only changes the index and is always safe. For a real removal, a conflicted file
-/// whose live bytes match neither stage 2 nor stage 3 may be the only copy of the user's
-/// resolution; refusing it keeps `git2 rm` from destroying unrecoverable work.
+/// `--cached` only changes the index and is always safe. For a real removal, a file whose live
+/// bytes match none of its index stages may be the only copy of the user's work, conflicted or
+/// not (`-f` skips Git's own check); refusing it keeps `git2 rm` from destroying it.
 ///
 /// # Errors
 ///
 /// Returns an error if the pathspec is invalid, Git metadata cannot be read, or a selected
-/// conflicted path has unique worktree bytes.
+/// path has unique worktree bytes.
 pub fn ensure_conflict_rm_safe(
     recovery: &RecoveryRepository,
     cwd: &Path,
@@ -334,8 +334,14 @@ pub fn ensure_conflict_rm_safe(
     let mut stages: std::collections::BTreeMap<Vec<u8>, Vec<crate::object::GitOid>> =
         std::collections::BTreeMap::new();
     for entry in index.entries() {
-        if entry.stage_raw() == 0 || !specs.matches(entry.path(&index), false) {
+        if !specs.matches(entry.path(&index), false) {
             continue;
+        }
+        if entry.mode == gix::index::entry::Mode::COMMIT {
+            return Err(Error::UnsupportedRepository(format!(
+                "`git2 rm` cannot remove submodule {} while an operation is stopped; use `git2 rm --cached <path>`",
+                crate::transaction::escape_path_bytes(entry.path(&index))
+            )));
         }
         let oid = crate::object::GitOid::from_raw(entry.id.as_slice(), recovery.object_format()?)?;
         stages
@@ -358,7 +364,7 @@ pub fn ensure_conflict_rm_safe(
         }
         if !matches_stage {
             return Err(Error::UnsupportedRepository(format!(
-                "`git2 rm` would delete unique conflict-resolution edits in {}; save them first or use `git2 rm --cached <path>`",
+                "`git2 rm` would delete unsaved edits in {}; save them first or use `git2 rm --cached <path>`",
                 crate::transaction::escape_path_bytes(&path)
             )));
         }

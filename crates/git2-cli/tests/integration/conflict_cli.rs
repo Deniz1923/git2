@@ -574,6 +574,9 @@ fn non_utf8_conflict_path_add_commit_and_undo() {
 fn rm_refuses_to_destroy_unique_resolution_edits() {
     let root = tempfile::tempdir().unwrap();
     let work = setup(root.path(), "rm-safety");
+    fs::write(work.join("other.txt"), b"other\n").unwrap();
+    git(&work, &["add", "other.txt"]);
+    git(&work, &["commit", "--quiet", "-m", "other"]);
     make_merge_conflict(&work);
     assert_failure_mentions(
         &git2(&work, &["merge", "side"], &[]),
@@ -583,11 +586,59 @@ fn rm_refuses_to_destroy_unique_resolution_edits() {
     fs::write(work.join("f.txt"), b"unique edit\n").unwrap();
     assert_failure_mentions(
         &git2(&work, &["rm", "f.txt"], &[]),
-        "would delete unique conflict-resolution edits",
+        "would delete unsaved edits",
     );
     assert_eq!(fs::read(work.join("f.txt")).unwrap(), b"unique edit\n");
+
+    // `-f` skips Git's own local-change check, also for files without a conflict.
+    fs::write(work.join("other.txt"), b"only copy\n").unwrap();
+    assert_failure_mentions(
+        &git2(&work, &["rm", "-f", "other.txt"], &[]),
+        "would delete unsaved edits",
+    );
+    assert_eq!(fs::read(work.join("other.txt")).unwrap(), b"only copy\n");
 
     // `--cached` only touches the index, so it is always safe.
     assert_success(&git2(&work, &["rm", "--cached", "f.txt"], &[]));
     assert_eq!(fs::read(work.join("f.txt")).unwrap(), b"unique edit\n");
+}
+
+#[test]
+fn apply_conflicts_are_staged_one_file_at_a_time() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "apply");
+    let content = |middle: &str| format!("1\n2\n3\n{middle}\n5\n6\n7\n");
+    let write = |middle: &str| {
+        for name in ["a.txt", "b.txt"] {
+            fs::write(work.join(name), content(middle)).unwrap();
+        }
+    };
+    write("4");
+    git(&work, &["add", "a.txt", "b.txt"]);
+    git(&work, &["commit", "--quiet", "-m", "apply base"]);
+    write("patched");
+    let patch = root.path().join("change.patch");
+    fs::write(&patch, git(&work, &["diff"]).stdout).unwrap();
+    write("ours");
+    git(&work, &["commit", "--quiet", "-am", "ours"]);
+    git2(&work, &["adopt"], &[]);
+
+    let patch = patch.to_str().unwrap();
+    assert!(
+        !git2(&work, &["apply", "--3way", patch], &[])
+            .status
+            .success()
+    );
+    write("resolved");
+    assert_success(&git2(&work, &["add", "a.txt"], &[]));
+    assert_eq!(stdout(&work, &["ls-files", "-u", "--", "a.txt"]), "");
+    assert_ne!(stdout(&work, &["ls-files", "-u", "--", "b.txt"]), "");
+    assert!(work.join(".git/git2/pending/delegated").exists());
+    assert_success(&git2(&work, &["add", "b.txt"], &[]));
+    assert!(!work.join(".git/git2/pending/delegated").exists());
+    assert_success(&git2(&work, &["undo"], &[]));
+    assert_eq!(
+        fs::read_to_string(work.join("a.txt")).unwrap(),
+        content("ours")
+    );
 }

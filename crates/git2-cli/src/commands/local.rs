@@ -108,7 +108,6 @@ pub(crate) fn run_diff(
     args: &[OsString],
     paths: &[OsString],
 ) -> anyhow::Result<()> {
-    ensure_no_pending_read_only()?;
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
     let separator = crate::effective_has_separator();
     if let Some(raw_view) = view {
@@ -240,7 +239,6 @@ pub(crate) fn run_show(
     json: bool,
     object: Option<&OsStr>,
 ) -> anyhow::Result<()> {
-    ensure_no_pending_read_only()?;
     if let Some(raw_view) = view {
         let recovery = RecoveryRepository::open(".").context("repository is not adopted")?;
         let store = view_inspect::bound_store(&recovery);
