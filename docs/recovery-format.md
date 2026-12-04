@@ -2,7 +2,7 @@
 
 ## Status and compatibility
 
-The recovery sidecar format is currently version 4 and is experimental. Formats 1, 2, and 3 are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All recovery, local mutation, inspection, storage-management, verification, archiving, and delegated commands (`adopt`, `checkpoint [-m <label>]`, `status`, `oplog [--path]`, `restore --view <id|prefix> [--dry-run] [-- <path>...]`, path-scoped `restore`, `recover [--status | --rollback]`, `reset`, `undo`, `redo`, `add`, `clean`, `stash`, `commit`, `commit --amend`, `log`, `branch`, `switch`, `tag`, `diff [--view]`, `show [--view]`, `storage`, `gc`, `verify`, `sidecar export|import`, `merge`, `rebase`, `cherry-pick`, `revert`, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 4 stores. Plain `diff` and `show` (without `--view`) are read-only and do not open the store.
+The recovery sidecar format is currently version 4 and is experimental. Formats 1, 2, and 3 are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All recovery, local mutation, inspection, storage-management, verification, archiving, and delegated commands (`init`, `adopt`, `checkpoint [-m <label>]`, `status`, `oplog [--path]`, `restore --view <id|prefix> [--dry-run] [-- <path>...]`, path-scoped `restore`, `recover [--status | --rollback]`, `reset`, `undo`, `redo`, `add`, `rm`, `mv`, `clean`, `stash`, `commit`, `commit --amend`, `log`, `branch`, `switch`, `checkout`, `tag`, `diff [--view]`, `show [--view]`, `storage`, `gc`, `verify`, `sidecar export|import`, `merge`, `rebase`, `cherry-pick`, `revert`, `apply`, `am`, `worktree`, `bisect`, `range-diff`, the read-only plumbing passthroughs, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 4 stores. Plain `diff`/`show` (without `--view`), `completion`, `manpage`, and reading plumbing commands do not open the store.
 
 The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 4 keeps the format-3 binary view, operation, policy, pending, and CAS record layouts intact; it changes the top-level marker and the linked-worktree private-ref semantics. Format-3 views captured in a linked worktree could include another worktree's `refs/worktree/*`, `refs/bisect/*`, or `refs/rewritten/*`; format 4 captures only the current worktree's own private refs. Formats 1–3 are refused. The additive `.git/git2/horizon` pointer, the two reflog action tags below, and the additive `git2-operation\0\x02` labeled operation header do not change the format marker or existing record layouts; `v1` operations and tags 1–11 decode unchanged. Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
 
@@ -321,7 +321,7 @@ Operation kind codes:
 | --- | --- | --- |
 | `1` | Adoption baseline | None |
 | `2` | State imported from ordinary Git/external edits | None |
-| `3` | `git2` command (`checkpoint`, `restore` (view and path forms), `reset`, `add`, `clean`, `stash-push`, `stash-apply`, `stash-pop`, `stash-drop`, `commit`, `commit --amend`, `branch`, `switch`, `tag`, `undo`, `redo`, `merge`, `rebase`, `cherry-pick`, `revert`, `fetch`, `pull`, `push`, `remote`, `pre-hook`, `hooks`; rendered by `oplog` as `git2:<command>`) | One length-prefixed command byte string |
+| `3` | `git2` command (`checkpoint`, `restore` (view and path forms), `reset`, `add`, `rm`, `mv`, `clean`, `stash-push`, `stash-apply`, `stash-pop`, `stash-drop`, `commit`, `commit --amend`, `branch`, `switch`, `tag`, `undo`, `redo`, `merge`, `rebase`, `cherry-pick`, `revert`, `apply`, `am`, `worktree`, `bisect`, `fetch`, `pull`, `push`, `remote`, `pre-hook`, `hooks`; rendered by `oplog` as `git2:<command>`) | One length-prefixed command byte string |
 
 Timestamps are whole seconds relative to the Unix epoch. They are descriptive, not part of ordering; parent links define order. Times before the epoch are represented as negative values.
 
@@ -392,7 +392,7 @@ Without a keep flag, only unreachable records are deleted and no horizon is writ
 The transaction layer (`crates/git2-core/src/transaction.rs`) drives two pending-state formats under `.git/git2/pending/`:
 
 - a constrained 4-phase state machine (`Prepared -> Applying -> Finalizing -> Committed`) over 13 fixed primitive checked actions (`pending/active` + `pending/plan`) for local mutations;
-- a delegated subprocess journal (`PendingPhase::Delegated = 5`, `pending/delegated`) for `git`-delegated network, remote-tracking, and history mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`, `merge`, `rebase`, `cherry-pick`, `revert`, and other commands ported onto the generic delegation wrapper such as `am` and `apply`).
+- a delegated subprocess journal (`PendingPhase::Delegated = 5`, `pending/delegated`) for `git`-delegated network, remote-tracking, history, patch, worktree, and bisect mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`, `merge`, `rebase`, `cherry-pick`, `revert`, `apply`, `am`, `worktree add/remove/prune`, `bisect`).
 
 Version map for the three record kinds:
 
@@ -464,7 +464,7 @@ Tag 12 is executed immediately before the corresponding ref write. The line is t
 
 ### `pending/delegated` (`b"git2-delegated\0\x04"`)
 
-Whole record limit: 1 MiB (`MAX_OPERATION_BYTES`). Written and synced after capturing `before_view` and before spawning installed `git` for remote/network mutations and for delegated history commands (`merge`, `rebase`, `cherry-pick`, `revert`, and other commands ported onto the generic wrapper such as `am` and `apply`). Note that in-memory `PendingPhase::Delegated = 5` is reported by `git2 recover --status` whenever `pending/delegated` is present (there is no `pending/active` or `pending/plan` file for delegated transactions). `--continue` and `--skip` run inside the original pending record so the single appended operation keeps the original `before_view`; `--abort` rolls the record back byte-for-byte without calling the matching `git ... --abort`.
+Whole record limit: 1 MiB (`MAX_OPERATION_BYTES`). Written and synced after capturing `before_view` and before spawning installed `git` for remote/network mutations and for delegated history, patch, worktree, and bisect commands (`merge`, `rebase`, `cherry-pick`, `revert`, `apply`, `am`, `worktree add/remove/prune`, `bisect`). Note that in-memory `PendingPhase::Delegated = 5` is reported by `git2 recover --status` whenever `pending/delegated` is present (there is no `pending/active` or `pending/plan` file for delegated transactions). `--continue` and `--skip` run inside the original pending record so the single appended operation keeps the original `before_view`; `--abort` rolls the record back byte-for-byte without calling the matching `git ... --abort`.
 
 ```text
 magic:                    16 bytes ("git2-delegated\0\x04")
@@ -484,7 +484,7 @@ pseudo_state_count:       u64 (0..=16)
 end of record
 ```
 
-The pseudo-state section stores the exact pre-command bytes (or absence) of a bounded, fixed list of Git-dir files that recovery views do not capture: `ORIG_HEAD`, `FETCH_HEAD`, `BISECT_START`, `BISECT_LOG`, `BISECT_NAMES`, `BISECT_TERMS`, `BISECT_EXPECTED_REV`, `BISECT_ANCESTORS_OK`, `BISECT_HEAD`, `BISECT_FIRST_PARENT`, and `BISECT_RUN`. It is captured before `pending/delegated` is published and before Git runs. A marker other than `1`, a count above 16, an unsafe name, truncation (`truncated marker` / `truncated byte field`), or trailing bytes is corruption.
+The pseudo-state section stores the exact pre-command bytes (or absence) of a bounded, fixed list of Git-dir files that recovery views do not capture: `ORIG_HEAD`, `FETCH_HEAD`, `BISECT_START`, `BISECT_LOG`, `BISECT_NAMES`, `BISECT_TERMS`, `BISECT_EXPECTED_REV`, `BISECT_ANCESTORS_OK`, `BISECT_HEAD`, `BISECT_FIRST_PARENT`, `BISECT_RUN`, and `BISECT_RESET_WHEN_FOUND`. It is captured before `pending/delegated` is published and before Git runs. A marker other than `1`, a count above 16, an unsafe name, truncation (`truncated marker` / `truncated byte field`), or trailing bytes is corruption.
 
 Delegated recovery and rollback behavior:
 
