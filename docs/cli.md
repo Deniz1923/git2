@@ -22,8 +22,14 @@ git2 [-C <path>]... [-c <name>=<value>]... [--git-dir <path>] [--work-tree <path
 - `-C <path>` changes the process directory before dispatch, like `git -C`. It may be repeated; each value is relative to the previous one. An empty value is a no-op. A missing directory refuses with `cannot change to '<path>'` before any repository work.
 - `-c <name>=<value>` adds a configuration override. `-c <name>` means `name=true`; an empty name is refused (`empty configuration name in -c`) before any sidecar or repository write. Later occurrences win, and the overrides apply to repository discovery/`gix` reads, native identity/reflog/hook decisions, and delegated `git` children.
 - `--git-dir <path>` and `--work-tree <path>` select explicit Git metadata and working-tree paths. Command-line values win over `GIT_DIR` and `GIT_WORK_TREE`. When both are given they must agree with the worktree's `.git` link; when only `--work-tree` is given Git still discovers the repository from the current directory and refuses a worktree that belongs to a different repository.
-- `--no-pager` and `-p`/`--paginate` are accepted and recorded, but paging is not implemented yet. No command pipes output into a pager; non-TTY scripting output is unaffected.
-- Global options must appear before the subcommand, matching Git. The command context is also forwarded to delegated `git` children and opt-in hooks.
+- `--no-pager` and `-p`/`--paginate` control the automatic pager. `--no-pager` disables it; `-p`/`--paginate` forces it even when stdout is not a terminal. Without either flag, paging follows the per-command rules in [Color and pager](#color-and-pager). Global options must appear before the subcommand, matching Git.
+- Global options must appear before the subcommand, matching Git. The command context is also forwarded to delegated `git` children and opt-in hooks. Abbreviated long options are not expanded: an unknown prefix is a usage error (exit 2) before any repository write.
+
+### Color and pager
+
+Native renderers (`diff`, `log`, `show`, `status`, `oplog`, and interactive patches) emit Git-compatible ANSI color. `--color[=auto|always|never]` overrides the decision, `--no-color` disables it, and `--color` without a value means `always`. `auto` (the default) enables color only when stdout is a terminal and `TERM` is not `dumb`. Configuration is read in Git's order: `color.diff`, `color.status`, `color.interactive`, or `color.ui` for the command family, with per-slot overrides (`color.diff.meta`, `color.diff.old`, `color.diff.new`, `color.status.added`, `color.decorate.branch`, `color.interactive.prompt`, `log.graphColors`, and git2's own `git2.oplog.color.id`, `git2.oplog.color.kind`, `git2.oplog.color.summary`, `git2.oplog.color.message`). `--word-diff=color` implies color unless `--no-color` is given. Non-TTY output, `-z`, `--json`, and porcelain-only formats emit no escape bytes. `git2 branch` output is uncolored.
+
+The pager is automatic when stdout is a terminal. `diff`, `log`, `show`, and `oplog` page by default; `status` pages only when `pager.status` enables it. Selection follows Git: `pager.<command>` (with `false` disabling and any other value enabling or naming a command), then `GIT_PAGER`, `core.pager`, `PAGER`, and finally `less` (with `LESS=FRX` and `LV=-c` supplied when unset). An empty pager value or `cat` disables paging. `--no-pager` disables it and `-p`/`--paginate` forces it. A pager that quits early or a consumer that closes the pipe exits quietly: status `0` when a pager was used, otherwise `141` (`SIGPIPE`).
 
 ### Aliases
 
@@ -49,7 +55,7 @@ Structured exit codes across `git2`:
 
 Commands supporting `--json` (`schema_version: 1`, single-line canonical RFC 8259 JSON): `status`, `oplog`, `storage`, `gc`, `recover`, `verify`, `diff --stat` (with or without `--view`), `show --view`, `checkpoint`, `undo`, `redo`, `restore`, `merge`, `rebase`, `cherry-pick`, and `revert`. Every raw byte-oriented field (`path`, `source_path`, `command`, `head`, ref names/values, message labels, conflict paths, file content in `show --view --json`) encodes losslessly as `{"utf8": string | null, "hex": "<lowercase hex>"}`. Failures in `--json` mode emit `{"schema_version":1,"command":"...","ok":false,"error":{"code":"...","exit_code":<n>,"message":"...","recovery_commands":[...]}}` cleanly on stdout (plus `diverged_scopes`, `conflicts`, `tx_id`, or `restore_view` as applicable), with delegated Git stdio captured rather than leaking onto stdout.
 
-The supported repository commands are available on Unix builds. Linux is the tested target. Local commands need no installed `git` binary at runtime; delegated history, network, patch, worktree, bisect, range-diff, and plumbing commands do. Opt-in signing programs (`gpg`, `ssh-keygen`), a configured editor, and opt-in client hooks are the other external programs local commands may run.
+The supported repository commands are available on Unix builds. Linux is the tested target. Local commands need no installed `git` binary at runtime; delegated history, network, patch, worktree, submodule, bisect, range-diff, and plumbing commands do. Opt-in signing programs (`gpg`, `ssh-keygen`), a configured editor, a configured pager, and opt-in client hooks are the other external programs local commands may run.
 
 Non-bare SHA-1 and SHA-256 repositories are supported, including linked worktrees, `.git` files (`gitdir:` / `commondir`), `git init --separate-git-dir`, sparse checkouts with a regular index, and submodule gitlinks. Sparse indexes, partial/promisor clones, and mixed-hash repositories (`extensions.compatObjectFormat`) are refused before any write. In a linked worktree the private sidecar lives at `<git_dir>/git2/` (`.git/worktrees/<id>/git2/`), shared refs/objects come from the common dir, and any mutation that would move or delete a branch checked out in another worktree is refused. Plain `git worktree remove` deletes that worktree's sidecar; `git2 worktree remove` and `git2 worktree prune` archive it first unless `--discard-recovery` is given.
 
@@ -63,7 +69,7 @@ Native revision handling is shared through `git2-core::refs`, a gix-backed resol
 - `^`/`^N` parent selectors, `~N` first-parent steps, their combinations (`HEAD^2~1`), peel suffixes (`^{}`, `^{commit}`, `^{tree}`, `^{tag}`), message search (`^{/regex}` and `:/regex`), `<rev>:<path>`, index lookups (`:<path>`, `:0:<path>`), reflog selectors (`HEAD@{N}`, `main@{1}`, `@{-1}`), and upstream/push tracking selectors (`@{u}`, `@{upstream}`, `@{push}`);
 - revision sets (`A..B`, `A...B`, `^A`, `A^@`, `A^!`, and an omitted range side) for commands that take ranges. `A...B` includes both tips and excludes every merge base, matching `git rev-parse`.
 
-Refusals are explicit: a short name that exists as both a branch and a tag is refused (`ambiguous revision "x" matches both a branch and a tag`), an unborn `HEAD` reports `current branch <name> does not have any commits yet`, an unknown expression reports `unknown revision`, a range passed to a single-object command is refused, and a non-commit result requested as a commit reports `expected commit`. Native revision arguments must be UTF-8; delegated commands pass their arguments to installed Git unchanged. `git2 log` remains a bounded first-parent log and does not accept revisions.
+Refusals are explicit: a short name that exists as both a branch and a tag is refused (`ambiguous revision "x" matches both a branch and a tag`), an unborn `HEAD` reports `current branch <name> does not have any commits yet`, an unknown expression reports `unknown revision`, a range passed to a single-object command is refused, and a non-commit result requested as a commit reports `expected commit`. Native revision arguments must be UTF-8; delegated commands pass their arguments to installed Git unchanged. `git2 log` accepts revision sets and ranges, as documented under [`git2 log`](#git2-log).
 
 ## Pathspec syntax
 
@@ -73,7 +79,7 @@ Commands that take paths share `git2-core::pathspec`. Arguments are bytes interp
 - Supported magic: `:(top)`/`:/` (anchor at the worktree root), `:(exclude)`/`:!`/`:^` (subtract), `:(literal)` (no globbing), `:(glob)` (path-aware globs), `:(icase)` (ASCII case folding), and combinations of these.
 - Exclude-only pathspecs select everything not excluded. Each positive pattern that matches nothing is reported by the commands documented below; `--` separators are always accepted.
 - Empty and NUL-containing arguments are refused, as are paths that escape the worktree and literal `.git` metadata paths. Attribute pathspecs (`:(attr:...)`) and unknown magic are refused. Non-UTF-8 bytes match verbatim; `GIT_LITERAL_PATHSPECS` is honored.
-- Pathspecs are applied by `add`, `rm`, `restore`, `clean`, `status`, `diff`, `show`, `oplog --path`, and the path form of `checkout`.
+- Pathspecs are applied by `add`, `rm`, `restore`, `clean`, `status`, `diff`, `show`, `log`, `oplog --path`, and the path form of `checkout`.
 
 ## `git2 adopt`
 
@@ -165,7 +171,7 @@ Earlier formats 1–3 are refused untouched; format 4 keeps the format-3 view/op
 ## `git2 status`
 
 ```text
-git2 status [-z|--nul] [-M|--find-renames[=<n>]] [--] [<pathspec>...]
+git2 status [-z|--nul] [-M|--find-renames[=<n>]] [--json] [--color[=<when>]] [--no-color] [--] [<pathspec>...]
 ```
 
 Shows a path-sorted two-column status derived from HEAD → index and index → worktree comparisons.
@@ -191,6 +197,7 @@ Options:
 
 - `-z`, `--nul`: terminate each record with NUL. Path bytes are not quoted or transcoded and this is the required mode for robust scripting.
 - `-M`, `--find-renames[=<n>]`: detect staged renames between HEAD and the index. With no value the similarity threshold is Git's default 50%. Values follow Git's `parse_rename_score`: bare digits are a fraction of ten (`-M9` is 90%, `-M100` is 10%), a trailing `%` makes the number a literal percentage (`-M100%` requires an exact rename), and a `.` restarts the fraction (`-M.9` is 90%). A parsed score of zero (`-M0`, `-M0%`) falls back to the 50% default. An invalid value is refused by the argument parser.
+- `--color[=<when>]` / `--no-color`: color the two-column output. `-z` output is never colored. `status` does not page by default; set `pager.status` to enable a pager, and `-p`/`--paginate` still forces one.
 
 With `-M`, porcelain v1 renders a rename as `R  <source> -> <destination>`; with `-z` it renders `R  <destination>\0<source>\0`, and combined states such as `RM` are preserved. Non-`-z` output applies Git's full C-style quoting to **every** path field (spaces, tabs, newlines, control bytes, `"`, `\`, and bytes ≥ 0x80 become octal escapes) instead of writing raw bytes. Without `-M`, rewrite tracking is explicitly disabled: delete/add pairs are shown even when `status.renames` or `diff.renames` is set in config. Only HEAD→index rewrites are detected; index→worktree and intent-to-add renames are not, and no copy detection is exposed.
 
@@ -203,8 +210,9 @@ On an adopted repository, `status` first imports a changed current state as one 
 ```text
 git2 diff [--staged | --cached] [--stat[=<width>]] [--name-only | --name-status | --numstat | --raw]
           [--shortstat] [--summary] [-M[<n>]] [-C[<n>]] [--find-copies-harder] [--no-renames]
-          [-U<n>] [--word-diff[=plain|porcelain|none]] [--word-diff-regex <re>]
-          [--minimal | --histogram | --diff-algorithm <alg>] [-s|--no-patch] [--json]
+          [-U<n>] [--word-diff[=plain|porcelain|color|none]] [--word-diff-regex <re>]
+          [--minimal | --histogram | --diff-algorithm <alg>] [-s|--no-patch]
+          [--color[=<when>] | --no-color] [--json]
           [<commit> [<commit>]] [--] [<path>...]
 git2 diff --view <id|prefix> [<id|prefix>] [<format flags>] [--] [<path>...]
 ```
@@ -213,11 +221,12 @@ Prints a read-only Git-compatible diff to standard output. With `--view <id|pref
 
 Rich formatting options:
 
-- `--stat[=<width>]` (default 80 columns), `--shortstat`, `--summary`, `--name-only`, `--name-status`, `--numstat`, and `--raw` select Git's compact formats. `--json` is accepted only with `--stat` and emits the versioned diffstat report.
+- `--stat[=<width>]` uses the terminal width (or `COLUMNS`) and falls back to 80 columns; an explicit `--stat=<width>` wins. `--shortstat`, `--summary`, `--name-only`, `--name-status`, `--numstat`, and `--raw` select Git's compact formats. `--json` is accepted only with `--stat` and emits the versioned diffstat report.
 - `-M[<n>]`/`--find-renames[=<n>]` and `-C[<n>]`/`--find-copies[=<n>]` detect renames/copies; `--find-copies-harder` searches unchanged sources; `--no-renames` disables detection. Thresholds follow Git's `parse_rename_score` (bare digits are tenths, a trailing `%` is literal, `.` restarts the fraction, zero falls back to 50%). Without an explicit flag, `diff.renames` is honored.
-- `-U<n>`/`--unified <n>` changes context lines. `--word-diff[=plain|porcelain|none]` and `--word-diff-regex <re>` render word-level changes; `--word-diff=color` is refused.
-- `--minimal` and `--histogram` select a line algorithm; `--diff-algorithm myers|minimal|histogram` does the same by name. `--patience` is refused because the bundled engine does not implement it.
+- `-U<n>`/`--unified <n>` changes context lines. `--word-diff[=plain|porcelain|color|none]` and `--word-diff-regex <re>` render word-level changes; `--word-diff=color` implies color and still honors `--no-color`.
+- `--minimal` and `--histogram` select a line algorithm; `--diff-algorithm myers|minimal|histogram` does the same by name. `--patience` and `--diff-algorithm=patience` are refused because the bundled engine does not implement them.
 - `-s`/`--no-patch` suppresses patch and stat output. Binary detection honors `.gitattributes` `-diff`/`binary` as well as NUL in the first 8000 bytes.
+- `--color[=<when>]` / `--no-color` control ANSI color, and `diff` pages by default on a terminal unless `--no-pager`, `pager.diff`, or `GIT_PAGER` disables it.
 
 Arguments before `--` are disambiguated as Git does: a value that resolves as a revision (or stored view under `--view`) and does not exist as a path (or captured path in the base view) is a revision/view, a non-existing value with wildcard characters or pathspec magic starts the pathspec list, and a value that is both (or neither) is refused. After `--`, every value is a CWD-relative Git pathspec. Revisions use the shared [revision syntax](#revision-syntax).
 
@@ -228,13 +237,13 @@ Refusals include more than two commits (or more than one target view), `--staged
 ## `git2 show`
 
 ```text
-git2 show [<object>] [<format flags>]
-git2 show --view <id|prefix> [<path>] [--json]
+git2 show [<object>] [<format flags>] [--color[=<when>] | --no-color]
+git2 show --view <id|prefix|tag> [<path>] [--json]
 ```
 
 Prints a read-only inspection of the object named by `<object>` (default `HEAD`), or—with `--view <id|prefix>`—inspects a saved recovery view directly from `.git/git2/`. With `--view` and no `<path>`, it prints the view's `HEAD`, index ID, refs, captured file list (`<mode> <12-hex-cas> <path>`), and retained-object count; with `--view <id|prefix> <path>`, it streams the verified raw captured file bytes (or symlink target) to standard output, refusing directories and missing paths. Without `--view`, a commit prints the canonical header (including `Merge:` for merges), author and date, four-space-indented message, then a patch. Merge commits print Git's dense combined diff by default; `-m` prints a separate patch against each parent, `--first-parent` compares only the first parent, `--cc` forces the combined form, and `-s`/`--no-patch` suppresses it. An annotated tag prints its own header, tagger/date, and message before the peeled target; trees list immediate entry names with a trailing `/` for subtrees; blobs print raw bytes.
 
-Commit formatting accepts `--oneline`, `--format <format>` (`%H`, `%h`, `%s`, `%an`, `%ae`, `%ad`, `%n`, `%%`), and the full diff formatting/rename/copy/word-diff flags documented under [`git2 diff`](#git2-diff), including `--stat`, `--name-only`, `--name-status`, `--numstat`, `--raw`, `--summary`, `--shortstat`, `-M`, `-C`, `-U`, and `--word-diff`. `--json` is accepted only with `--view`.
+Commit formatting accepts `--oneline`, `--format <format>` (`%H`, `%h`, `%s`, `%an`, `%ae`, `%ad`, `%n`, `%%`), and the full diff formatting/rename/copy/word-diff flags documented under [`git2 diff`](#git2-diff), including `--stat`, `--name-only`, `--name-status`, `--numstat`, `--raw`, `--summary`, `--shortstat`, `-M`, `-C`, `-U`, `--word-diff`, and `--color`/`--no-color`. `--json` is accepted only with `--view`. On a terminal, `show` pages by default unless `--no-pager`, `pager.show`, or `GIT_PAGER` disables it.
 
 The argument accepts the shared [revision syntax](#revision-syntax), including `HEAD`, branches, tags, full or abbreviated object IDs, `~N`, `HEAD^{tree}`, and `HEAD:path`. Output is raw bytes on standard output; the command never mutates Git state and works in repositories that were never adopted.
 
@@ -252,8 +261,9 @@ With `--op`, requires an adopted repository and resolves the operation by full I
 ## `git2 restore`
 
 ```text
-git2 restore --view <id|prefix> [--dry-run] [-- <path>...]
+git2 restore --view <id|prefix|tag> [--dry-run] [-- <path>...]
 git2 restore [--staged] [--worktree] [-s|--source <rev>] [--dry-run] [--] <path>...
+git2 restore [-p|--patch] [-s|--source <rev>] [--] <path>...
 ```
 
 `--view` selects either whole-view recovery (when `<path>...` is omitted) or surgical worktree recovery of specific captured paths from `<id|prefix>` (when `-- <path>...` is given); `--view` is mutually exclusive with `--staged`, `--worktree`, and `--source`. The non-`--view` path form restores CWD-relative pathspecs from the index, `HEAD`, or a revision.
@@ -263,6 +273,7 @@ Options:
 - `--view <id|prefix>`: target recovery view to preview or apply. Accepts the full 64-character lowercase-hex ID or a unique prefix of at least 8 hexadecimal characters (uppercase is normalized). Unknown, non-hex, too-short, and ambiguous prefixes are refused before any change; output still reports the resolved full ID. When combined with `-- <path>...`, only files present in `<id|prefix>` matching those pathspecs are restored into the working tree (including uncommitted and non-ignored untracked files), leaving unrelated modified files, newer files under a directory pathspec, `.git/index`, `HEAD`, and refs untouched while verifying only the target CAS payloads and recording an undoable `git2:restore --view <id> -- <paths>` operation (`restored <N> path(s) from view <source> at view <after> as operation <op>`). Unmatched pathspecs, D/F collisions with live files, skip-worktree entries, gitlink collisions, and live-ignored targets are refused before writes.
 - `--staged`: restore index entries for the matched paths (source defaults to `HEAD`).
 - `--worktree`: restore worktree files for the matched paths (source defaults to the index). With neither flag, `--worktree` is implied.
+- `-p`, `--patch`: interactively choose hunks. With no `--staged`/`--worktree` flag the worktree is restored; `--staged` unstages selected hunks and `--staged --worktree` restores both. The selected hunks are applied in one journaled `git2:restore` operation after a single pre-operation capture, so `git2 undo` restores the index and worktree exactly. `-s`/`--source` selects the source revision as usual. See [Interactive patch mode](#interactive-patch-mode).
 - `-s`, `--source <rev>`: revision whose tree supplies restored blobs (commit, annotated tag, tree, optional `~N`).
 - `--dry-run`: validate the plan and emit one single-line byte-safe (`\"...\"`-escaped when needed) change line per affected object, worktree path, index, ref, `packed-refs`, or `HEAD`, writing nothing. Prints `no changes` for an empty plan.
 
@@ -299,10 +310,13 @@ Modes:
 
 A delegated rollback (including `--abort` on history, patch, worktree, or bisect conflicts) first checks whether it would change a branch checked out in another worktree. If so, it refuses and leaves the Git state available to continue. Otherwise, it normalizes an undecodable, split/sparse, unmerged, or `REUC`-carrying index back to the exact raw index bytes of the durable `before` view, then removes transient conflict state (`MERGE_HEAD`, `MERGE_MSG`, `MERGE_MODE`, `AUTO_MERGE`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `REBASE_HEAD`, `MERGE_AUTOSTASH`, `SQUASH_MSG`, `MERGE_RR`, and `rebase-merge/`, `rebase-apply/`, `sequencer/`). It restores the delegated record's captured pseudo-state bytes (`ORIG_HEAD`, `FETCH_HEAD`, and the `BISECT_*` set, including `BISECT_LOG`), removing files that were absent before the command. Rerere data under `rr-cache/` is never deleted. Reflog appends at the pending cursor are replay-aware and torn tails are repaired. In a linked worktree, `recover` walks `.git` files and `commondir` to find that worktree's sidecar; other worktrees are untouched.
 
+A crash rollback of a delegated record saves the live pre-rollback state first: when it differs from the recorded `before` view, it is captured as a restorable view and pinned by a `rollback-<16-hex-txid>` tag before any action is reversed, and the command prints `saved the pre-rollback live state as view <id>; restore it with git2 restore --view <id>`. Explicit `git2 <kind> --abort` is not a crash rollback: it preserves untracked files the user created while resolving conflicts, matching Git. Rollback refuses before writing on a foreign Git lock, a moved recovery `HEAD`, a branch checked out in another worktree, a missing or corrupt `before` view, or a created worktree/submodule worktree that still holds local changes or nested history; the error names the obstacle so it can be resolved and the rollback retried.
+
 ## `git2 oplog`
 
 ```text
 git2 oplog [-n|--max-count <n>] [--oneline] [--kind <kind>] [--since <time>] [--path <path>...]
+           [--json] [--color[=<when>] | --no-color]
 ```
 
 Requires an adopted repository. When no transaction is pending, it imports external changes if needed (retaining the current Git object closure, like `status` and `checkpoint`), then prints immutable operations newest first. When a pending transaction exists, it prints a warning to standard error, skips external-change import, and displays the last durable history read-only. The walk is horizon-aware: a `git2 gc` collection stops the parent chain at the oldest kept operation rather than reporting a pruned parent as corruption.
@@ -314,6 +328,7 @@ Options:
 - `--since <time>`: inclusive lower bound as Unix seconds (including negative values), `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ` (UTC). Invalid dates and overflowing numbers are refused.
 - `--path <pathspec>...`: filter to operations whose before/after transitions added, modified, or removed a worktree file or semantic index entry matching the shared CWD-relative Git pathspec syntax.
 - `--oneline`: print `<12-hex-id> <unix-seconds> <kind> <summary>` (plus ` # <message>` when an operation carries a `v2` label) for scripting.
+- `--color[=<when>]` / `--no-color`: color IDs, kinds, summaries, and labels using the `git2.oplog.color.*` slots. `oplog` pages by default on a terminal; `--json` output is never colored or paged.
 
 Default output keeps the immutable record line and adds the summary line (plus `  message: <label>` when a `v2` label is present):
 
@@ -338,7 +353,7 @@ Kinds currently include:
 - `git2:commit`, emitted by `git2 commit`; `git2:commit --amend` for amends;
 - `git2:branch ...`, `git2:switch ...`, `git2:tag ...`, emitted by branch, switch, and tag mutations (all undoable via `git2 undo`; `checkout` forwards to these and never has its own kind);
 - `git2:merge ...`, `git2:rebase ...`, `git2:cherry-pick ...`, `git2:revert ...`, emitted by delegated history commands;
-- `git2:apply ...`, `git2:am ...`, `git2:worktree ...`, and `git2:bisect ...`, emitted by the corresponding delegated commands when the captured view changes;
+- `git2:apply ...`, `git2:am ...`, `git2:worktree ...`, `git2:submodule ...`, and `git2:bisect ...`, emitted by the corresponding delegated commands when the captured view changes (`rebase -i` records `git2:rebase -i ...`);
 - `git2:fetch ...`, `git2:pull ...`, `git2:remote remove|rename ...` (undoable via `git2 undo`), with any embedded URL credentials (`scheme://user:pass@host`) redacted as `***`;
 - `git2:push ...`, emitted when local tracking refs move during `git2 push` (explicitly refused by `git2 undo`);
 - `git2:undo` and `git2:redo`;
@@ -351,6 +366,7 @@ An unchanged `checkpoint` does not append a new operation, so repeated identical
 
 ```text
 git2 add [--all] [--] [<path>...]
+git2 add [-p|--patch] [--] [<path>...]
 ```
 
 Requires an adopted repository and stages changes to `.git/index` transactionally (writing newly staged loose blobs before updating `index` via `.git/index.lock` and appending one `git2:add` operation).
@@ -363,6 +379,11 @@ Behavior:
 - applies built-in `.gitattributes` / `core.autocrlf` / `core.eol` text-to-Git conversions via `gix`, preserves executable bits and raw symlink targets without filtering;
 - refuses active external `filter=` clean/process drivers, non-UTF-8 `working-tree-encoding`, ignored explicit targets (no `--force` in v0.1), nested `.git` directories, special entries, and pre-existing foreign `.git/index.lock` files without touching Git state;
 - a pathspec naming a populated submodule stages its current `HEAD` as a gitlink (`160000`), like `git add <sub>`; `--all` stages gitlink bumps and never stages deletions for skip-worktree files, and paths outside the sparse-checkout cone are refused.
+- `-p`/`--patch` displays each file's unified diff and asks per hunk or per file-mode change. It supports `y`/`n`/`q`/`a`/`d`, `s` to split a hunk, `e` to edit the hunk in `$GIT_EDITOR`/`core.editor`, `p`/`P` to reprint, and `?` for help. Selected hunks are staged in one index transaction after a complete pre-operation capture; a quit with no selection writes nothing. CRLF conversion, byte-unsafe paths, and the pathspec rules above apply.
+
+### Interactive patch mode
+
+`git2 add -p` and `git2 restore -p` share one line-based prompt engine. For `add`, the prompt is `Stage this hunk`; for `restore`, it is `Discard this hunk from worktree`, `Unstage this hunk`, or `Discard this hunk from index and worktree`, matching Git. Git's `j`/`J`/`k`/`K`/`g`/`/` navigation keys are not implemented; the remaining prompt letters are shown in the prompt. Prompts and patches are colored only when stdout is a terminal and color is enabled; patch mode never starts a pager. Every completed session is one journaled operation (`git2:add ...` or `git2:restore ...`), so `git2 undo` and crash recovery cover the whole selection. An empty selection appends no operation.
 
 ## `git2 rm`
 
@@ -476,15 +497,31 @@ Hooks (opt-in):
 ## `git2 log`
 
 ```text
-git2 log [-n|--max-count <n>]
+git2 log [--all] [--branches] [--tags] [--remotes] [-n|--max-count <n>] [--skip <n>]
+         [--oneline] [--abbrev-commit|--no-abbrev-commit] [--abbrev <n>]
+         [--decorate[=short|full|auto|no]] [--no-decorate] [--graph]
+         [--stat] [-p|--patch] [--name-only] [--name-status] [-M[<n>]] [--no-renames]
+         [--author <re>] [--committer <re>] [--grep <re>] [--all-match] [-i|--regexp-ignore-case]
+         [--since|--after <date>] [--until|--before <date>]
+         [--first-parent] [--merges] [--no-merges] [--reverse] [--topo-order] [--date-order]
+         [--full-history] [--pretty[=<format>]] [--format <format>] [--date <mode>]
+         [--color[=<when>] | --no-color] [<revision>...] [-- <pathspec>...]
 ```
 
-Reads bounded first-parent commit history starting from `HEAD` (default `50`, maximum `10000`).
+Read-only commit history. With no revision arguments it walks from `HEAD`; `--all`, `--branches`, `--tags`, and `--remotes` add roots, and several tips or revision sets (`A..B`, `A...B`, `^A`, omitted range sides) select the walked set. `-n`/`--max-count` and `--skip` bound the selected commits after filtering. History follows every parent; `--first-parent` follows only first parents, `--merges`/`--no-merges` filter by parent count, and `--reverse` reverses the final output. The default order matches Git (children before parents), and `--topo-order`/`--date-order` request Git's topological orderings. `--full-history` disables Git's default TREESAME history simplification.
 
-Behavior:
+Arguments before `--` are disambiguated like `git log`: a value that resolves as a revision and is not an existing path is a revision, a pathspec-looking value that does not resolve is a path, and a value that is both (or neither) is refused with Git's `ambiguous argument` wording. After `--`, every value is a CWD-relative Git pathspec using the shared [pathspec syntax](#pathspec-syntax). Pathspecs apply Git's default history simplification unless `--full-history` is given. Byte-unsafe and leading-`-` paths are supported.
 
-- prints commit ID, author, formatted date/offset, and indented message payload byte-safely to standard output;
-- refuses pending transactions, counts above `10000`, unborn `HEAD`, parent cycles, or missing/corrupt parent commits rather than silently truncating history.
+Formatting and filtering:
+
+- `--oneline` prints the abbreviated commit ID and subject. `--abbrev-commit` abbreviates built-in headers, `--no-abbrev-commit` prints full IDs on the oneline header, and `--abbrev <n>` sets the width (default 7).
+- `--decorate[=short|full|auto|no]` and `--no-decorate` control ref decorations. Without an explicit flag, `log.decorate` is honored; otherwise decorations are `short` only when stdout is a terminal.
+- `--stat`, `-p`/`--patch`, `--name-only`, and `--name-status` render changes per commit using the shared diff engine. `-M[<n>]` enables rename detection and `--no-renames` disables it. `--graph` draws Git's ASCII graph; a diffstat uses the terminal width and is narrowed by the graph prefix width.
+- `--author`, `--committer`, and `--grep` take byte-regex patterns (OR within a category, `--all-match` requires every category to match, `-i` ignores case). `--since`/`--until` accept the same absolute, Unix, ISO, and relative dates as `oplog --since`.
+- `--pretty[=<format>]`/`--format <format>` select `oneline`, `short`, `medium` (the default), `full`, `fuller`, `raw`, `format:<template>`, or `tformat:<template>`. The template supports `%H`, `%h`, `%T`, `%t`, `%P`, `%p`, `%an`, `%ae`, `%ad`, `%ar`, `%at`, `%ai`, `%aI`, committer equivalents, `%s`, `%b`, `%B`, `%d`, `%D`, `%n`, `%xNN`, and `%%`; `format:` uses separator semantics (the template supplies line breaks) and `tformat:` terminates each entry with a newline. `--date` selects `default`, `iso`, `iso-strict`, `relative`, `local`, `short`, `raw`, or `unix`.
+- `--color[=<when>]`/`--no-color` color the header, decorations, graph, patch, and stat according to `color.diff.*`, `color.decorate.*`, and `log.graphColors`. `log` pages by default on a terminal.
+
+`git2 log` refuses a pending transaction, unborn `HEAD`, malformed arguments, invalid dates, and unsupported combinations before writing anything. It never mutates Git state or the sidecar, and it works in repositories that were never adopted.
 
 ## `git2 branch`
 
@@ -499,7 +536,7 @@ Requires an adopted repository for mutating operations (listing is read-only) an
 
 Behavior:
 
-- listing reads both loose `refs/heads/` and `.git/packed-refs`, marking the active branch (or `(HEAD detached at <short-id>)`) with `*`, and `-v` appends the 7-character OID and commit subject;
+- listing reads both loose `refs/heads/` and `.git/packed-refs`, marking the active branch (or `(HEAD detached at <short-id>)`) with `*`, and `-v` appends the 7-character OID and commit subject; branch listing is not colored;
 - create resolves `<start-point>` (default `HEAD`, supporting branches, tags with annotated tag peeling, 40-hex commit IDs, and `~N`) and refuses invalid names, duplicates, D/F ref collisions, and foreign ref locks;
 - delete handles both loose and packed branches (refusing to delete the branch checked out at `HEAD` or targeted by another symbolic ref; `-d` verifies full ancestry reachability from `HEAD` across merge commits while `-D` deletes unmerged branches cleanly with full object rehydration on `git2 undo`);
 - rename updates loose/packed refs, D/F swaps (`a` ↔ `a/b`), and `HEAD` when renaming the current branch;
@@ -685,7 +722,7 @@ Only full object IDs are accepted (40 hex for SHA-1, 64 hex for SHA-256).
 
 ## Delegated history commands (require installed `git`)
 
-These commands validate preconditions locally, import external changes, write `pending/delegated` with redacted command text, then delegate the conflict-prone work to installed `git` with strict argv, `-c protocol.ext.allow=never`, and non-interactive editors (`GIT_EDITOR=true`, `GIT_SEQUENCE_EDITOR=true`, `GIT_MERGE_AUTOEDIT=no`). A clean result captures an after-view and appends one undoable `git2:<kind> ...` operation. A conflict leaves the pending record active, prints the unmerged paths as raw bytes on standard error with next steps, and **exits 1**:
+These commands validate preconditions locally, import external changes, write `pending/delegated` with redacted command text, then delegate the conflict-prone work to installed `git` with strict argv, `-c protocol.ext.allow=never`, and non-interactive editors (`GIT_EDITOR=true`, `GIT_SEQUENCE_EDITOR=true`, `GIT_MERGE_AUTOEDIT=no`) unless an interactive rebase inherits them. The child runs in the caller's directory where relative operands matter (submodule and patch commands); history commands take revisions and run at the repository root. A clean result captures an after-view and appends one undoable `git2:<kind> ...` operation. A conflict leaves the pending record active, prints the unmerged paths as raw bytes on standard error with next steps, and **exits 1**:
 
 ```text
 <kind> <detail> stopped with conflicts in:
@@ -710,13 +747,26 @@ Fast-forward or `--no-ff` merge commits are recorded as one undoable operation. 
 ### `git2 rebase`
 
 ```text
-git2 rebase <upstream>
-git2 rebase --onto <newbase> <upstream>
-git2 rebase --continue
-git2 rebase --abort
+git2 rebase [--onto <newbase>] [--json] <upstream> [<branch>]
+git2 rebase -i [--autosquash] [-x|--exec <cmd>]... [--root] [--update-refs]
+              [-r|--rebase-merges[=<mode>]] [--onto <newbase>] [<upstream> [<branch>]]
+git2 rebase --continue | --abort | --skip | --edit-todo
 ```
 
-Runs a non-interactive rebase. Each `--continue` may stop again at a later commit; the record stays pending until Git finishes, then one operation is appended with the original pre-rebase view. `--onto` replays onto `<newbase>`.
+Runs a rebase through installed Git. A non-interactive rebase with no `-i` behaves as before: `--onto` replays onto `<newbase>`, an optional `<branch>` is checked out first, and each `--continue` may stop again at a later commit. The record stays pending until Git finishes, then one operation is appended with the original pre-rebase view.
+
+`-i`/`--interactive` leaves the user's normal `GIT_SEQUENCE_EDITOR` and `GIT_EDITOR` in place (no non-interactive editor variables), so the todo list is edited exactly as Git would edit it. `--autosquash` moves `fixup!`/`squash!` commits under their target (as in Git, it requires `-i`), `-x`/`--exec <cmd>` inserts `exec <cmd>` after each entry, `--root` rebases all reachable commits to the root, `--update-refs` moves local branches that point at rebased commits, and `-r`/`--rebase-merges[=<mode>]` preserves merge commits (`--rebase-merges=rebase-cousins` forwards a mode). `--onto <newbase> <upstream>` and an optional trailing `<branch>` are supported.
+
+Interactive stops are explicit:
+
+- a conflict prints the raw unmerged paths, keeps `pending/delegated` active, and exits 1; resolve in Git and run `--continue`, or run `--abort`;
+- an `edit` (or `break`) stop exits 0 like Git, keeps the pending record and `.git/rebase-merge/`, and `--continue` resumes; native `git2 commit --amend` is refused during the stop with a hint to use `git commit --amend`;
+- `--skip` drops the current patch and continues;
+- `--edit-todo` opens the sequence editor and keeps the pending rebase; it prints that the rebase is still active;
+- `--abort` restores the exact pre-rebase view, including untracked files, without running `git rebase --abort`;
+- `--quit` is refused because it would orphan the pending record; use `--abort` or ordinary `git rebase --quit`.
+
+A finished interactive rebase records one undoable `git2:rebase -i ...` operation whose `before_view` is the original pre-rebase state. `--json` cannot be combined with `-i` or `--edit-todo` (exit 2) because the interactive session writes to the terminal; a non-interactive rebase keeps the usual `--json` outcome.
 
 ### `git2 cherry-pick`
 
@@ -807,6 +857,28 @@ git2 bisect run <cmd>...
 Mutating steps (`start`, marks, `skip`, `reset`, `replay`, `run`) require an adopted repository, refuse a pending transaction or an in-progress Git operation, validate positional revisions as commits before any write, and run through `pending/delegated` as one undoable `git2:bisect ...` operation whenever the checkout/view changes. `--no-checkout` prepares a session without moving `HEAD`; `--first-parent` limits Git's walk; custom `--term-old`/`--term-new` terms are supported. `bisect run` inherits stdio so script output is visible; interrupting it leaves `pending/delegated` active for `git2 recover --rollback`.
 
 Read-only `log`, `terms`, `visualize`, and `view` are plain Git passthroughs. The delegated record snapshots the `BISECT_*` files (`BISECT_START`, `BISECT_LOG`, `BISECT_NAMES`, `BISECT_TERMS`, `BISECT_EXPECTED_REV`, `BISECT_ANCESTORS_OK`, `BISECT_HEAD`, `BISECT_FIRST_PARENT`, `BISECT_RUN`, `BISECT_RESET_WHEN_FOUND`) as pseudo-state, so rollback restores the byte-identical session and the previous checkout. `refs/bisect/*` are captured in the recovery view. Refused: unadopted repositories, invalid revisions, empty/NUL log-file or command arguments, `refs/git2/` tokens, and missing `git`. Native commands such as `status` and `commit` keep working during a session.
+
+## `git2 submodule`
+
+```text
+git2 submodule status [<git submodule status args>...]
+git2 submodule summary [<git submodule summary args>...]
+git2 submodule init [<git submodule init args>...]
+git2 submodule sync [<git submodule sync args>...]
+git2 submodule add [<git submodule add args>...] <repository> [<path>]
+git2 submodule update [<git submodule update args>...] [--] [<path>...]
+```
+
+Delegates to installed Git with strict argv and the caller's directory, so relative URLs and paths mean what Git expects. All forms require installed `git`.
+
+- `status` and `summary` are read-only passthroughs. `init` and `sync` only write `.git/config`; they are outside recovery views and are not undoable.
+- `add` is a superproject mutation recorded in `pending/delegated`. It refuses `ext::` URLs, NUL bytes, private `refs/git2`/`.git/git2` tokens, an existing worktree target, an existing `.git/modules/<name>` unless `--force`, a pending transaction, and an in-progress Git operation before running. `--name` (and Git's `--reference`, `--depth`, `--branch`, `--jobs`) are understood when locating the repository and path. On success it prints `submodule add at view <id> as operation <op>` and notes that nested contents are outside recovery views.
+- `update` is also a superproject mutation recorded in `pending/delegated`. It refuses `ext::` URLs in `.gitmodules`/config, a symlinked submodule path, and any targeted checked-out submodule with uncommitted changes before Git runs (nested worktree contents are not captured, so an update could overwrite them). Arguments such as `--init`, `--recursive`, `--remote`, and explicit paths are forwarded; with no path arguments every index gitlink is a target.
+- `foreach`, `deinit`, and `absorbgitdirs` are refused: they run arbitrary commands or delete/move nested repository history that git2 cannot restore.
+
+Nested repository contents (`.git/modules/<name>` and the checked-out submodule files) are outside recovery views. `git2 undo` and `git2 recover --rollback` restore only the superproject (`index`, `.gitmodules`, gitlink, and refs). For an `add`, rollback may remove the worktree the command created when its `.git` file points inside `.git/modules` and the checkout is disposable; it always keeps `.git/modules/<name>`, so the nested history survives. Re-adding later needs `git2 submodule add --force` (or manual removal of the module directory). The command prints that note. A worktree with local commits, uncommitted changes, a missing absorbed `.git` file, or a `.git` directory is refused rather than deleted.
+
+`submodule status`/`summary` output, exit status, and arguments are Git's. `git2 status` still reports gitlinks as opaque pinned pointers.
 
 ## Read-only plumbing passthroughs (require installed `git`)
 

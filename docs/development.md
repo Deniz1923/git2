@@ -30,6 +30,7 @@ git --version
 │   │   │   ├── branch.rs
 │   │   │   ├── checkout.rs
 │   │   │   ├── clean.rs
+│   │   │   ├── color.rs
 │   │   │   ├── commit.rs
 │   │   │   ├── consistency.rs
 │   │   │   ├── context.rs
@@ -43,11 +44,13 @@ git --version
 │   │   │   ├── init.rs
 │   │   │   ├── json.rs
 │   │   │   ├── log.rs
+│   │   │   ├── log_graph.rs
 │   │   │   ├── mv.rs
 │   │   │   ├── network.rs
 │   │   │   ├── object.rs
 │   │   │   ├── oplog.rs
 │   │   │   ├── patches.rs
+│   │   │   ├── patch.rs
 │   │   │   ├── paths.rs
 │   │   │   ├── pathspec.rs
 │   │   │   ├── plumbing.rs
@@ -77,6 +80,7 @@ git --version
 │   │   │   ├── status.rs
 │   │   │   ├── store.rs
 │   │   │   ├── store/packed.rs
+│   │   │   ├── submodule.rs
 │   │   │   ├── switch.rs
 │   │   │   ├── tag.rs
 │   │   │   ├── trace.rs
@@ -92,13 +96,15 @@ git --version
 │   │       ├── fixtures/
 │   │       └── integration/
 │   │           ├── main.rs
-│   │           └── ... (42 test modules in one harness binary)
+│   │           └── ... (45 test modules in one harness binary)
 │   └── git2-cli/
 │       ├── src/
 │       │   ├── main.rs
 │       │   ├── cli.rs
+│       │   ├── color.rs
 │       │   ├── failpoints.rs
 │       │   ├── json_out.rs
+│       │   ├── pager.rs
 │       │   └── commands/
 │       │       ├── mod.rs
 │       │       ├── debug.rs
@@ -111,7 +117,7 @@ git --version
 │       └── tests/
 │           └── integration/
 │               ├── main.rs
-│               └── ... (39 test modules in one harness binary)
+│               └── ... (44 test modules in one harness binary)
 ├── docs/
 ├── fuzz/
 │   ├── Cargo.toml
@@ -133,10 +139,11 @@ Module responsibilities:
 - `branch`: native `branch` listing, creation, merge-guarded/force deletion, and D/F-safe renaming over the pending journal;
 - `checkout`: ref-side helpers for the strict CLI `checkout` shim (local-branch detection, remote-tracking DWIM refusal, previous-branch reflog lookup);
 - `clean`: dry-run/force planning, refusals, Git-format lines, and journaled removal of non-ignored untracked files;
+- `color`: Git-compatible color value parsing (attributes, ANSI/256/RGB), `ColorWhen` resolution, and palette defaults/overrides for diff, status, decorations, graph, interactive prompts, and `oplog`;
 - `commit`: native `commit -m` tree/commit/ref construction over the 4-phase journal, with signing, editor/message cleanup, and hook options;
 - `consistency`: foreign-lock refusal, cheap pre/post fingerprints, bounded-retry helpers, and pre-`Applying` worktree re-verification;
 - `context`: process-wide global options (`-C`/`-c`/`--git-dir`/`--work-tree`/pager) shared by discovery, local commands, and delegated children;
-- `delegate`: generic strict-argv delegated mutation wrapper with revision pre-checks, continue/skip/abort lifecycles, and undo capture;
+- `delegate`: generic strict-argv delegated mutation wrapper with revision pre-checks, caller-directory support, continue/skip/abort/edit-todo lifecycles, and undo capture;
 - `diff`: read-only tree/index/worktree diff engine with unified/stat/name-status/numstat/raw/word/combined formats, plus Git-style revision/path disambiguation;
 - `editor`: Git-order editor resolution and message-file launch for `commit`, amend, and annotated tags;
 - `fuzz_targets`: panic-free decoding entrypoints for the 9 binary and JSON codecs used by `fuzz/` and `codec_fuzz_smoke`;
@@ -145,12 +152,14 @@ Module responsibilities:
 - `hooks`: opt-in hook resolution, strict-argv execution with Git's hook environment, and pre/post-hook snapshots;
 - `init`: native non-bare repository creation/reinitialization and optional adoption, with create-new/fsync/rename writes;
 - `json`: zero-dependency RFC 8259 canonical JSON encoder and bounded parser (`schema_version = 1`, byte-safe `{utf8, hex}` fields);
-- `log`: bounded first-parent history traversal from `HEAD`;
+- `log`: rich history traversal (all parents, revision sets, TREESAME simplification, filters, ordering) and Git-compatible plain/pretty/decorated/patch/stat output;
+- `log_graph`: ASCII commit-graph layout used by `log --graph`;
 - `mv`: native journaled file/directory moves with Git-compatible messages, safety refusals, and undo;
 - `network`: `clone`, `fetch`, `pull`, and `push` via strict `git` argv delegation, credential redaction, and `pending/delegated` transactions;
 - `object`: byte-safe Git object model and codecs (blob, tree, commit, annotated tag) with format-aware OIDs/hashing for SHA-1 and SHA-256;
 - `oplog`: read-only history queries, filters, `--since` parsing, and before/after change summaries;
 - `patches`: delegated `apply`, read-only `format-patch`, and conflict-recoverable `am` with `--quit`/`-i` refusals;
+- `patch`: shared interactive hunk selection for `add -p` and `restore -p` (splitting, manual editing, colored prompts) committed as one journaled operation;
 - `paths`: descriptor-relative, no-follow worktree & metadata path operations, streaming capture primitives, and scope-aware resolution to the worktree git dir or common dir;
 - `pathspec`: shared Git pathspec parsing/matching (globs, magic, `GIT_LITERAL_PATHSPECS`, per-pattern unmatched tracking, escape/`.git` refusal);
 - `plumbing`: the 13 read-only/script Git passthroughs with destructive/remote-execution refusals and no recovery journal;
@@ -171,18 +180,19 @@ Module responsibilities:
 - `signing`: `gpg.format` signer resolution, strict-argv `gpg`/`ssh-keygen` invocation, and signature embedding;
 - `stage`: native `add` literal/pathspec staging with built-in EOL conversion;
 - `stash`: `stash push`/`list`/`show`/`apply`/`pop`/`drop`, Git-compatible stash commits, three-way apply, stash reflog parsing/rewrite, and journaled execution;
+- `submodule`: delegated `submodule status`/`summary`/`init`/`sync`/`add`/`update`, with superproject-only recovery, created-path rollback guards, `ext::` refusal, and dirty-target checks;
 - `statcache`: versioned, bounded, digest-checked rebuildable stat-cache codec and lookup/refresh logic for incremental scans;
 - `status`: merged HEAD/index/worktree status model with optional rename detection, C-style quoting, format-aware submodule status, and pathspec filtering;
 - `store` / `store::packed`: loose object I/O, bounded packed-object reads, and incremental loose-object rehydration;
 - `switch`: native 2-tree `switch` (`-c` / `-C` / `--detach`) with dirty-worktree overwrite protection and `post-checkout`;
 - `tag`: native lightweight and annotated `tag` listing, creation (optionally signed), editor messages, and deletion;
 - `trace`: zero-overhead, thread-scoped runtime trace capture for exporting TLA+ protocol sequences from failpoint/recovery suites;
-- `transaction` (`codec`, `delegated`): pure pending/plan/delegated binary codecs, 4-phase pending journal, crash recovery, 13 checked primitive actions including reflog appends, delegated conflict/rollback lifecycle, and v4 pseudo-state snapshots;
+- `transaction` (`codec`, `delegated`): pure pending/plan/delegated binary codecs, 4-phase pending journal, crash recovery, 13 checked primitive actions including reflog appends, delegated conflict/rollback lifecycle, v5 created paths, and bounded pseudo-state snapshots;
 - `undo`: semantic-index `undo` / redo over completed operations with actionable divergence refusals;
 - `verify`: strictly read-only integrity audit of `.git/git2/` records, chains, horizons, pending state, and retained Git object closures;
 - `view_inspect`: read-only `show --view` and `diff --view` inspection directly over `.git/git2/` CAS payloads;
 - `worktree`: delegated `worktree add` with adoption, verified sidecar archiving on `remove`/`prune`, and admin passthroughs;
-- CLI `main`/`commands/docs`: parsing, global context/alias dispatch, output, orchestration, completions, and manpage generation.
+- CLI `main`/`commands/docs`: parsing, global context/alias dispatch, output orchestration, color resolution, pager selection, completions, and manpage generation.
 
 ## Common commands
 
@@ -344,7 +354,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `transaction.rs`: 4-phase pending journal, staged-inode lock attribution, foreign-lock refusal, failpoints, real child `abort()`, double crashes, and rollback.
   - `restore.rs`: `--dry-run`, dual ignore profiles, pruned-object rehydration, file/dir & ref D/F swaps.
   - `reset_undo.rs`: differential `--soft` / `--mixed` / `--hard`, semantic-index `undo` / redo, divergence checks.
-  - `stage.rs` & `commit_log.rs`: differential literal staging, built-in EOL conversion, canonical tree/commit construction, bounded `log`, hook/GPG/encoding refusals.
+  - `stage.rs` & `commit_log.rs`: differential literal staging, built-in EOL conversion, canonical tree/commit construction, log parity, hook/GPG/encoding refusals.
   - `branch_switch_tag.rs`: `branch`, `switch` (2-tree checkout, dirty-worktree preservation/refusal, D/F swaps, `.gitignore`/EOL transitions), `tag` (lightweight & annotated `Tag` codec), and `git prune` + `git2 undo` recovery.
   - `network.rs`: `remote`, `clone` auto-adoption, undoable `fetch`, `pull` (`--ff-only` / `--merge` / `--rebase` + conflict rollback & `REUC` stripping), non-undoable `push`, and credential redaction.
   - `diff_show.rs`: byte-identical unified diff/`--stat`/`show` output, abbreviated OIDs (loose and packed), literal pathspecs, and read-only behavior.
@@ -358,6 +368,8 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `init.rs`, `rm.rs`, `mv.rs`: native `init` metadata/reinit/refusals, journaled `rm`/`mv` parity (safety categories, `--cached`, dry-run, byte-unsafe paths), failpoints, and undo.
   - `pathspec.rs`, `revparse.rs`: differential pathspec magic/globs/exclusions across add/restore/clean/diff/status, and the full single/range revision grammar for SHA-1 and SHA-256.
   - `editor.rs`, `diff_rich.rs`: editor resolution/templates/cleanup and byte-identical rich rename/copy/word/raw/numstat/combined merge diff/show output.
+  - `log_rich.rs`: differential rich `log` output across linear/branching/criss-cross history, pathspec simplification, pretty formats, dates, filters, decorations, graph, and malformed arguments.
+  - `patch_mode.rs`: scripted `add -p`/`restore -p` selection, split/edit, CRLF conversion, byte-unsafe paths, refusal-before-write, failpoint recovery, and undo.
   - `delegation.rs`, `patches.rs`, `bisect.rs`: generic delegated apply/am lifecycles and pseudo-state rollback, patch series/conflict/quit refusals, and bisect session/run/replay/reset parity with failpoints.
   - `streaming.rs`: bounded CAS round trips, dedup across compression levels, torn/corrupt capture refusals, and pruned-object rehydration.
   - `reflog.rs`, `signing.rs`, `hooks.rs`: differential reflog lines/policy, SSH/OpenPGP signature parity, and opt-in hook snapshots/failures.
@@ -365,6 +377,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `scan_concurrency.rs`: warm-cache reads, racy-clean/coarse-timestamp re-hashing, corrupt-cache rebuild, config opt-out, byte-unsafe paths, foreign-lock refusals, touched-path rechecks, and concurrent ordinary-Git stress.
   - `linked_worktrees.rs`: `.git`-file/common-dir discovery, per-worktree sidecars, shared-ref routing, checked-out-elsewhere refusals, separate Git dirs, and crash matrices.
   - `submodules_sparse.rs`: gitlink adoption/status/add/commit/diff/switch/reset/clean/undo, sparse cone/non-cone policy, retention survival, and failpoints.
+  - `submodule.rs`: delegated `submodule add`/`update` refusal-before-mutation (dirty targets, `ext::` URLs), superproject recovery/undo, and kept nested module history.
   - `sha256.rs`: 32-byte OIDs, twin-repo differential parity, golden v3 view fixtures and corruption refusals, compat-format refusal, and retained-object rehydration.
   - `surgical_view.rs`: Operation v2 labels and `checkpoint -m`, `oplog --path`, `show --view`, `diff --view`, surgical `restore --view -- <path>` (including D/F, ignore-profile, failpoint recovery/rollback, and undo/redo), lock-free `verify`, and `sidecar export`/`import` (SHA-1, SHA-256, linked worktrees, and tamper refusals).
   - `machine_cli.rs`: `--json` payloads (`schema_version: 1`, `{utf8, hex}` bytes), `.git/git2/tags/<name>` persistence/GC pinning/verify/sidecar archiving, and `diff --view --stat` reports.
@@ -374,8 +387,9 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
   - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.
   - `init_cli.rs`, `rm_cli.rs`, `mv_cli.rs`, `checkout_cli.rs`, `global_options_cli.rs`, `editor_cli.rs`, `range_diff_cli.rs`, `plumbing_cli.rs`, `patches_cli.rs`, `worktree_cli.rs`, `bisect_cli.rs`, `completion_cli.rs`: native init/rm/mv, strict checkout shims/refusals, global/environment context and alias policy, editor commit/amend/tag, range-diff `--op`, plumbing refusals, patch/worktree/bisect lifecycles, and completion/manpage output.
+  - `color_pager_cli.rs`, `log_rich_cli.rs`, `patch_mode_cli.rs`, `rebase_interactive_cli.rs`, `submodule_cli.rs`: byte-identical color/pager behavior and quiet pipe exits, rich `log` CLI parity, scripted `add -p`/`restore -p`, interactive rebase editor/stops/recovery, and submodule status/add/update/undo flows.
   - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`, `surgical_view_cli.rs`, `json_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, SHA-256 64-hex output with failpoint recovery, Milestone 20 surgical recovery/`verify`/`sidecar` workflows, and Milestone 21 `--json`/tags/structured exit codes (`0`–`6`).
-  - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `init`, `rm`, `mv`, `checkout`, pathspecs, `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, surgical `restore --view -- <path>`, `verify`, `sidecar export`/`import`, `clean`, `stash`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
+  - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `init`, `rm`, `mv`, `checkout`, pathspecs, `add -p`/`restore -p`, rich `log`, `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, surgical `restore --view -- <path>`, `verify`, `sidecar export`/`import`, `clean`, `stash`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
 
 ### Testing rules
 
