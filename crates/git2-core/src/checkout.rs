@@ -45,6 +45,20 @@ pub fn remote_tracking_matches(repo: &LocalRepository, name: &str) -> Result<Vec
     Ok(matches)
 }
 
+/// Return the current branch short name from `.git/HEAD`, or `None` when detached.
+///
+/// # Errors
+///
+/// Returns an error if `HEAD` exists but cannot be read.
+pub fn current_branch_name(repo: &LocalRepository) -> Result<Option<String>> {
+    let bytes = std::fs::read(repo.git_dir().join("HEAD"))?;
+    let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let Some(target) = trimmed.strip_prefix(b"ref: refs/heads/") else {
+        return Ok(None);
+    };
+    Ok(std::str::from_utf8(target).ok().map(str::to_owned))
+}
+
 /// Return the branch name from the most recent `checkout: moving from ... to ...` HEAD reflog
 /// entry, or `None` when the previous checkout was detached or no such entry exists.
 ///
@@ -73,7 +87,7 @@ pub fn previous_branch_name(repo: &LocalRepository) -> Result<Option<String>> {
         let Ok(name) = std::str::from_utf8(from) else {
             return Ok(None);
         };
-        if name.is_empty() || name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if name.is_empty() {
             return Ok(None);
         }
         return Ok(Some(name.to_owned()));

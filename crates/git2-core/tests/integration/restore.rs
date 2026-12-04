@@ -752,6 +752,7 @@ fn path_options(staged: bool, worktree: bool, source: Option<&str>) -> PathResto
         staged,
         worktree,
         source: source.map(ToOwned::to_owned),
+        source_only: false,
     }
 }
 

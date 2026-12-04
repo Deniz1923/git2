@@ -17,7 +17,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
@@ -149,6 +149,27 @@ fn git_relative(repo: &LocalRepository, name: &str) -> PathBuf {
     relative.join(name)
 }
 
+/// Return the invoking directory relative to the worktree root, in Git's hook `GIT_PREFIX`
+/// form (`sub/`, or empty at the root).
+fn git_prefix(repo: &LocalRepository) -> OsString {
+    let Ok(root) = repo.workdir().canonicalize() else {
+        return OsString::new();
+    };
+    let Ok(cwd) = std::env::current_dir().and_then(|path| path.canonicalize()) else {
+        return OsString::new();
+    };
+    let Ok(relative) = cwd.strip_prefix(&root) else {
+        return OsString::new();
+    };
+    let bytes = relative.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return OsString::new();
+    }
+    let mut prefix = bytes.to_vec();
+    prefix.push(b'/');
+    OsString::from_vec(prefix)
+}
+
 /// Invoke one hook with strict argv and a working directory at the worktree root.
 ///
 /// Standard output and error are inherited so hook output streams through to the caller.
@@ -166,9 +187,10 @@ fn invoke(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
-        .env("GIT_PREFIX", "")
+        .env("GIT_PREFIX", git_prefix(repo))
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args);
+    crate::context::anchor_inherited_git_environment(&mut cmd);
     let context = crate::context::global();
     if let Some(git_dir) = context.git_dir() {
         cmd.env("GIT_DIR", git_dir);

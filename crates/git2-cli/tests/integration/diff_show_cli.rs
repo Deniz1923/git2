@@ -297,3 +297,40 @@ fn cli_diff_disambiguates_revisions_and_paths_without_separator() {
         assert!(String::from_utf8_lossy(&actual.stderr).contains("ambiguous argument"));
     }
 }
+
+#[test]
+fn hex_named_branch_is_not_shadowed_by_an_object_prefix() {
+    let dir = setup();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "second"]);
+    let short = String::from_utf8(git(dir.path(), &["rev-parse", "--short=7", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert!(short.len() >= 4 && short.len() < 40);
+    git(dir.path(), &["branch", &short, "HEAD~1"]);
+    let branch_oid = String::from_utf8(git(
+        dir.path(),
+        &["rev-parse", &format!("refs/heads/{short}")],
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    let output = git2(dir.path(), &["show", &short]);
+    assert!(
+        output.status.success(),
+        "git2 show {short}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let first_line = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(
+        first_line,
+        format!("commit {branch_oid}"),
+        "a hex-named branch must take precedence over an object prefix"
+    );
+}

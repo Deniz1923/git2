@@ -222,6 +222,7 @@ fn restore_pathspec_magic_matches_git_in_worktree_and_index_modes() {
                 staged: false,
                 worktree: true,
                 source: None,
+                source_only: false,
             },
             &left_specs,
         )
@@ -266,6 +267,7 @@ fn restore_pathspec_magic_matches_git_in_worktree_and_index_modes() {
             staged: true,
             worktree: false,
             source: None,
+            source_only: false,
         },
         &specs,
     )
@@ -289,6 +291,7 @@ fn restore_pathspec_unmatched_is_refused_without_mutation() {
             staged: false,
             worktree: true,
             source: None,
+            source_only: false,
         },
         &os_args(&["*.zzz"]),
     )
