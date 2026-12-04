@@ -125,6 +125,8 @@ git --version
 │   └── fuzz_targets/
 ├── scripts/
 │   ├── benchmark.sh
+│   ├── check.sh
+│   ├── compare-git.sh
 │   ├── demo.sh
 │   ├── package-release.sh
 │   └── verify-tla.sh
@@ -206,13 +208,16 @@ cargo test -p git2-core
 cargo test -p git2-cli
 ```
 
-Full gate:
+Full gate, isolated from your own Git configuration like CI (`full` adds docs, the release build, and the demo):
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --all-targets
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+scripts/check.sh full
+```
+
+Compare read-only output and speed with real Git on any repository's history:
+
+```sh
+printf '%s\n' 'log --stat -20' 'diff HEAD~5 HEAD -- docs' | scripts/compare-git.sh
 ```
 
 Run the CLI:
@@ -397,6 +402,8 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
 - **Assert reopened state:** reopen repositories after mutations and verify Git integrity, index validity, worktree bytes/modes, and `git2` `HEAD`/parent/view links.
 - **Keep paths byte-safe:** cover invalid UTF-8, spaces, tabs, newlines, leading `-`, symlinks, and executables via NUL-delimited interfaces (`-z`).
 - **Test refusal before mutation:** verify unsupported states return errors with zero disk/sidecar writes.
+- **Compare on real history too:** small fixtures missed a `log --stat` crash and a `diff -- <path>` filter bug that `scripts/compare-git.sh` found at once.
+- **Write executable test scripts through `write_executable_script`:** a script written directly by the test process can fail to start with "Text file busy" when another test thread forks.
 - **No ignored placeholders:** do not check in `#[ignore]`, `todo!()`, or `unimplemented!()` tests.
 
 Environment-dependent tests:
