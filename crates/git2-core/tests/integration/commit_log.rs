@@ -198,8 +198,7 @@ fn commit_refuses_blank_message_empty_delta_hooks_signing_ita_and_locks() {
     let custom_hooks = dir.path().join(".githooks");
     fs::create_dir_all(&custom_hooks).unwrap();
     let custom_pre = custom_hooks.join("commit-msg");
-    fs::write(&custom_pre, b"#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&custom_pre, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable_script(&custom_pre, b"#!/bin/sh\nexit 0\n");
     git(dir.path(), &["config", "core.hooksPath", ".githooks"]);
     let repo = LocalRepository::discover(dir.path()).unwrap();
     let err = commit::apply(&repo, "blocked by hook").unwrap_err();

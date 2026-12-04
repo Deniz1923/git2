@@ -397,12 +397,10 @@ fn signing_refusals_happen_before_any_repository_mutation() {
 
     // A signer that exits successfully but omits SIG_CREATED is refused too.
     let script = dir.path().join("no-status");
-    fs::write(
+    crate::write_executable_script(
         &script,
-        "#!/bin/sh\nprintf 'no status here\\n' >&2\nprintf 'FAKE\\n'\n",
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        b"#!/bin/sh\nprintf 'no status here\\n' >&2\nprintf 'FAKE\\n'\n",
+    );
     git(
         dir.path(),
         &["config", "gpg.program", script.to_str().unwrap()],
@@ -437,16 +435,15 @@ fn openpgp_signer_argv_and_payload_match_git() {
     let argv_log = logs.path().join("argv.log");
     let payload_log = logs.path().join("payload.log");
     let signer = logs.path().join("fake-gpg");
-    fs::write(
+    crate::write_executable_script(
         &signer,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\nprintf '%s\\n' '[GNUPG:] SIG_CREATED D 1 22 00 1700000000 DEADBEEF' >&2\nprintf '%s\\n' '-----BEGIN PGP SIGNATURE-----' 'FAKE' '-----END PGP SIGNATURE-----'\n",
             argv_log.display(),
             payload_log.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&signer, fs::Permissions::from_mode(0o755)).unwrap();
+        )
+        .as_bytes(),
+    );
     git(dir.path(), &["config", "gpg.format", "openpgp"]);
     git(
         dir.path(),
@@ -670,15 +667,14 @@ fn openpgp_signs_with_agent_when_available() {
     // In-process signing inherits this process's environment, so pin GNUPGHOME via a wrapper
     // instead of letting gpg fall back to the developer's real keyring.
     let wrapper = scratch.path().join("gpg-wrapper.sh");
-    fs::write(
+    crate::write_executable_script(
         &wrapper,
         format!(
             "#!/bin/sh\nGNUPGHOME='{}' exec gpg \"$@\"\n",
             gnupg.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        )
+        .as_bytes(),
+    );
     git(
         dir.path(),
         &["config", "gpg.program", wrapper.to_str().unwrap()],
@@ -712,12 +708,10 @@ fn signed_commit_uses_hook_rewritten_message() {
     let hooks = dir.path().join(".git/hooks");
     fs::create_dir_all(&hooks).unwrap();
     let hook = hooks.join("commit-msg");
-    fs::write(
+    crate::write_executable_script(
         &hook,
-        "#!/bin/sh\nprintf 'signed rewritten subject\\n\\nbody line\\n' > \"$1\"\nexit 0\n",
-    )
-    .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        b"#!/bin/sh\nprintf 'signed rewritten subject\\n\\nbody line\\n' > \"$1\"\nexit 0\n",
+    );
 
     let outcome = commit::apply_with_options(
         &repo(dir.path()),

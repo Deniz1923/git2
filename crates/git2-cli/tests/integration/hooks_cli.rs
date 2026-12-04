@@ -1,7 +1,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -65,8 +64,7 @@ fn init_adopted() -> tempfile::TempDir {
 fn write_hook(dir: &Path, name: &str, script: &str) {
     let path = dir.join(".git/hooks").join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable_script(&path, script.as_bytes());
 }
 
 fn head(dir: &Path) -> String {
