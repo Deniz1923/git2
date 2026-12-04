@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -420,4 +421,59 @@ fn legacy_formats_are_refused_by_both_commands() {
             assert_eq!(fs::read(root.join("format")).unwrap(), marker);
         }
     }
+}
+
+#[test]
+fn storage_counts_pseudo_snapshots_and_gc_removes_orphans() {
+    let directory = history();
+    let path = directory.path();
+    let started = git2(path, &["bisect", "start", "HEAD", "HEAD~1"], &[]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+
+    let porcelain = git2(path, &["storage", "--porcelain"], &[]);
+    assert!(porcelain.status.success());
+    let text = String::from_utf8(porcelain.stdout).unwrap();
+    let pseudo_count = text
+        .lines()
+        .find_map(|line| line.strip_prefix("pseudo_count "))
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    assert!(
+        pseudo_count > 0,
+        "storage did not count pseudo snapshots:\n{text}"
+    );
+
+    let root = path.join(".git/git2/pseudo");
+    let source = fs::read_dir(&root)
+        .unwrap()
+        .find_map(|entry| {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            fs::read_dir(entry.path())
+                .ok()?
+                .find_map(|file| file.ok().map(|f| f.path()))
+        })
+        .expect("no pseudo snapshot found");
+    let bytes = fs::read(&source).unwrap();
+    let orphan_dir = root.join("00");
+    fs::create_dir_all(&orphan_dir).unwrap();
+    fs::set_permissions(&orphan_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let orphan = orphan_dir.join("0".repeat(62));
+    fs::write(&orphan, bytes).unwrap();
+    fs::set_permissions(&orphan, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let gc = git2(path, &["gc"], &[]);
+    assert!(
+        gc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gc.stderr)
+    );
+    assert!(!orphan.exists(), "gc kept an orphan pseudo snapshot");
+    assert!(source.exists(), "gc removed a reachable pseudo snapshot");
 }

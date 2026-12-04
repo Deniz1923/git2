@@ -165,3 +165,71 @@ fn submodule_update_and_add_reject_ext_urls_before_pending_state() {
     assert!(!has_pending(&work));
     git(&work, &["fsck", "--full", "--strict"]);
 }
+
+#[test]
+fn submodule_update_refuses_a_dirty_nested_submodule() {
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    init_repo(&nested);
+    fs::write(nested.join("inside.txt"), b"nested\n").unwrap();
+    git(&nested, &["add", "inside.txt"]);
+    git(&nested, &["commit", "--quiet", "-m", "nested"]);
+
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    init_repo(&source);
+    fs::write(source.join("inside.txt"), b"first\n").unwrap();
+    git(&source, &["add", "inside.txt"]);
+    git(&source, &["commit", "--quiet", "-m", "first"]);
+    git(
+        &source,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            nested.to_str().unwrap(),
+            "nested",
+        ],
+    );
+    git(&source, &["commit", "--quiet", "-m", "add nested"]);
+
+    let work = super_repo(root.path());
+    git(
+        &work,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            source.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(&work, &["commit", "--quiet", "-m", "add submodule"]);
+    let repository = repo(&work);
+    repository.adopt(AdoptOptions::default()).unwrap();
+    git(
+        &work,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "--recursive",
+        ],
+    );
+    fs::write(work.join("sub/nested/inside.txt"), b"dirty nested\n").unwrap();
+
+    let error = submodule::update(&repository, &[OsString::from("--recursive")]).unwrap_err();
+    assert!(error.to_string().contains("uncommitted changes"), "{error}");
+    assert_eq!(
+        fs::read(work.join("sub/nested/inside.txt")).unwrap(),
+        b"dirty nested\n"
+    );
+    assert!(!has_pending(&work));
+}

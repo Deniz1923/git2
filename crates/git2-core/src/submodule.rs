@@ -8,13 +8,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
 use bstr::{BString, ByteSlice as _};
 
 use crate::delegate::{self, DelegateCommand, DelegateOutcome};
 use crate::network;
+use crate::options::{long_option, long_option_takes_next, short_option, short_option_takes_next};
 use crate::paths::{CheckedRoot, checked_split};
 use crate::recovery::{ContentId, MAX_CAS_BYTES, MAX_FIELD_BYTES, RecoveryStore};
 use crate::repository::{LocalRepository, decode_index_in};
@@ -93,7 +94,16 @@ pub fn refuse(action: &str) -> Error {
 /// Returns an error if the repository is unadopted, arguments are unsafe, the target path or its
 /// module directory already exists, a pending transaction exists, or Git fails.
 pub fn add(repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
-    add_with_hook(repo, args, |_| Ok(()))
+    add_in(repo.workdir(), repo, args)
+}
+
+/// Add a submodule with the child running in the caller's directory.
+///
+/// # Errors
+///
+/// Returns the same errors as [`add`].
+pub fn add_in(cwd: &Path, repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
+    add_in_with_hook(cwd, repo, args, |_| Ok(()))
 }
 
 #[doc(hidden)]
@@ -102,12 +112,27 @@ pub fn add_with_hook(
     args: &[OsString],
     hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
 ) -> Result<DelegateOutcome> {
-    let target = add_target(args)?;
+    add_in_with_hook(repo.workdir(), repo, args, hook)
+}
+
+#[doc(hidden)]
+pub fn add_in_with_hook(
+    cwd: &Path,
+    repo: &LocalRepository,
+    args: &[OsString],
+    hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    let target = add_target(cwd, repo, args)?;
     validate_tokens(args)?;
     ensure_add_targets_absent(repo, &target, args_have_force(args))?;
+    let created = vec![crate::transaction::CreatedPath {
+        path: target.path.clone(),
+        absolute: false,
+        kind: crate::transaction::CreatedKind::SubmoduleWorktree,
+    }];
     let mut child_args = vec![OsString::from("submodule"), OsString::from("add")];
     child_args.extend(args.iter().cloned());
-    run_delegated(repo, child_args, hook)
+    run_delegated(cwd, repo, child_args, created, hook)
 }
 
 /// Update submodules through Git after refusing unsafe URLs and dirty target worktrees.
@@ -119,11 +144,30 @@ pub fn add_with_hook(
 /// fails. The dirty-submodule refusal happens before any write because nested changes are not
 /// captured and `git submodule update` could overwrite them.
 pub fn update(repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
-    update_with_hook(repo, args, |_| Ok(()))
+    update_in(repo.workdir(), repo, args)
+}
+
+/// Update submodules with the child running in the caller's directory.
+///
+/// # Errors
+///
+/// Returns the same errors as [`update`].
+pub fn update_in(cwd: &Path, repo: &LocalRepository, args: &[OsString]) -> Result<DelegateOutcome> {
+    update_in_with_hook(cwd, repo, args, |_| Ok(()))
 }
 
 #[doc(hidden)]
 pub fn update_with_hook(
+    repo: &LocalRepository,
+    args: &[OsString],
+    hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
+) -> Result<DelegateOutcome> {
+    update_in_with_hook(repo.workdir(), repo, args, hook)
+}
+
+#[doc(hidden)]
+pub fn update_in_with_hook(
+    cwd: &Path,
     repo: &LocalRepository,
     args: &[OsString],
     hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
@@ -134,23 +178,26 @@ pub fn update_with_hook(
     ensure_submodules_clean(repo.workdir(), &targets)?;
     let mut child_args = vec![OsString::from("submodule"), OsString::from("update")];
     child_args.extend(args.iter().cloned());
-    run_delegated(repo, child_args, hook)
+    run_delegated(cwd, repo, child_args, Vec::new(), hook)
 }
 
 fn run_delegated(
+    cwd: &Path,
     repo: &LocalRepository,
     argv: Vec<OsString>,
+    created_paths: Vec<crate::transaction::CreatedPath>,
     hook: impl FnMut(crate::transaction::Failpoint) -> Result<()>,
 ) -> Result<DelegateOutcome> {
     let command = DelegateCommand {
         kind: "submodule".to_owned(),
         args: argv,
+        cwd: Some(cwd.to_path_buf()),
         revisions_to_verify: Vec::new(),
         interactive: false,
         conflict_capable: false,
         quiet: false,
     };
-    delegate::run_delegated_command_with_hook(repo, &command, hook)
+    delegate::run_delegated_command_with_paths(repo, &command, created_paths, hook)
 }
 
 struct AddTarget {
@@ -159,7 +206,7 @@ struct AddTarget {
 }
 
 /// Discover the worktree path and module name of an `add` invocation.
-fn add_target(args: &[OsString]) -> Result<AddTarget> {
+fn add_target(cwd: &Path, repo: &LocalRepository, args: &[OsString]) -> Result<AddTarget> {
     let mut positional = Vec::new();
     let mut name = None;
     let mut skip_value = false;
@@ -182,12 +229,12 @@ fn add_target(args: &[OsString]) -> Result<AddTarget> {
             index += 1;
             continue;
         }
-        if let Some(value) = bytes.strip_prefix(b"--name=") {
-            name = Some(BString::from(value.to_vec()));
-            index += 1;
-            continue;
-        }
-        if bytes == b"--name" {
+        if long_option(OsStr::from_bytes(bytes), "--name") {
+            if let Some(equals) = bytes.iter().position(|byte| *byte == b'=') {
+                name = Some(BString::from(bytes[equals + 1..].to_vec()));
+                index += 1;
+                continue;
+            }
             let value = args.get(index + 1).ok_or_else(|| {
                 Error::UnsupportedRepository("submodule add --name requires a value".to_owned())
             })?;
@@ -212,7 +259,7 @@ fn add_target(args: &[OsString]) -> Result<AddTarget> {
         Error::UnsupportedRepository("submodule add requires a repository URL".to_owned())
     })?;
     network::reject_ext_protocol_os(OsStr::from_bytes(url))?;
-    let path = match positional.get(1) {
+    let raw_path = match positional.get(1) {
         Some(path) => BString::from(path.clone()),
         None => default_submodule_path(url).ok_or_else(|| {
             Error::UnsupportedRepository(
@@ -220,6 +267,14 @@ fn add_target(args: &[OsString]) -> Result<AddTarget> {
             )
         })?,
     };
+    // Git resolves the submodule path relative to the caller's directory, but recovery views
+    // and safety checks use repository-relative paths.
+    let mut normalized = crate::pathspec::resolve_literal_args(
+        repo.workdir(),
+        cwd,
+        &[OsString::from_vec(raw_path.as_slice().to_vec())],
+    )?;
+    let path = normalized.remove(0);
     checked_split(path.as_slice()).map_err(|_| {
         Error::UnsupportedRepository(format!(
             "unsafe submodule path {:?}",
@@ -237,10 +292,12 @@ fn add_target(args: &[OsString]) -> Result<AddTarget> {
 }
 
 fn add_option_takes_value(bytes: &[u8]) -> bool {
-    matches!(
-        bytes,
-        b"--reference" | b"--depth" | b"--branch" | b"-b" | b"--jobs" | b"-j"
-    )
+    let arg = OsStr::from_bytes(bytes);
+    ["--reference", "--depth", "--branch", "--jobs"]
+        .iter()
+        .any(|name| long_option_takes_next(arg, name))
+        || short_option_takes_next(arg, b'b')
+        || short_option_takes_next(arg, b'j')
 }
 
 /// Derive Git's default submodule path from a URL, mirroring `git submodule add`.
@@ -291,7 +348,7 @@ fn ensure_add_targets_absent(
 
 fn args_have_force(args: &[OsString]) -> bool {
     args.iter()
-        .any(|arg| matches!(arg.as_bytes(), b"--force" | b"-f"))
+        .any(|arg| long_option(arg.as_os_str(), "--force") || short_option(arg.as_os_str(), b'f'))
 }
 
 fn validate_tokens(args: &[OsString]) -> Result<()> {
@@ -351,13 +408,13 @@ fn update_positional_paths(args: &[OsString]) -> Vec<BString> {
             continue;
         }
         if bytes.starts_with(b"--") {
-            if !bytes.contains(&b'=') && update_option_takes_value(bytes) {
+            if update_option_takes_value(bytes) {
                 skip_value = true;
             }
             continue;
         }
         if bytes.starts_with(b"-") && bytes.len() > 1 {
-            if bytes == b"-j" {
+            if short_option_takes_next(arg.as_os_str(), b'j') {
                 skip_value = true;
             }
             continue;
@@ -368,7 +425,11 @@ fn update_positional_paths(args: &[OsString]) -> Vec<BString> {
 }
 
 fn update_option_takes_value(bytes: &[u8]) -> bool {
-    matches!(bytes, b"--reference" | b"--depth" | b"--jobs" | b"-j")
+    let arg = OsStr::from_bytes(bytes);
+    ["--reference", "--depth", "--jobs"]
+        .iter()
+        .any(|name| long_option_takes_next(arg, name))
+        || short_option_takes_next(arg, b'j')
 }
 
 fn normalize_target(path: &[u8]) -> BString {
@@ -450,7 +511,11 @@ pub(crate) fn ensure_submodules_clean(workdir: &Path, targets: &[BString]) -> Re
         if fs::symlink_metadata(sub_dir.join(".git")).is_err() {
             continue;
         }
-        let args = [OsString::from("status"), OsString::from("--porcelain")];
+        let args = [
+            OsString::from("status"),
+            OsString::from("--porcelain"),
+            OsString::from("--ignore-submodules=none"),
+        ];
         let output = network::run_git_command_for_parsing(Some(&sub_dir), &args)?;
         if !output.status.success() {
             return Err(Error::UnsupportedRepository(format!(
@@ -478,17 +543,6 @@ pub(crate) fn added_gitlinks(
     let before = view_gitlinks(store, before)?;
     let after = view_gitlinks(store, after)?;
     Ok(after.difference(&before).cloned().collect())
-}
-
-/// Gitlink paths present in a live index but absent from a saved view.
-pub(crate) fn added_gitlinks_from_index(
-    store: &RecoveryStore,
-    before: ContentId,
-    live_index: Option<&gix::index::State>,
-) -> Result<Vec<BString>> {
-    let before = view_gitlinks(store, before)?;
-    let live = restore::gitlink_set(live_index);
-    Ok(live.difference(&before).cloned().collect())
 }
 
 fn view_gitlinks(store: &RecoveryStore, view_id: ContentId) -> Result<BTreeSet<BString>> {
@@ -555,6 +609,105 @@ pub(crate) fn ensure_removable_submodule_worktrees(
 ) -> Result<()> {
     for (path, name) in artifacts {
         validate_absorbed_submodule_worktree(workdir, common_dir, path, name)?;
+    }
+    Ok(())
+}
+
+/// Validate a submodule worktree that the delegated record proved did not exist before `add`.
+///
+/// Returns true when the worktree exists and is safe to remove. The absorbed `.git` marker must
+/// point below the common `.git/modules/` directory so nested history survives.
+pub(crate) fn validate_created_submodule(
+    workdir: &Path,
+    common: &Path,
+    path: &BString,
+) -> Result<bool> {
+    checked_split(path.as_slice())?;
+    let target = workdir.join(Path::new(OsStr::from_bytes(path.as_slice())));
+    let metadata = match fs::symlink_metadata(&target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {:?} during rollback: it is not a directory",
+            BString::from(path.as_slice())
+        )));
+    }
+    if fs::read_dir(&target)?.next().is_none() {
+        return Ok(true);
+    }
+    let marker = target.join(".git");
+    let marker_metadata = match fs::symlink_metadata(&marker) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::UnsupportedRepository(format!(
+                "refusing to remove {:?} during rollback: it has no `.git` marker, so nested history cannot be proven safe",
+                BString::from(path.as_slice())
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !marker_metadata.is_file() || marker_metadata.file_type().is_symlink() {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {:?} during rollback: its `.git` entry is not an absorbed file",
+            BString::from(path.as_slice())
+        )));
+    }
+    let bytes = fs::read(&marker)?;
+    let rest = bytes.strip_prefix(b"gitdir: ").ok_or_else(|| {
+        Error::UnsupportedRepository(format!(
+            "refusing to remove {:?} during rollback: its `.git` file does not use the absorbed `gitdir:` form",
+            BString::from(path.as_slice())
+        ))
+    })?;
+    let value = rest.strip_suffix(b"\n").unwrap_or(rest);
+    let value = value.strip_suffix(b"\r").unwrap_or(value);
+    if value.is_empty() || value.contains(&0) {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {:?} during rollback: its `.git` file names an invalid Git directory",
+            BString::from(path.as_slice())
+        )));
+    }
+    let relative = PathBuf::from(OsStr::from_bytes(value));
+    let resolved = if relative.is_absolute() {
+        relative
+    } else {
+        target.join(relative)
+    };
+    let actual = fs::canonicalize(&resolved).map_err(|_| {
+        Error::UnsupportedRepository(format!(
+            "refusing to remove {:?} during rollback: its `.git` file points at an unavailable Git directory",
+            BString::from(path.as_slice())
+        ))
+    })?;
+    let modules = fs::canonicalize(common.join("modules")).map_err(|_| {
+        Error::UnsupportedRepository(format!(
+            "refusing to remove {:?} during rollback: the common `.git/modules` directory is unavailable",
+            BString::from(path.as_slice())
+        ))
+    })?;
+    if !actual.starts_with(&modules) {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {:?} during rollback: its `.git` file must point inside .git/modules so nested history survives",
+            BString::from(path.as_slice())
+        )));
+    }
+    if !crate::worktree::checkout_is_disposable(&target)? {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {:?} during rollback: it holds local changes or commits that are not safely elsewhere; save what you need, delete the directory, and run the rollback again",
+            BString::from(path.as_slice())
+        )));
+    }
+    Ok(true)
+}
+
+/// Remove a validated created submodule worktree; `.git/modules/<name>` is kept.
+pub(crate) fn remove_created_submodule(workdir: &Path, path: &BString) -> Result<()> {
+    let root = CheckedRoot::open(workdir)?;
+    if root.entry_kind(path.as_slice())?.is_some() {
+        root.remove_tree_no_follow(path.as_slice())?;
     }
     Ok(())
 }

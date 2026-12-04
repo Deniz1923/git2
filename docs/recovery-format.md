@@ -6,7 +6,7 @@ The recovery sidecar format is currently version 4 and is experimental. Formats 
 
 The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 4 keeps the format-3 binary view, operation, policy, pending, and CAS record layouts intact; it changes the top-level marker and the linked-worktree private-ref semantics. Format-3 views captured in a linked worktree could include another worktree's `refs/worktree/*`, `refs/bisect/*`, or `refs/rewritten/*`; format 4 captures only the current worktree's own private refs. Formats 1–3 are refused. The additive `.git/git2/horizon` pointer, the two reflog action tags below, and the additive `git2-operation\0\x02` labeled operation header do not change the format marker or existing record layouts; `v1` operations and tags 1–11 decode unchanged. Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
 
-SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x03`, operation `git2-operation\0\x01` (or `\x02` when a label message is attached). Delegated pending records always carry an explicit object-format byte after `git2-delegated\0\x04` (`0x01` = SHA-1, `0x02` = SHA-256). SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x04` + `0x02`, and operation v1/v2 records. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
+SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x03`, operation `git2-operation\0\x01` (or `\x02` when a label message is attached). Delegated pending records always carry an explicit object-format byte after `git2-delegated\0\x05` (`0x01` = SHA-1, `0x02` = SHA-256). SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x04` + `0x02`, and operation v1/v2 records. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
 
 If initialization or adoption is interrupted and the store has no format, policy, or HEAD, git2 reports the missing entry. Preserve the incomplete directory separately before trying adoption again; git2 does not automatically remove it.
 
@@ -400,7 +400,7 @@ Version map for the three record kinds:
 | --- | --- | --- | --- |
 | `pending/active` | `git2-pending\0\x01` | `git2-pending\0\x02` + `0x02` | both versions |
 | `pending/plan` | `git2-plan\0\x03` | `git2-plan\0\x04` + `0x02` | both versions |
-| `pending/delegated` | `git2-delegated\0\x04` + `0x01` | `git2-delegated\0\x04` + `0x02` | v4 only |
+| `pending/delegated` | `git2-delegated\0\x05` + `0x01` | `git2-delegated\0\x05` + `0x02` | v5 only |
 
 Readers reject unknown record versions and any delegated object-format code other than `0x01` or `0x02`; older delegated versions have no compatible pseudo-state section and are refused rather than reinterpreted. CAS IDs, policy, `HEAD`, `horizon`, fanout, timestamps, and all other fields are unchanged; only record headers and Git-object-ID widths differ.
 
@@ -464,12 +464,12 @@ Every `mode` holds exact Unix permission bits (`0..=0o7777`), or `0xffffffff` wh
 
 Tag 12 is executed immediately before the corresponding ref write. The line is the exact Git reflog record `<old-hex> <new-hex> <Name <email>> <unix-ts> <tz>\t<message>\n`; a created ref uses 40 zero hex in SHA-1 stores and 64 zero hex in SHA-256 stores. The append uses `O_APPEND` + `write_all` + file `fsync` + parent-directory `fsync`. Appends are replay-aware: when the pending cursor still points at the append, a fully written identical line is skipped and a partial line that byte-prefixes it is completed from the exact offset; independently of replay, any other unterminated tail is truncated back to the last `\n` (`set_len` + `sync_all` + parent `fsync`) before appending. There is no fixed prefix-length threshold, so the same logic handles 40-hex and 64-hex lines. A fresh invocation always appends its own line even when the previous line is byte-identical (same identity and whole-second timestamp). When `move_marker = 1`, an existing log is moved from `move_source` to `path` first (branch rename / D/F ref layout). Tag 13 removes a deleted branch or tag reflog and prunes empty log directories. Reflog lines are append-only history: rollback restores refs but keeps lines already appended, and `undo`/`redo`/`restore` append new lines instead of rewinding old ones. Reflogs are not captured in recovery views.
 
-### `pending/delegated` (`b"git2-delegated\0\x04"`)
+### `pending/delegated` (`b"git2-delegated\0\x05"`)
 
 Whole record limit: 1 MiB (`MAX_OPERATION_BYTES`). Written and synced after capturing `before_view` and before spawning installed `git` for remote/network mutations and for delegated history, patch, worktree, and bisect commands (`merge`, `rebase`, `cherry-pick`, `revert`, `apply`, `am`, `worktree add/remove/prune`, `bisect`). Note that in-memory `PendingPhase::Delegated = 5` is reported by `git2 recover --status` whenever `pending/delegated` is present (there is no `pending/active` or `pending/plan` file for delegated transactions). `--continue` and `--skip` run inside the original pending record so the single appended operation keeps the original `before_view`; `--abort` rolls the record back byte-for-byte without calling the matching `git ... --abort`.
 
 ```text
-magic:                    16 bytes ("git2-delegated\0\x04")
+magic:                    16 bytes ("git2-delegated\0\x05")
 object_format:            u8 (0x01 = SHA-1, 0x02 = SHA-256)
 tx_id:                    32 bytes (SHA-256 of parent, before_view, timestamp, command, allow_conflict_rollback)
 parent_operation:         32 bytes
@@ -483,10 +483,19 @@ pseudo_state_count:       u64 (0..=16)
     name:                 bytes (u64 length + raw bytes; no `/`, `\`, NUL, `.` or `..`)
     present:              u8 (0=absent, 1=present)
     bytes:                u64 length + raw bytes (only when present = 1)
+created_path_count:       u64 (0..=16)
+  repeated count times:
+    path:                 bytes (u64 length + raw bytes)
+    absolute:             u8 (0=worktree-relative, 1=absolute)
+    kind:                 u8 (1=linked worktree, 2=submodule worktree)
 end of record
 ```
 
 The pseudo-state section stores the exact pre-command bytes (or absence) of a bounded, fixed list of Git-dir files that recovery views do not capture: `ORIG_HEAD`, `FETCH_HEAD`, `BISECT_START`, `BISECT_LOG`, `BISECT_NAMES`, `BISECT_TERMS`, `BISECT_EXPECTED_REV`, `BISECT_ANCESTORS_OK`, `BISECT_HEAD`, `BISECT_FIRST_PARENT`, `BISECT_RUN`, and `BISECT_RESET_WHEN_FOUND`. It is captured before `pending/delegated` is published and before Git runs. A marker other than `1`, a count above 16, an unsafe name, truncation (`truncated marker` / `truncated byte field`), or trailing bytes is corruption.
+
+The created-path section is written before Git runs. Each entry names a path the command is about to create and therefore proves that rollback may consider removing it. Linked-worktree paths are absolute; submodule worktree paths are worktree-relative. A relative path with empty, `.`, or `..` components, an absolute path without a root, a kind/absolute mismatch, more than 16 entries, NUL bytes, or trailing data is corruption. Rollback never parses the human-readable `command` text to discover paths.
+
+`pseudo/` is an additive namespace next to `cas/`, `views/`, `operations/`, and `tags/`. It stores one fanout record per operation ID containing an encoded `git2-pseudo\0\x01` snapshot of the pre-operation pseudo-state. `git2 verify` decodes each snapshot and requires its operation to exist; `git2 storage` counts it; `git2 gc` removes snapshots whose operation is not retained. `git2 sidecar export`/`import` deliberately does **not** carry `pseudo/`: an imported sidecar keeps views and operations but loses the pseudo-state needed for undo/redo of `BISECT_*`, `ORIG_HEAD`, and `FETCH_HEAD` changes.
 
 Delegated recovery and rollback behavior:
 

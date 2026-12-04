@@ -14,12 +14,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::object::GitOid;
 use crate::recovery::{ContentId, MAX_CAS_BYTES, Operation, RecoveryStore, View};
-use crate::transaction;
+use crate::transaction::{self, PseudoState};
 use crate::{Error, PendingDetails, Result};
 
 const CAS: &str = "cas";
 const VIEWS: &str = "views";
 const OPERATIONS: &str = "operations";
+const PSEUDO: &str = "pseudo";
 const TEMP_PREFIX: &str = "tmp_git2_";
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -64,6 +65,10 @@ pub struct StorageReport {
     pub tags_count: u64,
     /// On-disk bytes of named checkpoint tags under `tags/`.
     pub tags_bytes: u64,
+    /// Number of pseudo-state snapshots under `pseudo/`.
+    pub pseudo_count: u64,
+    /// On-disk bytes of pseudo-state snapshots under `pseudo/`.
+    pub pseudo_bytes: u64,
     /// Number of top-level control files such as `format`, `policy`, and `HEAD`.
     pub top_count: u64,
     /// On-disk bytes of top-level control files.
@@ -360,7 +365,11 @@ fn scan(store: &RecoveryStore) -> Result<Scan> {
     let mut operations = BTreeMap::new();
     let mut views = BTreeMap::new();
     let mut content = BTreeSet::new();
-    for namespace in [OPERATIONS, VIEWS, CAS] {
+    let mut namespaces = vec![OPERATIONS, VIEWS, CAS];
+    if store.root_dir().exists(PSEUDO)? {
+        namespaces.push(PSEUDO);
+    }
+    for namespace in namespaces {
         let directory = store.namespace_dir(namespace)?;
         for (name, kind) in directory.entries()? {
             if kind.is_dir() {
@@ -402,6 +411,18 @@ fn scan(store: &RecoveryStore) -> Result<Scan> {
                     .verify_content_bounded(id, MAX_CAS_BYTES)
                     .map_err(|error| verify_error("content", id, &error))?;
                 content.insert(id);
+            }
+            PSEUDO => {
+                let bytes = store
+                    .read_pseudo_snapshot(id)
+                    .map_err(|error| verify_error("pseudo-state snapshot", id, &error))?
+                    .ok_or_else(|| {
+                        Error::CorruptRecovery(format!(
+                            "pseudo-state snapshot {id} disappeared during scan"
+                        ))
+                    })?;
+                PseudoState::decode(&bytes)
+                    .map_err(|error| verify_error("pseudo-state snapshot", id, &error))?;
             }
             _ => {
                 return Err(Error::CorruptRecovery(format!(
@@ -636,6 +657,8 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
         pending_bytes: 0,
         tags_count: 0,
         tags_bytes: 0,
+        pseudo_count: 0,
+        pseudo_bytes: 0,
         top_count: 0,
         top_bytes: 0,
         total_count: 0,
@@ -645,7 +668,7 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
     };
     for entry in &scan.entries {
         let is_reachable = entry.id.is_some_and(|id| match entry.namespace {
-            OPERATIONS => reachable.operations.contains(&id),
+            OPERATIONS | PSEUDO => reachable.operations.contains(&id),
             VIEWS => reachable.views.contains(&id),
             CAS => reachable.content.contains(&id),
             _ => false,
@@ -668,6 +691,10 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
                 {
                     report.retained_objects_bytes += entry.bytes;
                 }
+            }
+            PSEUDO => {
+                report.pseudo_count += 1;
+                report.pseudo_bytes += entry.bytes;
             }
             _ => {}
         }
@@ -695,12 +722,14 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
         + report.operations_count
         + report.pending_count
         + report.tags_count
+        + report.pseudo_count
         + report.top_count;
     report.total_bytes = report.cas_bytes
         + report.views_bytes
         + report.operations_bytes
         + report.pending_bytes
         + report.tags_bytes
+        + report.pseudo_bytes
         + report.top_bytes;
     report.unreachable_bytes = report.total_bytes.saturating_sub(report.reachable_bytes);
     report
@@ -751,8 +780,20 @@ fn build_deletions(
         })
         .map(to_deletion)
         .collect();
+    let mut pseudo: Vec<_> = scan
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.namespace == PSEUDO
+                && entry
+                    .id
+                    .is_none_or(|id| !reachable.operations.contains(&id))
+        })
+        .map(to_deletion)
+        .collect();
     operations.append(&mut views);
     operations.append(&mut content);
+    operations.append(&mut pseudo);
     operations
 }
 

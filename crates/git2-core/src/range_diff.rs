@@ -111,12 +111,12 @@ fn operation_range(
 }
 
 fn validate_passthrough_args(args: &[OsString]) -> Result<()> {
-    for arg in args {
+    for arg in crate::options::option_segment(args) {
         let bytes = arg.as_bytes();
         let forbidden = contains_ascii_case_insensitive(bytes, b"ext::")
-            || bytes.starts_with(b"--upload-pack")
-            || bytes.starts_with(b"--receive-pack")
-            || bytes.starts_with(b"--exec");
+            || crate::options::long_option(arg, "--upload-pack")
+            || crate::options::long_option(arg, "--receive-pack")
+            || crate::options::long_option(arg, "--exec");
         if forbidden {
             return Err(Error::UnsupportedRepository(format!(
                 "range-diff argument {} could execute a program or reach the network; refusing",

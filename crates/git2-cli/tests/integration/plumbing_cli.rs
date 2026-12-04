@@ -1,6 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -421,5 +422,116 @@ fn config_writes_and_editor_plus_grep_pager_are_allowed() {
         pager.status.success(),
         "grep --open-files-in-pager must be allowed: {}",
         String::from_utf8_lossy(&pager.stderr)
+    );
+}
+
+fn review_script(path: &Path, body: &str) {
+    fs::write(path, body).unwrap();
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+#[test]
+fn abbreviated_upload_pack_is_refused_before_the_helper_runs() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path());
+    let remote = root.path().join("remote.git");
+    git(
+        root.path(),
+        &["init", "--quiet", "--bare", remote.to_str().unwrap()],
+    );
+    let marker = root.path().join("pwned.txt");
+    let helper = root.path().join("helper.sh");
+    review_script(
+        &helper,
+        &format!("#!/bin/sh\necho pwned > '{}'\nexit 0\n", marker.display()),
+    );
+    let url = format!("file://{}", remote.display());
+    let helper_flag = format!("--upload-pack={}", helper.display());
+    let exact = run(
+        env!("CARGO_BIN_EXE_git2"),
+        root.path(),
+        &[
+            OsString::from("ls-remote"),
+            OsString::from(&helper_flag),
+            OsString::from(&url),
+        ],
+        &[],
+    );
+    assert_eq!(exact.status.code(), Some(2));
+    assert!(!marker.exists(), "exact --upload-pack ran the helper");
+
+    let abbreviated_flag = format!("--upl={}", helper.display());
+    let abbreviated = run(
+        env!("CARGO_BIN_EXE_git2"),
+        root.path(),
+        &[
+            OsString::from("ls-remote"),
+            OsString::from(&abbreviated_flag),
+            OsString::from(&url),
+        ],
+        &[],
+    );
+    assert_eq!(
+        abbreviated.status.code(),
+        Some(2),
+        "abbreviated --upl was not refused before git ran"
+    );
+    assert!(!marker.exists(), "abbreviated --upl ran the helper");
+    let _ = work;
+}
+
+#[test]
+fn abbreviated_lost_found_and_remote_archive_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path());
+    let blob = root.path().join("dangling.txt");
+    fs::write(&blob, b"dangling blob\n").unwrap();
+    git(&work, &["hash-object", "-w", blob.to_str().unwrap()]);
+
+    let exact = git2(&work, &["fsck", "--lost-found"]);
+    assert_eq!(exact.status.code(), Some(2));
+    assert!(!work.join(".git/lost-found").exists());
+    let abbreviated = git2(&work, &["fsck", "--lost"]);
+    assert_eq!(
+        abbreviated.status.code(),
+        Some(2),
+        "abbreviated --lost was not refused"
+    );
+    assert!(!work.join(".git/lost-found").exists());
+
+    let exact = git2(&work, &["archive", "--remote=.", "HEAD"]);
+    assert_eq!(exact.status.code(), Some(2));
+    let abbreviated = git2(&work, &["archive", "--rem=.", "HEAD"]);
+    assert_eq!(
+        abbreviated.status.code(),
+        Some(2),
+        "abbreviated --rem was not refused"
+    );
+}
+
+#[test]
+fn reflog_write_is_refused_as_mutating() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path());
+    let old = String::from_utf8(git(&work, &["rev-parse", "HEAD~1"]).stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let new = String::from_utf8(git(&work, &["rev-parse", "HEAD"]).stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let before = fs::read(work.join(".git/logs/HEAD")).unwrap();
+    let output = git2(
+        &work,
+        &["reflog", "write", "HEAD", &old, &new, "forged entry"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        fs::read(work.join(".git/logs/HEAD")).unwrap(),
+        before,
+        "reflog write mutated .git/logs/HEAD"
     );
 }
