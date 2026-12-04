@@ -55,6 +55,23 @@ All notable project changes are recorded here. The project has not made a suppor
   - Added four TLA+ protocol specifications under `spec/tla/` (`PendingTransaction.tla`, `DelegatedHistory.tla`, `GcHorizon.tla`, `LockConcurrency.tla`) plus `PendingTransactionTrace.tla`, verified via pinned `v1.8.0` TLC (`scripts/verify-tla.sh`) and a parallel CI `tla` job.
   - Added zero-overhead, thread-scoped runtime trace capture (`git2-core::trace`) and `protocol_traces.rs` exporting live failpoint/recovery traces verified directly against `PendingTransaction!Next`.
   - Added standalone `fuzz/` crate (`9` `libfuzzer-sys` binaries with curated corpora under `fuzz/corpus/`) over `git2-core::fuzz_targets` covering `View`, `Operation`, `Policy`, `PendingRecord`, `DelegatedRecord`, `MutationPlan`, `sidecar` archive bytes, Git objects/indexes, and `git2-core::json`, paired with deterministic mutation smoke tests (`codec_fuzz_smoke.rs`) and a parallel CI `fuzz-smoke` job.
+- Milestone 23 (core daily plumbing, pathspecs, revisions, and `alias git=git2`):
+  - Global `-C`, `-c`, `--git-dir`, `--work-tree`, `--no-pager`, and `-p`/`--paginate` with a process-wide `git2_core::context`; command-line paths win over `GIT_DIR`/`GIT_WORK_TREE`, and context reaches local reads, delegated children, and hooks. Paging remains unimplemented.
+  - Safe `[alias]` expansion from `-c`, repository, and global config using Git `split_cmdline` rules; built-ins win, loops are capped at 100, and shell aliases and leading-global-option expansions are refused.
+  - Shared gix-backed revision resolver (`refs.rs`) with `@`/`HEAD`, refs, abbreviated OIDs (SHA-1/SHA-256), `^`/`~`, peel/message suffixes, `rev:path`, index/reflog/date/upstream/push selectors, and `A..B`/`A...B`/`^A`/`A^@`/`A^!` sets; branch/tag ambiguity is refused.
+  - Shared `pathspec.rs` for globs and `:(top)`/`:(exclude)`/`:(literal)`/`:(glob)`/`:(icase)` across `add`, `rm`, `restore`, `clean`, `status`, `diff`, `oplog --path`, and `checkout`.
+  - Native `init` (non-bare, auto-adopt, SHA-1/SHA-256, reinit preservation, Git-style output), journaled `rm` and `mv` with Git-parity safety categories, and a strict `checkout` shim that forwards unambiguous forms to `switch`/`restore` and refuses ambiguous or exotic forms.
+  - `completion bash|zsh|fish|elvish|powershell` and `manpage <dir>`; the release tarball now ships completions and manpages.
+- Milestone 24 (terminal ergonomics and rich inspection, partially delivered):
+  - Editor support for `commit`, `commit --amend`, and annotated `tag`: repeatable `-m`, `-F <file>`/`-F -`, `-e`/`--edit`, `--cleanup strip|whitespace|verbatim|scissors`, Git-order editor resolution, templates, empty-message abort, and amend `--no-edit`.
+  - Rich `diff`/`show`: rename/copy detection (`-M`/`-C`, `--find-copies-harder`, `--no-renames`), name-only/name-status, numstat, raw, summary/shortstat, unified context, word diff (plain/porcelain), minimal/histogram algorithms, binary attributes, `--stat=<width>`, and dense/separate/first-parent merge diffs (`--cc`, `-m`, `--first-parent`).
+  - Read-only delegated `range-diff`, including `--op <operation-id|prefix> [<ref>]` before/after view resolution.
+- Milestone 25 (curated delegated tail and script plumbing, partially delivered):
+  - Generic `delegate.rs` framework with one `DelegateCommand` description and shared start/continue/skip/abort lifecycle; delegated record `git2-delegated\0\x04` gains a bounded pseudo-state section for `ORIG_HEAD`, `FETCH_HEAD`, and the `BISECT_*` set.
+  - Thirteen read-only/script plumbing passthroughs (`config`, `rev-parse`, `reflog`, `grep`, `blame`, `describe`, `check-ignore`, `merge-base`, `ls-files`, `ls-remote`, `shortlog`, `fsck`, `archive`) with destructive-form refusals; `config` writes are allowed and explicitly outside recovery/undo.
+  - Delegated `apply` (read-only inspect forms and journaled mutating forms), read-only `format-patch`, and conflict-recoverable `am` (`--continue`/`--skip`/`--abort`/`--show-current-patch`, with `--quit`/`-i` refused).
+  - `worktree add/list/remove/move/prune/lock/unlock`: new worktrees auto-adopt; `remove`/`prune` export the target sidecar to `<common>/git2-archives/` before Git deletes it, with `--discard-recovery` as the opt-out.
+  - Interruption-safe delegated `bisect start`/marks/`skip`/`reset`/`replay`/`run` plus read-only `log`/`terms`/`visualize`/`view`, with `BISECT_*` pseudo-state and `refs/bisect/*` restoration.
 
 ### Fixed
 
@@ -78,6 +95,7 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Changed
 
+- Documentation reconciled with `main` after Milestone 23: CLI reference, architecture decisions D037–D041, roadmap M23–M25 status, design/development module and test-suite inventories, compatibility matrix, recovery-format command lists, runbook, README, and this changelog.
 - Recovery store format bumped to 4; formats 1–3 are refused without migration, and linked-worktree views capture only their own private refs.
 - Consolidated 53 separate integration test binaries (`crates/*/tests/*.rs`) into one integration harness binary per crate (`tests/integration/main.rs`), cutting `target/` footprint from ~18 GiB to ~2.2 GiB across full debug, release, and doc builds.
 - Modularized `git2-core::recovery` (`codec.rs`, `cas.rs`, `disk.rs`), `git2-core::transaction` (`codec.rs`, `delegated.rs`), and `git2-cli` (`cli.rs`, `failpoints.rs`, `commands/{recovery,local,delegated,debug}.rs`) to separate pure codecs/types from I/O and keep CLI handlers maintainable; synced `docs/design.md` and `docs/development.md` with Milestones 15–19 and the new layout.
@@ -105,6 +123,8 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Known limitations
 
+- M24's color/pager, rich `log`, and interactive `add -p`/`restore -p` are still not implemented; M25's `submodule` and `rebase -i` remain Future. `git2 log` stays bounded first-parent, and `-p`/`--paginate` are accepted but inert.
 - `stash` apply/pop have no `--index`, stash specs are limited to `stash@{N}`/`N`, and complex rename/tree-level stash merges are refused; sparse indexes, partial clones, and mixed-hash repositories remain unsupported; `git2 gc` prunes only explicitly with a horizon.
-- Merge commits in `show` have no combined diff; `status` has no copy detection; `clean` refuses nested repositories; signed tags and amended commits require `-m`/`--no-edit` (no editor). See the full deviation list in [compatibility](docs/compatibility.md).
+- `checkout` is a strict shim (no DWIM remote branch creation, force/merge/patch/orphan forms); `init` refuses bare/template/separate-git-dir/shared layouts; routing plumbing requires installed `git`, and `config` writes are outside undo. `show` merge output now matches Git's combined default, but `--patience`/`--word-diff=color` remain unsupported.
+- See the full deviation list in [compatibility](docs/compatibility.md).
 - Still experimental and not recommended for important repositories (`publish = false`, awaiting separate authorization before any public tag/release).

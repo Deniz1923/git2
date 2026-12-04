@@ -42,6 +42,11 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D034 | Canonical byte-safe `--json`, checkpoint tags, and structured exit codes | Accepted |
 | D035 | TLA+ protocol specifications, runtime trace validation, and codec fuzzing | Accepted |
 | D036 | Format 4 isolates linked-worktree private refs and refuses formats 1–3 | Accepted |
+| D037 | Strict `checkout` shim over `switch`/`restore`, amending D019 | Accepted |
+| D038 | Process-wide global options/context and `[alias]` expansion policy | Accepted |
+| D039 | Shared revision and pathspec parsing on gix | Accepted |
+| D040 | Generic delegation framework, delegated record v4 pseudo-state, and read-only plumbing policy | Accepted |
+| D041 | Worktree sidecar archiving and bisect session handling | Accepted |
 
 ## D001 — ordinary Git remains the repository format
 
@@ -233,7 +238,7 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Decision:** Resolve signing from `commit.gpgSign`, `tag.gpgSign`, `tag.forceSignAnnotated`, `gpg.format`, `user.signingKey`, `gpg.program`, and `gpg.ssh.program`, with CLI overrides (`commit -S/--gpg-sign/--no-gpg-sign`, `tag -s/-u`). Sign the unsigned payload by invoking a strict-argv external program: OpenPGP via `gpg --status-fd=2 -bsau <key>` (requiring `[GNUPG:] SIG_CREATED`) or SSH via `ssh-keygen -Y sign -n git -f <keyfile>`. Embed the result in Git-compatible multi-line `gpgsig` headers or tag payload armor. Signing happens before the pending journal starts; a failed signer cannot mutate refs, index, or objects. Amend drops old signatures and only adds a new one when requested. `x509`, literal `key::` keys, and `gpg.ssh.defaultKeyCommand` are refused.
 
-**Consequences:** `git verify-commit` / `git verify-tag` accept the result, with byte-identical SSH signatures in differential tests. Unsigned local commands remain independent of installed `git`, but signed ones require an external signer. No editor is involved: signed tags require `-m`.
+**Consequences:** `git verify-commit` / `git verify-tag` accept the result, with byte-identical SSH signatures in differential tests. Unsigned local commands remain independent of installed `git`, but signed ones require an external signer. At the time of this decision no editor flow existed; M24 later added editor messages for annotated tags, so `-m` is no longer required when an editor supplies the message.
 
 ## D025 — opt-in client hooks with durable pre-hook snapshots
 
@@ -331,11 +336,52 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Consequences:** Pre-format-4 sidecars and archives must be preserved separately and re-adopted; format 4 cannot silently restore a view containing another worktree's private refs. The planned packed-sidecar format in M28 becomes format `5\n`, and future format migrations still require an explicit verified `git2 sidecar migrate`.
 
+## D037 — strict `checkout` shim over `switch`/`restore`
+
+**Context:** `alias git=git2` needs `checkout` for muscle memory, but D019 deliberately avoided Git's overloaded branch-vs-path interface because a single ambiguous argument can silently discard uncommitted edits. Shell completions, scripts, and tutorials nevertheless invoke `checkout`.
+
+**Decision:** Accept `checkout` only as a strict compatibility shim. Forward an existing local branch to `switch`, `-b`/`-B` to `switch -c`/`-C`, `-` to the previous branch (or `@{-1}` when detached), `--detach` to `switch --detach`, and `[<tree-ish>] -- <pathspec>...` to `restore` (worktree-only without a tree-ish, index+worktree with one). Never perform Git's DWIM remote-tracking branch creation. Refuse a single path-looking argument, a value that is both a path and a branch (both hints), and unsupported options (`-p`, `-m`, `--ours`, `--theirs`, `--orphan`, `-f`, `--conflict*`, `--overlay`) with exit 2 and an exact `switch`/`restore` hint. `-q` is accepted and ignored. This entry amends D019 rather than replacing it.
+
+**Consequences:** Users get a safe `checkout` for the common forms while ambiguous commands fail without touching the repository. Exotic Git checkout behavior still requires ordinary `git`, and the shim does not hide which journaled command actually ran. Forwarded operations are undoable through their `switch`/`restore` operations.
+
+## D038 — process-wide global options/context and `[alias]` policy
+
+**Context:** Daily-driver compatibility needs `-C`, `-c`, `--git-dir`, `--work-tree`, pager flags, and Git aliases, but local commands, delegated `git` children, and hooks must all see the same repository and configuration choices. Shell aliases would execute arbitrary code outside recovery.
+
+**Decision:** Install one process-wide `git2_core::context::Context` before dispatch. Command-line `--git-dir`/`--work-tree` win over `GIT_DIR`/`GIT_WORK_TREE`; both explicit paths must agree with the worktree's `.git` link; `-C` changes the process directory in order. `-c name=value` is applied to gix discovery, native identity/reflog/hook decisions, and delegated children; `-c name` means `true`, and an empty name is refused before writes. `-p`/`--paginate`/`--no-pager` are recorded but paging is not implemented. Resolve unknown subcommands through `[alias]` from `-c`, repository config, then global config; built-ins always win. Split values with Git's `split_cmdline` rules, recurse with a 100-expansion limit, and refuse shell aliases (`!`) and values whose first token is a global option.
+
+**Consequences:** There is no background or cross-process state; each invocation is deterministic. Aliases cannot bypass the recovery journal, `-c` cannot silently change repository format, and pager flags remain honest no-ops until M24 lands terminal ergonomics. Global aliases work outside a repository when configuration supplies them.
+
+## D039 — shared revision and pathspec parsing on gix
+
+**Context:** Commands had grown separate, partial revision and path parsers. `reset` accepted only a narrow subset; `add`, `clean`, and `restore` had their own glob rules; and missing `A..B`, `HEAD:path`, reflog, and upstream syntax blocked daily Git compatibility.
+
+**Decision:** Centralize revision resolution in `git2-core::refs` on gix: `@`/`HEAD`, full/short refs, remote-tracking names, unique abbreviated OIDs (with explicit SHA-256 prefix expansion), `^`/`~` navigation, peel and message-search suffixes, `<rev>:<path>`, index lookups, reflog/date/upstream/push selectors, and revision sets (`A..B`, `A...B`, `^A`, `A^@`, `A^!`). Refuse branch/tag ambiguity instead of choosing one. Centralize pathspec parsing in `git2-core::pathspec`: CWD-relative bytes, default shell globs, `:(top)`, `:(exclude)`, `:(literal)`, `:(glob)`, `:(icase)`, combinations, `GIT_LITERAL_PATHSPECS`, per-pattern unmatched tracking, and refusals for escapes, `.git` metadata, empty/NUL arguments, and attribute magic. Use both from `add`, `rm`, `restore`, `clean`, `status`, `diff`, `show`, `reset`, `branch`, `tag`, `switch`, `oplog --path`, and `checkout`.
+
+**Consequences:** Native commands parse revisions and pathspecs consistently, and ambiguous or unsafe forms fail before mutation. Single-object commands still refuse ranges, native revision arguments remain UTF-8, `git2 log` stays a bounded first-parent log without revision arguments, and delegated commands continue to let Git interpret their arguments.
+
+## D040 — generic delegation framework, delegated record v4 pseudo-state, and read-only plumbing policy
+
+**Context:** M25 adds patch, worktree, bisect, and thirteen plumbing commands. Copying the per-command delegated wrapper would duplicate conflict/rollback logic, while pretending read-only plumbing and `config` writes participate in recovery would make `undo` promises false. Delegated records also needed a way to restore `ORIG_HEAD`, `FETCH_HEAD`, and bisect state that views deliberately do not capture.
+
+**Decision:** Add `git2-core::delegate` with one `DelegateCommand` description (kind, exact argv, revisions to pre-verify, interactive flag, conflict capability, quiet capture). Start, continue, skip, and abort all reuse the original delegated record and `before_view`. Bump the delegated record to `git2-delegated\0\x04` with an explicit object-format byte and a bounded pseudo-state section (max 16 names) for `ORIG_HEAD`, `FETCH_HEAD`, and the `BISECT_*` set. Route `apply`, `am`, `merge`, `rebase`, `cherry-pick`, `revert`, and `bisect` through it; `worktree add/remove/prune` use the same `pending/delegated` transaction wrapper directly so they can archive sidecars and adopt new worktrees between delegation and finalization. Implement the thirteen plumbing commands as strict passthroughs: they inherit stdio and Git's exit code, forward global context, do not open the pending journal, and require installed `git`. Allow `config` writes and `config -e`, `archive -o`, and `grep` pagers; refuse `reflog expire|delete|drop`, `ls-remote --upload-pack`/`-u`/`ext::`, `archive --remote`/`--exec`, and `fsck --lost-found` before Git starts.
+
+**Consequences:** Delegated operations share one conflict/rollback path, and pseudo-state is restored byte-for-byte even though recovery views do not include it. `config` writes, archive output, and patch files are explicitly outside undo; the CLI says so. Read-only plumbing never creates a sidecar. Native replacements in M30–M32 can keep the same CLI and differential tests.
+
+## D041 — worktree sidecar archiving and bisect session handling
+
+**Context:** Each linked worktree has its own sidecar, but Git deletes the worktree's admin directory on `worktree remove`/`prune`. A bisect session keeps `BISECT_*` files and `refs/bisect/*` outside ordinary views and repeatedly moves `HEAD`, so it needs both view capture and pseudo-state restoration.
+
+**Decision:** Implement `worktree add` by delegating to Git and adopting every newly created worktree unless `--no-adopt`. Implement `remove` by locating the target admin directory, refusing the current worktree or a target with a pending sidecar, exporting the sidecar with the verified `sidecar export` format to `<common>/git2-archives/worktree-<id>-<unix-ts>.git2a` (mode `0700`, unsafe id bytes percent-encoded), and only then delegating `git worktree remove`; a failed archive refuses before Git runs. Implement `prune` from Git's `--dry-run -v` admin list with the same archiving, then delegate the real prune. `--discard-recovery` is the explicit opt-out. Keep `list`, `lock`, `unlock`, and `move` as passthroughs; the sidecar follows the admin directory on move. Record the invoking worktree's view changes through `pending/delegated`. Treat bisect as a supported ongoing state: mutating steps run through the generic delegated wrapper with pseudo-state snapshots, read-only `log`/`terms`/`visualize`/`view` pass through, and native commands remain usable mid-session.
+
+**Consequences:** Worktree removal no longer silently loses recovery history, and archives can be re-imported after re-adding a worktree. `remove`/`prune` do not journal or restore the target worktree's files, and undo is limited to the invoking worktree's captured view. Bisect rollback restores the previous checkout and byte-identical session state; `refs/bisect/*` are restored through the normal view.
+
 ## Open decisions
 
-Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), and D036 (format 4 and linked-worktree private-ref isolation). Remaining decisions for upcoming milestones:
+Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), and D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling). Remaining decisions for upcoming milestones:
 
-- strict unambiguous `checkout` shim semantics amending D019, global `alias git=git2` config/flag behavior, and pathspec/revision parsing (`v0.6` M23);
+- remaining M24 ergonomics: rich `log` (`--oneline`/`--graph`/`--decorate`/`--all`/filters/pathspecs), terminal color and pager behaviour, and interactive `add -p` / `restore -p` (`v0.6` M24);
+- remaining M25 tail: `submodule` (`status`/`update`/`init`/`add`) and interactive `rebase -i` (`v0.6` M25);
 - additive format-4 recovery-view representation for reftable refs, sparse indexes, shallow boundaries, and external clean/smudge filters / Git LFS (`v0.7` M26–M27);
 - packed/delta sidecar storage format, verified `git2 sidecar migrate` (format `4 -> 5`), undo-safe `.git/` repacking, and `fsmonitor` / opt-in `watch` boundaries (`v0.7` M28–M29);
 - native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M30–M32);

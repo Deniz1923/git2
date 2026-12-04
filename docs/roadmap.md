@@ -1,9 +1,9 @@
 # Roadmap
 
-Last reconciled with `main`: 2026-12-02.
+Last reconciled with `main`: 2026-12-03.
 
 > [!WARNING]
-> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–22** (`v0.2`–`v0.5`) are complete. Milestones **23–37** (`v0.6`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
+> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–23** (`v0.2`–`v0.6`) are complete. Milestones **24–25** (`v0.6`) are **in progress**; Milestones **26–37** (`v0.7`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
 
 ## How to read this roadmap
 
@@ -21,7 +21,7 @@ This roadmap is an engineering plan organized by release milestone toward a **fu
 
 To avoid stranding daily-driver repositories with months of local history:
 - Milestones **20–22** shipped under format `3\n`. The audit fix bumps the current marker to **format `4\n`** and refuses formats 1–3, because format-3 views captured in linked worktrees could contain another worktree's private refs. Milestones **23–27** keep `.git/git2/` strictly **additive within format `4\n`**, using versioned record headers and optional top-level metadata files (following the precedent set by M15 `horizon` and M18 SHA-256 v3 views).
-- Whenever a later storage change (such as M28 packed/delta CAS) requires incrementing the sidecar marker to format `4\n`, that milestone **must** ship an explicit, verified, non-destructive `git2 sidecar migrate` command alongside refusal-by-default for unmigrated writes—never forcing users to discard or manually archive their history.
+- Whenever a later storage change (such as M28 packed/delta CAS) requires incrementing the sidecar marker to format `5\n`, that milestone **must** ship an explicit, verified, non-destructive `git2 sidecar migrate` command alongside refusal-by-default for unmigrated writes—never forcing users to discard or manually archive their history.
 
 ### Explicit non-goals (current track)
 
@@ -257,55 +257,57 @@ Close the everyday Git ergonomics gap—including pathspecs, full revision synta
 
 ### Milestone 23 — Core Daily Plumbing, Pathspecs, Revisions & `alias git=git2`
 
-**Status: Future**
+**Status: Done**
 
 - **Commands & flags:**
-  - `git2 init [-b <branch>] [--object-format=sha1|sha256] [--no-adopt] [<dir>]` (native repo initialization with automatic adoption)
-  - `git2 rm [-r] [-f] [--cached] [--] <pathspec>...` and `git2 mv [-f] <src>... <dst>` (native, 4-phase journaled, undoable)
-  - Global Git options before subcommands: `-C <path>`, `-c <name>=<value>`, `--git-dir=<path>`, `--work-tree=<path>`, `--no-pager`
-  - Git `[alias]` expansion from repository/global config (recursive-cycle protected, with recovery preserved for every expanded `git2` command)
-  - Strict, unambiguous `git2 checkout` compatibility shim (forwarding unambiguous `-b`/`-B`, `--detach`, and `-- <pathspec>...` forms onto `switch`/`restore`, while refusing ambiguous branch-vs-path syntax with an exact `switch`/`restore` command hint; formalizes an amendment to ADR [D019](decisions.md#d019--dedicated-switch-instead-of-an-overloaded-checkout-command))
-  - Shell completions (`bash`, `zsh`, `fish`) and generated manpages
+  - `git2 init [-q] [-b|--initial-branch <branch>] [--object-format=sha1|sha256] [--no-adopt] [<dir>]` (native repo initialization with automatic adoption). **Delivered.**
+  - `git2 rm [-r] [-f] [--cached] [-n] [-q] [--ignore-unmatch] [--] <pathspec>...` and `git2 mv [-f] [-k] [-n] [-v] [--] <src>... <dst>` (native, 4-phase journaled, undoable). **Delivered.**
+  - Global Git options before subcommands: `-C <path>`, `-c <name>=<value>`, `--git-dir=<path>`, `--work-tree=<path>`, `--no-pager`, and `-p`/`--paginate` (parsed; paging itself remains M24 work). **Delivered.**
+  - Git `[alias]` expansion from `-c`, repository, and global config (recursive-cycle protected, built-ins win, shell and leading-option aliases refused). **Delivered.**
+  - Strict, unambiguous `git2 checkout` compatibility shim for branch/switch forms, `-`/`--detach`, and `[<tree-ish>] -- <pathspec>...`; ambiguous branch-vs-path syntax is refused with exact `switch`/`restore` hints. **Delivered**; see ADR [D037](decisions.md#d037--strict-checkout-shim-over-switchrestore), amending [D019](decisions.md#d019--dedicated-switch-instead-of-an-overloaded-checkout-command).
+  - Shell completions (`bash`, `zsh`, `fish`, `elvish`, `powershell`) and generated manpages. **Delivered** (`git2 completion`, `git2 manpage`; the release tarball ships both).
 - **Core parsing upgrades (shared across commands):**
-  - **Git pathspecs:** glob matching (`*.rs`, `crates/**`) and pathspec magic (`:(exclude)` / `:!`, `:(top)` / `:/`, `:(literal)`, `:(glob)`) across `add`, `rm`, `restore`, `clean`, `diff`, `log`, `status`, and `oplog --path`.
-  - **Full revision expressions:** `A..B`, `A...B` (symmetric diff / merge-base), `rev:path` (e.g., `HEAD:Cargo.toml`), `@{u}` / `@{upstream}`, `HEAD@{N}` / reflog selectors, `^N` parent selectors, and `:/<text>` message search.
+  - **Git pathspecs:** glob matching and magic (`:(exclude)` / `:!`, `:(top)` / `:/`, `:(literal)`, `:(glob)`, `:(icase)`) across `add`, `rm`, `restore`, `clean`, `diff`, `status`, `oplog --path`, and `checkout`. **Delivered** (`git2-core::pathspec`).
+  - **Full revision expressions:** `A..B`, `A...B`, `rev:path`, `@{u}` / `@{upstream}` / `@{push}`, `HEAD@{N}` and date selectors, `^N`, `:/<text>` and `^{/text}`, plus branch/tag ambiguity refusal. **Delivered** (`git2-core::refs`, gix-backed). `git2 log` deliberately remains a bounded first-parent log without revision arguments.
 - **Deliverables:**
-  - Native `init`, `rm`, and `mv` with differential Git parity and failpoint-tested rollback.
-  - Global option parsing, config `[alias]` dispatch, pathspec matching, and shared revision resolver in `git2-core` + `git2-cli`.
-  - Safety-by-default preserved: hooks remain opt-in (easily enabled globally via `git2.runHooks = true` in `~/.gitconfig`), and `clean` remains dry-run by default without `-x`/`-X`.
+  - Native `init`, `rm`, and `mv` with differential Git parity and failpoint-tested rollback. **Delivered.**
+  - Global option parsing, config `[alias]` dispatch, pathspec matching, and shared revision resolver in `git2-core` + `git2-cli`. **Delivered** (`context.rs`, `pathspec.rs`, `refs.rs`).
+  - Safety-by-default preserved: hooks remain opt-in (easily enabled globally via `git2.runHooks = true` in `~/.gitconfig`), and `clean` remains dry-run by default without `-x`/`-X`. **Delivered.**
 - **Exit criteria:**
-  - Differential tests verify `init`, `rm`, `mv`, global `-C`/`-c`, `[alias]`, unambiguous `checkout`, pathspec globs/exclusions, and full revision expressions against ordinary Git, with full `undo`/`redo` and crash-recovery coverage.
+  - Differential tests verify `init`, `rm`, `mv`, global `-C`/`-c`/`--git-dir`/`--work-tree`, environment overrides, `[alias]`, unambiguous `checkout`, pathspec globs/exclusions, and full revision expressions against ordinary Git, with full `undo`/`redo` and crash-recovery coverage. **Met.**
+  - Honest deviations: `init` refuses `--bare`/`--template`/`--separate-git-dir`/`--shared`; `checkout` refuses Git's DWIM remote-branch creation, interactive/merge/force modes, and other exotic flags; shell and leading-option aliases are refused; `-p`/`--paginate` is accepted but does not page; native revision arguments must be UTF-8.
 
 ### Milestone 24 — Terminal Ergonomics & Rich Inspection
 
-**Status: Future**
+**Status: In progress**
 
 - **Commands & flags:**
-  - `$EDITOR` / `GIT_EDITOR` / `core.editor` support for `commit`, `commit --amend`, and `tag -a` (while keeping `-m` / `--no-edit` non-interactive)
-  - Terminal color (`color.ui`, `--color=auto|always|never`) and automatic pager (`GIT_PAGER`, `core.pager`, `--no-pager`, TTY detection) for `diff`, `log`, `show`, `status`, and `oplog`
-  - Rich `git2 log` (`--oneline`, `--graph`, `--decorate`, `--stat`, `-p`, `--all`, `<rev>..<rev>`, `<rev>...<rev>`, `--author`, `--grep`, `--since`/`--until`, `-- <pathspec>...`)
-  - Rich `git2 diff` & `git2 show` (rename/copy detection `-M`/`-C`, `--word-diff`, `--name-only`/`--name-status`, merge commit combined diff, `*.bin -diff` attribute support) and `git2 range-diff` (comparing two commit ranges or before/after rewrite versions from `oplog`)
-  - Interactive hunk staging: `git2 add -p` / `git2 restore -p` (hunk splitting, editing, and transactional index writes inside the 4-phase journal)
+  - `$EDITOR` / `GIT_EDITOR` / `core.editor` support for `commit`, `commit --amend`, and `tag -a` (while keeping `-m` / `--no-edit` non-interactive). **Delivered:** repeatable `-m`, `-F`, `-e`, `--cleanup`, editor resolution order, templates, and empty-message abort.
+  - Terminal color (`color.ui`, `--color=auto|always|never`) and automatic pager (`GIT_PAGER`, `core.pager`, `--no-pager`, TTY detection) for `diff`, `log`, `show`, `status`, and `oplog`. **Not delivered**; pager flags are parsed only.
+  - Rich `git2 log` (`--oneline`, `--graph`, `--decorate`, `--stat`, `-p`, `--all`, `<rev>..<rev>`, `<rev>...<rev>`, `--author`, `--grep`, `--since`/`--until`, `-- <pathspec>...`). **Not delivered**; `log` remains bounded first-parent.
+  - Rich `git2 diff` & `git2 show` (rename/copy detection `-M`/`-C`, `--word-diff`, `--name-only`/`--name-status`, `--numstat`/`--raw`/`--summary`/`--shortstat`, merge commit combined diff, `*.bin -diff` attribute support) and `git2 range-diff` (comparing two commit ranges or before/after rewrite versions from `oplog`). **Delivered**; `range-diff` and the native diff engine differences are noted below.
+  - Interactive hunk staging: `git2 add -p` / `git2 restore -p` (hunk splitting, editing, and transactional index writes inside the 4-phase journal). **Not delivered.**
 - **Deliverables:**
-  - Safe editor temp-file handoff (respecting `COMMIT_EDITMSG` / hook edits and aborting cleanly on empty message or non-zero editor exit before starting the journal).
-  - Non-TTY / porcelain / `-z` / `--json` paths strictly bypass color and pager so scripting never breaks.
-  - Interactive patch application tested via scripted PTY/stdin harnesses with full `undo` and failpoint coverage.
+  - Safe editor temp-file handoff (respecting `COMMIT_EDITMSG` / hook edits and aborting cleanly on empty message or non-zero editor exit before starting the journal). **Delivered.**
+  - Non-TTY / porcelain / `-z` / `--json` paths strictly bypass color and pager so scripting never breaks. **Partially delivered** (no color/pager exists yet; structured paths are unaffected).
+  - Interactive patch application tested via scripted PTY/stdin harnesses with full `undo` and failpoint coverage. **Not delivered.**
 - **Exit criteria:**
-  - Interactive `commit`, `add -p`, `restore -p`, `range-diff`, and rich `log`/`diff` pass differential Git checks, preserve clean non-TTY output, and recover byte-for-byte via `git2 undo` and `git2 recover`.
+  - Interactive `commit`, `add -p`, `restore -p`, `range-diff`, and rich `log`/`diff` pass differential Git checks, preserve clean non-TTY output, and recover byte-for-byte via `git2 undo` and `git2 recover`. **Partially met:** editor `commit`/amend/tag, rich `diff`/`show`, and `range-diff` pass; `add -p`/`restore -p`, rich `log`, color, and pager remain open.
 
 ### Milestone 25 — Curated Delegated Tail & Script Plumbing
 
-**Status: Future**
+**Status: In progress**
 
 - **Commands:**
-  - Read-only & script-critical plumbing: `git2 config`, `git2 rev-parse`, `git2 reflog` (read/show), `git2 grep`, `git2 blame`, `git2 describe`, `git2 check-ignore`, `git2 merge-base`, `git2 ls-files`, `git2 ls-remote`, `git2 shortlog`, `git2 fsck` (`.git/` object/ref integrity), `git2 archive`
-  - Patch & stateful workflows: `git2 apply`, `git2 format-patch`, `git2 am`, `git2 worktree` (`add`, `list`, `remove`, `move`, `prune`, with safe sidecar warning/archiving on `remove`), `git2 submodule` (`status`, `update`, `init`, `add`), `git2 bisect` (`start`, `good`, `bad`, `reset`, `run`), and `git2 rebase -i`
+  - Read-only & script-critical plumbing: `git2 config`, `git2 rev-parse`, `git2 reflog` (read/show), `git2 grep`, `git2 blame`, `git2 describe`, `git2 check-ignore`, `git2 merge-base`, `git2 ls-files`, `git2 ls-remote`, `git2 shortlog`, `git2 fsck`, `git2 archive`. **Delivered** as strict passthroughs with destructive/transport refusals; `config` writes are allowed and explicitly not undoable.
+  - Patch & stateful workflows: `git2 apply`, `git2 format-patch`, `git2 am`, `git2 worktree` (`add`, `list`, `remove`, `move`, `prune`, `lock`, `unlock`, with verified sidecar archiving on `remove`/`prune`), and `git2 bisect` (`start`, `good`/`bad`/`old`/`new`/`skip`, `reset`, `log`/`terms`/`visualize`/`view`, `replay`, `run`). **Delivered.**
+  - `git2 submodule` (`status`, `update`, `init`, `add`) and interactive `git2 rebase -i`. **Not delivered.**
 - **Deliverables:**
-  - Strict-argv delegation for read-only/script plumbing and `pending/delegated` conflict/rollback wrapping for mutating commands (extending ADR [D021](decisions.md#d021--delegate-multi-step-history-commands-over-pendingdelegated)).
-  - Comprehensive differential Git and crash-recovery test suites written against the public CLI contract—explicitly designed to serve as the exact verification harness when Milestones 30–32 replace these commands with native Rust.
-  - Safe `git2 worktree remove` integration that warns or auto-archives the worktree's `.git/worktrees/<id>/git2/` sidecar rather than silently losing its history.
+  - Strict-argv delegation for read-only/script plumbing and `pending/delegated` conflict/rollback wrapping for mutating commands (extending ADRs [D021](decisions.md#d021--delegate-multi-step-history-commands-over-pendingdelegated) and [D040](decisions.md#d040--generic-delegation-framework-delegated-record-v4-pseudo-state-and-read-only-plumbing-policy)). **Delivered** (`delegate.rs`, `plumbing.rs`, `patches.rs`, `worktree.rs`, `bisect.rs`).
+  - Comprehensive differential Git and crash-recovery test suites written against the public CLI contract—explicitly designed to serve as the exact verification harness when Milestones 30–32 replace these commands with native Rust. **Delivered** for the commands above.
+  - Safe `git2 worktree remove`/`prune` integration that auto-archives the worktree's `.git/worktrees/<id>/git2/` sidecar rather than silently losing its history. **Delivered**; `--discard-recovery` is the explicit opt-out.
 - **Exit criteria:**
-  - Every delegated mutating command captures `before_view`, recovers cleanly from interruption or conflicts via `git2 recover [--rollback]`, and passes `git fsck --full --strict` and privacy checks.
+  - Every delegated mutating command captures `before_view`, recovers cleanly from interruption or conflicts via `git2 recover [--rollback]`, and passes `git fsck --full --strict` and privacy checks. **Partially met:** `apply`, `am`, `worktree`, and `bisect` meet it; the remaining `submodule` and `rebase -i` work is still Future.
 
 ---
 
