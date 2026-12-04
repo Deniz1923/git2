@@ -1,0 +1,1770 @@
+//! Interactive hunk selection for `git2 add -p` and `git2 restore -p`.
+//!
+//! The session displays Git's unified diff for every changed tracked file, reads line-based
+//! answers from stdin, and applies only the selected hunks. All resulting index and worktree
+//! changes run through one pending-journal operation so the whole selection is undoable.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use bstr::{BString, ByteSlice};
+use gix::diff::blob::unified_diff::DiffLineKind;
+use gix::index::entry::{Flags, Mode, Stat};
+
+use crate::diff::{self, CollectedHunk, Side, SideFile};
+use crate::editor::{self, EditorEnv};
+use crate::object::{GitOid, ObjectKind, RawObject, hash_object_in};
+use crate::pathspec::Pathspec;
+use crate::recovery::{ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore};
+use crate::repository::{LocalRepository, decode_index, validate_index};
+use crate::restore::{
+    self, MAX_SYMLINK_TARGET_BYTES, decode_view_index_readonly, ensure_no_foreign_locks, file_map,
+};
+use crate::restore_path::{self, IndexInfo};
+use crate::retention::MAX_OBJECT_BYTES;
+use crate::stage::{self, PendingBlobMap, RepoFilter};
+use crate::store::{BoundedReader, ObjectStore};
+use crate::transaction::{self, Failpoint, escape_path_bytes};
+use crate::{Error, Result};
+
+const MAX_COMMAND_BYTES: usize = 4096;
+
+/// Summary returned by an interactive patch command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchOutcome {
+    /// The durable operation, or `None` when the user selected nothing.
+    pub operation_id: Option<ContentId>,
+    /// The resulting view, or `None` when nothing was selected.
+    pub after_view: Option<ContentId>,
+    /// Number of files with at least one selected change.
+    pub changed_files: usize,
+}
+
+/// Options for `git2 restore -p`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchRestoreOptions {
+    /// Update the index.
+    pub staged: bool,
+    /// Update worktree files.
+    pub worktree: bool,
+    /// Source revision; when present hunks are applied from it instead of reversed.
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Forward,
+    Reverse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Labels {
+    Normal,
+    Swapped,
+}
+
+impl Labels {
+    const fn old_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Normal => b"a/",
+            Self::Swapped => b"b/",
+        }
+    }
+
+    const fn new_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Normal => b"b/",
+            Self::Swapped => b"a/",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flavor {
+    Add,
+    RestoreWorktree,
+    RestoreIndex,
+    RestoreBoth,
+    ApplyWorktree,
+    ApplyIndex,
+    ApplyBoth,
+}
+
+impl Flavor {
+    const fn hunk_prompt(self) -> &'static str {
+        match self {
+            Self::Add => "Stage this hunk",
+            Self::RestoreWorktree => "Discard this hunk from worktree",
+            Self::RestoreIndex => "Unstage this hunk",
+            Self::RestoreBoth => "Discard this hunk from index and worktree",
+            Self::ApplyWorktree => "Apply this hunk to worktree",
+            Self::ApplyIndex => "Apply this hunk to index",
+            Self::ApplyBoth => "Apply this hunk to index and worktree",
+        }
+    }
+
+    const fn mode_prompt(self) -> &'static str {
+        match self {
+            Self::Add => "Stage mode change",
+            Self::RestoreWorktree => "Discard mode change from worktree",
+            Self::RestoreIndex => "Unstage mode change",
+            Self::RestoreBoth => "Discard mode change from index and worktree",
+            Self::ApplyWorktree => "Apply mode change to worktree",
+            Self::ApplyIndex => "Apply mode change to index",
+            Self::ApplyBoth => "Apply mode change to index and worktree",
+        }
+    }
+
+    const fn deletion_prompt(self) -> &'static str {
+        match self {
+            Self::Add => "Stage deletion",
+            Self::RestoreWorktree => "Discard deletion from worktree",
+            Self::RestoreIndex => "Unstage deletion",
+            Self::RestoreBoth => "Discard deletion from index and worktree",
+            Self::ApplyWorktree => "Apply deletion to worktree",
+            Self::ApplyIndex => "Apply deletion to index",
+            Self::ApplyBoth => "Apply deletion to index and worktree",
+        }
+    }
+
+    const fn addition_prompt(self) -> &'static str {
+        match self {
+            Self::Add => "Stage addition",
+            Self::RestoreWorktree => "Discard addition from worktree",
+            Self::RestoreIndex => "Unstage addition",
+            Self::RestoreBoth => "Discard addition from index and worktree",
+            Self::ApplyWorktree => "Apply addition to worktree",
+            Self::ApplyIndex => "Apply addition to index",
+            Self::ApplyBoth => "Apply addition to index and worktree",
+        }
+    }
+
+    const fn help_verb(self) -> &'static str {
+        match self {
+            Self::Add => "stage this hunk",
+            Self::RestoreWorktree => "discard this hunk from worktree",
+            Self::RestoreIndex => "unstage this hunk",
+            Self::RestoreBoth => "discard this hunk from index and worktree",
+            Self::ApplyWorktree => "apply this hunk to worktree",
+            Self::ApplyIndex => "apply this hunk to index",
+            Self::ApplyBoth => "apply this hunk to index and worktree",
+        }
+    }
+
+    const fn edit_mode(self) -> EditMode {
+        match self {
+            Self::Add => EditMode::Stage,
+            Self::RestoreWorktree | Self::RestoreIndex | Self::RestoreBoth => EditMode::Discard,
+            Self::ApplyWorktree | Self::ApplyIndex | Self::ApplyBoth => EditMode::Apply,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditMode {
+    Stage,
+    Discard,
+    Apply,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineKind {
+    Context,
+    Add,
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Line {
+    kind: LineKind,
+    content: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hunk {
+    old_start: u32,
+    old_len: u32,
+    new_start: u32,
+    new_len: u32,
+    section: Vec<u8>,
+    lines: Vec<Line>,
+}
+
+impl Hunk {
+    fn from_collected(collected: CollectedHunk, old: &[u8]) -> Self {
+        let lines: Vec<Line> = collected
+            .lines
+            .into_iter()
+            .map(|(kind, content)| Line {
+                kind: match kind {
+                    DiffLineKind::Context => LineKind::Context,
+                    DiffLineKind::Add => LineKind::Add,
+                    DiffLineKind::Remove => LineKind::Remove,
+                },
+                content,
+            })
+            .collect();
+        let section = find_section(old, collected.header.before_hunk_start);
+        Self::with_recounted_lengths(
+            collected.header.before_hunk_start,
+            collected.header.after_hunk_start,
+            section,
+            lines,
+        )
+    }
+
+    fn with_recounted_lengths(
+        old_start: u32,
+        new_start: u32,
+        section: Vec<u8>,
+        lines: Vec<Line>,
+    ) -> Self {
+        let old_len = count_u32(
+            lines
+                .iter()
+                .filter(|line| line.kind != LineKind::Add)
+                .count(),
+        );
+        let new_len = count_u32(
+            lines
+                .iter()
+                .filter(|line| line.kind != LineKind::Remove)
+                .count(),
+        );
+        Self {
+            old_start,
+            old_len,
+            new_start,
+            new_len,
+            section,
+            lines,
+        }
+    }
+
+    fn render(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"@@ -");
+        out.extend_from_slice(hunk_range(self.old_start, self.old_len).as_bytes());
+        out.extend_from_slice(b" +");
+        out.extend_from_slice(hunk_range(self.new_start, self.new_len).as_bytes());
+        out.extend_from_slice(b" @@");
+        if !self.section.is_empty() {
+            out.push(b' ');
+            out.extend_from_slice(&self.section);
+        }
+        out.push(b'\n');
+        for line in &self.lines {
+            out.push(match line.kind {
+                LineKind::Context => b' ',
+                LineKind::Add => b'+',
+                LineKind::Remove => b'-',
+            });
+            out.extend_from_slice(&line.content);
+            if !line.content.ends_with(b"\n") {
+                out.push(b'\n');
+                out.extend_from_slice(b"\\ No newline at end of file\n");
+            }
+        }
+        out
+    }
+
+    fn can_split(&self) -> bool {
+        self.split().len() > 1
+    }
+
+    fn split(&self) -> Vec<Self> {
+        let runs = change_runs(&self.lines);
+        if runs.len() < 2 {
+            return vec![self.clone()];
+        }
+        // Each chunk keeps the whole context gap on both sides, so adjacent chunks share
+        // those context lines exactly like Git's interactive split.
+        let mut chunks = Vec::with_capacity(runs.len());
+        for index in 0..runs.len() {
+            let start = if index == 0 { 0 } else { runs[index - 1].1 };
+            let end = if index + 1 == runs.len() {
+                self.lines.len()
+            } else {
+                runs[index + 1].0
+            };
+            chunks.push((start, end));
+        }
+        let mut out = Vec::with_capacity(chunks.len());
+        for (index, (start, end)) in chunks.into_iter().enumerate() {
+            let old_before = count_u32(
+                self.lines[..start]
+                    .iter()
+                    .filter(|line| line.kind != LineKind::Add)
+                    .count(),
+            );
+            let new_before = count_u32(
+                self.lines[..start]
+                    .iter()
+                    .filter(|line| line.kind != LineKind::Remove)
+                    .count(),
+            );
+            let old_start = self.old_start + old_before;
+            let new_start = self.new_start + new_before;
+            let section = if index == 0 {
+                self.section.clone()
+            } else {
+                Vec::new()
+            };
+            out.push(Self::with_recounted_lengths(
+                old_start,
+                new_start,
+                section,
+                self.lines[start..end].to_vec(),
+            ));
+        }
+        out
+    }
+}
+
+fn count_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn change_runs(lines: &[Line]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        if lines[index].kind == LineKind::Context {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < lines.len() && lines[index].kind != LineKind::Context {
+            index += 1;
+        }
+        runs.push((start, index));
+    }
+    runs
+}
+
+fn find_section(old: &[u8], old_start: u32) -> Vec<u8> {
+    if old_start <= 1 {
+        return Vec::new();
+    }
+    let lines = split_byte_lines(old);
+    let end = usize::try_from(old_start - 1)
+        .unwrap_or(usize::MAX)
+        .min(lines.len());
+    for line in lines[..end].iter().rev() {
+        let Some(&first) = line.first() else {
+            continue;
+        };
+        if first.is_ascii_alphabetic() || first == b'_' || first == b'$' {
+            let mut end = line.len();
+            while end > 0 && line[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            return line[..end].to_vec();
+        }
+    }
+    Vec::new()
+}
+
+fn hunk_range(start: u32, len: u32) -> String {
+    match len {
+        0 => format!("{},0", start.saturating_sub(1)),
+        1 => start.to_string(),
+        _ => format!("{start},{len}"),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ItemKind {
+    Mode,
+    Hunk(Hunk),
+    Special(Vec<Hunk>),
+}
+
+#[derive(Debug, Clone)]
+struct Item {
+    kind: ItemKind,
+    selected: bool,
+    printed: bool,
+}
+
+#[derive(Debug)]
+struct SessionFile {
+    path: BString,
+    old: Option<SideFile>,
+    new: Option<SideFile>,
+    special: bool,
+    addition: bool,
+    deletion: bool,
+    header: Vec<u8>,
+    p_prefix: Vec<u8>,
+    items: Vec<Item>,
+}
+
+impl SessionFile {
+    fn new(
+        old: Option<SideFile>,
+        new: Option<SideFile>,
+        path: BString,
+        labels: Labels,
+    ) -> Result<Self> {
+        let special = old.is_none() || new.is_none();
+        let addition = old.is_none();
+        let deletion = new.is_none();
+        let mode_change = matches!((&old, &new), (Some(a), Some(b)) if a.mode != b.mode);
+        let content_change = match (&old, &new) {
+            (Some(a), Some(b)) => a.oid != b.oid,
+            _ => true,
+        };
+        let hunks = if content_change {
+            let old_data = old.as_ref().map_or(&[][..], |file| file.data.as_slice());
+            let new_data = new.as_ref().map_or(&[][..], |file| file.data.as_slice());
+            diff::collect_hunks(old_data, new_data)?
+                .into_iter()
+                .map(|hunk| Hunk::from_collected(hunk, old_data))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let has_hunks = !hunks.is_empty();
+        let (header, p_prefix) =
+            render_file_header(&path, old.as_ref(), new.as_ref(), labels, has_hunks);
+        let mut items = Vec::new();
+        if mode_change {
+            items.push(Item {
+                kind: ItemKind::Mode,
+                selected: false,
+                printed: false,
+            });
+        }
+        if special {
+            items.push(Item {
+                kind: ItemKind::Special(hunks),
+                selected: false,
+                printed: false,
+            });
+        } else {
+            for hunk in hunks {
+                items.push(Item {
+                    kind: ItemKind::Hunk(hunk),
+                    selected: false,
+                    printed: false,
+                });
+            }
+        }
+        Ok(Self {
+            path,
+            old,
+            new,
+            special,
+            addition,
+            deletion,
+            header,
+            p_prefix,
+            items,
+        })
+    }
+
+    fn body(&self, item: &Item) -> Vec<u8> {
+        match &item.kind {
+            ItemKind::Mode => {
+                let (Some(old), Some(new)) = (&self.old, &self.new) else {
+                    return Vec::new();
+                };
+                format!("old mode {:o}\nnew mode {:o}\n", old.mode, new.mode).into_bytes()
+            }
+            ItemKind::Hunk(hunk) => hunk.render(),
+            ItemKind::Special(hunks) => {
+                let mut out = Vec::new();
+                for hunk in hunks {
+                    out.extend_from_slice(&hunk.render());
+                }
+                out
+            }
+        }
+    }
+
+    fn print_body(&self, item: &Item, out: &mut dyn Write) -> Result<()> {
+        if matches!(item.kind, ItemKind::Special(_)) {
+            out.write_all(&self.p_prefix)?;
+        }
+        out.write_all(&self.body(item))?;
+        Ok(())
+    }
+}
+
+fn render_file_header(
+    path: &BString,
+    old: Option<&SideFile>,
+    new: Option<&SideFile>,
+    labels: Labels,
+    has_hunks: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"diff --git ");
+    out.extend_from_slice(&diff::quoted_two(labels.old_prefix(), path));
+    out.push(b' ');
+    out.extend_from_slice(&diff::quoted_two(labels.new_prefix(), path));
+    out.push(b'\n');
+    let mut p_prefix = Vec::new();
+    match (old, new) {
+        (None, Some(new)) => {
+            let body = &mut p_prefix;
+            body.extend_from_slice(b"new file mode ");
+            extend_mode(body, new.mode);
+            body.push(b'\n');
+            extend_index_line(body, None, Some(new), None);
+            if has_hunks {
+                body.extend_from_slice(b"--- /dev/null\n+++ ");
+                body.extend_from_slice(&diff::quoted_file_label(labels.new_prefix(), path));
+                body.push(b'\n');
+            }
+        }
+        (Some(old), None) => {
+            let body = &mut p_prefix;
+            body.extend_from_slice(b"deleted file mode ");
+            extend_mode(body, old.mode);
+            body.push(b'\n');
+            extend_index_line(body, Some(old), None, None);
+            if has_hunks {
+                body.extend_from_slice(b"--- ");
+                body.extend_from_slice(&diff::quoted_file_label(labels.old_prefix(), path));
+                body.extend_from_slice(b"\n+++ /dev/null\n");
+            }
+        }
+        (Some(old), Some(new)) => {
+            if old.oid != new.oid {
+                let suffix = (old.mode == new.mode).then_some(new.mode);
+                extend_index_line(&mut out, Some(old), Some(new), suffix);
+                out.extend_from_slice(b"--- ");
+                out.extend_from_slice(&diff::quoted_file_label(labels.old_prefix(), path));
+                out.extend_from_slice(b"\n+++ ");
+                out.extend_from_slice(&diff::quoted_file_label(labels.new_prefix(), path));
+                out.push(b'\n');
+            }
+        }
+        (None, None) => {}
+    }
+    out.extend_from_slice(&p_prefix);
+    (out, p_prefix)
+}
+
+fn extend_index_line(
+    out: &mut Vec<u8>,
+    old: Option<&SideFile>,
+    new: Option<&SideFile>,
+    suffix: Option<u32>,
+) {
+    let width = old.or(new).map_or(40, |file| file.oid.format().hex_len());
+    let zero = "0".repeat(width);
+    let old_hex = old.map_or_else(|| zero.clone(), |file| file.oid.to_hex());
+    let new_hex = new.map_or_else(|| zero.clone(), |file| file.oid.to_hex());
+    out.extend_from_slice(b"index ");
+    out.extend_from_slice(&old_hex.as_bytes()[..7.min(width)]);
+    out.extend_from_slice(b"..");
+    out.extend_from_slice(&new_hex.as_bytes()[..7.min(width)]);
+    if let Some(mode) = suffix {
+        out.push(b' ');
+        extend_mode(out, mode);
+    }
+    out.push(b'\n');
+}
+
+fn extend_mode(out: &mut Vec<u8>, mode: u32) {
+    out.extend_from_slice(format!("{mode:o}").as_bytes());
+}
+
+/// Git's `j`, `J`, `k`, `K`, `g`, and `/` navigation commands are intentionally omitted from
+/// the prompt and help; line-by-line `y`/`n`/`a`/`d`/`q` traversal remains Git-compatible.
+fn prompt_letters(file: &SessionFile, item: &Item) -> String {
+    let mut letters = String::from("y,n,q,a,d");
+    if let ItemKind::Hunk(hunk) = &item.kind
+        && hunk.can_split()
+    {
+        letters.push_str(",s");
+    }
+    if item_supports_edit(file, item) {
+        letters.push_str(",e");
+    }
+    letters.push_str(",p,P,?");
+    letters
+}
+
+fn item_supports_edit(file: &SessionFile, item: &Item) -> bool {
+    match &item.kind {
+        ItemKind::Hunk(_) => true,
+        ItemKind::Special(hunks) => file.addition && hunks.len() == 1 && !hunks.is_empty(),
+        ItemKind::Mode => false,
+    }
+}
+
+fn item_label(file: &SessionFile, item: &Item, flavor: Flavor) -> &'static str {
+    match &item.kind {
+        ItemKind::Mode => flavor.mode_prompt(),
+        _ if file.addition => flavor.addition_prompt(),
+        _ if file.deletion => flavor.deletion_prompt(),
+        _ => flavor.hunk_prompt(),
+    }
+}
+
+fn print_help(file: &SessionFile, item: &Item, flavor: Flavor, out: &mut dyn Write) -> Result<()> {
+    let verb = flavor.help_verb();
+    writeln!(out, "y - {verb}")?;
+    writeln!(out, "n - do not {verb}")?;
+    writeln!(out, "q - quit; do not {verb} or any of the remaining ones")?;
+    writeln!(out, "a - {verb} and all later hunks in the file")?;
+    writeln!(
+        out,
+        "d - do not {verb} or any of the later hunks in the file"
+    )?;
+    if let ItemKind::Hunk(hunk) = &item.kind
+        && hunk.can_split()
+    {
+        writeln!(out, "s - split the current hunk into smaller hunks")?;
+    }
+    if item_supports_edit(file, item) {
+        writeln!(out, "e - manually edit the current hunk")?;
+    }
+    writeln!(out, "p - print the current hunk")?;
+    writeln!(out, "P - print the current hunk using the pager")?;
+    writeln!(out, "? - print help")?;
+    Ok(())
+}
+
+struct Session<'a> {
+    repo: &'a LocalRepository,
+    env: &'a EditorEnv,
+    flavor: Flavor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Continue,
+    StopFile,
+    Quit,
+}
+
+impl Session<'_> {
+    fn prompt(
+        &self,
+        file: &SessionFile,
+        item: &Item,
+        index: usize,
+        total: usize,
+        out: &mut dyn Write,
+    ) -> Result<()> {
+        write!(
+            out,
+            "({}/{}) {} [{}]? ",
+            index + 1,
+            total,
+            item_label(file, item, self.flavor),
+            prompt_letters(file, item)
+        )?;
+        out.flush()?;
+        Ok(())
+    }
+
+    fn read_answer(input: &mut dyn BufRead) -> Result<Option<u8>> {
+        let mut line = Vec::new();
+        let read = input.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let trimmed = line
+            .strip_suffix(b"\n")
+            .unwrap_or(&line)
+            .strip_suffix(b"\r")
+            .unwrap_or(&line);
+        Ok(trimmed
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace()))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_file(
+        &self,
+        file: &mut SessionFile,
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> Result<Decision> {
+        out.write_all(&file.header)?;
+        let mut current = 0_usize;
+        loop {
+            if current >= file.items.len() {
+                out.write_all(b"\n")?;
+                return Ok(Decision::Continue);
+            }
+            if !file.items[current].printed {
+                out.write_all(&file.body(&file.items[current]))?;
+                file.items[current].printed = true;
+            }
+            let total = file.items.len();
+            let item = &file.items[current];
+            self.prompt(file, item, current, total, out)?;
+            let Some(answer) = Self::read_answer(input)? else {
+                out.write_all(b"\n")?;
+                return Ok(Decision::Quit);
+            };
+            match answer {
+                b'y' => {
+                    file.items[current].selected = true;
+                    current += 1;
+                }
+                b'n' => {
+                    current += 1;
+                }
+                b'a' => {
+                    for item in &mut file.items[current..] {
+                        item.selected = true;
+                    }
+                    out.write_all(b"\n")?;
+                    return Ok(Decision::StopFile);
+                }
+                b'd' => {
+                    out.write_all(b"\n")?;
+                    return Ok(Decision::StopFile);
+                }
+                b'q' => {
+                    out.write_all(b"\n")?;
+                    return Ok(Decision::Quit);
+                }
+                b's' => match &file.items[current].kind {
+                    ItemKind::Hunk(hunk) => {
+                        let parts = hunk.split();
+                        if parts.len() <= 1 {
+                            writeln!(out, "Sorry, cannot split this hunk")?;
+                            continue;
+                        }
+                        let count = parts.len();
+                        writeln!(out, "Split into {count} hunks.")?;
+                        let replacement: Vec<Item> = parts
+                            .into_iter()
+                            .map(|hunk| Item {
+                                kind: ItemKind::Hunk(hunk),
+                                selected: false,
+                                printed: false,
+                            })
+                            .collect();
+                        file.items.splice(current..=current, replacement);
+                    }
+                    _ => {
+                        writeln!(out, "Sorry, cannot split this hunk")?;
+                    }
+                },
+                b'e' => {
+                    if !item_supports_edit(file, &file.items[current]) {
+                        continue;
+                    }
+                    let edited = self.edit_hunk(file, current, input, out, err)?;
+                    if let Some(hunk) = edited {
+                        let kind = if file.special {
+                            ItemKind::Special(vec![hunk])
+                        } else {
+                            ItemKind::Hunk(hunk)
+                        };
+                        file.items[current] = Item {
+                            kind,
+                            selected: true,
+                            printed: true,
+                        };
+                        current += 1;
+                    }
+                }
+                b'p' | b'P' => {
+                    file.print_body(&file.items[current], out)?;
+                }
+                b'?' => {
+                    print_help(file, &file.items[current], self.flavor, out)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn edit_hunk(
+        &self,
+        file: &SessionFile,
+        index: usize,
+        input: &mut dyn BufRead,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
+    ) -> Result<Option<Hunk>> {
+        let item = &file.items[index];
+        let hunk = match &item.kind {
+            ItemKind::Hunk(hunk) => hunk,
+            ItemKind::Special(hunks) if hunks.len() == 1 => &hunks[0],
+            _ => return Ok(None),
+        };
+        loop {
+            let template = edit_template(hunk, self.flavor.edit_mode());
+            let name = b"git2-patch-hunk.tmp";
+            self.repo.meta_root()?.write_entry_atomic(
+                name,
+                FileKind::Regular,
+                &template,
+                "git2-patch-hunk-temp.tmp",
+            )?;
+            let path = self.repo.git_dir().join(OsStr::from_bytes(name));
+            let edit_result = editor::edit_file_with_env(self.repo, &path, self.env);
+            let edited = std::fs::read(&path);
+            let _ = std::fs::remove_file(&path);
+            edit_result?;
+            let bytes = edited?;
+            let parsed = match parse_edited_hunk(&bytes) {
+                Ok(Some(parsed)) => parsed,
+                Ok(None) => return Ok(None),
+                Err(message) => {
+                    writeln!(err, "{message}")?;
+                    if message.starts_with("error: could not parse hunk header") {
+                        writeln!(err, "error: could not parse hunk header")?;
+                    }
+                    write!(
+                        out,
+                        "Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? "
+                    )?;
+                    out.flush()?;
+                    match Self::read_answer(input)? {
+                        Some(b'y') => continue,
+                        _ => return Ok(None),
+                    }
+                }
+            };
+            let direction = match self.flavor {
+                Flavor::Add | Flavor::ApplyWorktree | Flavor::ApplyIndex | Flavor::ApplyBoth => {
+                    Direction::Forward
+                }
+                Flavor::RestoreWorktree | Flavor::RestoreIndex | Flavor::RestoreBoth => {
+                    Direction::Reverse
+                }
+            };
+            let base = match direction {
+                Direction::Forward => file.old.as_ref(),
+                Direction::Reverse => file.new.as_ref(),
+            };
+            let base_data = base.map_or(&[][..], |side| side.data.as_slice());
+            let mut lines = split_byte_lines(base_data);
+            let mut delta = 0_isize;
+            if let Err(failed_line) = apply_hunk(&mut lines, &parsed, direction, &mut delta) {
+                write!(
+                    err,
+                    "error: patch failed: {}:{failed_line}\nerror: {}: patch does not apply\nerror: 'git apply --cached' failed\n",
+                    file.path.to_str_lossy(),
+                    file.path.to_str_lossy()
+                )?;
+                write!(
+                    out,
+                    "Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? "
+                )?;
+                out.flush()?;
+                match Self::read_answer(input)? {
+                    Some(b'y') => continue,
+                    _ => return Ok(None),
+                }
+            }
+            return Ok(Some(parsed));
+        }
+    }
+}
+
+fn edit_template(hunk: &Hunk, mode: EditMode) -> Vec<u8> {
+    let mut out = b"# Manual hunk edit mode -- see bottom for a quick guide.\n".to_vec();
+    out.extend_from_slice(&hunk.render());
+    out.extend_from_slice(b"# ---\n");
+    match mode {
+        EditMode::Stage | EditMode::Apply => {
+            out.extend_from_slice(b"# To remove '-' lines, make them ' ' lines (context).\n");
+            out.extend_from_slice(b"# To remove '+' lines, delete them.\n");
+        }
+        EditMode::Discard => {
+            out.extend_from_slice(b"# To remove '+' lines, make them ' ' lines (context).\n");
+            out.extend_from_slice(b"# To remove '-' lines, delete them.\n");
+        }
+    }
+    out.extend_from_slice(b"# Lines starting with # will be removed.\n");
+    let action = match mode {
+        EditMode::Stage => "staging",
+        EditMode::Discard => "discarding",
+        EditMode::Apply => "applying",
+    };
+    out.extend_from_slice(
+        format!(
+            "# If the patch applies cleanly, the edited hunk will immediately be marked for {action}.\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(b"# If it does not apply cleanly, you will be given an opportunity to\n");
+    out.extend_from_slice(
+        b"# edit again.  If all lines of the hunk are removed, then the edit is\n",
+    );
+    out.extend_from_slice(b"# aborted and the hunk is left unchanged.\n");
+    out
+}
+
+fn parse_edited_hunk(bytes: &[u8]) -> std::result::Result<Option<Hunk>, String> {
+    let mut header: Option<(u32, u32, Vec<u8>)> = None;
+    let mut lines: Vec<Line> = Vec::new();
+    for raw in bytes.split(|&byte| byte == b'\n') {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        if raw.is_empty() {
+            continue;
+        }
+        if raw[0] == b'#' {
+            continue;
+        }
+        if raw.starts_with(b"\\ ") {
+            if let Some(last) = lines.last_mut()
+                && last.content.ends_with(b"\n")
+            {
+                last.content.pop();
+            }
+            continue;
+        }
+        if raw.starts_with(b"@@") {
+            header = Some(parse_hunk_header(raw)?);
+            continue;
+        }
+        let (kind, content) = match raw[0] {
+            b' ' => (LineKind::Context, &raw[1..]),
+            b'+' => (LineKind::Add, &raw[1..]),
+            b'-' => (LineKind::Remove, &raw[1..]),
+            _ => {
+                return Err(format!(
+                    "error: could not parse hunk header '{}'",
+                    BString::from(raw).to_str_lossy()
+                ));
+            }
+        };
+        let mut content = content.to_vec();
+        content.push(b'\n');
+        lines.push(Line { kind, content });
+    }
+    let Some((old_start, new_start, section)) = header else {
+        return Err("error: could not parse hunk header ''".to_owned());
+    };
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Hunk::with_recounted_lengths(
+        old_start, new_start, section, lines,
+    )))
+}
+
+fn parse_hunk_header(raw: &[u8]) -> std::result::Result<(u32, u32, Vec<u8>), String> {
+    let text = raw.to_str_lossy();
+    let Some(rest) = text.strip_prefix("@@ -") else {
+        return Err(format!("error: could not parse hunk header '{text}'"));
+    };
+    let Some((old, rest)) = rest.split_once(' ') else {
+        return Err(format!("error: could not parse hunk header '{text}'"));
+    };
+    let Some((new, tail)) = rest.split_once(" @@") else {
+        return Err(format!("error: could not parse hunk header '{text}'"));
+    };
+    let old_start = old
+        .split(',')
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| format!("error: could not parse hunk header '{text}'"))?;
+    let new = new
+        .strip_prefix('+')
+        .ok_or_else(|| format!("error: could not parse hunk header '{text}'"))?;
+    let new_start = new
+        .split(',')
+        .next()
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| format!("error: could not parse hunk header '{text}'"))?;
+    let section = tail.strip_prefix(' ').unwrap_or(tail).as_bytes().to_vec();
+    Ok((old_start, new_start, section))
+}
+
+#[derive(Debug, Clone, Default)]
+struct Selection {
+    mode: bool,
+    hunks: Vec<Hunk>,
+    any_content: bool,
+}
+
+impl Selection {
+    fn any(&self) -> bool {
+        self.mode || self.any_content
+    }
+}
+
+fn collect_selection(file: &SessionFile) -> Selection {
+    let mut selection = Selection::default();
+    for item in &file.items {
+        if !item.selected {
+            continue;
+        }
+        match &item.kind {
+            ItemKind::Mode => selection.mode = true,
+            ItemKind::Hunk(hunk) => {
+                selection.any_content = true;
+                selection.hunks.push(hunk.clone());
+            }
+            ItemKind::Special(hunks) => {
+                selection.any_content = true;
+                selection.hunks.extend(hunks.iter().cloned());
+            }
+        }
+    }
+    selection
+}
+
+#[derive(Debug)]
+struct ResolvedFile {
+    exists: bool,
+    bytes: Vec<u8>,
+    mode: Mode,
+    changed: bool,
+}
+
+fn resolve_surface(
+    file: &SessionFile,
+    selection: &Selection,
+    direction: Direction,
+    base_data: &[u8],
+    base_exists: bool,
+    base_mode: Mode,
+) -> Result<ResolvedFile> {
+    let (target_side, target_mode) = match direction {
+        Direction::Forward => (
+            &file.new,
+            file.new.as_ref().map(|side| bits_mode(side.mode)),
+        ),
+        Direction::Reverse => (
+            &file.old,
+            file.old.as_ref().map(|side| bits_mode(side.mode)),
+        ),
+    };
+    let target_exists = target_side.is_some();
+    let exists = if selection.any_content {
+        target_exists
+    } else {
+        base_exists
+    };
+    let mut lines = split_byte_lines(base_data);
+    let mut delta = 0_isize;
+    if selection.any_content {
+        for hunk in &selection.hunks {
+            if let Err(failed_line) = apply_hunk(&mut lines, hunk, direction, &mut delta) {
+                return Err(Error::UnsupportedRepository(format!(
+                    "selected hunks do not apply to {} at line {failed_line}",
+                    escape_path_bytes(file.path.as_slice())
+                )));
+            }
+        }
+    }
+    let bytes = if exists {
+        join_byte_lines(&lines)
+    } else {
+        Vec::new()
+    };
+    let mode = if selection.mode || (file.special && selection.any_content) {
+        target_mode.unwrap_or(base_mode)
+    } else {
+        base_mode
+    };
+    let changed =
+        selection.any() && (exists != base_exists || bytes != base_data || mode != base_mode);
+    Ok(ResolvedFile {
+        exists,
+        bytes,
+        mode,
+        changed,
+    })
+}
+
+fn split_byte_lines(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (index, &byte) in data.iter().enumerate() {
+        if byte == b'\n' {
+            out.push(data[start..=index].to_vec());
+            start = index + 1;
+        }
+    }
+    if start < data.len() {
+        out.push(data[start..].to_vec());
+    }
+    out
+}
+
+fn join_byte_lines(lines: &[Vec<u8>]) -> Vec<u8> {
+    let total: usize = lines.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for line in lines {
+        out.extend_from_slice(line);
+    }
+    out
+}
+
+fn apply_hunk(
+    lines: &mut Vec<Vec<u8>>,
+    hunk: &Hunk,
+    direction: Direction,
+    delta: &mut isize,
+) -> std::result::Result<(), u32> {
+    let (start, len, expected_kinds, output_kinds) = match direction {
+        Direction::Forward => (
+            hunk.old_start,
+            hunk.old_len,
+            [LineKind::Context, LineKind::Remove],
+            [LineKind::Context, LineKind::Add],
+        ),
+        Direction::Reverse => (
+            hunk.new_start,
+            hunk.new_len,
+            [LineKind::Context, LineKind::Add],
+            [LineKind::Context, LineKind::Remove],
+        ),
+    };
+    let base = isize::try_from(start)
+        .unwrap_or(isize::MAX)
+        .saturating_sub(1);
+    let position = base.saturating_add(*delta);
+    if position < 0 {
+        return Err(start);
+    }
+    let position = usize::try_from(position).map_err(|_| start)?;
+    let len = usize::try_from(len).map_err(|_| start)?;
+    if position + len > lines.len() {
+        return Err(start);
+    }
+    let expected: Vec<&[u8]> = hunk
+        .lines
+        .iter()
+        .filter(|line| expected_kinds.contains(&line.kind))
+        .map(|line| line.content.as_slice())
+        .collect();
+    if lines[position..position + len]
+        .iter()
+        .zip(expected.iter())
+        .any(|(actual, expected)| actual.as_slice() != *expected)
+    {
+        return Err(start);
+    }
+    let replacement: Vec<Vec<u8>> = hunk
+        .lines
+        .iter()
+        .filter(|line| output_kinds.contains(&line.kind))
+        .map(|line| line.content.clone())
+        .collect();
+    let output_len = replacement.len();
+    lines.splice(position..position + len, replacement);
+    *delta += isize::try_from(output_len).unwrap_or(isize::MAX)
+        - isize::try_from(len).unwrap_or(isize::MAX);
+    Ok(())
+}
+
+const fn bits_mode(bits: u32) -> Mode {
+    match bits {
+        0o120_000 => Mode::SYMLINK,
+        0o100_755 => Mode::FILE_EXECUTABLE,
+        _ => Mode::FILE,
+    }
+}
+
+const fn kind_from_mode(mode: Mode) -> FileKind {
+    if matches!(mode, Mode::SYMLINK) {
+        FileKind::Symlink
+    } else if matches!(mode, Mode::FILE_EXECUTABLE) {
+        FileKind::Executable
+    } else {
+        FileKind::Regular
+    }
+}
+
+/// Run `git2 add -p` through the pending journal.
+///
+/// # Errors
+///
+/// Returns an error if a pending transaction exists, an index entry is unmerged or has an
+/// unsupported mode, a pathspec does not match a tracked path, the editor fails, a selected
+/// hunk cannot be applied, or durable execution fails.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn add_with_hook(
+    repo: &LocalRepository,
+    cwd: &Path,
+    paths: &[OsString],
+    env: &EditorEnv,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<PatchOutcome> {
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
+    let lock = store.try_lock()?;
+    reject_pending(&store)?;
+    repo.import_external_changes_locked(&store, &lock)?;
+    let expected_head = store.head()?;
+    let policy = store.policy()?;
+    let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
+    let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
+    let base_index = live_index
+        .clone()
+        .unwrap_or_else(|| gix::index::State::new(repo.object_format().to_gix()));
+    refuse_unmerged(&base_index)?;
+    let specs = Pathspec::parse(repo.workdir(), cwd, paths)?;
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+
+    let old = diff::index_side(&mut reader, &base_index, &specs)?;
+    let new = diff::worktree_side(repo, &mut reader, &base_index, &specs)?;
+    let (files, binary_count) = collect_file_sessions(old, new, Labels::Normal)?;
+    refuse_unmatched(&specs)?;
+    if files.is_empty() {
+        report_no_text_changes(out, binary_count)?;
+        return Ok(PatchOutcome {
+            operation_id: None,
+            after_view: None,
+            changed_files: 0,
+        });
+    }
+
+    let session = Session {
+        repo,
+        env,
+        flavor: Flavor::Add,
+    };
+    let mut sessions: Vec<SessionFile> = files;
+    run_session(&session, &mut sessions, input, out, err)?;
+
+    let mut index_map = restore_path::extract_index_map(&base_index, repo.object_format())?;
+    let empty = BTreeMap::new();
+    let mut new_blobs: PendingBlobMap = BTreeMap::new();
+    let mut changed_files = 0_usize;
+    for file in &sessions {
+        let selection = collect_selection(file);
+        if !selection.any() {
+            continue;
+        }
+        let old_data = file
+            .old
+            .as_ref()
+            .map_or(&[][..], |side| side.data.as_slice());
+        let base_exists = file.old.is_some();
+        let base_mode = file
+            .old
+            .as_ref()
+            .map_or(Mode::FILE, |side| bits_mode(side.mode));
+        let resolved = resolve_surface(
+            file,
+            &selection,
+            Direction::Forward,
+            old_data,
+            base_exists,
+            base_mode,
+        )?;
+        if !resolved.changed {
+            continue;
+        }
+        changed_files += 1;
+        if resolved.exists {
+            let oid = record_blob(&mut reader, &resolved.bytes, &mut new_blobs)?;
+            let mut flags = index_map
+                .get(&file.path)
+                .map_or(Flags::empty(), |entry| entry.flags);
+            flags.remove(Flags::INTENT_TO_ADD);
+            index_map.insert(
+                file.path.clone(),
+                IndexInfo {
+                    stat: Stat::default(),
+                    flags,
+                    mode: resolved.mode,
+                    oid,
+                },
+            );
+        } else {
+            index_map.remove(&file.path);
+        }
+    }
+
+    if changed_files == 0 {
+        return Ok(PatchOutcome {
+            operation_id: None,
+            after_view: None,
+            changed_files: 0,
+        });
+    }
+
+    let index_bytes = restore_path::index_bytes_from_map(&index_map, repo.object_format())?;
+    let decoded = decode_index(&index_bytes)?;
+    validate_index(&decoded)?;
+    let target = stage::persist_view_with_blobs(
+        &store,
+        &objects,
+        &live_view,
+        Some(&index_bytes),
+        Some(&decoded),
+        &new_blobs,
+        &live_view.files,
+        &[],
+    )?;
+    let target_view = store.read_view(target)?;
+    if target == live_view_id {
+        return Ok(PatchOutcome {
+            operation_id: None,
+            after_view: None,
+            changed_files: 0,
+        });
+    }
+    let plan = restore::plan_prepared(
+        repo,
+        &store,
+        target,
+        &target_view,
+        Some(&decoded),
+        add_patch_command(paths),
+        Some(&empty),
+        None,
+    )?
+    .require_source(expected_head, live_view_id)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
+    let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
+    Ok(PatchOutcome {
+        operation_id: Some(operation_id),
+        after_view: Some(target),
+        changed_files,
+    })
+}
+
+/// Run `git2 restore -p` through the pending journal.
+///
+/// # Errors
+///
+/// Returns an error if a pending transaction exists, the source revision is unknown, a pathspec
+/// matches no tracked path, the editor fails, a selected hunk cannot be applied to the requested
+/// surfaces, or durable execution fails.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn restore_with_hook(
+    repo: &LocalRepository,
+    cwd: &Path,
+    options: &PatchRestoreOptions,
+    paths: &[OsString],
+    env: &EditorEnv,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+) -> Result<PatchOutcome> {
+    let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
+    let lock = store.try_lock()?;
+    reject_pending(&store)?;
+    repo.import_external_changes_locked(&store, &lock)?;
+    let expected_head = store.head()?;
+    let policy = store.policy()?;
+    let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
+    let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
+    let base_index = live_index
+        .clone()
+        .unwrap_or_else(|| gix::index::State::new(repo.object_format().to_gix()));
+    refuse_unmerged(&base_index)?;
+    let specs = Pathspec::parse(repo.workdir(), cwd, paths)?;
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let meta = repo.meta_root()?;
+
+    let (staged, worktree) = (options.staged, options.worktree);
+    let worktree = worktree || !staged;
+    let source = options.source.as_deref();
+    let direction = if source.is_some() {
+        Direction::Forward
+    } else {
+        Direction::Reverse
+    };
+    let labels = if source.is_some() {
+        Labels::Swapped
+    } else {
+        Labels::Normal
+    };
+    let flavor = match (source.is_some(), staged, worktree) {
+        (true, true, true) => Flavor::ApplyBoth,
+        (true, false, true) => Flavor::ApplyWorktree,
+        (true, true, false) => Flavor::ApplyIndex,
+        (false, true, true) => Flavor::RestoreBoth,
+        (false, true, false) => Flavor::RestoreIndex,
+        _ => Flavor::RestoreWorktree,
+    };
+
+    let old = if source.is_some() {
+        if worktree {
+            diff::worktree_side(repo, &mut reader, &base_index, &specs)?
+        } else {
+            diff::index_side(&mut reader, &base_index, &specs)?
+        }
+    } else if staged {
+        if worktree {
+            // The combined mode diffs HEAD against the worktree, like Git.
+            diff::head_tree(&meta, &mut reader, &specs)?
+        } else {
+            diff::head_tree(&meta, &mut reader, &specs)?
+        }
+    } else {
+        diff::index_side(&mut reader, &base_index, &specs)?
+    };
+    let new = if let Some(revision) = source {
+        diff::tree_for_revision(repo, &mut reader, revision, &specs)?
+    } else if staged && !worktree {
+        diff::index_side(&mut reader, &base_index, &specs)?
+    } else {
+        diff::worktree_side(repo, &mut reader, &base_index, &specs)?
+    };
+    let (files, binary_count) = collect_file_sessions(old, new, labels)?;
+    refuse_unmatched(&specs)?;
+    if files.is_empty() {
+        report_no_text_changes(out, binary_count)?;
+        return Ok(PatchOutcome {
+            operation_id: None,
+            after_view: None,
+            changed_files: 0,
+        });
+    }
+
+    let session = Session { repo, env, flavor };
+    let mut sessions: Vec<SessionFile> = files;
+    run_session(&session, &mut sessions, input, out, err)?;
+
+    let mut index_map = restore_path::extract_index_map(&base_index, repo.object_format())?;
+    let mut new_blobs: PendingBlobMap = BTreeMap::new();
+    let mut changed_paths: BTreeSet<BString> = BTreeSet::new();
+
+    if staged {
+        for file in &sessions {
+            let selection = collect_selection(file);
+            if !selection.any() {
+                continue;
+            }
+            let entry = base_index.entry_by_path(file.path.as_bstr());
+            let (index_data, index_exists, index_mode) = if let Some(entry) = entry {
+                let oid = GitOid::from_raw(entry.id.as_slice(), reader.format())?;
+                (reader.read(oid)?.data, true, entry.mode)
+            } else {
+                (Vec::new(), false, Mode::FILE)
+            };
+            let resolved = resolve_surface(
+                file,
+                &selection,
+                direction,
+                &index_data,
+                index_exists,
+                index_mode,
+            )?;
+            if !resolved.changed {
+                continue;
+            }
+            changed_paths.insert(file.path.clone());
+            if resolved.exists {
+                let oid = record_blob(&mut reader, &resolved.bytes, &mut new_blobs)?;
+                let mut flags = index_map
+                    .get(&file.path)
+                    .map_or(Flags::empty(), |entry| entry.flags);
+                flags.remove(Flags::INTENT_TO_ADD);
+                index_map.insert(
+                    file.path.clone(),
+                    IndexInfo {
+                        stat: Stat::default(),
+                        flags,
+                        mode: resolved.mode,
+                        oid,
+                    },
+                );
+            } else {
+                index_map.remove(&file.path);
+            }
+        }
+    }
+
+    let index_bytes = restore_path::index_bytes_from_map(&index_map, repo.object_format())?;
+    let decoded = decode_index(&index_bytes)?;
+    validate_index(&decoded)?;
+    let filter_index = if staged { &decoded } else { &base_index };
+
+    let mut target_files: BTreeMap<BString, FileRecord> = live_view
+        .files
+        .iter()
+        .map(|file| (file.path.clone(), file.clone()))
+        .collect();
+    let live_map = file_map(&live_view);
+    let mut cas_writes: Vec<Vec<u8>> = Vec::new();
+    let mut target_bytes: BTreeMap<ContentId, Vec<u8>> = BTreeMap::new();
+
+    if worktree {
+        for file in &sessions {
+            let selection = collect_selection(file);
+            if !selection.any() {
+                continue;
+            }
+            let base_data = match direction {
+                Direction::Forward => file
+                    .old
+                    .as_ref()
+                    .map_or(&[][..], |side| side.data.as_slice()),
+                Direction::Reverse => file
+                    .new
+                    .as_ref()
+                    .map_or(&[][..], |side| side.data.as_slice()),
+            };
+            let base_side = match direction {
+                Direction::Forward => file.old.as_ref(),
+                Direction::Reverse => file.new.as_ref(),
+            };
+            let base_mode = base_side.map_or(Mode::FILE, |side| bits_mode(side.mode));
+            let resolved = resolve_surface(
+                file,
+                &selection,
+                direction,
+                base_data,
+                base_side.is_some(),
+                base_mode,
+            )?;
+            if !resolved.changed {
+                continue;
+            }
+            changed_paths.insert(file.path.clone());
+            if resolved.exists {
+                let kind = kind_from_mode(resolved.mode);
+                let worktree_bytes = if kind == FileKind::Symlink {
+                    if resolved.bytes.len() > MAX_SYMLINK_TARGET_BYTES {
+                        return Err(Error::UnsupportedRepository(format!(
+                            "symlink {} target exceeds maximum length",
+                            escape_path_bytes(file.path.as_slice())
+                        )));
+                    }
+                    resolved.bytes.clone()
+                } else {
+                    let max_file = usize::try_from(policy.max_file_bytes)
+                        .unwrap_or(usize::MAX)
+                        .min(MAX_CAS_BYTES);
+                    let mut smudge = RepoFilter::new_smudge(repo, filter_index)?;
+                    smudge.convert_to_worktree(file.path.as_slice(), &resolved.bytes, max_file)?
+                };
+                let state = transaction::EntryState {
+                    kind,
+                    content: ContentId::for_bytes(&worktree_bytes),
+                };
+                if live_map.get(&file.path) != Some(&state) {
+                    cas_writes.push(worktree_bytes.clone());
+                    target_bytes.insert(state.content, worktree_bytes.clone());
+                }
+                target_files.insert(
+                    file.path.clone(),
+                    FileRecord {
+                        path: file.path.clone(),
+                        kind,
+                        content: state.content,
+                    },
+                );
+            } else {
+                target_files.remove(&file.path);
+            }
+        }
+    }
+
+    let changed_files = changed_paths.len();
+    if changed_files == 0 {
+        return Ok(PatchOutcome {
+            operation_id: None,
+            after_view: None,
+            changed_files: 0,
+        });
+    }
+
+    let files: Vec<FileRecord> = target_files.into_values().collect();
+    let target = stage::persist_view_with_blobs(
+        &store,
+        &objects,
+        &live_view,
+        Some(&index_bytes),
+        Some(&decoded),
+        &new_blobs,
+        &files,
+        &cas_writes,
+    )?;
+    let target_view = store.read_view(target)?;
+    if target == live_view_id {
+        return Ok(PatchOutcome {
+            operation_id: None,
+            after_view: None,
+            changed_files: 0,
+        });
+    }
+    let plan = restore::plan_prepared(
+        repo,
+        &store,
+        target,
+        &target_view,
+        Some(&decoded),
+        restore_patch_command(options, paths),
+        Some(&target_bytes),
+        None,
+    )?
+    .require_source(expected_head, live_view_id)?;
+    ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
+    let operation_id = transaction::run_locked_with_hook(repo, &store, &lock, &plan, hook)?;
+    Ok(PatchOutcome {
+        operation_id: Some(operation_id),
+        after_view: Some(target),
+        changed_files,
+    })
+}
+
+fn run_session(
+    session: &Session<'_>,
+    sessions: &mut [SessionFile],
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<bool> {
+    for file in sessions {
+        match session.run_file(file, input, out, err)? {
+            Decision::Continue | Decision::StopFile => {}
+            Decision::Quit => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+fn collect_file_sessions(
+    mut old: Side,
+    mut new: Side,
+    labels: Labels,
+) -> Result<(Vec<SessionFile>, usize)> {
+    let mut paths: BTreeSet<BString> = old.keys().cloned().collect();
+    paths.extend(new.keys().cloned());
+    let mut files = Vec::new();
+    let mut binary = 0_usize;
+    for path in paths {
+        let old_file = old.remove(&path);
+        let new_file = new.remove(&path);
+        if let (Some(before), Some(after)) = (&old_file, &new_file)
+            && before.oid == after.oid
+            && before.mode == after.mode
+        {
+            continue;
+        }
+        let content_changed = match (&old_file, &new_file) {
+            (Some(before), Some(after)) => before.oid != after.oid,
+            _ => true,
+        };
+        if content_changed
+            && (diff::is_binary(old_file.as_ref().map(|file| file.data.as_slice()))
+                || diff::is_binary(new_file.as_ref().map(|file| file.data.as_slice())))
+        {
+            binary += 1;
+            continue;
+        }
+        files.push(SessionFile::new(old_file, new_file, path, labels)?);
+    }
+    Ok((files, binary))
+}
+
+fn report_no_text_changes(out: &mut dyn Write, binary_count: usize) -> Result<()> {
+    if binary_count == 0 {
+        out.write_all(b"No changes.\n")?;
+    } else {
+        out.write_all(b"Only binary files changed.\n")?;
+    }
+    Ok(())
+}
+
+fn refuse_unmatched(specs: &Pathspec) -> Result<()> {
+    if let Some(unmatched) = specs.unmatched().next() {
+        return Err(Error::UnsupportedRepository(format!(
+            "pathspec {} did not match any files",
+            escape_path_bytes(unmatched.as_slice())
+        )));
+    }
+    Ok(())
+}
+
+fn refuse_unmerged(index: &gix::index::State) -> Result<()> {
+    for entry in index.entries() {
+        if entry.stage_raw() != 0 {
+            return Err(Error::UnsupportedRepository(format!(
+                "unmerged entry for {} cannot be patched",
+                escape_path_bytes(entry.path(index).as_bytes())
+            )));
+        }
+        if entry.mode == Mode::COMMIT {
+            return Err(Error::UnsupportedRepository(format!(
+                "submodule {} cannot be patched interactively",
+                escape_path_bytes(entry.path(index).as_bytes())
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn reject_pending(store: &RecoveryStore) -> Result<()> {
+    if store.has_pending()? {
+        return Err(Error::UnsupportedRepository(
+            "a pending transaction exists; reconcile or inspect it with `recover` first".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn record_blob(
+    reader: &mut BoundedReader,
+    bytes: &[u8],
+    new_blobs: &mut PendingBlobMap,
+) -> Result<GitOid> {
+    let oid = hash_object_in(ObjectKind::Blob, bytes, reader.format());
+    match reader.read(oid) {
+        Ok(_) => {}
+        Err(Error::ObjectNotFound(_)) => {
+            let raw = RawObject {
+                kind: ObjectKind::Blob,
+                data: bytes.to_vec(),
+            };
+            let canonical = raw.canonical_bytes();
+            let content = ContentId::for_bytes(&canonical);
+            new_blobs.entry(oid).or_insert((content, canonical));
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(oid)
+}
+
+fn add_patch_command(paths: &[OsString]) -> BString {
+    let mut out = String::from("add -p");
+    append_paths(&mut out, paths);
+    BString::from(out)
+}
+
+fn restore_patch_command(options: &PatchRestoreOptions, paths: &[OsString]) -> BString {
+    let mut out = String::from("restore -p");
+    if options.staged {
+        out.push_str(" --staged");
+    }
+    if options.worktree {
+        out.push_str(" --worktree");
+    }
+    if let Some(revision) = &options.source {
+        out.push_str(" -s ");
+        out.push_str(&escape_path_bytes(revision.as_bytes()));
+    }
+    append_paths(&mut out, paths);
+    BString::from(out)
+}
+
+fn append_paths(out: &mut String, paths: &[OsString]) {
+    if paths.is_empty() {
+        return;
+    }
+    for arg in paths {
+        let escaped = escape_path_bytes(arg.as_bytes());
+        if out.len() + 1 + escaped.len() > MAX_COMMAND_BYTES {
+            out.push_str(" ...");
+            break;
+        }
+        out.push(' ');
+        out.push_str(&escaped);
+    }
+}

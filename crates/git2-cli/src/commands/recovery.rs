@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use anyhow::Context;
 use git2_core::gc::{self, Options as GcOptions};
 use git2_core::oplog::{self, OplogOptions};
+use git2_core::patch::{self, PatchRestoreOptions};
 use git2_core::pathspec::Pathspec;
 use git2_core::recovery::{ContentId, RecoveryStore};
 use git2_core::redo::{self, RedoOutcome};
@@ -139,6 +140,18 @@ pub(crate) fn run_restore(args: &RestoreArgs) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    if args.patch {
+        let cwd =
+            std::env::current_dir().context("could not determine current working directory")?;
+        let options = PatchRestoreOptions {
+            staged: args.staged,
+            worktree: args.worktree,
+            source: args.source.clone(),
+        };
+        run_restore_patch(&repository, &cwd, &options, &args.paths)
+            .context("could not restore hunks")?;
+        return Ok(());
+    }
     if let Some(raw_view) = &args.view {
         let store = RecoveryStore::open(repository.git_dir())
             .context("repository is not adopted")?
@@ -284,6 +297,52 @@ pub(crate) fn run_redo(dry_run: bool, json: bool) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_restore_patch(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &PatchRestoreOptions,
+    paths: &[OsString],
+) -> git2_core::Result<patch::PatchOutcome> {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    patch::restore_with_hook(
+        repository,
+        cwd,
+        options,
+        paths,
+        &git2_core::editor::EditorEnv::from_process(),
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+        test_failpoint_hook(),
+    )
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_restore_patch(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    options: &PatchRestoreOptions,
+    paths: &[OsString],
+) -> git2_core::Result<patch::PatchOutcome> {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    patch::restore_with_hook(
+        repository,
+        cwd,
+        options,
+        paths,
+        &git2_core::editor::EditorEnv::from_process(),
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+        |_| Ok(()),
+    )
 }
 
 #[cfg(all(unix, debug_assertions))]

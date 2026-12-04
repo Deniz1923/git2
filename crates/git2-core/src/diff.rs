@@ -336,7 +336,7 @@ fn collect_sides(
     Ok((old, new))
 }
 
-fn read_index(meta: &CheckedRoot, format: ObjectFormat) -> Result<gix::index::State> {
+pub(crate) fn read_index(meta: &CheckedRoot, format: ObjectFormat) -> Result<gix::index::State> {
     let Some(bytes) = meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
         return Ok(gix::index::State::new(format.to_gix()));
     };
@@ -345,7 +345,7 @@ fn read_index(meta: &CheckedRoot, format: ObjectFormat) -> Result<gix::index::St
     Ok(index)
 }
 
-fn index_side(
+pub(crate) fn index_side(
     reader: &mut BoundedReader,
     index: &gix::index::State,
     specs: &Pathspec,
@@ -384,7 +384,7 @@ fn gitlink_file(oid: GitOid) -> SideFile {
     }
 }
 
-fn worktree_side(
+pub(crate) fn worktree_side(
     repo: &LocalRepository,
     reader: &mut BoundedReader,
     index: &gix::index::State,
@@ -449,7 +449,11 @@ fn read_worktree_entry(
     }
 }
 
-fn head_tree(meta: &CheckedRoot, reader: &mut BoundedReader, specs: &Pathspec) -> Result<Side> {
+pub(crate) fn head_tree(
+    meta: &CheckedRoot,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+) -> Result<Side> {
     let raw = meta
         .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
         .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
@@ -476,7 +480,7 @@ fn head_tree(meta: &CheckedRoot, reader: &mut BoundedReader, specs: &Pathspec) -
     tree_entries(tree, reader, specs)
 }
 
-fn tree_for_revision(
+pub(crate) fn tree_for_revision(
     repo: &LocalRepository,
     reader: &mut BoundedReader,
     rev: &str,
@@ -607,8 +611,59 @@ pub(crate) fn prepare_patches<'a>(
     Ok(out)
 }
 
-fn is_binary(data: Option<&[u8]>) -> bool {
+pub(crate) fn is_binary(data: Option<&[u8]>) -> bool {
     data.is_some_and(|bytes| bytes.iter().take(8000).any(|&byte| byte == 0))
+}
+
+/// One structured unified-diff hunk collected from the same algorithm used for rendering.
+pub(crate) struct CollectedHunk {
+    pub(crate) header: HunkHeader,
+    pub(crate) lines: Vec<(DiffLineKind, Vec<u8>)>,
+}
+
+struct HunkCollector {
+    hunks: Vec<CollectedHunk>,
+}
+
+impl ConsumeHunk for HunkCollector {
+    type Out = Vec<CollectedHunk>;
+
+    fn consume_hunk(
+        &mut self,
+        header: HunkHeader,
+        lines: &[(DiffLineKind, &[u8])],
+    ) -> io::Result<()> {
+        self.hunks.push(CollectedHunk {
+            header,
+            lines: lines
+                .iter()
+                .map(|&(kind, content)| (kind, content.to_vec()))
+                .collect(),
+        });
+        Ok(())
+    }
+
+    fn finish(self) -> Self::Out {
+        self.hunks
+    }
+}
+
+/// Collect unified-diff hunks with three lines of context.
+///
+/// This shares the exact diff algorithm and hunk boundaries used by [`diff`] so interactive
+/// callers can apply the hunks they display.
+pub(crate) fn collect_hunks(old: &[u8], new: &[u8]) -> Result<Vec<CollectedHunk>> {
+    let input = InternedInput::new(sources::byte_lines(old), sources::byte_lines(new));
+    let mut diff = Diff::compute(Algorithm::Myers, &input);
+    diff.postprocess_lines(&input);
+    UnifiedDiff::new(
+        &diff,
+        &input,
+        HunkCollector { hunks: Vec::new() },
+        ContextSize::symmetrical(3),
+    )
+    .consume()
+    .map_err(Error::Io)
 }
 
 fn render_hunks(old: &[u8], new: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
@@ -632,7 +687,6 @@ fn render_hunks(old: &[u8], new: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
 struct HunkWriter<'a> {
     out: &'a mut Vec<u8>,
 }
-
 impl ConsumeHunk for HunkWriter<'_> {
     type Out = ();
 
@@ -798,7 +852,7 @@ fn extend_mode(out: &mut Vec<u8>, mode: u32) {
     out.extend_from_slice(format!("{mode:o}").as_bytes());
 }
 
-fn quoted_two(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+pub(crate) fn quoted_two(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     let mut combined = Vec::with_capacity(prefix.len() + path.len());
     combined.extend_from_slice(prefix);
     combined.extend_from_slice(path);
@@ -809,7 +863,7 @@ fn extend_quoted_two(out: &mut Vec<u8>, prefix: &[u8], path: &[u8]) {
     out.extend_from_slice(&quoted_two(prefix, path));
 }
 
-fn quoted_file_label(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+pub(crate) fn quoted_file_label(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     let mut out = quoted_two(prefix, path);
     if out.contains(&b' ') {
         out.push(b'\t');

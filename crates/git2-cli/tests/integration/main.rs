@@ -32,6 +32,8 @@ mod linked_worktrees_cli;
 #[cfg(unix)]
 mod network_cli;
 #[cfg(unix)]
+mod patch_mode_cli;
+#[cfg(unix)]
 mod plumbing_cli;
 #[cfg(unix)]
 mod range_diff_cli;

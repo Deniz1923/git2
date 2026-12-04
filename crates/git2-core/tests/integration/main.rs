@@ -29,6 +29,8 @@ mod machine_cli;
 mod network;
 mod object_interop;
 #[cfg(unix)]
+mod patch_mode;
+#[cfg(unix)]
 mod pathspec;
 #[cfg(unix)]
 mod protocol_traces;

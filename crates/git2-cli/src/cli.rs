@@ -129,8 +129,12 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Add {
         /// Stage all non-ignored and tracked changes, including deletions, across the repository.
-        #[arg(short = 'A', long, conflicts_with = "paths")]
+        #[arg(short = 'A', long, conflicts_with_all = ["paths", "patch"])]
         all: bool,
+
+        /// Interactively select hunks to stage (line-based; j/k navigation is not implemented).
+        #[arg(short = 'p', long)]
+        patch: bool,
 
         /// Git pathspecs relative to the current directory (use `--` for leading `-`).
         #[arg(value_name = "PATHSPEC")]
@@ -874,6 +878,14 @@ pub(crate) struct RestoreArgs {
     /// Restore worktree files for the matched paths (source defaults to the index).
     #[arg(long, conflicts_with = "view")]
     pub(crate) worktree: bool,
+
+    /// Interactively select hunks to restore (line-based; j/k navigation is not implemented).
+    #[arg(
+        short = 'p',
+        long,
+        conflicts_with_all = ["view", "dry_run", "json"]
+    )]
+    pub(crate) patch: bool,
 
     /// Revision whose tree supplies the restored blobs.
     #[arg(short = 's', long, value_name = "REV", conflicts_with = "view")]

@@ -113,6 +113,7 @@ fn mirror_push_never_leaks_sidecar_refs_or_staged_only_objects() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "--quiet", "-b", "main"]);
@@ -148,6 +149,18 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     assert_eq!(status.stdout, b" M v1.txt\0?? v2.txt\0");
 
     verify_offline_pathspecs(dir.path(), &no_path);
+
+    // Interactive patch mode must run without spawning Git; EOF quits without staging.
+    assert!(
+        git2(dir.path(), &["add", "-p"], &no_path).status.success(),
+        "add -p must work with no installed Git"
+    );
+    assert!(
+        git2(dir.path(), &["restore", "-p"], &no_path)
+            .status
+            .success(),
+        "restore -p must work with no installed Git"
+    );
 
     assert!(
         git2(dir.path(), &["add", "--all"], &no_path)

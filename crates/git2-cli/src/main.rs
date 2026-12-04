@@ -328,7 +328,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Checkpoint(args) => run_checkpoint(&args),
         #[cfg(unix)]
-        Command::Add { all, paths } => run_add(all, &paths),
+        Command::Add { all, patch, paths } => run_add(all, patch, &paths),
         #[cfg(unix)]
         Command::Clean {
             dry_run,
