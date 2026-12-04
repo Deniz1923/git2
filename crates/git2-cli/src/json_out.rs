@@ -26,24 +26,31 @@ pub(crate) fn print_json(value: &JsonValue) {
 }
 
 pub(crate) fn status_json(status: &RepositoryStatus) -> JsonValue {
-    let entries = status
-        .entries
-        .iter()
-        .map(|entry| {
-            JsonValue::obj([
-                ("path", JsonValue::bytes_field(entry.path.as_slice())),
-                ("staged", opt_str(entry.staged.map(status_code_label))),
-                ("worktree", opt_str(entry.worktree.map(status_code_label))),
-                (
-                    "source_path",
-                    entry
-                        .source_path
-                        .as_ref()
-                        .map_or(JsonValue::Null, |p| JsonValue::bytes_field(p.as_slice())),
-                ),
-            ])
-        })
-        .collect();
+    let entries =
+        status
+            .entries
+            .iter()
+            .map(|entry| {
+                JsonValue::obj([
+                    ("path", JsonValue::bytes_field(entry.path.as_slice())),
+                    ("staged", opt_str(entry.staged.map(status_code_label))),
+                    ("worktree", opt_str(entry.worktree.map(status_code_label))),
+                    (
+                        "conflict",
+                        opt_str(entry.conflict.map(|code| {
+                            std::str::from_utf8(code.as_bytes()).unwrap_or("unmerged")
+                        })),
+                    ),
+                    (
+                        "source_path",
+                        entry
+                            .source_path
+                            .as_ref()
+                            .map_or(JsonValue::Null, |p| JsonValue::bytes_field(p.as_slice())),
+                    ),
+                ])
+            })
+            .collect();
     JsonValue::obj([
         ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
         ("command", JsonValue::string("status")),

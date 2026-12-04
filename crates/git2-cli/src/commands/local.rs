@@ -11,16 +11,17 @@ use git2_core::branch::{self, BranchOutcome};
 use git2_core::checkout as checkout_core;
 use git2_core::clean::{self, CleanOptions};
 use git2_core::commit::{self, CommitOptions, CommitOutcome};
-use git2_core::diff::{self, DiffOptions, RewriteMode};
+use git2_core::delegate::{self, ConflictRoute, GitOperationKind};
+use git2_core::diff::{DiffOptions, RewriteMode};
 use git2_core::hooks::HookOptions;
-use git2_core::log::{self, DateMode, Decorate, LogFormat, LogQuery};
+use git2_core::log::{DateMode, Decorate, LogFormat, LogQuery};
 use git2_core::mv::{self, MvOptions};
 use git2_core::pathspec::looks_like_pathspec;
 use git2_core::recovery::RecoveryStore;
 use git2_core::repository::LocalRepository;
 use git2_core::reset::{self, ResetMode, ResetOutcome};
 use git2_core::rm::{self, RmOptions, RmOutcome};
-use git2_core::show::{self, ShowOptions};
+use git2_core::show::ShowOptions;
 use git2_core::signing::SignRequest;
 use git2_core::stage::{self, AddOutcome};
 use git2_core::stash::{self, StashOptions};
@@ -31,7 +32,7 @@ use git2_core::transaction::RecoveryRepository;
 use git2_core::view_inspect::{self, ViewDiffOptions, ViewRenderOptions};
 
 use super::recovery::{run_restore, run_restore_source_only};
-use super::{CliHandledError, ensure_no_pending};
+use super::{CliHandledError, ensure_no_pending, ensure_no_pending_read_only};
 use crate::cli::{
     BranchArgs, CheckoutArgs, DiffCliArgs, HookCliFlags, RenameThreshold, RestoreArgs, StashArgs,
     StashCommand, SwitchArgs, TagArgs,
@@ -50,12 +51,12 @@ pub(crate) fn run_status(
     no_color: bool,
     porcelain: bool,
 ) -> anyhow::Result<()> {
-    ensure_no_pending()?;
-    let repository =
-        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    ensure_no_pending_read_only()?;
+    let repository = LocalRepository::discover_read_only(".")
+        .context("could not open this supported Git repository")?;
     if RecoveryStore::exists(repository.git_dir()).context("could not check for recovery data")? {
         repository
-            .import_external_changes()
+            .import_external_changes_if_safe()
             .context("could not import changes made outside git2")?;
     }
     let options = StatusOptions {
@@ -174,9 +175,10 @@ pub(crate) fn run_diff(
             .write_all(&output)
             .context("could not write diff to standard output");
     }
-    let repository =
-        LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    let (commits, paths) = diff::resolve_diff_args(&repository, &cwd, args, paths, separator)
+    let repository = LocalRepository::discover_read_only(".")
+        .context("could not open this supported Git repository")?;
+    let (commits, paths) = repository
+        .resolve_diff_args(&cwd, args, paths, separator)
         .context("could not resolve diff arguments")?;
     let mut options = DiffOptions {
         staged,
@@ -190,10 +192,11 @@ pub(crate) fn run_diff(
     }
     options.renames = format
         .explicit_renames()
-        .unwrap_or_else(|| diff::configured_rewrites(&repository));
+        .unwrap_or_else(|| repository.configured_rewrites());
     if json {
-        let report =
-            diff::diff_stat(&repository, &cwd, &options).context("could not calculate diff")?;
+        let report = repository
+            .diff_stat(&cwd, &options)
+            .context("could not calculate diff")?;
         json_out::print_json(&json_out::diff_git_stat_json(&report));
         return Ok(());
     }
@@ -207,7 +210,9 @@ pub(crate) fn run_diff(
     );
     let palette = crate::color::palette(Some(&repository), enabled);
     options.palette = palette.as_ref();
-    let output = diff::diff(&repository, &cwd, &options).context("could not calculate diff")?;
+    let output = repository
+        .diff(&cwd, &options)
+        .context("could not calculate diff")?;
     let _pager = crate::pager::start("diff", true)?;
     io::stdout()
         .lock()
@@ -216,8 +221,8 @@ pub(crate) fn run_diff(
 }
 
 fn apply_rename_config(recovery: &RecoveryRepository) -> git2_core::diff::RewriteMode {
-    LocalRepository::discover(recovery.workdir())
-        .map(|repo| diff::configured_rewrites(&repo))
+    LocalRepository::discover_read_only(recovery.workdir())
+        .map(|repo| repo.configured_rewrites())
         .unwrap_or_default()
 }
 
@@ -288,8 +293,8 @@ pub(crate) fn run_show(
                 .context("object or revision argument must be valid UTF-8")
         })
         .transpose()?;
-    let repository =
-        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let repository = LocalRepository::discover_read_only(".")
+        .context("could not open this supported Git repository")?;
     let mut diff_options = DiffOptions::default();
     format
         .apply(&mut diff_options)
@@ -299,7 +304,7 @@ pub(crate) fn run_show(
     }
     diff_options.renames = format
         .explicit_renames()
-        .unwrap_or_else(|| diff::configured_rewrites(&repository));
+        .unwrap_or_else(|| repository.configured_rewrites());
     let word_diff_color = matches!(format.word_diff, Some(crate::cli::WordDiffArg::Color));
     let enabled = crate::color::resolve_color(
         format.color,
@@ -319,8 +324,9 @@ pub(crate) fn run_show(
         cc,
         diff: diff_options,
     };
-    let output =
-        show::show_with(&repository, object_str, &options).context("could not show object")?;
+    let output = repository
+        .show_with(object_str, &options)
+        .context("could not show object")?;
     let _pager = crate::pager::start("show", true)?;
     io::stdout()
         .lock()
@@ -354,13 +360,25 @@ pub(crate) fn run_reset(soft: bool, _mixed: bool, hard: bool, commit: &str) -> a
 
 #[cfg(unix)]
 pub(crate) fn run_add(all: bool, patch: bool, paths: &[OsString]) -> anyhow::Result<()> {
+    if patch {
+        ensure_no_pending()?;
+        let cwd =
+            std::env::current_dir().context("could not determine current working directory")?;
+        let repository = LocalRepository::discover(".")
+            .context("could not open this supported Git repository")?;
+        return run_add_patch(&repository, &cwd, paths);
+    }
+    ensure_no_pending_read_only()?;
+    if let Some(route) = current_conflict_route()? {
+        return match route {
+            ConflictRoute::Owned { .. } => run_conflict_add(all, paths),
+            ConflictRoute::Foreign { .. } => run_foreign_add(all, paths),
+        };
+    }
     ensure_no_pending()?;
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    if patch {
-        return run_add_patch(&repository, &cwd, paths);
-    }
     let outcome =
         run_add_apply(&repository, &cwd, all, paths).context("could not stage changes")?;
     println!(
@@ -368,6 +386,60 @@ pub(crate) fn run_add(all: bool, patch: bool, paths: &[OsString]) -> anyhow::Res
         outcome.staged_count, outcome.removed_count, outcome.after_view, outcome.operation_id
     );
     Ok(())
+}
+
+/// Detect a stopped merge/rebase/cherry-pick/revert/am for the resolution commands.
+#[cfg(unix)]
+fn current_conflict_route() -> anyhow::Result<Option<ConflictRoute>> {
+    let repository = LocalRepository::discover_read_only(".")
+        .context("could not open this supported Git repository")?;
+    delegate::conflict_route(&repository).context("could not inspect the in-progress operation")
+}
+
+#[cfg(unix)]
+fn run_conflict_add(all: bool, paths: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let recovery =
+        RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+    let mut args = vec![OsString::from("add")];
+    if all {
+        args.push(OsString::from("-A"));
+    }
+    if !paths.is_empty() {
+        args.push(OsString::from("--"));
+        args.extend(paths.iter().cloned());
+    }
+    let step = delegate::step_pending_with_hook(
+        &recovery,
+        &cwd,
+        &args,
+        false,
+        false,
+        test_failpoint_hook(),
+    )
+    .context("could not stage conflict resolutions")?;
+    if let Some(operation_id) = step.operation_id {
+        println!(
+            "staged conflict resolutions at view {} as operation {operation_id}",
+            step.after_view
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_foreign_add(all: bool, paths: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let mut args = vec![OsString::from("add")];
+    if all {
+        args.push(OsString::from("-A"));
+    }
+    if !paths.is_empty() {
+        args.push(OsString::from("--"));
+        args.extend(paths.iter().cloned());
+    }
+    let code = delegate::run_git_passthrough(&cwd, &args).context("could not run `git add`")?;
+    super::delegated::passthrough_exit(code)
 }
 
 #[cfg(all(unix, debug_assertions))]
@@ -454,6 +526,22 @@ pub(crate) fn run_rm(
     ignore_unmatch: bool,
     paths: &[OsString],
 ) -> anyhow::Result<()> {
+    ensure_no_pending_read_only()?;
+    if let Some(route) = current_conflict_route()? {
+        return match route {
+            ConflictRoute::Owned { kind, .. } => run_conflict_rm(
+                &kind,
+                recursive,
+                force,
+                cached,
+                dry_run,
+                quiet,
+                ignore_unmatch,
+                paths,
+            ),
+            ConflictRoute::Foreign { kind } => Err(foreign_operation_hint("rm", kind)),
+        };
+    }
     ensure_no_pending()?;
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
     let repository =
@@ -478,6 +566,63 @@ pub(crate) fn run_rm(
     write_rm_entries(
         outcome.entries.iter().map(|entry| entry.path.as_slice()),
         quiet,
+    )
+}
+
+#[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+fn run_conflict_rm(
+    _kind: &str,
+    recursive: bool,
+    force: bool,
+    cached: bool,
+    dry_run: bool,
+    quiet: bool,
+    ignore_unmatch: bool,
+    paths: &[OsString],
+) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let recovery =
+        RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+    delegate::ensure_conflict_rm_safe(&recovery, &cwd, paths, cached || dry_run)
+        .context("could not remove conflicted paths safely")?;
+    let mut args = vec![OsString::from("rm")];
+    if recursive {
+        args.push(OsString::from("-r"));
+    }
+    if force {
+        args.push(OsString::from("-f"));
+    }
+    if cached {
+        args.push(OsString::from("--cached"));
+    }
+    if dry_run {
+        args.push(OsString::from("-n"));
+    }
+    if quiet {
+        args.push(OsString::from("-q"));
+    }
+    if ignore_unmatch {
+        args.push(OsString::from("--ignore-unmatch"));
+    }
+    if !paths.is_empty() {
+        args.push(OsString::from("--"));
+        args.extend(paths.iter().cloned());
+    }
+    delegate::step_pending_with_hook(&recovery, &cwd, &args, false, false, test_failpoint_hook())
+        .context("could not remove conflicted paths")?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn foreign_operation_hint(action: &str, kind: GitOperationKind) -> anyhow::Error {
+    let continue_hint = kind.continue_command().map_or_else(String::new, |command| {
+        format!(" or `git {command} --continue`")
+    });
+    anyhow::anyhow!(
+        "a {} is in progress that git2 did not start; `git2 {action}` is only supported inside a git2-started operation; finish it with `git {}`{continue_hint}",
+        kind.as_str(),
+        kind.as_str()
     )
 }
 
@@ -702,6 +847,26 @@ pub(crate) fn run_commit(
     no_gpg_sign: bool,
     flags: HookCliFlags,
 ) -> anyhow::Result<()> {
+    ensure_no_pending_read_only()?;
+    if let Some(route) = current_conflict_route()? {
+        return match route {
+            ConflictRoute::Owned { .. } => run_conflict_commit(
+                amend,
+                messages,
+                file,
+                edit,
+                no_edit,
+                cleanup,
+                gpg_sign,
+                no_gpg_sign,
+                flags,
+            ),
+            ConflictRoute::Foreign { kind } => Err(foreign_operation_hint("commit", kind)),
+        };
+    }
+    if no_edit && !amend {
+        bail!("--no-edit requires --amend");
+    }
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
@@ -710,9 +875,6 @@ pub(crate) fn run_commit(
         hooks: HookOptions::resolve(&repository, flags.run_hooks, flags.no_verify)
             .context("could not resolve hook policy")?,
     };
-    if no_edit && !amend {
-        bail!("--no-edit requires --amend");
-    }
     let has_message = !messages.is_empty() || file.is_some();
 
     if amend {
@@ -785,6 +947,80 @@ pub(crate) fn run_commit(
 }
 
 #[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+fn run_conflict_commit(
+    amend: bool,
+    messages: &[String],
+    file: Option<&OsStr>,
+    edit: bool,
+    no_edit: bool,
+    cleanup: Option<&str>,
+    gpg_sign: Option<&Option<String>>,
+    no_gpg_sign: bool,
+    flags: HookCliFlags,
+) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let recovery =
+        RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+    let mut args = vec![OsString::from("commit")];
+    for message in messages {
+        args.push(OsString::from("-m"));
+        args.push(OsString::from(message));
+    }
+    if let Some(file) = file {
+        args.push(OsString::from("-F"));
+        args.push(file.to_os_string());
+    }
+    if amend {
+        args.push(OsString::from("--amend"));
+    }
+    if no_edit {
+        args.push(OsString::from("--no-edit"));
+    }
+    if edit {
+        args.push(OsString::from("--edit"));
+    }
+    if let Some(cleanup) = cleanup {
+        args.push(OsString::from(format!("--cleanup={cleanup}")));
+    }
+    if no_gpg_sign {
+        args.push(OsString::from("--no-gpg-sign"));
+    } else if let Some(key) = gpg_sign {
+        match key {
+            Some(key) => args.push(OsString::from(format!("--gpg-sign={key}"))),
+            None => args.push(OsString::from("--gpg-sign")),
+        }
+    }
+    if flags.no_verify {
+        args.push(OsString::from("--no-verify"));
+    }
+    // Let Git open the editor when the caller did not supply a message, exactly as the native
+    // commit path would; otherwise keep the delegated environment non-interactive.
+    let interactive = edit || (!no_edit && messages.is_empty() && file.is_none());
+    let step = delegate::step_pending_with_hook(
+        &recovery,
+        &cwd,
+        &args,
+        interactive,
+        false,
+        test_failpoint_hook(),
+    )
+    .context("could not commit conflict resolutions")?;
+    if let Some(operation_id) = step.operation_id {
+        println!(
+            "committed at view {} as operation {operation_id}",
+            step.after_view
+        );
+    } else if step.still_active {
+        println!(
+            "commit recorded; the {} is still active; run `git2 {} --continue` when ready",
+            step.kind, step.kind
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn resolve_cleanup(
     cleanup: Option<&str>,
     open_editor: bool,
@@ -843,14 +1079,14 @@ fn commit_sign_request(gpg_sign: Option<&Option<String>>, no_gpg_sign: bool) -> 
 
 #[cfg(unix)]
 pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
-    ensure_no_pending()?;
-    let repository =
-        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    ensure_no_pending_read_only()?;
+    let repository = LocalRepository::discover_read_only(".")
+        .context("could not open this supported Git repository")?;
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
     let separator = crate::effective_has_separator();
-    let (revisions, paths) =
-        log::resolve_log_args(&repository, &cwd, &args.args, &args.paths, separator)
-            .context("could not resolve log arguments")?;
+    let (revisions, paths) = repository
+        .resolve_log_args(&cwd, &args.args, &args.paths, separator)
+        .context("could not resolve log arguments")?;
 
     let format = if let Some(raw) = args.format.as_deref().or(args.pretty.as_deref()) {
         parse_log_format(raw)?
@@ -927,7 +1163,9 @@ pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
     };
     let _pager = crate::pager::start("log", true)?;
     let mut stdout = io::stdout().lock();
-    log::run(&repository, &cwd, &query, &mut stdout).context("could not walk commit history")?;
+    repository
+        .run_log(&cwd, &query, &mut stdout)
+        .context("could not walk commit history")?;
     Ok(())
 }
 
@@ -981,6 +1219,37 @@ fn parse_date_mode(raw: &str) -> anyhow::Result<DateMode> {
 
 #[cfg(unix)]
 pub(crate) fn run_branch(args: &BranchArgs) -> anyhow::Result<()> {
+    if args.args.is_empty() && !args.delete && !args.force_delete && !args.move_branch {
+        ensure_no_pending_read_only()?;
+        let repository = LocalRepository::discover_read_only(".")
+            .context("could not open this supported Git repository")?;
+        let listing = repository
+            .list_branches()
+            .context("could not list branches")?;
+        let mut stdout = io::stdout().lock();
+        if let Some((oid, subject)) = &listing.detached_head {
+            let short = &oid.to_hex()[..7];
+            if args.verbose {
+                write!(stdout, "* (HEAD detached at {short}) ")?;
+                stdout.write_all(subject.as_slice())?;
+                writeln!(stdout)?;
+            } else {
+                writeln!(stdout, "* (HEAD detached at {short})")?;
+            }
+        }
+        for entry in &listing.branches {
+            let marker = if entry.is_current { '*' } else { ' ' };
+            write!(stdout, "{marker} ")?;
+            stdout.write_all(entry.name.as_slice())?;
+            if args.verbose {
+                let short = &entry.oid.to_hex()[..7];
+                write!(stdout, " {short} ")?;
+                stdout.write_all(entry.subject.as_slice())?;
+            }
+            writeln!(stdout)?;
+        }
+        return Ok(());
+    }
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
@@ -1017,30 +1286,7 @@ pub(crate) fn run_branch(args: &BranchArgs) -> anyhow::Result<()> {
         return Ok(());
     }
     if args.args.is_empty() {
-        let listing = branch::list(&repository).context("could not list branches")?;
-        let mut stdout = io::stdout().lock();
-        if let Some((oid, subject)) = &listing.detached_head {
-            let short = &oid.to_hex()[..7];
-            if args.verbose {
-                write!(stdout, "* (HEAD detached at {short}) ")?;
-                stdout.write_all(subject.as_slice())?;
-                writeln!(stdout)?;
-            } else {
-                writeln!(stdout, "* (HEAD detached at {short})")?;
-            }
-        }
-        for entry in &listing.branches {
-            let marker = if entry.is_current { '*' } else { ' ' };
-            write!(stdout, "{marker} ")?;
-            stdout.write_all(entry.name.as_slice())?;
-            if args.verbose {
-                let short = &entry.oid.to_hex()[..7];
-                write!(stdout, " {short} ")?;
-                stdout.write_all(entry.subject.as_slice())?;
-            }
-            writeln!(stdout)?;
-        }
-        return Ok(());
+        bail!("internal error: branch listing should have been handled read-only");
     }
     if args.verbose {
         bail!("--verbose cannot be combined with branch creation");
@@ -1529,6 +1775,24 @@ fn quote_checkout_hint(value: &str) -> String {
 
 #[cfg(unix)]
 pub(crate) fn run_tag(args: &TagArgs) -> anyhow::Result<()> {
+    let has_message = !args.message.is_empty() || args.file.is_some();
+    let annotated =
+        args.annotate || args.sign || args.local_user.is_some() || has_message || args.edit;
+    if !args.delete && (args.list || (args.args.is_empty() && !annotated)) {
+        ensure_no_pending_read_only()?;
+        if !args.args.is_empty() {
+            bail!("`git2 tag -l` does not accept pattern filters yet");
+        }
+        let repository = LocalRepository::discover_read_only(".")
+            .context("could not open this supported Git repository")?;
+        let tags = repository.list_tags().context("could not list tags")?;
+        let mut stdout = io::stdout().lock();
+        for entry in tags {
+            stdout.write_all(entry.name.as_slice())?;
+            writeln!(stdout)?;
+        }
+        return Ok(());
+    }
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
@@ -1543,22 +1807,6 @@ pub(crate) fn run_tag(args: &TagArgs) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let has_message = !args.message.is_empty() || args.file.is_some();
-    let annotated =
-        args.annotate || args.sign || args.local_user.is_some() || has_message || args.edit;
-    if args.list || (args.args.is_empty() && !annotated) {
-        if !args.args.is_empty() {
-            bail!("`git2 tag -l` does not accept pattern filters yet");
-        }
-        let tags = tag::list(&repository).context("could not list tags")?;
-        let mut stdout = io::stdout().lock();
-        for entry in tags {
-            stdout.write_all(entry.name.as_slice())?;
-            writeln!(stdout)?;
-        }
-        return Ok(());
-    }
-
     let (name, target) = match args.args.as_slice() {
         [name] => (name.as_str(), None),
         [name, target] => (name.as_str(), Some(target.as_str())),

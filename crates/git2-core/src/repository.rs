@@ -309,6 +309,27 @@ pub struct LocalRepository {
     format: ObjectFormat,
 }
 
+/// A repository handle restricted to read-only commands.
+///
+/// This is returned by [`LocalRepository::discover_read_only`] and deliberately has no conversion
+/// to [`LocalRepository`], so a journaled mutation cannot be handed a read-only handle by
+/// accident. It is the only handle that tolerates an in-progress merge, rebase, cherry-pick,
+/// revert, or am and an index with unresolved conflict stages.
+pub struct ReadOnlyRepository {
+    repo: LocalRepository,
+    in_progress: bool,
+    unmerged: bool,
+}
+
+/// How strictly repository discovery treats transient conflict state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValidationMode {
+    /// A handle that may run a journaled mutation: refuse in-progress state and conflict stages.
+    Mutation,
+    /// A read-only handle: tolerate in-progress state and conflict stages.
+    ReadOnly,
+}
+
 impl LocalRepository {
     /// Discover and validate a supported repository.
     ///
@@ -317,7 +338,28 @@ impl LocalRepository {
     /// Returns an error if discovery fails or the repository uses a feature the recovery engine
     /// cannot yet restore safely.
     pub fn discover(path: impl AsRef<Path>) -> Result<Self> {
-        Self::validate(discover_gix(path.as_ref())?)
+        Ok(Self::validate(discover_gix(path.as_ref())?, ValidationMode::Mutation)?.0)
+    }
+
+    /// Discover a repository for read-only commands, tolerating in-progress operations.
+    ///
+    /// Only the in-progress refusal and unresolved conflict stages are relaxed. Every other
+    /// unsupported-repository check still runs, and the returned handle cannot be passed to a
+    /// journaled mutation because it is a distinct type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if discovery fails or the repository uses a feature recovery cannot
+    /// restore safely.
+    pub fn discover_read_only(path: impl AsRef<Path>) -> Result<ReadOnlyRepository> {
+        let (repo, unmerged) =
+            Self::validate(discover_gix(path.as_ref())?, ValidationMode::ReadOnly)?;
+        let in_progress = repository_has_in_progress_state(&repo.git_dir);
+        Ok(ReadOnlyRepository {
+            repo,
+            in_progress,
+            unmerged,
+        })
     }
 
     /// Read a configuration string from this repository's combined configuration.
@@ -334,7 +376,7 @@ impl LocalRepository {
 
     // A flat checklist of refusals; splitting it would only scatter the policy.
     #[allow(clippy::too_many_lines)]
-    fn validate(inner: gix::Repository) -> Result<Self> {
+    fn validate(inner: gix::Repository, mode: ValidationMode) -> Result<(Self, bool)> {
         let format = ObjectFormat::from_gix(inner.object_hash())?;
         if inner
             .config_snapshot()
@@ -396,9 +438,11 @@ impl LocalRepository {
             "rebase-merge",
             "sequencer",
         ] {
-            if git_dir.join(state).exists() {
+            if mode == ValidationMode::Mutation && git_dir.join(state).exists() {
                 return Err(Error::UnsupportedRepository(format!(
-                    "an in-progress Git operation ({state}) must be completed or aborted first"
+                    "an in-progress Git operation ({state}) must be completed or aborted first; \
+                     stage resolutions with `git2 add <path>` and continue with the tool that \
+                     started it, or abort it to restore the previous state"
                 )));
             }
         }
@@ -441,18 +485,23 @@ impl LocalRepository {
 
         let layout = GitLayout::new(git_dir.clone(), common_dir.clone());
         let metadata = layout.meta_root()?;
+        let mut unmerged = false;
         if let Some(index_bytes) = read_metadata(&metadata, b"index", MAX_CAS_BYTES)? {
             let index = decode_index_in(&index_bytes, format)?;
-            validate_index(&index)?;
+            validate_index_with(&index, mode == ValidationMode::ReadOnly)?;
+            unmerged = index.entries().iter().any(|entry| entry.stage_raw() != 0);
         }
 
-        Ok(Self {
-            inner,
-            git_dir,
-            common_dir,
-            workdir,
-            format,
-        })
+        Ok((
+            Self {
+                inner,
+                git_dir,
+                common_dir,
+                workdir,
+                format,
+            },
+            unmerged,
+        ))
     }
 
     /// Return this repository's Git object format.
@@ -1244,6 +1293,205 @@ impl LocalRepository {
     }
 }
 
+impl ReadOnlyRepository {
+    /// Return this repository's Git object format.
+    #[must_use]
+    pub fn object_format(&self) -> ObjectFormat {
+        self.repo.object_format()
+    }
+
+    /// Return the Git metadata directory.
+    #[must_use]
+    pub fn git_dir(&self) -> &Path {
+        self.repo.git_dir()
+    }
+
+    /// Return the shared Git common directory.
+    #[must_use]
+    pub fn common_dir(&self) -> &Path {
+        self.repo.common_dir()
+    }
+
+    /// Return the root of the working tree.
+    #[must_use]
+    pub fn workdir(&self) -> &Path {
+        self.repo.workdir()
+    }
+
+    /// Read a configuration string from this repository's combined configuration.
+    #[must_use]
+    pub fn config_string(&self, key: &str) -> Option<BString> {
+        self.repo.config_string(key)
+    }
+
+    /// Return true when a merge, rebase, cherry-pick, revert, or am is in progress.
+    #[must_use]
+    pub fn is_in_progress(&self) -> bool {
+        self.in_progress
+    }
+
+    /// Return true when the index still carries unresolved conflict stages.
+    #[must_use]
+    pub fn has_unmerged_index(&self) -> bool {
+        self.unmerged
+    }
+
+    /// Compare HEAD, the index, and the working tree without rename detection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Git metadata, objects, ignores, or working-copy paths cannot be read.
+    pub fn status(&self) -> Result<crate::status::RepositoryStatus> {
+        self.repo.status()
+    }
+
+    /// Compare HEAD, the index, and the working tree with optional rename detection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::status`].
+    pub fn status_with_options(
+        &self,
+        options: crate::status::StatusOptions,
+    ) -> Result<crate::status::RepositoryStatus> {
+        self.repo.status_with_options(options)
+    }
+
+    /// Compare HEAD, the index, and the working tree while limiting results to `paths`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::status`], plus invalid-pathspec errors.
+    pub fn status_with_pathspec(
+        &self,
+        options: crate::status::StatusOptions,
+        cwd: &Path,
+        paths: &[std::ffi::OsString],
+    ) -> Result<crate::status::RepositoryStatus> {
+        self.repo.status_with_pathspec(options, cwd, paths)
+    }
+
+    /// Render a read-only diff.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::diff::diff`].
+    pub fn diff(&self, cwd: &Path, options: &crate::diff::DiffOptions<'_>) -> Result<Vec<u8>> {
+        crate::diff::diff(&self.repo, cwd, options)
+    }
+
+    /// Compute a structured machine-readable diffstat report.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::diff::diff_stat`].
+    pub fn diff_stat(
+        &self,
+        cwd: &Path,
+        options: &crate::diff::DiffOptions<'_>,
+    ) -> Result<crate::diff::DiffStatReport> {
+        crate::diff::diff_stat(&self.repo, cwd, options)
+    }
+
+    /// Resolve `git2 diff` positionals the way Git disambiguates revisions from paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::diff::resolve_diff_args`].
+    pub fn resolve_diff_args(
+        &self,
+        cwd: &Path,
+        args: &[std::ffi::OsString],
+        after_separator: &[std::ffi::OsString],
+        separator: bool,
+    ) -> Result<(Vec<String>, Vec<std::ffi::OsString>)> {
+        crate::diff::resolve_diff_args(&self.repo, cwd, args, after_separator, separator)
+    }
+
+    /// Return the configured `diff.renames` policy.
+    #[must_use]
+    pub fn configured_rewrites(&self) -> crate::diff::RewriteMode {
+        crate::diff::configured_rewrites(&self.repo)
+    }
+
+    /// Resolve `git2 log` positionals the way Git disambiguates revisions from paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::log::resolve_log_args`].
+    pub fn resolve_log_args(
+        &self,
+        cwd: &Path,
+        args: &[std::ffi::OsString],
+        after_separator: &[std::ffi::OsString],
+        separator: bool,
+    ) -> Result<(Vec<String>, Vec<std::ffi::OsString>)> {
+        crate::log::resolve_log_args(&self.repo, cwd, args, after_separator, separator)
+    }
+
+    /// Walk commit history and write Git-compatible output.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::log::run`].
+    pub fn run_log<W: std::io::Write>(
+        &self,
+        cwd: &Path,
+        query: &crate::log::LogQuery,
+        out: &mut W,
+    ) -> Result<()> {
+        crate::log::run(&self.repo, cwd, query, out)
+    }
+
+    /// Inspect a commit, tag, tree, or blob object.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::show::show_with`].
+    pub fn show_with(
+        &self,
+        object: Option<&str>,
+        options: &crate::show::ShowOptions<'_>,
+    ) -> Result<Vec<u8>> {
+        crate::show::show_with(&self.repo, object, options)
+    }
+
+    /// List local branches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::branch::list`].
+    pub fn list_branches(&self) -> Result<crate::branch::BranchList> {
+        crate::branch::list(&self.repo)
+    }
+
+    /// List tags.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::tag::list`].
+    pub fn list_tags(&self) -> Result<Vec<crate::tag::TagEntry>> {
+        crate::tag::list(&self.repo)
+    }
+
+    /// Import external changes only when the live index can be captured faithfully.
+    ///
+    /// A conflicted index cannot be represented by a recovery view, so read-only commands skip
+    /// the import while an operation is in progress instead of failing or writing a partial view.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`LocalRepository::import_external_changes`] when the index is
+    /// capturable.
+    pub fn import_external_changes_if_safe(&self) -> Result<()> {
+        if self.in_progress || self.unmerged {
+            return Ok(());
+        }
+        self.repo.import_external_changes()?;
+        Ok(())
+    }
+}
+
 /// Collects eligible untracked entries and remembers the first unsupported one.
 #[derive(Default)]
 struct UntrackedDelegate {
@@ -1652,6 +1900,11 @@ fn hash_object_bytes(data: &[u8], format: ObjectFormat) -> Vec<u8> {
 /// flags are restored verbatim from the raw index. Gitlink (`160000`) entries are allowed as
 /// opaque pinned commit pointers; no submodule object is retained or touched.
 pub(crate) fn validate_index(index: &gix::index::State) -> Result<()> {
+    validate_index_with(index, false)
+}
+
+/// Validate index semantics, optionally tolerating unresolved conflict stages.
+pub(crate) fn validate_index_with(index: &gix::index::State, allow_unmerged: bool) -> Result<()> {
     if index.link().is_some() {
         return Err(Error::UnsupportedRepository(
             "split indexes are not supported".to_owned(),
@@ -1663,14 +1916,33 @@ pub(crate) fn validate_index(index: &gix::index::State) -> Result<()> {
                 .to_owned(),
         ));
     }
-    for entry in index.entries() {
-        if entry.stage_raw() != 0 {
-            return Err(Error::UnsupportedRepository(
-                "an index with unresolved conflicts is not supported".to_owned(),
-            ));
+    if !allow_unmerged {
+        for entry in index.entries() {
+            if entry.stage_raw() != 0 {
+                return Err(Error::UnsupportedRepository(
+                    "an index with unresolved conflicts is not supported".to_owned(),
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// Return true when the worktree Git directory holds an in-progress operation.
+pub(crate) fn repository_has_in_progress_state(git_dir: &Path) -> bool {
+    for state in [
+        "CHERRY_PICK_HEAD",
+        "MERGE_HEAD",
+        "REVERT_HEAD",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+    ] {
+        if git_dir.join(state).exists() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Return true if any configured remote is marked as a promisor.

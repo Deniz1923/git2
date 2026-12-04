@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::io::IsTerminal;
 
 use git2_core::color::{ColorWhen, Palette};
-use git2_core::repository::{LocalRepository, global_config_string};
+use git2_core::repository::{LocalRepository, ReadOnlyRepository, global_config_string};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ColorKind {
@@ -14,12 +14,31 @@ pub(crate) enum ColorKind {
     Oplog,
 }
 
-fn config_bytes(repo: Option<&LocalRepository>, key: &str) -> Option<Vec<u8>> {
+/// Minimal configuration lookup shared by writable and read-only repository handles.
+pub(crate) trait ConfigSource {
+    fn config_bytes(&self, key: &str) -> Option<Vec<u8>>;
+}
+
+impl ConfigSource for LocalRepository {
+    fn config_bytes(&self, key: &str) -> Option<Vec<u8>> {
+        self.config_string(key)
+            .map(|value| value.as_slice().to_vec())
+    }
+}
+
+impl ConfigSource for ReadOnlyRepository {
+    fn config_bytes(&self, key: &str) -> Option<Vec<u8>> {
+        self.config_string(key)
+            .map(|value| value.as_slice().to_vec())
+    }
+}
+
+fn config_bytes<R: ConfigSource + ?Sized>(repo: Option<&R>, key: &str) -> Option<Vec<u8>> {
     if let Some(value) = git2_core::context::global().config_override(key.as_bytes()) {
         return Some(value.to_vec());
     }
-    if let Some(value) = repo.and_then(|repo| repo.config_string(key)) {
-        return Some(value.as_slice().to_vec());
+    if let Some(value) = repo.and_then(|repo| repo.config_bytes(key)) {
+        return Some(value);
     }
     global_config_string(key).map(|value| value.as_slice().to_vec())
 }
@@ -40,16 +59,16 @@ fn auto_color() -> bool {
     stdout_is_tty() && !terminal_is_dumb()
 }
 
-fn configured_when(repo: Option<&LocalRepository>, key: &str) -> Option<ColorWhen> {
+fn configured_when<R: ConfigSource + ?Sized>(repo: Option<&R>, key: &str) -> Option<ColorWhen> {
     config_bytes(repo, key).and_then(|value| ColorWhen::parse(&value))
 }
 
 /// Decide whether a native renderer should emit ANSI color.
-pub(crate) fn resolve_color(
+pub(crate) fn resolve_color<R: ConfigSource + ?Sized>(
     explicit: Option<ColorWhen>,
     no_color: bool,
     kind: ColorKind,
-    repo: Option<&LocalRepository>,
+    repo: Option<&R>,
     word_diff_color: bool,
 ) -> bool {
     if no_color {
@@ -86,7 +105,10 @@ pub(crate) fn resolve_color(
     }
 }
 
-pub(crate) fn palette(repo: Option<&LocalRepository>, enabled: bool) -> Option<Palette> {
+pub(crate) fn palette<R: ConfigSource + ?Sized>(
+    repo: Option<&R>,
+    enabled: bool,
+) -> Option<Palette> {
     enabled.then(|| Palette::from_lookup(|key| config_bytes(repo, key)))
 }
 

@@ -253,7 +253,7 @@ fn handle_delegated_failure(
         || has_git_conflict_state(repo.git_dir(), record.object_format)?
     {
         Err(Error::UnsupportedRepository(format!(
-            "{error}\n`{cmd}` modified or conflicted the working tree; finish resolving in Git and run `git2 recover`, or run `git2 recover --rollback` to restore view {}",
+            "{error}\n`{cmd}` modified or conflicted the working tree; stage resolutions with `git2 add <path>` and run `git2 recover`, or run `git2 recover --rollback` to restore view {}",
             record.before_view
         )))
     } else {
@@ -285,8 +285,31 @@ pub(crate) struct DelegatedContinueOutcome {
 pub(crate) fn run_delegated_continue_with_hook(
     repo: &RecoveryRepository,
     kind: &[u8],
+    hook: impl FnMut(Failpoint) -> Result<()>,
+    op: impl FnOnce() -> Result<()>,
+) -> Result<DelegatedContinueOutcome> {
+    resume_delegated(repo, kind, hook, op, true)
+}
+
+/// Run one resolution command (`git add`, `git rm`, or `git commit`) inside a stopped record.
+///
+/// Unlike a `--continue`, a non-zero child exit is always a real failure even when conflict
+/// markers remain; callers must be able to report that `git commit` refused an unresolved index.
+pub(crate) fn run_delegated_step_with_hook(
+    repo: &RecoveryRepository,
+    kind: &[u8],
+    hook: impl FnMut(Failpoint) -> Result<()>,
+    op: impl FnOnce() -> Result<()>,
+) -> Result<DelegatedContinueOutcome> {
+    resume_delegated(repo, kind, hook, op, false)
+}
+
+fn resume_delegated(
+    repo: &RecoveryRepository,
+    kind: &[u8],
     mut hook: impl FnMut(Failpoint) -> Result<()>,
     op: impl FnOnce() -> Result<()>,
+    stop_is_success: bool,
 ) -> Result<DelegatedContinueOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format()?);
     let _lock = store.try_lock()?;
@@ -319,8 +342,15 @@ pub(crate) fn run_delegated_continue_with_hook(
     // record active and report the new conflicts.
     let op_result = op();
     let git_meta = repo.meta_root()?;
-    if has_git_operation_markers(&git_meta)? {
-        if index_has_unmerged(&git_meta, record.object_format)? {
+    let unmerged = index_has_unmerged(&git_meta, record.object_format)?;
+    // `apply --3way` leaves conflict stages without any marker file.
+    if unmerged || has_git_operation_markers(&git_meta)? {
+        if unmerged {
+            if let Err(error) = op_result
+                && !stop_is_success
+            {
+                return Err(step_failure(&record, &error));
+            }
             emit_delegated("continue_conflict", "Conflicted", true, true);
             return Ok(DelegatedContinueOutcome {
                 command: record.command,
@@ -343,11 +373,7 @@ pub(crate) fn run_delegated_continue_with_hook(
         }
     }
     if let Err(error) = op_result {
-        return Err(Error::UnsupportedRepository(format!(
-            "{error}\n`{}` did not finish; resolve any remaining conflicts in Git and run the matching `git2 ... --continue` or `--skip` again, or run `git2 ... --abort` to restore view {}",
-            String::from_utf8_lossy(record.command.as_slice()),
-            record.before_view
-        )));
+        return Err(step_failure(&record, &error));
     }
     match finish_delegated(repo, &store, &pending_dir, &record, &mut hook)? {
         RecoveryOutcome::Finalized {
@@ -374,6 +400,14 @@ pub(crate) fn run_delegated_continue_with_hook(
             "delegated continue completed without a pending record".to_owned(),
         )),
     }
+}
+
+fn step_failure(record: &DelegatedRecord, error: &Error) -> Error {
+    Error::UnsupportedRepository(format!(
+        "{error}\n`{}` did not finish; stage any remaining resolutions with `git2 add <path>` and run the matching `git2 ... --continue` or `--skip` again, or run `git2 ... --abort` to restore view {}",
+        String::from_utf8_lossy(record.command.as_slice()),
+        record.before_view
+    ))
 }
 
 // Files removed by `git merge --abort` / `git rebase --abort` (verified against Git 2.56).
@@ -486,7 +520,7 @@ fn finish_delegated(
     let git_meta = repo.meta_root()?;
     if has_git_operation_markers(&git_meta)? {
         return Err(Error::UnsupportedRepository(format!(
-            "repository has unresolved merge/rebase conflicts from `{}`; resolve them in Git and re-run `git2 recover`, or abort and restore view {} with `git2 recover --rollback`",
+            "repository has unresolved merge/rebase conflicts from `{}`; stage resolutions with `git2 add <path>` and re-run `git2 recover`, or abort and restore view {} with `git2 recover --rollback`",
             String::from_utf8_lossy(record.command.as_slice()),
             record.before_view
         )));

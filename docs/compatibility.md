@@ -38,10 +38,10 @@ The repository and status modules intentionally use Unix byte-path and permissio
 | Nested/uninitialized submodules under the worktree | Refused at capture when not represented by an index gitlink | Not a capturable file tree; a tracked gitlink keeps its directory opaque |
 | Index with resolve-undo (REUC) records | Refused at capture | Retention does not model resolve-undo entries |
 | Nested repository under the worktree | Refused at capture | Not a capturable file tree, including bare nested repositories |
-| Unresolved index conflicts | Refused | Multi-stage index restoration not implemented |
-| In-progress merge | Refused for native commands, including read-only `status`, `log`, `diff`, and `show`; managed by `git2 merge` | `MERGE_HEAD` detected; delegated commands require no foreign operation and use `pending/delegated` with `--continue`/`--abort` |
-| In-progress rebase | Refused for native commands, including read-only `status`, `log`, `diff`, and `show`; managed by `git2 rebase` | `rebase-apply`/`rebase-merge` detected; delegated wrapper owns conflict state |
-| Cherry-pick/revert/sequencer | Refused for native mutations; managed by `git2 cherry-pick` / `git2 revert` | Operation state files detected; delegated wrapper owns conflict state |
+| Unresolved index conflicts | Supported for read-only commands and `add`/`rm`/`commit` conflict resolution | Multi-stage index is read but never persisted into a recovery view; recovery views still require a resolved index |
+| In-progress merge | Read-only commands and `git2 add` work; `git2 commit` finishes a git2-started merge; other mutations are refused | `MERGE_HEAD` detected; `discover_read_only` tolerates it, while journaled mutations keep the strict `discover` |
+| In-progress rebase | Read-only commands and `git2 add` work; `git2 commit --amend` works at an `edit` stop and keeps the record active; other mutations are refused | `rebase-apply`/`rebase-merge` detected; delegated wrapper owns conflict state |
+| Cherry-pick/revert/sequencer | Read-only commands and `git2 add` work; `git2 commit` finishes a git2-started cherry-pick/revert; other mutations are refused | Operation state files detected; delegated wrapper owns conflict state |
 | Bisect state | Supported ongoing state | `BISECT_*` files and `refs/bisect/*` are snapshotted (pseudo-state plus view) by `git2 bisect`; native `status`/`commit` etc. keep working mid-session |
 
 Detection is conservative but not yet exhaustive. Unknown extensions or concurrent changes may still surface as lower-level errors. Expanding support requires restore and failure tests, not merely removing a refusal.

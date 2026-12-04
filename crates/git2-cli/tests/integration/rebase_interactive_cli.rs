@@ -368,14 +368,13 @@ fn interactive_edit_stop_keeps_pending_and_continue_finishes() {
     assert!(has_pending(&work));
     assert!(work.join(".git/rebase-merge").exists());
 
-    // Native mutations stay refused while the delegated record is active; the refusal points at
-    // Git's own amend so the interactive `edit` workflow still works.
-    let refused = git2(&work, &["commit", "--amend", "--no-edit"], &[]);
-    assert!(!refused.status.success());
+    // `git2 commit --amend` runs inside the stopped record and keeps it active.
+    let amended = git2(&work, &["commit", "--amend", "--no-edit"], &[]);
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("git commit --amend"),
-        "{}",
-        String::from_utf8_lossy(&refused.stderr)
+        amended.status.success(),
+        "amending at an edit stop failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&amended.stdout),
+        String::from_utf8_lossy(&amended.stderr)
     );
     assert!(has_pending(&work));
 
