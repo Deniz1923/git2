@@ -357,7 +357,7 @@ fn editor_cleanup_modes_match_git_commit_bytes() {
 
         let message = commit::prepare_commit_message_with_env(
             &repo(subject.path()),
-            b"",
+            None,
             false,
             true,
             mode,
@@ -438,7 +438,7 @@ fn commit_and_tag_templates_match_git() {
     );
     let message = commit::prepare_commit_message_with_env(
         &repo(subject.path()),
-        b"",
+        None,
         false,
         true,
         None,
@@ -496,7 +496,7 @@ fn commit_and_tag_templates_match_git() {
     let initial = amend::head_message(&repo(subject.path())).unwrap();
     let amended = commit::prepare_commit_message_with_env(
         &repo(subject.path()),
-        initial.as_slice(),
+        Some(initial.as_slice()),
         true,
         true,
         None,
@@ -599,7 +599,7 @@ fn amend_with_true_editor_keeps_old_message_and_matches_git() {
     let initial = amend::head_message(&repo(subject.path())).unwrap();
     let message = commit::prepare_commit_message_with_env(
         &repo(subject.path()),
-        initial.as_slice(),
+        Some(initial.as_slice()),
         true,
         true,
         None,
@@ -639,7 +639,7 @@ fn editor_aborts_before_mutation_and_keeps_byte_paths_in_the_template() {
     let empty = script(dir.path(), "empty.sh", "#!/bin/sh\n: > \"$1\"\n");
     let error = commit::prepare_commit_message_with_env(
         &repo(dir.path()),
-        b"",
+        None,
         false,
         true,
         None,
@@ -656,7 +656,7 @@ fn editor_aborts_before_mutation_and_keeps_byte_paths_in_the_template() {
     let failing = script(dir.path(), "fail.sh", "#!/bin/sh\nexit 1\n");
     let error = commit::prepare_commit_message_with_env(
         &repo(dir.path()),
-        b"",
+        None,
         false,
         true,
         None,
@@ -680,7 +680,7 @@ fn editor_aborts_before_mutation_and_keeps_byte_paths_in_the_template() {
     stage_all(dir.path());
     let error = commit::prepare_commit_message_with_env(
         &repo(dir.path()),
-        b"",
+        None,
         false,
         true,
         None,
@@ -720,7 +720,7 @@ fn editor_commit_undoes_and_recovers_from_a_failpoint() {
     );
     let message = commit::prepare_commit_message_with_env(
         &repo(dir.path()),
-        b"",
+        None,
         false,
         true,
         None,
@@ -739,7 +739,7 @@ fn editor_commit_undoes_and_recovers_from_a_failpoint() {
     stage_all(dir.path());
     let message = commit::prepare_commit_message_with_env(
         &repo(dir.path()),
-        b"",
+        None,
         false,
         true,
         None,

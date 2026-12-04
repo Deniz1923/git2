@@ -623,10 +623,6 @@ pub(crate) fn run_commit(
     if no_edit && !amend {
         bail!("--no-edit requires --amend");
     }
-    let cleanup = cleanup
-        .map(commit::CleanupMode::parse)
-        .transpose()
-        .context("invalid --cleanup mode")?;
     let has_message = !messages.is_empty() || file.is_some();
 
     if amend {
@@ -643,9 +639,15 @@ pub(crate) fn run_commit(
                     .to_vec()
             };
             let open_editor = edit || (!has_message && !no_edit);
-            let message =
-                commit::prepare_commit_message(&repository, &initial, true, open_editor, cleanup)
-                    .context("could not prepare the commit message")?;
+            let cleanup = resolve_cleanup(cleanup, open_editor)?;
+            let message = commit::prepare_commit_message(
+                &repository,
+                Some(&initial),
+                true,
+                open_editor,
+                cleanup,
+            )
+            .context("could not prepare the commit message")?;
             Some(message)
         };
         let selection = match prepared.as_ref() {
@@ -663,16 +665,22 @@ pub(crate) fn run_commit(
         }
     } else {
         let initial = if !messages.is_empty() {
-            join_messages(messages)
+            Some(join_messages(messages))
         } else if let Some(file) = file {
-            read_message_source(file)?
+            Some(read_message_source(file)?)
         } else {
-            Vec::new()
+            None
         };
-        let open_editor = edit || !has_message;
-        let message =
-            commit::prepare_commit_message(&repository, &initial, false, open_editor, cleanup)
-                .context("could not prepare the commit message")?;
+        let open_editor = edit || initial.is_none();
+        let cleanup = resolve_cleanup(cleanup, open_editor)?;
+        let message = commit::prepare_commit_message(
+            &repository,
+            initial.as_deref(),
+            false,
+            open_editor,
+            cleanup,
+        )
+        .context("could not prepare the commit message")?;
         let outcome = run_commit_apply(&repository, message.as_slice(), options)
             .context("could not create commit")?;
         println!(
@@ -684,6 +692,25 @@ pub(crate) fn run_commit(
         }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn resolve_cleanup(
+    cleanup: Option<&str>,
+    open_editor: bool,
+) -> anyhow::Result<Option<commit::CleanupMode>> {
+    match cleanup {
+        None => Ok(None),
+        // `default` ignores `commit.cleanup` and restores Git's built-in edit/no-edit choice.
+        Some("default") => Ok(Some(if open_editor {
+            commit::CleanupMode::Strip
+        } else {
+            commit::CleanupMode::Whitespace
+        })),
+        Some(value) => commit::CleanupMode::parse(value)
+            .map(Some)
+            .context("invalid --cleanup mode"),
+    }
 }
 
 #[cfg(unix)]

@@ -1,6 +1,7 @@
 //! Native `git2 commit -m <message>` built on the durable pending journal.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::time::SystemTime;
 
@@ -421,11 +422,7 @@ impl CleanupMode {
 ///
 /// Returns an error if repository configuration cannot be read.
 pub fn comment_prefix(repo: &LocalRepository) -> Result<BString> {
-    match repo.inner.config_snapshot().string("core.commentChar") {
-        None => Ok(BString::from("#")),
-        Some(value) if value.eq_ignore_ascii_case(b"auto") => Ok(BString::from("#")),
-        Some(value) => Ok(BString::from(value.as_bytes())),
-    }
+    commit_comment_prefix(repo, b"")
 }
 
 /// Clean message bytes exactly like Git's `strbuf_stripspace` plus scissors handling.
@@ -502,10 +499,12 @@ fn stripspace(bytes: &[u8], comment_prefix: Option<&[u8]>) -> Vec<u8> {
 
 /// Prepare a commit message from explicit input, an optional editor, and a cleanup mode.
 ///
-/// The initial message already ends the way the caller wants it recorded (`-m` appends a
-/// newline, `-F` does not); when an editor is opened it is completed to a line and followed by
-/// Git's comment template. The default cleanup is `strip` when editing and `whitespace`
-/// otherwise.
+/// `initial` is `Some` for `-m`/`-F`/`-C`/`--amend` input and `None` when the message should
+/// start from `commit.template` (only read when the editor opens). Explicit input already ends
+/// the way the caller wants it recorded (`-m` appends a newline, `-F` does not); when an editor
+/// is opened it is completed to a line and followed by Git's comment template. The cleanup mode
+/// comes from `cleanup`, then `commit.cleanup`, then Git's default (`strip` when editing and
+/// `whitespace` otherwise). `scissors` only truncates a message that is edited.
 ///
 /// # Errors
 ///
@@ -513,7 +512,7 @@ fn stripspace(bytes: &[u8], comment_prefix: Option<&[u8]>) -> Vec<u8> {
 /// execution fails, or the final message is empty or contains NUL.
 pub fn prepare_commit_message(
     repo: &LocalRepository,
-    initial: &[u8],
+    initial: Option<&[u8]>,
     amend: bool,
     open_editor: bool,
     cleanup: Option<CleanupMode>,
@@ -535,27 +534,107 @@ pub fn prepare_commit_message(
 /// Returns the same errors as [`prepare_commit_message`].
 pub fn prepare_commit_message_with_env(
     repo: &LocalRepository,
-    initial: &[u8],
+    initial: Option<&[u8]>,
     amend: bool,
     open_editor: bool,
     cleanup: Option<CleanupMode>,
     env: &EditorEnv,
 ) -> Result<BString> {
-    let prefix = comment_prefix(repo)?;
+    let (initial, from_template) = match initial {
+        Some(bytes) => (bytes.to_vec(), false),
+        None if open_editor && !amend => match read_commit_template(repo)? {
+            Some(bytes) => (bytes, true),
+            None => (Vec::new(), false),
+        },
+        None => (Vec::new(), false),
+    };
+    // Git picks the auto comment character from the initial message only, before the status
+    // comments are appended, so it is stable against template text that starts with '#'.
+    let prefix = commit_comment_prefix(repo, &initial)?;
+    let mut mode = match cleanup {
+        Some(mode) => mode,
+        None => configured_cleanup(repo)?.unwrap_or_else(|| default_cleanup(open_editor)),
+    };
+    if mode == CleanupMode::Scissors && !open_editor {
+        mode = CleanupMode::Whitespace;
+    }
     let raw = if open_editor {
-        let template = build_commit_template(repo, initial, amend, prefix.as_slice())?;
+        let template = build_commit_template(
+            repo,
+            &initial,
+            amend,
+            !from_template,
+            prefix.as_slice(),
+            mode,
+        )?;
         editor::write_and_edit(repo, b"COMMIT_EDITMSG", &template, env)?;
         read_message_file(repo, b"COMMIT_EDITMSG")?
     } else {
-        initial.to_vec()
+        initial
     };
-    let mode = cleanup.unwrap_or(if open_editor {
+    let cleaned = cleanup_message(&raw, mode, prefix.as_slice());
+    validate_message_bytes(cleaned.as_slice())
+}
+
+const fn default_cleanup(open_editor: bool) -> CleanupMode {
+    if open_editor {
         CleanupMode::Strip
     } else {
         CleanupMode::Whitespace
-    });
-    let cleaned = cleanup_message(&raw, mode, prefix.as_slice());
-    validate_message_bytes(cleaned.as_slice())
+    }
+}
+
+fn configured_cleanup(repo: &LocalRepository) -> Result<Option<CleanupMode>> {
+    let Some(value) = repo.inner.config_snapshot().string("commit.cleanup") else {
+        return Ok(None);
+    };
+    let value = value.as_bytes();
+    match value {
+        b"strip" => Ok(Some(CleanupMode::Strip)),
+        b"whitespace" => Ok(Some(CleanupMode::Whitespace)),
+        b"verbatim" => Ok(Some(CleanupMode::Verbatim)),
+        b"scissors" => Ok(Some(CleanupMode::Scissors)),
+        b"default" => Ok(None),
+        other => Err(Error::UnsupportedRepository(format!(
+            "Invalid cleanup mode {}",
+            BStr::new(other).to_str_lossy()
+        ))),
+    }
+}
+
+fn read_commit_template(repo: &LocalRepository) -> Result<Option<Vec<u8>>> {
+    let Some(value) = repo.inner.config_snapshot().string("commit.template") else {
+        return Ok(None);
+    };
+    let path = OsStr::from_bytes(value.as_bytes());
+    let bytes = std::fs::read(path).map_err(|error| {
+        Error::UnsupportedRepository(format!("could not read '{}': {error}", path.display()))
+    })?;
+    Ok(Some(bytes))
+}
+
+fn commit_comment_prefix(repo: &LocalRepository, message: &[u8]) -> Result<BString> {
+    let config = repo.inner.config_snapshot();
+    match config.string("core.commentChar") {
+        None => Ok(BString::from("#")),
+        Some(value) if value.eq_ignore_ascii_case(b"auto") => auto_comment_prefix(message),
+        Some(value) => Ok(BString::from(value.as_bytes())),
+    }
+}
+
+fn auto_comment_prefix(message: &[u8]) -> Result<BString> {
+    for candidate in b"#;@!$%^&|:" {
+        let used = message.iter().enumerate().any(|(index, &byte)| {
+            byte == *candidate && (index == 0 || matches!(message[index - 1], b'\n' | b'\r'))
+        });
+        if !used {
+            return Ok(BString::from(vec![*candidate]));
+        }
+    }
+    Err(Error::UnsupportedRepository(
+        "unable to select a comment character that is not used in the current commit message"
+            .to_owned(),
+    ))
 }
 
 fn read_message_file(repo: &LocalRepository, name: &[u8]) -> Result<Vec<u8>> {
@@ -569,7 +648,9 @@ fn build_commit_template(
     repo: &LocalRepository,
     initial: &[u8],
     amend: bool,
+    complete_line: bool,
     prefix: &[u8],
+    cleanup: CleanupMode,
 ) -> Result<Vec<u8>> {
     let meta = repo.meta_root()?;
     let head_raw = meta
@@ -635,20 +716,39 @@ fn build_commit_template(
 
     let mut out = Vec::new();
     out.extend_from_slice(initial);
-    if !out.is_empty() && !out.ends_with(b"\n") {
+    // Git writes a template file verbatim and then its own separator newline, so a template that
+    // lacks a final newline keeps one newline before the comments instead of gaining a blank line.
+    if complete_line && !out.is_empty() && !out.ends_with(b"\n") {
         out.push(b'\n');
     }
     out.push(b'\n');
-    push_comment_text(
-        &mut out,
-        prefix,
-        b"Please enter the commit message for your changes. Lines starting\n",
-    );
-    let mut ignored = Vec::from(b"with '".as_slice());
-    ignored.extend_from_slice(prefix);
-    ignored.extend_from_slice(b"' will be ignored, and an empty message aborts the commit.\n");
-    push_comment_text(&mut out, prefix, &ignored);
-    push_comment_blank(&mut out, prefix);
+    if cleanup == CleanupMode::Scissors {
+        // Git replaces the usual help block with a cut line before the status section, so the
+        // cleanup pass truncates every status comment while preserving edits above the line.
+        push_comment_text(
+            &mut out,
+            prefix,
+            b"------------------------ >8 ------------------------\n",
+        );
+        push_comment_text(
+            &mut out,
+            prefix,
+            b"Do not modify or remove the line above.\n",
+        );
+        push_comment_text(&mut out, prefix, b"Everything below it will be ignored.\n");
+        push_comment_blank(&mut out, prefix);
+    } else {
+        push_comment_text(
+            &mut out,
+            prefix,
+            b"Please enter the commit message for your changes. Lines starting\n",
+        );
+        let mut ignored = Vec::from(b"with '".as_slice());
+        ignored.extend_from_slice(prefix);
+        ignored.extend_from_slice(b"' will be ignored, and an empty message aborts the commit.\n");
+        push_comment_text(&mut out, prefix, &ignored);
+        push_comment_blank(&mut out, prefix);
+    }
 
     if amend {
         let commit = head_commit.as_ref().ok_or_else(|| {

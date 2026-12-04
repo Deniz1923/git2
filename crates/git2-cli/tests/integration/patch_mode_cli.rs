@@ -353,6 +353,157 @@ fn cli_restore_patch_unignores_untracked_files_after_rewriting_gitignore() {
 }
 
 #[test]
+fn cli_add_patch_edited_crlf_hunk_matches_git_and_undoes() {
+    let (dir_git, dir_git2) = init_pair();
+    for dir in [dir_git.path(), dir_git2.path()] {
+        fs::write(dir.join("f.txt"), b"a\r\nb\r\nc\r\n").unwrap();
+        git_ok(dir, &["add", "f.txt"]);
+        git_ok(dir, &["commit", "-q", "-m", "base"]);
+        fs::write(dir.join("f.txt"), b"a\r\nB\r\nc\r\n").unwrap();
+    }
+    let adopt = git2(dir_git2.path(), &["adopt"], b"");
+    assert!(adopt.status.success());
+    let before = fs::read(dir_git2.path().join(".git/index")).unwrap();
+
+    let envs = [("GIT_EDITOR", OsStr::new("true"))];
+    let oracle = git_env(dir_git.path(), &["add", "-p"], b"e\nn\nq\n", &envs);
+    assert!(oracle.status.success());
+    let args: Vec<&OsStr> = vec![OsStr::new("add"), OsStr::new("-p")];
+    let ours = git2_cmd(dir_git2.path(), &args, b"e\nn\nq\n", &envs);
+    assert!(
+        ours.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    assert_eq!(
+        git_ok(dir_git.path(), &["ls-files", "--stage", "-z"]),
+        git_ok(dir_git2.path(), &["ls-files", "--stage", "-z"]),
+        "editing a CRLF hunk staged a different blob"
+    );
+    git_ok(dir_git2.path(), &["fsck", "--full", "--strict"]);
+
+    let undo = git2(dir_git2.path(), &["undo"], b"");
+    assert!(
+        undo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    assert_eq!(
+        fs::read(dir_git2.path().join(".git/index")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn cli_add_patch_ignores_unrelated_submodule_entry() {
+    let (dir_git, dir_git2) = init_pair();
+    for dir in [dir_git.path(), dir_git2.path()] {
+        fs::write(dir.join("f"), b"base\n").unwrap();
+        git_ok(dir, &["add", "f"]);
+        git_ok(dir, &["commit", "-q", "-m", "base"]);
+        fs::write(dir.join("f"), b"base\nmod\n").unwrap();
+        git_ok(
+            dir,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,1111111111111111111111111111111111111111,sub",
+            ],
+        );
+    }
+    let adopt = git2(dir_git2.path(), &["adopt"], b"");
+    assert!(adopt.status.success());
+    let before = fs::read(dir_git2.path().join(".git/index")).unwrap();
+
+    let oracle = git(dir_git.path(), &["add", "-p"], b"y\nq\n");
+    assert!(oracle.status.success());
+    let ours = git2(dir_git2.path(), &["add", "-p"], b"y\nq\n");
+    assert!(
+        ours.status.success(),
+        "git2 refused add -p because an unrelated submodule entry exists: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    assert_eq!(
+        git_ok(dir_git.path(), &["ls-files", "--stage", "-z"]),
+        git_ok(dir_git2.path(), &["ls-files", "--stage", "-z"]),
+        "the unrelated gitlink was rewritten"
+    );
+    git_ok(dir_git2.path(), &["fsck", "--full", "--strict"]);
+
+    let undo = git2(dir_git2.path(), &["undo"], b"");
+    assert!(undo.status.success());
+    assert_eq!(
+        fs::read(dir_git2.path().join(".git/index")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn cli_add_patch_untracked_path_is_noop() {
+    let (dir_git, dir_git2) = init_pair();
+    for dir in [dir_git.path(), dir_git2.path()] {
+        fs::write(dir.join("f"), b"base\n").unwrap();
+        git_ok(dir, &["add", "f"]);
+        git_ok(dir, &["commit", "-q", "-m", "base"]);
+        fs::write(dir.join("n"), b"new\n").unwrap();
+    }
+    let adopt = git2(dir_git2.path(), &["adopt"], b"");
+    assert!(adopt.status.success());
+    let before = fs::read(dir_git2.path().join(".git/index")).unwrap();
+
+    let oracle = git(dir_git.path(), &["add", "-p", "n"], b"y\n");
+    assert!(oracle.status.success());
+    let ours = git2(dir_git2.path(), &["add", "-p", "n"], b"y\n");
+    assert!(
+        ours.status.success(),
+        "git2 add -p treats an untracked pathspec as an error: {}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    assert_eq!(
+        normalize_prompts(ours.stdout),
+        normalize_prompts(oracle.stdout),
+        "untracked-path output differs from Git"
+    );
+    assert_eq!(
+        fs::read(dir_git2.path().join(".git/index")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn cli_restore_patch_unmatched_pathspec_is_noop() {
+    let (dir_git, dir_git2) = init_pair();
+    for dir in [dir_git.path(), dir_git2.path()] {
+        fs::write(dir.join("f"), b"base\n").unwrap();
+        git_ok(dir, &["add", "f"]);
+        git_ok(dir, &["commit", "-q", "-m", "base"]);
+        fs::write(dir.join("f"), b"base\nmod\n").unwrap();
+    }
+    let adopt = git2(dir_git2.path(), &["adopt"], b"");
+    assert!(adopt.status.success());
+    let before = fs::read(dir_git2.path().join(".git/index")).unwrap();
+
+    let oracle = git(dir_git.path(), &["restore", "-p", "missing"], b"y\n");
+    assert!(oracle.status.success());
+    let ours = git2(dir_git2.path(), &["restore", "-p", "missing"], b"y\n");
+    assert!(
+        ours.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    assert_eq!(
+        normalize_prompts(ours.stdout),
+        normalize_prompts(oracle.stdout)
+    );
+    assert_eq!(
+        fs::read(dir_git2.path().join(".git/index")).unwrap(),
+        before
+    );
+    assert_eq!(fs::read(dir_git2.path().join("f")).unwrap(), b"base\nmod\n");
+}
+
+#[test]
 fn cli_add_patch_failpoint_during_index_write_recovers() {
     let (dir_git, dir_git2) = init_pair();
     for dir in [dir_git.path(), dir_git2.path()] {

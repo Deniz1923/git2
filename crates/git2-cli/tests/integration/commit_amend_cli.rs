@@ -51,9 +51,14 @@ fn git(directory: &Path, arguments: &[&str]) -> Output {
 }
 
 fn init_repo() -> tempfile::TempDir {
+    let dir = init_git_repo();
+    assert!(git2(dir.path(), &["adopt"]).status.success());
+    dir
+}
+
+fn init_git_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "--quiet", "-b", "main"]);
-    assert!(git2(dir.path(), &["adopt"]).status.success());
     dir
 }
 
@@ -191,6 +196,93 @@ fn cli_amend_resolves_committer_environment_and_runs_offline() {
     assert!(cat.contains("author Author <author@example.invalid> 1700000000 +0000\n"));
     assert!(cat.contains("committer New Committer <new@example.invalid> 1800000000 -0730\n"));
     git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn cli_amend_merge_with_first_parent_tree_matches_git() {
+    let real = init_git_repo();
+    let ours = init_git_repo();
+    for dir in [real.path(), ours.path()] {
+        fs::write(dir.join("f"), b"base\n").unwrap();
+        git(dir, &["add", "f"]);
+        git(dir, &["commit", "-q", "-m", "base"]);
+        git(dir, &["checkout", "-q", "-b", "side"]);
+        git(dir, &["commit", "-q", "--allow-empty", "-m", "sideempty"]);
+        git(dir, &["checkout", "-q", "main"]);
+        git(dir, &["merge", "-q", "--no-ff", "side", "-m", "merge"]);
+    }
+    assert!(git2(ours.path(), &["adopt"]).status.success());
+    let before = String::from_utf8(git(ours.path(), &["rev-parse", "HEAD"]).stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    git(real.path(), &["commit", "--quiet", "--amend", "--no-edit"]);
+    let amended = git2(ours.path(), &["commit", "--amend", "--no-edit"]);
+    assert!(
+        amended.status.success(),
+        "git2 refused to amend a merge whose tree equals its first parent: {}",
+        String::from_utf8_lossy(&amended.stderr)
+    );
+    assert_eq!(
+        git(ours.path(), &["log", "-1", "--format=%P"]).stdout,
+        git(real.path(), &["log", "-1", "--format=%P"]).stdout,
+        "amended merge parents differ from Git"
+    );
+    let parents =
+        String::from_utf8(git(ours.path(), &["log", "-1", "--format=%P"]).stdout).unwrap();
+    assert_eq!(parents.split_whitespace().count(), 2);
+    assert_eq!(
+        String::from_utf8(git(ours.path(), &["log", "-1", "--format=%B"]).stdout).unwrap(),
+        String::from_utf8(git(real.path(), &["log", "-1", "--format=%B"]).stdout).unwrap()
+    );
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+
+    let undo = git2(ours.path(), &["undo"]);
+    assert!(
+        undo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undo.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(git(ours.path(), &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim(),
+        before
+    );
+}
+
+#[test]
+fn cli_amend_refuses_empty_non_merge_before_mutation() {
+    let dir = init_repo();
+    fs::write(dir.path().join("f"), b"base\n").unwrap();
+    assert!(git2(dir.path(), &["add", "--all"]).status.success());
+    assert!(git2(dir.path(), &["commit", "-m", "base"]).status.success());
+    git(dir.path(), &["commit", "--allow-empty", "-m", "empty"]);
+    let before = String::from_utf8(git(dir.path(), &["rev-parse", "HEAD"]).stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let before_index = git(dir.path(), &["ls-files", "--stage", "-z"]).stdout;
+
+    let refused = git2(dir.path(), &["commit", "--amend", "--no-edit"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("nothing to amend"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(git(dir.path(), &["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim(),
+        before
+    );
+    assert_eq!(
+        git(dir.path(), &["ls-files", "--stage", "-z"]).stdout,
+        before_index
+    );
+    assert!(!dir.path().join(".git/git2/pending/active").exists());
 }
 
 #[test]

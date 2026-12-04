@@ -673,11 +673,11 @@ pub(crate) enum Command {
         #[arg(long)]
         no_edit: bool,
 
-        /// Message cleanup mode: strip, whitespace, verbatim, or scissors.
+        /// Message cleanup mode: strip, whitespace, verbatim, scissors, or default.
         #[arg(
             long,
             value_name = "MODE",
-            value_parser = ["strip", "whitespace", "verbatim", "scissors"]
+            value_parser = ["strip", "whitespace", "verbatim", "scissors", "default"]
         )]
         cleanup: Option<String>,
 
