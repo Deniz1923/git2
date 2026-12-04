@@ -47,6 +47,10 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D039 | Shared revision and pathspec parsing on gix | Accepted |
 | D040 | Generic delegation framework, delegated record v4 pseudo-state, and read-only plumbing policy | Accepted |
 | D041 | Worktree sidecar archiving and bisect session handling | Accepted |
+| D042 | Native color and automatic pager policy | Accepted |
+| D043 | Interactive patch selection inside one journaled operation | Accepted |
+| D044 | Submodule and interactive-rebase recovery boundaries | Accepted |
+| D045 | Recorded created paths, rescue views, and refusal-first rollback | Accepted |
 
 ## D001 — ordinary Git remains the repository format
 
@@ -352,6 +356,8 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Consequences:** There is no background or cross-process state; each invocation is deterministic. Aliases cannot bypass the recovery journal, `-c` cannot silently change repository format, and pager flags remain honest no-ops until M24 lands terminal ergonomics. Global aliases work outside a repository when configuration supplies them.
 
+**Amendment (2026-12-04):** M24 made `-p`/`--paginate` and `--no-pager` effective for `diff`, `log`, `show`, `oplog`, and `status` (the latter only with `pager.status`), with `GIT_PAGER`/`core.pager`/`pager.<command>`/`PAGER` selection (D042). They are no longer no-ops.
+
 ## D039 — shared revision and pathspec parsing on gix
 
 **Context:** Commands had grown separate, partial revision and path parsers. `reset` accepted only a narrow subset; `add`, `clean`, and `restore` had their own glob rules; and missing `A..B`, `HEAD:path`, reflog, and upstream syntax blocked daily Git compatibility.
@@ -359,6 +365,8 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 **Decision:** Centralize revision resolution in `git2-core::refs` on gix: `@`/`HEAD`, full/short refs, remote-tracking names, unique abbreviated OIDs (with explicit SHA-256 prefix expansion), `^`/`~` navigation, peel and message-search suffixes, `<rev>:<path>`, index lookups, reflog/date/upstream/push selectors, and revision sets (`A..B`, `A...B`, `^A`, `A^@`, `A^!`). Refuse branch/tag ambiguity instead of choosing one. Centralize pathspec parsing in `git2-core::pathspec`: CWD-relative bytes, default shell globs, `:(top)`, `:(exclude)`, `:(literal)`, `:(glob)`, `:(icase)`, combinations, `GIT_LITERAL_PATHSPECS`, per-pattern unmatched tracking, and refusals for escapes, `.git` metadata, empty/NUL arguments, and attribute magic. Use both from `add`, `rm`, `restore`, `clean`, `status`, `diff`, `show`, `reset`, `branch`, `tag`, `switch`, `oplog --path`, and `checkout`.
 
 **Consequences:** Native commands parse revisions and pathspecs consistently, and ambiguous or unsafe forms fail before mutation. Single-object commands still refuse ranges, native revision arguments remain UTF-8, `git2 log` stays a bounded first-parent log without revision arguments, and delegated commands continue to let Git interpret their arguments.
+
+**Amendment (2026-12-04):** M24 replaced the bounded log with the rich history walk. `git2 log` now accepts revision sets/ranges and pathspecs, follows every parent with Git's default TREESAME simplification, and supports the documented formatting, decoration, graph, stat/patch, and filter flags. Single-object commands still refuse ranges and native revision arguments must be UTF-8.
 
 ## D040 — generic delegation framework, delegated record v4 pseudo-state, and read-only plumbing policy
 
@@ -368,6 +376,8 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Consequences:** Delegated operations share one conflict/rollback path, and pseudo-state is restored byte-for-byte even though recovery views do not include it. `config` writes, archive output, and patch files are explicitly outside undo; the CLI says so. Read-only plumbing never creates a sidecar. Native replacements in M30–M32 can keep the same CLI and differential tests.
 
+**Amendment (2026-12-04):** M25 added `submodule add`/`update` and `rebase -i` to the same wrapper, bumped the delegated record to `v5` with created paths (D045), added `--edit-todo`, and made the child run in the caller's directory where relative operands matter. `config` writes and `format-patch` output remain outside recovery.
+
 ## D041 — worktree sidecar archiving and bisect session handling
 
 **Context:** Each linked worktree has its own sidecar, but Git deletes the worktree's admin directory on `worktree remove`/`prune`. A bisect session keeps `BISECT_*` files and `refs/bisect/*` outside ordinary views and repeatedly moves `HEAD`, so it needs both view capture and pseudo-state restoration.
@@ -376,12 +386,46 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Consequences:** Worktree removal no longer silently loses recovery history, and archives can be re-imported after re-adding a worktree. `remove`/`prune` do not journal or restore the target worktree's files, and undo is limited to the invoking worktree's captured view. Bisect rollback restores the previous checkout and byte-identical session state; `refs/bisect/*` are restored through the normal view.
 
+**Amendment (2026-12-04):** M25 records the new worktree path before `worktree add` runs, so a crash rollback can remove the worktree the command created after validating that its admin directory is disposable and its history survives (D045). `submodule add` uses the same created-path mechanism, and `rebase -i` keeps the delegated record across `edit`/`break`, conflict, and failed-`exec` stops (D044).
+
+## D042 — native color and automatic pager policy
+
+**Context:** Daily-driver ergonomics require terminal output that matches Git, but recovery guarantees and scripting must not depend on a terminal. Git's color and pager behavior is configuration-heavy and easy to get subtly wrong.
+
+**Decision:** Parse Git color values and resolve per-command choices in `git2-core::color`, and resolve CLI overrides/terminal state in `git2-cli::color`. Native renderers emit ANSI only when the resolved choice is enabled; `--color[=auto|always|never]` and `--no-color` override `color.ui`, `color.diff.*`, `color.status.*`, `color.interactive.*`, `color.decorate.*`, `log.graphColors`, and `git2.oplog.color.*`. `--word-diff=color` implies color unless `--no-color` is given. Non-TTY output, `-z`, and `--json` never emit escapes. Start a pager only for commands Git pages (`diff`, `log`, `show`, `oplog`, and `status` when `pager.status` enables it), selecting `pager.<command>`, `GIT_PAGER`, `core.pager`, `PAGER`, then `less`, with empty/`cat` disabling. `-p`/`--paginate` forces a pager; `--no-pager` disables it. Treat a pager quitting early or a closed stdout pipe as success when a pager was used and `141` otherwise.
+
+**Consequences:** Supported colored output matches `git --color=always` byte-for-byte, and pipelines remain clean. `git2 branch` is still uncolored and `NO_COLOR` is not special-cased. A configured pager is an external program like a configured editor; it runs only for terminal-oriented human output.
+
+## D043 — interactive patch selection inside one journaled operation
+
+**Context:** `add -p` and `restore -p` must let users select hunks without exposing a half-applied index or worktree to a crash. Rewriting the index after every answered prompt would multiply history entries and break the "one command, one undo" model.
+
+**Decision:** Collect answers for the whole session first, then apply the selected hunks as one index/worktree change through the existing 4-phase pending journal. Reuse the shared diff/hunk collector, support `y`/`n`/`q`/`a`/`d`, `s` to split, `e` to edit the hunk with the configured editor, `p`/`P` to reprint, and `?` for help. A selection that produces no change writes nothing. Prompts and patches are colored only when stdout is a terminal; patch mode never starts a pager. Git's `j`/`J`/`k`/`K`/`g`/`/` navigation is deliberately omitted from the first implementation.
+
+**Consequences:** The entire selection is one `git2:add ...` or `git2:restore ...` operation, so `git2 undo`, `git2 recover`, and failpoint recovery cover it. Splitting/editing follows Git's prompt semantics for the supported keys; interactive navigation remains a documented gap.
+
+## D044 — submodule and interactive-rebase recovery boundaries
+
+**Context:** Submodule worktrees are separate repositories whose contents and module directories are not part of a recovery view. Interactive rebase can stop repeatedly at conflicts, `edit`, `break`, and failed `exec` commands while keeping Git's own todo/state files. Promising full recursive submodule recovery or native todo execution would be false.
+
+**Decision:** Implement `submodule status`/`summary`/`init`/`sync`/`add`/`update` through the delegated wrapper. `add`/`update` journal only the superproject and record the created submodule path before Git runs; nested `.git/modules/...` and checked-out submodule files stay outside views. Refuse `ext::` URLs, existing `add` targets, an existing module directory without `--force`, and dirty targeted `update` submodules before any write. Undo/rollback may remove a created submodule worktree only when its absorbed `.git` file points inside `.git/modules` and it is disposable; the module directory is always kept. Refuse `foreach`, `deinit`, and `absorbgitdirs`.
+
+Implement `rebase -i` as delegated Git with the user's normal sequence/editor programs inherited. Keep `pending/delegated` active across conflict stops (exit 1), `edit`/`break` stops (exit 0), and failed `exec`; support `--continue`, `--skip`, `--edit-todo`, and byte-for-byte `--abort` through git2 rollback. Refuse `--quit` because it would orphan the record, and refuse `--json` with interactive todo editing.
+
+**Consequences:** Submodule history survives undo at the cost of excluding nested contents from the recovery promise, and the CLI states that clearly. Interactive rebase gets full Git todo semantics without a native sequencer, while the pending record, original `before_view`, and undo/rollback boundaries stay under git2's control.
+
+## D045 — recorded created paths, rescue views, and refusal-first rollback
+
+**Context:** Crash rollback for a delegated command that created a worktree or submodule must remove that artifact without deleting user work or nested history. Parsing the human-readable command text to infer paths is fragile, and rolling back live state can discard files that exist nowhere else.
+
+**Decision:** Before invoking Git, delegated record `v5` stores up to 16 created paths with an absolute/worktree-relative marker and kind (`linked worktree` or `submodule worktree`). Rollback validates every entry first and refuses before removing any if a path is unsafe, still locked, not an absorbed worktree, or holds local changes/commits. Removal keeps `.git/modules/<name>` and the linked-worktree admin directory. For a crash rollback (not an explicit `--abort`), capture the live pre-rollback state as an ordinary view when it differs from `before_view` and pin it with a `rollback-<16-hex-txid>` checkpoint tag before reversing actions. Explicit `--abort` instead preserves untracked files created during conflict resolution, matching Git. Rollback refuses on a moved recovery `HEAD`, a foreign Git lock, a checked-out-elsewhere branch, or a missing/corrupt `before` view.
+
+**Consequences:** A crash rollback is itself recoverable and no longer silently discards the interrupted state. Created-path removal cannot delete nested history, and the command prints the rescue view and restore command. Refusal errors name the obstacle so the operator can resolve it and retry rather than bypassing safety.
+
 ## Open decisions
 
-Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), and D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling). Remaining decisions for upcoming milestones:
+Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling), and D042–D045 (color/pager, interactive patch mode, submodule/`rebase -i` boundaries, and created-path/rescue rollback). Remaining decisions for upcoming milestones:
 
-- remaining M24 ergonomics: rich `log` (`--oneline`/`--graph`/`--decorate`/`--all`/filters/pathspecs), terminal color and pager behaviour, and interactive `add -p` / `restore -p` (`v0.6` M24);
-- remaining M25 tail: `submodule` (`status`/`update`/`init`/`add`) and interactive `rebase -i` (`v0.6` M25);
 - additive format-4 recovery-view representation for reftable refs, sparse indexes, shallow boundaries, and external clean/smudge filters / Git LFS (`v0.7` M26–M27);
 - packed/delta sidecar storage format, verified `git2 sidecar migrate` (format `4 -> 5`), undo-safe `.git/` repacking, and `fsmonitor` / opt-in `watch` boundaries (`v0.7` M28–M29);
 - native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M30–M32);

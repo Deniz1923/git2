@@ -12,7 +12,7 @@ Before any mutation, `git2` validates supported repository invariants and **refu
 - bare repositories, symlinked or unrecognized `.git` entries, shallow clones, partial/promisor clones, reftable refs, alternate object stores, or mixed-hash repositories (`extensions.compatObjectFormat`);
 - split indexes, sparse indexes (`index.sparse=true` / `sdir` entries), resolve-undo (`REUC`) index extensions, unresolved merge conflicts, or in-progress `MERGE_HEAD` / `rebase-*` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `sequencer`. A `BISECT_*` session is supported: `git2 bisect` snapshots it and native commands keep running;
 - a branch checked out in another worktree that the planned mutation would move or delete;
-- nested or uninitialized submodules under the worktree; index/tree gitlinks themselves are supported as opaque pinned pointers, and sparse checkouts with a regular index work in cone and non-cone mode;
+- nested or uninitialized submodules under the worktree; index/tree gitlinks themselves are supported as opaque pinned pointers, and sparse checkouts with a regular index work in cone and non-cone mode. `git2 submodule add`/`update` additionally refuse an existing worktree target or module directory (`--force` reuses the module directory), `ext::` URLs, and dirty targeted submodules before running Git;
 - active external `filter=` clean/smudge/process drivers (`git2 add`, `git2 reset --hard`) or non-UTF-8 `working-tree-encoding`;
 - active executable commit hooks **unless** you opt in with `git2.runHooks = true` / `--run-hooks`, or pass `--no-verify` to skip them; unsupported signing formats (`gpg.format=x509`, literal SSH `key::` keys), a non-UTF-8 `i18n.commitEncoding`, or `INTENT_TO_ADD` (`git add -N`) index entries during `git2 commit` / annotated `git2 tag -a`;
 - pre-existing foreign `.git/*.lock` files (`index.lock`, `HEAD.lock`, `packed-refs.lock`, or target ref `.lock`);
@@ -23,7 +23,7 @@ Ignored files, Git config files, reflogs, file ownership/ACLs/timestamps, and em
 
 ## 2. Recovering from an interrupted `git2` command
 
-Every native mutating `git2` command (`restore` (view and path forms), `clean -f`, `stash push`/`apply`/`pop`/`drop`, `reset`, `undo`, `redo`, `add`, `rm`, `mv`, `commit`, `commit --amend`, `branch`, `switch`, `tag`) writes an immutable plan and pending state into `.git/git2/pending/` **before** touching Git's index, refs, `HEAD`, or working tree. Delegated network, history, patch, worktree, and bisect mutations (`fetch`, `pull`, `push`, `remote remove`/`rename`, `merge`, `rebase`, `cherry-pick`, `revert`, `apply`, `am`, `worktree add`/`remove`/`prune`, `bisect`) write `.git/git2/pending/delegated`. `git2 init` is a repository-creation flow (create-new/fsync/rename plus optional adoption), not a pending transaction. Opt-in hooks add `git2:pre-hook` / `git2:hooks` snapshots so hook-only mutations remain undoable.
+Every native mutating `git2` command (`restore` (view and path forms, including `-p`), `clean -f`, `stash push`/`apply`/`pop`/`drop`, `reset`, `undo`, `redo`, `add` (including `-p`), `rm`, `mv`, `commit`, `commit --amend`, `branch`, `switch`, `tag`) writes an immutable plan and pending state into `.git/git2/pending/` **before** touching Git's index, refs, `HEAD`, or working tree. Delegated network, history, patch, worktree, submodule, and bisect mutations (`fetch`, `pull`, `push`, `remote remove`/`rename`, `merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `apply`, `am`, `worktree add`/`remove`/`prune`, `submodule add`/`update`, `bisect`) write `.git/git2/pending/delegated`. `git2 init` is a repository-creation flow (create-new/fsync/rename plus optional adoption), not a pending transaction. Opt-in hooks add `git2:pre-hook` / `git2:hooks` snapshots so hook-only mutations remain undoable.
 
 If a process crashes or is killed mid-command, other `git2` commands stop and instruct you to inspect `.git/git2/pending/`:
 
@@ -73,6 +73,18 @@ These commands delegate the conflict-prone step to installed Git. A conflict pri
 - **Discard everything:** run `git2 <kind> --abort` (restores the exact pre-command view byte-for-byte without calling `git ... --abort`), or `git2 recover --rollback` if the process died. If you staged a conflict resolution with `git add`, the `REUC` index extension is normalized back to the captured raw index *before* any in-progress file is removed, so the abort cannot get stuck. `REBASE_HEAD`, `MERGE_AUTOSTASH`, `SQUASH_MSG`, `MERGE_RR`, and rebase directories are cleaned; rerere data under `rr-cache/` is preserved; pre-existing `ORIG_HEAD` / `FETCH_HEAD` bytes are restored and Git-created ones removed. `git2 recover` after manual resolution strips an optional `REUC` index extension and finalizes one operation.
 - Verify afterwards with `git fsck --full --strict` and `git2 oplog`.
 
+### Interactive `git2 rebase -i`
+
+`rebase -i` uses the same delegated record but keeps your normal `GIT_SEQUENCE_EDITOR` and `GIT_EDITOR` so you can edit the todo list:
+
+- a conflict prints raw paths and exits 1; resolve with `git add`, then `git2 rebase --continue`, or discard with `git2 rebase --abort`;
+- an `edit`/`break` stop exits 0 and leaves `.git/git2/pending/delegated` and `.git/rebase-merge/` active. Native `git2 commit --amend` is refused during this stop; use `git commit --amend`, then `git2 rebase --continue`;
+- a failed `--exec` command stops like Git; `git2 rebase --edit-todo` opens the sequence editor without finalizing, then `--continue` resumes;
+- `--skip` drops the current patch and continues; `--abort` restores the exact pre-rebase view, including untracked files, without running `git rebase --abort`;
+- `--quit` is refused because it would orphan the pending record. If you really want Git's quit behavior, run `git rebase --quit` and then reconcile the leftover `pending/delegated` explicitly.
+
+A finished interactive rebase is one undoable `git2:rebase -i ...` operation with the original `before_view`; `git2 undo --dry-run` then `git2 undo` restores the pre-rebase tip and files.
+
 ### Conflicted `git2 apply` / `git2 am`
 
 `git2 apply` with `--3way` and a conflicting mailbox in `git2 am` use the same delegated pending record. A conflict exits 1 with raw conflict paths and keeps `.git/git2/pending/delegated` active:
@@ -89,6 +101,33 @@ Mutating bisect steps (`start`, `good`/`bad`/`old`/`new`, `skip`, `reset`, `repl
 - a killed step leaves `pending/delegated`; run `git2 recover --rollback` to return to the pre-step view, or `git2 recover` if the step actually finished;
 - `git2 bisect log`, `terms`, `visualize`, and `view` are read-only passthroughs that do not touch the journal;
 - `git2 bisect run` inherits stdio; Ctrl-C/kill during the run follows the same rollback path.
+
+### Interrupted `submodule add` / `worktree add`
+
+Both commands write `pending/delegated` with the paths they are about to create before invoking Git, so a crash or conflict can be rolled back without guessing:
+
+- `git2 recover --status` shows the delegated record; `git2 recover --rollback` first checks that each created path is still a disposable absorbed worktree (its `.git` file points inside the right module/admin directory, it is unlocked, and it holds no unique commits or local changes), then removes the worktree the command created. The nested `.git/modules/<name>` directory and a linked worktree's admin directory are kept, so nested history is never destroyed. A refusal names the obstacle; save or remove it manually and retry.
+- `git2 recover` after the child actually finished records the result instead of rolling back.
+- `git2 submodule add`'s undo/rollback keeps `.git/modules/<name>` and prints a note; re-adding needs `--force` or manual removal of that module directory.
+- If automatic adoption of a newly created worktree fails after Git succeeded, the worktree exists but is unadopted. The error names the path; run `git2 adopt` inside it (or `git2 sidecar import` from an archive) rather than expecting rollback to remove it.
+
+### Rescue views and refused rollbacks
+
+A delegated crash rollback is itself non-destructive. Before reversing any action, `git2 recover --rollback` captures the live pre-rollback state and, when it differs from the recorded `before` view, pins it with a `rollback-<16-hex-txid>` tag. The command prints:
+
+```text
+saved the pre-rollback live state as view <64-hex>; restore it with `git2 restore --view <64-hex>`
+```
+
+Use that view to recover work that existed only in the interrupted state (for example a half-resolved conflict or files Git created). Explicit `git2 <kind> --abort` is different: it preserves untracked files you created while resolving conflicts and does not write a rescue tag.
+
+Rollback refuses before writing when it cannot prove safety. Do not delete locks or bypass the refusal; address the named obstacle:
+
+- **Foreign Git lock (`*.lock`):** stop the other Git/editor process, confirm it is gone, and retry. git2 never removes an unattributed lock.
+- **Recovery `HEAD` moved:** the pending record is not the selected history anymore. Run `git2 recover --status`, inspect `git2 oplog`, and use `git2 restore --view <id>` deliberately instead of forcing rollback.
+- **Branch checked out in another worktree:** finish or abort the operation from that worktree, or use ordinary Git; git2 will not rewind a branch another worktree has checked out.
+- **Created worktree/submodule holds local work:** commit, stash, or move the work aside, then remove the worktree with `git worktree remove --force` if appropriate and retry the rollback. The nested module/admin directory is kept either way.
+- **Missing/corrupt `before` view or CAS:** restore the sidecar from `git2 sidecar export`/a backup; do not edit `.git/git2/` by hand.
 
 ### Stash recovery
 
@@ -155,6 +194,19 @@ If ordinary `git` left a stale `.git/index.lock` or ref `.lock`, or edited files
    git2 redo
    ```
    `undo`/`redo` are strict: they refuse on divergence, name the scopes, and print an exact `git2 restore --view <12-hex>` hint for the intended target view. They also refuse to cross a `git2 gc` horizon. Ref moves append `git2: undo`/`git2: redo`/`git2: restore` reflog lines rather than rewinding reflogs.
+5. If a crash rollback printed a `rollback-<txid>` rescue view, recover work from the interrupted state with:
+   ```sh
+   git2 show --view <rescue-view-id>
+   git2 restore --view <rescue-view-id> -- path/to/file
+   ```
+   Explicit `--abort` keeps untracked conflict-resolution files instead of writing a rescue view.
+6. For partial line-level recovery before committing, use interactive patch mode:
+   ```sh
+   git2 restore -p -- path/to/file      # discard selected worktree hunks
+   git2 restore -p --staged -- path     # unstage selected hunks
+   git2 add -p -- path/to/file          # stage selected hunks
+   ```
+   Each completed session is one journaled operation, so `git2 undo` reverts the whole selection.
 
 ## 4. Inspecting and managing `.git/git2/` disk usage
 
@@ -234,7 +286,13 @@ If ordinary `git` left a stale `.git/index.lock` or ref `.lock`, or edited files
   ```
   Removing `.git/git2/` does not affect ordinary Git commits, branches, objects, or remotes.
 
-## 5. Working with opt-in hooks and signing
+## 5. Color and pager
+
+Native `diff`, `log`, `show`, `status`, `oplog`, and interactive patch output can be colored. Color is off when stdout is not a terminal unless you pass `--color=always`; `--no-color` wins over configuration. Configure it with `color.ui`, `color.diff.*`, `color.status.*`, `color.interactive.*`, `color.decorate.*`, `log.graphColors`, or git2's `git2.oplog.color.*`. `--word-diff=color` implies color. `-z`, `--json`, and other structured output are never colored.
+
+Long output in `diff`, `log`, `show`, and `oplog` pages automatically on a terminal; `status` pages only when `pager.status` is set. The pager order is `pager.<command>`, `GIT_PAGER`, `core.pager`, `PAGER`, then `less` (with `LESS=FRX`/`LV=-c` supplied when unset). Use `--no-pager` to disable it for one command or `git config --global core.pager cat` to disable it persistently. `-p`/`--paginate` forces paging even when stdout is redirected. Quitting the pager early or closing the pipe is quiet (`0` with a pager, `141` otherwise), so `git2 log | head` never prints a panic.
+
+## 6. Working with opt-in hooks and signing
 
 - Client hooks are off by default. An active `pre-commit`, `prepare-commit-msg`, `commit-msg`, or `post-commit` hook is refused with an opt-in hint. To run them, set `git2.runHooks = true` or pass `--run-hooks` to `git2 commit` / `git2 commit --amend` / `git2 switch`. `--no-verify` skips all commit hooks without an opt-in.
 - With hooks enabled, commit writes `.git/COMMIT_EDITMSG`, snapshots the pre-hook state as a `git2:pre-hook` operation, runs the hooks, re-reads the message and index, and appends `git2:hooks`. A failing `pre-commit`/`prepare-commit-msg`/`commit-msg` leaves no commit but leaves hook mutations undoable with `git2 undo`. `post-commit` and `post-checkout` failures only print `warning: \`<hook>\` hook failed with exit status <n>` on standard error; the commit/switch still succeeds. A state-changing `post-commit` or `post-checkout` hook is snapshotted as another `git2:hooks` operation after the transaction completes, so the first `git2 undo` removes the hook's edits before undoing the commit/switch; a silent hook appends nothing. Use `git2 restore --view <id>` to jump directly to an earlier snapshot. Hooks stream their own output and have no timeout, so a hanging hook will block the command.

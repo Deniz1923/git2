@@ -1,9 +1,9 @@
 # Roadmap
 
-Last reconciled with `main`: 2026-12-03.
+Last reconciled with `main`: 2026-12-04.
 
 > [!WARNING]
-> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–23** (`v0.2`–`v0.6`) are complete. Milestones **24–25** (`v0.6`) are **in progress**; Milestones **26–37** (`v0.7`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
+> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–25** (`v0.2`–`v0.6`) are complete. Milestones **26–37** (`v0.7`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
 
 ## How to read this roadmap
 
@@ -20,7 +20,7 @@ This roadmap is an engineering plan organized by release milestone toward a **fu
 ### Recovery format evolution policy
 
 To avoid stranding daily-driver repositories with months of local history:
-- Milestones **20–22** shipped under format `3\n`. The audit fix bumps the current marker to **format `4\n`** and refuses formats 1–3, because format-3 views captured in linked worktrees could contain another worktree's private refs. Milestones **23–27** keep `.git/git2/` strictly **additive within format `4\n`**, using versioned record headers and optional top-level metadata files (following the precedent set by M15 `horizon` and M18 SHA-256 v3 views).
+- Milestones **20–22** shipped under format `3\n`. The audit fix bumps the current marker to **format `4\n`** and refuses formats 1–3, because format-3 views captured in linked worktrees could contain another worktree's private refs. Milestones **23–25** kept `.git/git2/` strictly **additive within format `4\n`**, using versioned record headers and optional top-level metadata files (following the precedent set by M15 `horizon` and M18 SHA-256 v3 views). M25 added delegated record v5 (created paths), plan v3/v4 mode hints, and the additive `pseudo/` snapshot namespace without changing the marker.
 - Whenever a later storage change (such as M28 packed/delta CAS) requires incrementing the sidecar marker to format `5\n`, that milestone **must** ship an explicit, verified, non-destructive `git2 sidecar migrate` command alongside refusal-by-default for unmigrated writes—never forcing users to discard or manually archive their history.
 
 ### Explicit non-goals (current track)
@@ -46,7 +46,7 @@ All **v0.1** milestones are implemented and covered by the Linux workspace test 
 | **5. Verified restore & recovery** | Done | Read-only `git2 restore --view <id> [--dry-run]`, `git2 recover [--status \| --rollback]`, dual ignore-profile checks, pruned-object rehydration, file/dir & ref D/F swaps |
 | **6. Native reset & non-destructive undo** | Done | `git2 reset [--soft \| --mixed \| --hard] [<commit>]` (`HEAD`, branches, 40-hex OIDs, `~N`) and semantic-index `git2 undo [--dry-run]` / redo |
 | **7. Git-style staging** | Done | `git2 add [--all] [--] [<path>...]` literal CWD-relative staging, built-in EOL conversion, external-filter & ignored-target refusal, transactional index lock |
-| **8. Commit & bounded log** | Done | Native `git2 commit -m <msg>` (canonical tree builder, Git identity/date resolution, hook/GPG/encoding/empty/ITA refusals) and bounded first-parent `git2 log [-n <n>]` |
+| **8. Commit & bounded log** | Done | Native `git2 commit -m <msg>` (canonical tree builder, Git identity/date resolution, hook/GPG/encoding/empty/ITA refusals) and bounded first-parent `git2 log [-n <n>]` (superseded by M24's rich log) |
 | **9. Experimental v0.1 hardening** | Done | `git push --mirror` privacy verification, `PATH=""` offline smoke test, `scripts/demo.sh`, `scripts/package-release.sh`, [runbook](runbook.md), verification baseline |
 | **10. Delegated remotes & networking** | Done | `git2 remote`, `clone` (auto-adopt + `--no-adopt`), undoable `fetch`, `pull` (`--ff-only` default + conflict-recoverable `--merge`/`--rebase`), non-undoable `push`, `.git/git2/pending/delegated`, credential redaction, `REUC` stripping on resolved `recover` |
 
@@ -268,46 +268,59 @@ Close the everyday Git ergonomics gap—including pathspecs, full revision synta
   - Shell completions (`bash`, `zsh`, `fish`, `elvish`, `powershell`) and generated manpages. **Delivered** (`git2 completion`, `git2 manpage`; the release tarball ships both).
 - **Core parsing upgrades (shared across commands):**
   - **Git pathspecs:** glob matching and magic (`:(exclude)` / `:!`, `:(top)` / `:/`, `:(literal)`, `:(glob)`, `:(icase)`) across `add`, `rm`, `restore`, `clean`, `diff`, `status`, `oplog --path`, and `checkout`. **Delivered** (`git2-core::pathspec`).
-  - **Full revision expressions:** `A..B`, `A...B`, `rev:path`, `@{u}` / `@{upstream}` / `@{push}`, `HEAD@{N}` and date selectors, `^N`, `:/<text>` and `^{/text}`, plus branch/tag ambiguity refusal. **Delivered** (`git2-core::refs`, gix-backed). `git2 log` deliberately remains a bounded first-parent log without revision arguments.
+  - **Full revision expressions:** `A..B`, `A...B`, `rev:path`, `@{u}` / `@{upstream}` / `@{push}`, `HEAD@{N}` and date selectors, `^N`, `:/<text>` and `^{/text}`, plus branch/tag ambiguity refusal. **Delivered** (`git2-core::refs`, gix-backed). At M23 `git2 log` deliberately remained a bounded first-parent log; M24 replaced it with the rich history walk below.
 - **Deliverables:**
   - Native `init`, `rm`, and `mv` with differential Git parity and failpoint-tested rollback. **Delivered.**
   - Global option parsing, config `[alias]` dispatch, pathspec matching, and shared revision resolver in `git2-core` + `git2-cli`. **Delivered** (`context.rs`, `pathspec.rs`, `refs.rs`).
   - Safety-by-default preserved: hooks remain opt-in (easily enabled globally via `git2.runHooks = true` in `~/.gitconfig`), and `clean` remains dry-run by default without `-x`/`-X`. **Delivered.**
 - **Exit criteria:**
   - Differential tests verify `init`, `rm`, `mv`, global `-C`/`-c`/`--git-dir`/`--work-tree`, environment overrides, `[alias]`, unambiguous `checkout`, pathspec globs/exclusions, and full revision expressions against ordinary Git, with full `undo`/`redo` and crash-recovery coverage. **Met.**
-  - Honest deviations: `init` refuses `--bare`/`--template`/`--separate-git-dir`/`--shared`; `checkout` refuses Git's DWIM remote-branch creation, interactive/merge/force modes, and other exotic flags; shell and leading-option aliases are refused; `-p`/`--paginate` is accepted but does not page; native revision arguments must be UTF-8.
+  - Honest deviations: `init` refuses `--bare`/`--template`/`--separate-git-dir`/`--shared`; `checkout` refuses Git's DWIM remote-branch creation, interactive/merge/force modes, and other exotic flags; shell and leading-option aliases are refused; native revision arguments must be UTF-8. M23 accepted `-p`/`--paginate` without paging; M24 made both effective.
 
 ### Milestone 24 — Terminal Ergonomics & Rich Inspection
 
-**Status: In progress**
+**Status: Done**
 
 - **Commands & flags:**
-  - `$EDITOR` / `GIT_EDITOR` / `core.editor` support for `commit`, `commit --amend`, and `tag -a` (while keeping `-m` / `--no-edit` non-interactive). **Delivered:** repeatable `-m`, `-F`, `-e`, `--cleanup`, editor resolution order, templates, and empty-message abort.
-  - Terminal color (`color.ui`, `--color=auto|always|never`) and automatic pager (`GIT_PAGER`, `core.pager`, `--no-pager`, TTY detection) for `diff`, `log`, `show`, `status`, and `oplog`. **Not delivered**; pager flags are parsed only.
-  - Rich `git2 log` (`--oneline`, `--graph`, `--decorate`, `--stat`, `-p`, `--all`, `<rev>..<rev>`, `<rev>...<rev>`, `--author`, `--grep`, `--since`/`--until`, `-- <pathspec>...`). **Not delivered**; `log` remains bounded first-parent.
-  - Rich `git2 diff` & `git2 show` (rename/copy detection `-M`/`-C`, `--word-diff`, `--name-only`/`--name-status`, `--numstat`/`--raw`/`--summary`/`--shortstat`, merge commit combined diff, `*.bin -diff` attribute support) and `git2 range-diff` (comparing two commit ranges or before/after rewrite versions from `oplog`). **Delivered**; `range-diff` and the native diff engine differences are noted below.
-  - Interactive hunk staging: `git2 add -p` / `git2 restore -p` (hunk splitting, editing, and transactional index writes inside the 4-phase journal). **Not delivered.**
+  - `$EDITOR` / `GIT_EDITOR` / `core.editor` support for `commit`, `commit --amend`, and `tag -a` (while keeping `-m` / `--no-edit` non-interactive). Repeatable `-m`, `-F`, `-e`, `--cleanup`, editor resolution order, templates, and empty-message abort. **Delivered** in M23–M24.
+  - Terminal color: `--color[=auto|always|never]` / `--no-color` on `diff`, `log`, `show`, `status`, `oplog`, and interactive patches, honoring `color.ui`, `color.diff.*`, `color.status.*`, `color.decorate.*`, `color.interactive.*`, `log.graphColors`, and `git2.oplog.color.*`. Colored output matches `git --color=always` byte-for-byte for the supported formats. **Delivered.**
+  - Automatic pager: `GIT_PAGER`, `core.pager`, `pager.<command>`, `PAGER`, `-p`/`--paginate`, `--no-pager`, and TTY detection for `diff`, `log`, `show`, and `oplog` (and `status` only when `pager.status` enables it). **Delivered.**
+  - Rich `git2 log`: `--oneline`, `--graph`, `--decorate`, `--stat`, `-p`, `--all`/`--branches`/`--tags`/`--remotes`, `<rev>..<rev>`, `<rev>...<rev>`, several tips, `--author`, `--committer`, `--grep`, `--all-match`, `-i`, `--since`/`--until`, `--first-parent`, `--merges`, `--no-merges`, `--reverse`, `--topo-order`, `--date-order`, `--full-history`, `--pretty`/`--format`, `--date`, `--abbrev`, `-M`, `--name-only`, `--name-status`, and `-- <pathspec>...`. History follows every parent, applies Git's default TREESAME simplification, and matches Git's output for the supported flags. **Delivered.**
+  - Rich `git2 diff` & `git2 show` (rename/copy detection `-M`/`-C`, `--word-diff` including `color`, `--name-only`/`--name-status`, `--numstat`/`--raw`/`--summary`/`--shortstat`, merge commit combined/separate diffs, `*.bin -diff` attribute support, terminal-width diffstats, and revisions/pathspec disambiguation). **Delivered**; the native line-diff engine's documented deviations are below. `git2 range-diff` (comparing two commit ranges or before/after rewrite versions from `oplog`) remains delegated to installed Git.
+  - Interactive hunk staging: `git2 add -p` / `git2 restore -p` with hunk splitting, manual editing, `a`/`d` file-wide decisions, patch paging, and one transactional index/worktree write inside the 4-phase journal. **Delivered.**
 - **Deliverables:**
   - Safe editor temp-file handoff (respecting `COMMIT_EDITMSG` / hook edits and aborting cleanly on empty message or non-zero editor exit before starting the journal). **Delivered.**
-  - Non-TTY / porcelain / `-z` / `--json` paths strictly bypass color and pager so scripting never breaks. **Partially delivered** (no color/pager exists yet; structured paths are unaffected).
-  - Interactive patch application tested via scripted PTY/stdin harnesses with full `undo` and failpoint coverage. **Not delivered.**
+  - Non-TTY, `-z`, and `--json` paths bypass color and pager; a pager quitting early and a closed stdout pipe exit quietly (`0` with a pager, `141` otherwise). **Delivered.**
+  - Interactive patch application tested via scripted stdin harnesses with full `undo` and failpoint coverage. **Delivered.**
 - **Exit criteria:**
-  - Interactive `commit`, `add -p`, `restore -p`, `range-diff`, and rich `log`/`diff` pass differential Git checks, preserve clean non-TTY output, and recover byte-for-byte via `git2 undo` and `git2 recover`. **Partially met:** editor `commit`/amend/tag, rich `diff`/`show`, and `range-diff` pass; `add -p`/`restore -p`, rich `log`, color, and pager remain open.
+  - Interactive `add -p`, `restore -p`, rich `log`/`diff`/`show`, color, pager, and `range-diff` preserve clean non-TTY output, pass differential Git checks for the supported flags, and recover via `git2 undo`/`git2 recover`. **Met.**
+- **Honest deviations:**
+  - Line diffs may choose different but equivalent hunks than Git on large rewrites; supported `--diff-algorithm` values are `myers`, `minimal`, and `histogram`, while `--patience` and `--diff-algorithm=patience` are refused.
+  - `git2 log` supports the flags listed above, not Git's full history-filtering surface (for example `--cherry-pick`, `--ancestry-path`, `--boundary`, notes, and signature display).
+  - `git2 branch` output is not colored, and git2 has no Git-style long `status` format.
+  - Interactive patch prompts omit Git's `j`/`J`/`k`/`K`/`g`/`/` navigation; line-by-line `y`/`n`/`q`/`a`/`d`/`s`/`e`/`p`/`P`/`?` behavior is Git-compatible.
 
 ### Milestone 25 — Curated Delegated Tail & Script Plumbing
 
-**Status: In progress**
+**Status: Done**
 
 - **Commands:**
   - Read-only & script-critical plumbing: `git2 config`, `git2 rev-parse`, `git2 reflog` (read/show), `git2 grep`, `git2 blame`, `git2 describe`, `git2 check-ignore`, `git2 merge-base`, `git2 ls-files`, `git2 ls-remote`, `git2 shortlog`, `git2 fsck`, `git2 archive`. **Delivered** as strict passthroughs with destructive/transport refusals; `config` writes are allowed and explicitly not undoable.
   - Patch & stateful workflows: `git2 apply`, `git2 format-patch`, `git2 am`, `git2 worktree` (`add`, `list`, `remove`, `move`, `prune`, `lock`, `unlock`, with verified sidecar archiving on `remove`/`prune`), and `git2 bisect` (`start`, `good`/`bad`/`old`/`new`/`skip`, `reset`, `log`/`terms`/`visualize`/`view`, `replay`, `run`). **Delivered.**
-  - `git2 submodule` (`status`, `update`, `init`, `add`) and interactive `git2 rebase -i`. **Not delivered.**
+  - `git2 submodule` (`status`, `summary`, `init`, `sync`, `add`, `update`) with superproject-recoverable `add`/`update`, and interactive `git2 rebase -i` (`--autosquash`, `-x`/`--exec`, `--root`, `--update-refs`, `--rebase-merges`, `--onto`, `--continue`, `--abort`, `--skip`, `--edit-todo`). **Delivered.**
 - **Deliverables:**
-  - Strict-argv delegation for read-only/script plumbing and `pending/delegated` conflict/rollback wrapping for mutating commands (extending ADRs [D021](decisions.md#d021--delegate-multi-step-history-commands-over-pendingdelegated) and [D040](decisions.md#d040--generic-delegation-framework-delegated-record-v4-pseudo-state-and-read-only-plumbing-policy)). **Delivered** (`delegate.rs`, `plumbing.rs`, `patches.rs`, `worktree.rs`, `bisect.rs`).
-  - Comprehensive differential Git and crash-recovery test suites written against the public CLI contract—explicitly designed to serve as the exact verification harness when Milestones 30–32 replace these commands with native Rust. **Delivered** for the commands above.
+  - Strict-argv delegation for read-only/script plumbing and `pending/delegated` conflict/rollback wrapping for mutating commands (extending ADRs [D021](decisions.md#d021--delegate-multi-step-history-commands-over-pendingdelegated) and [D040](decisions.md#d040--generic-delegation-framework-delegated-record-v4-pseudo-state-and-read-only-plumbing-policy)). **Delivered** (`delegate.rs`, `plumbing.rs`, `patches.rs`, `worktree.rs`, `bisect.rs`, `submodule.rs`).
+  - Delegated record `v5` records created paths before Git runs, so rollback can remove a worktree or submodule worktree the command created from nothing; plan records carry `v3`/`v4` mode hints; `.git/git2/pseudo/` stores bounded `ORIG_HEAD`/`FETCH_HEAD`/`BISECT_*` snapshots. Delegated mutations run the child in the caller's directory where relative paths matter, and abbreviated options are refused rather than silently expanded. **Delivered.**
+  - Comprehensive differential Git and crash-recovery test suites written against the public CLI contract—explicitly designed to serve as the exact verification harness when Milestones 30–32 replace these commands with native Rust. **Delivered.**
   - Safe `git2 worktree remove`/`prune` integration that auto-archives the worktree's `.git/worktrees/<id>/git2/` sidecar rather than silently losing its history. **Delivered**; `--discard-recovery` is the explicit opt-out.
+  - Crash rollback persists the live pre-rollback state as a restorable view pinned by a `rollback-<16-hex-txid>` tag before reversing actions; explicit `--abort` keeps untracked files created while resolving conflicts. **Delivered.**
 - **Exit criteria:**
-  - Every delegated mutating command captures `before_view`, recovers cleanly from interruption or conflicts via `git2 recover [--rollback]`, and passes `git fsck --full --strict` and privacy checks. **Partially met:** `apply`, `am`, `worktree`, and `bisect` meet it; the remaining `submodule` and `rebase -i` work is still Future.
+  - Every delegated mutating command captures `before_view`, recovers cleanly from interruption or conflicts via `git2 recover [--rollback]`, and passes `git fsck --full --strict` and privacy checks. **Met**, including `submodule add`/`update` and interactive `rebase -i`.
+  - Review-fix differential coverage verifies revision/pathspec/checkout/clean/restore behavior, `rm`/`mv`/`init`, ignore-rule changes, caller-directory delegation, option-abbreviation refusal, and the new recovery records. **Met.**
+- **Honest deviations:**
+  - `submodule add` records only the superproject; nested `.git/modules/...` and checked-out submodule files are outside recovery views. Undo/rollback removes the created worktree only when it is provably disposable and always keeps `.git/modules/`, so re-adding needs `--force` or manual removal. `submodule init`/`sync` write `.git/config` and are not undoable. `foreach`, `deinit`, and `absorbgitdirs` are refused because they run arbitrary commands or delete/move nested history.
+  - Interactive rebase delegates todo execution to installed Git. `--quit` is refused because it would orphan the pending record; `--json` cannot be combined with `-i` or `--edit-todo`.
+  - `range-diff` still delegates to installed Git, and `!` shell aliases remain refused.
 
 ---
 
