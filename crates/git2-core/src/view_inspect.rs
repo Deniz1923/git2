@@ -58,6 +58,8 @@ pub struct ViewRenderOptions<'a> {
     pub word_diff_regex: Option<&'a str>,
     /// Line diff algorithm.
     pub algorithm: DiffAlgorithm,
+    /// Terminal color palette, or `None` for uncolored output.
+    pub palette: Option<&'a crate::color::Palette>,
 }
 
 impl Default for ViewRenderOptions<'_> {
@@ -75,6 +77,7 @@ impl Default for ViewRenderOptions<'_> {
             word_diff: WordDiffMode::None,
             word_diff_regex: None,
             algorithm: DiffAlgorithm::Myers,
+            palette: None,
         }
     }
 }
@@ -112,6 +115,7 @@ impl ViewDiffOptions<'_> {
             word_diff_regex: self.render.word_diff_regex.map(ToOwned::to_owned),
             algorithm: self.render.algorithm,
             worktree_new: false,
+            palette: self.render.palette.cloned(),
         }
     }
 }

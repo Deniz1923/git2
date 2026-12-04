@@ -6,8 +6,9 @@
 //! single undoable operation that records the original pre-command view. No native merge engine
 //! lives here, and no local path is taken that could accidentally run without `git` on `PATH`.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::os::unix::ffi::OsStrExt;
 
 use bstr::BString;
 
@@ -55,7 +56,7 @@ pub enum HistoryStatus {
     Applied,
     /// Git had nothing to do; the view is unchanged and no operation was appended.
     UpToDate,
-    /// Git stopped with conflicts; the pending delegated record stays active.
+    /// Git stopped with conflicts or at an interactive `edit`/`break`; the pending record stays active.
     Stopped,
     /// `--abort` removed transient state and restored the pre-command view byte-for-byte.
     Aborted,
@@ -76,6 +77,8 @@ pub struct HistoryOutcome {
     pub operation_id: Option<crate::recovery::ContentId>,
     /// Unmerged worktree paths reported by Git when `status` is [`HistoryStatus::Stopped`].
     pub conflicts: Vec<BString>,
+    /// Git stopped at an interactive `edit`/`break` with no conflicts.
+    pub stopped_clean: bool,
 }
 
 /// Options for [`merge`].
@@ -423,10 +426,11 @@ fn pending_rebase_is_interactive(recovery: &RecoveryRepository) -> Result<bool> 
     if summary.phase != PendingPhase::Delegated {
         return Ok(false);
     }
-    Ok(summary
-        .command
-        .split(|byte| *byte == b' ')
-        .any(|word| word == b"-i" || word == b"--interactive"))
+    Ok(summary.command.split(|byte| *byte == b' ').any(|word| {
+        let word = OsStr::from_bytes(word);
+        crate::options::short_option(word, b'i')
+            || crate::options::long_option(word, "--interactive")
+    }))
 }
 
 /// Abort a stopped history command by rolling its delegated record back to `before_view`.
@@ -456,6 +460,7 @@ fn start(
     let command = DelegateCommand {
         kind: kind.as_str().to_owned(),
         args,
+        cwd: None,
         revisions_to_verify,
         interactive,
         conflict_capable: true,
@@ -478,5 +483,6 @@ fn history_outcome(kind: HistoryKind, outcome: DelegateOutcome) -> HistoryOutcom
         after_view: outcome.after_view,
         operation_id: outcome.operation_id,
         conflicts: outcome.conflicts,
+        stopped_clean: outcome.stopped_clean,
     }
 }

@@ -1,11 +1,13 @@
 //! Command-line entry point for the experimental git2 client.
 
 mod cli;
+mod color;
 mod commands;
 #[cfg(unix)]
 mod failpoints;
 #[cfg(unix)]
 mod json_out;
+mod pager;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -64,6 +66,7 @@ pub(crate) fn effective_has_separator() -> bool {
 }
 
 fn main() -> ExitCode {
+    install_broken_pipe_hook();
     let args = normalized_args(std::env::args_os().collect());
     let cli = Cli::parse_from(args.clone());
     if let Err(message) = initialize_globals(&cli) {
@@ -83,6 +86,9 @@ fn main() -> ExitCode {
     match dispatch(cli.command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            if is_broken_pipe_error(&err) {
+                return ExitCode::from(if pager::was_used() { 0 } else { 141 });
+            }
             #[cfg(unix)]
             {
                 handle_cli_error(cmd_name, wants_json, &err)
@@ -94,6 +100,42 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// Turn a closed stdout pipe into a quiet SIGPIPE-style exit instead of a panic report.
+fn install_broken_pipe_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if is_broken_pipe_panic(info.payload()) {
+            let code = if pager::was_used() { 0 } else { 141 };
+            std::process::exit(code);
+        }
+        previous(info);
+    }));
+}
+
+fn is_broken_pipe_panic(payload: &(dyn std::any::Any + Send)) -> bool {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied());
+    message.is_some_and(|message| {
+        message.contains("failed printing to stdout") && message.contains("Broken pipe")
+    })
+}
+
+fn is_broken_pipe_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+            || cause.downcast_ref::<CoreError>().is_some_and(|error| {
+                matches!(
+                    error,
+                    CoreError::Io(io) if io.kind() == std::io::ErrorKind::BrokenPipe
+                )
+            })
+    })
 }
 
 /// Apply `-C`, `-c`, `--git-dir`, `--work-tree`, and pager choices to the process context.
@@ -479,7 +521,9 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             find_renames,
             json,
             paths,
-        } => run_status(nul, find_renames, json, &paths),
+            color,
+            no_color,
+        } => run_status(nul, find_renames, json, &paths, color, no_color),
         #[cfg(unix)]
         Command::Diff {
             staged,

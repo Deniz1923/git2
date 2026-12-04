@@ -15,6 +15,7 @@ pub mod branch;
 pub mod checkout;
 #[cfg(unix)]
 pub mod clean;
+pub mod color;
 #[cfg(unix)]
 pub mod commit;
 #[cfg(unix)]
@@ -46,6 +47,8 @@ pub mod network;
 pub mod object;
 #[cfg(unix)]
 pub mod oplog;
+#[cfg(unix)]
+pub(crate) mod options;
 #[cfg(unix)]
 pub mod patch;
 #[cfg(unix)]

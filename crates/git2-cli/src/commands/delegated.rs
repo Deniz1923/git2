@@ -92,9 +92,11 @@ pub(crate) fn run_submodule(args: SubmoduleArgs) -> anyhow::Result<()> {
         SubmoduleCommand::Summary(args) => passthrough_exit(submodule::summary(&cwd, &args.args)?),
         SubmoduleCommand::Init(args) => passthrough_exit(submodule::init(&cwd, &args.args)?),
         SubmoduleCommand::Sync(args) => passthrough_exit(submodule::sync(&cwd, &args.args)?),
-        SubmoduleCommand::Add(args) => run_submodule_mutation("submodule add", &args.args, false),
+        SubmoduleCommand::Add(args) => {
+            run_submodule_mutation(&cwd, "submodule add", &args.args, false)
+        }
         SubmoduleCommand::Update(args) => {
-            run_submodule_mutation("submodule update", &args.args, true)
+            run_submodule_mutation(&cwd, "submodule update", &args.args, true)
         }
         SubmoduleCommand::Foreach(_) => Err(submodule::refuse("foreach").into()),
         SubmoduleCommand::Deinit(_) => Err(submodule::refuse("deinit").into()),
@@ -103,15 +105,20 @@ pub(crate) fn run_submodule(args: SubmoduleArgs) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn run_submodule_mutation(action: &str, args: &[OsString], update: bool) -> anyhow::Result<()> {
+fn run_submodule_mutation(
+    cwd: &std::path::Path,
+    action: &str,
+    args: &[OsString],
+    update: bool,
+) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let outcome = if update {
-        run_submodule_update_apply(&repository, args)
+        run_submodule_update_apply(cwd, &repository, args)
             .with_context(|| format!("could not {action} through Git"))?
     } else {
-        run_submodule_add_apply(&repository, args)
+        run_submodule_add_apply(cwd, &repository, args)
             .with_context(|| format!("could not {action} through Git"))?
     };
     if let Some(operation_id) = outcome.operation_id {
@@ -135,34 +142,38 @@ fn run_submodule_mutation(action: &str, args: &[OsString], update: bool) -> anyh
 
 #[cfg(all(unix, debug_assertions))]
 fn run_submodule_add_apply(
+    cwd: &std::path::Path,
     repository: &LocalRepository,
     args: &[OsString],
 ) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
-    submodule::add_with_hook(repository, args, test_failpoint_hook())
+    submodule::add_in_with_hook(cwd, repository, args, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_submodule_add_apply(
+    cwd: &std::path::Path,
     repository: &LocalRepository,
     args: &[OsString],
 ) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
-    submodule::add(repository, args)
+    submodule::add_in(cwd, repository, args)
 }
 
 #[cfg(all(unix, debug_assertions))]
 fn run_submodule_update_apply(
+    cwd: &std::path::Path,
     repository: &LocalRepository,
     args: &[OsString],
 ) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
-    submodule::update_with_hook(repository, args, test_failpoint_hook())
+    submodule::update_in_with_hook(cwd, repository, args, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_submodule_update_apply(
+    cwd: &std::path::Path,
     repository: &LocalRepository,
     args: &[OsString],
 ) -> git2_core::Result<git2_core::delegate::DelegateOutcome> {
-    submodule::update(repository, args)
+    submodule::update_in(cwd, repository, args)
 }
 
 #[cfg(unix)]
@@ -568,10 +579,10 @@ pub(crate) fn run_revert(args: &PickArgs) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn run_apply(args: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current directory")?;
     if patches::apply_mode(args).context("could not classify apply arguments")?
         == ApplyMode::Inspect
     {
-        let cwd = std::env::current_dir().context("could not determine current directory")?;
         let code = patches::apply_passthrough(&cwd, args).context("read-only git apply failed")?;
         return passthrough_exit(code);
     }
@@ -579,7 +590,7 @@ pub(crate) fn run_apply(args: &[OsString]) -> anyhow::Result<()> {
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let outcome =
-        run_apply_apply(&repository, args).context("could not apply patch through Git")?;
+        run_apply_apply(&cwd, &repository, args).context("could not apply patch through Git")?;
     report_apply(&outcome)
 }
 
@@ -592,9 +603,9 @@ pub(crate) fn run_format_patch(args: &[OsString]) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 pub(crate) fn run_am(args: &[OsString]) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir().context("could not determine current directory")?;
     match patches::am_action(args).context("could not classify am arguments")? {
         AmAction::ShowCurrentPatch => {
-            let cwd = std::env::current_dir().context("could not determine current directory")?;
             let code = patches::am_show_current_patch(&cwd, args)
                 .context("git am --show-current-patch failed")?;
             passthrough_exit(code)
@@ -603,7 +614,7 @@ pub(crate) fn run_am(args: &[OsString]) -> anyhow::Result<()> {
             ensure_no_pending()?;
             let repository = LocalRepository::discover(".")
                 .context("could not open this supported Git repository")?;
-            let outcome = run_am_start_apply(&repository, args)
+            let outcome = run_am_start_apply(&cwd, &repository, args)
                 .context("could not apply mailbox through Git")?;
             report_am(&outcome)
         }
@@ -735,7 +746,7 @@ fn history_action(
 fn report_history(outcome: &HistoryOutcome, detail: &str, json: bool) -> anyhow::Result<()> {
     if json {
         json_out::print_json(&json_out::history_json(outcome));
-        if outcome.status == HistoryStatus::Stopped {
+        if outcome.status == HistoryStatus::Stopped && !outcome.stopped_clean {
             return Err(CliHandledError {
                 code: EXIT_CONFLICT,
                 message: format!("{} stopped with conflicts", outcome.kind),
@@ -765,6 +776,14 @@ fn report_history(outcome: &HistoryOutcome, detail: &str, json: bool) -> anyhow:
             "aborted {}; restored pre-operation view {}",
             outcome.kind, outcome.before_view
         ),
+        HistoryStatus::Stopped if outcome.stopped_clean => {
+            let mut stderr = io::stderr().lock();
+            writeln!(
+                stderr,
+                "{label} stopped; run `git2 {} --continue` when you are ready",
+                outcome.kind
+            )?;
+        }
         HistoryStatus::Stopped => {
             // Conflicts are an expected intermediate state, not an anyhow error: print the
             // byte-safe report ourselves and exit non-zero without an `Error:` prefix.
@@ -894,34 +913,38 @@ fn run_history_skip_apply(
 
 #[cfg(all(unix, debug_assertions))]
 fn run_apply_apply(
+    cwd: &std::path::Path,
     repository: &LocalRepository,
     args: &[OsString],
 ) -> git2_core::Result<DelegateOutcome> {
-    patches::apply_with_hook(repository, args, test_failpoint_hook())
+    patches::apply_in_with_hook(cwd, repository, args, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_apply_apply(
+    cwd: &std::path::Path,
     repository: &LocalRepository,
     args: &[OsString],
 ) -> git2_core::Result<DelegateOutcome> {
-    patches::apply(repository, args)
+    patches::apply_in(cwd, repository, args)
 }
 
 #[cfg(all(unix, debug_assertions))]
 fn run_am_start_apply(
+    cwd: &std::path::Path,
     repository: &LocalRepository,
     args: &[OsString],
 ) -> git2_core::Result<DelegateOutcome> {
-    patches::am_start_with_hook(repository, args, test_failpoint_hook())
+    patches::am_start_in_with_hook(cwd, repository, args, test_failpoint_hook())
 }
 
 #[cfg(all(unix, not(debug_assertions)))]
 fn run_am_start_apply(
+    cwd: &std::path::Path,
     repository: &LocalRepository,
     args: &[OsString],
 ) -> git2_core::Result<DelegateOutcome> {
-    patches::am_start(repository, args)
+    patches::am_start_in(cwd, repository, args)
 }
 
 #[cfg(all(unix, debug_assertions))]

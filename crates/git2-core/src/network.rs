@@ -252,18 +252,19 @@ pub fn fetch_with_hook(
     );
 
     let workdir = repo.workdir().to_path_buf();
-    let outcome = transaction::run_delegated_with_hook(repo, command, false, hook, move || {
-        let output = run_git_command(Some(&workdir), &args, false)?;
-        if output.status.success() {
-            Ok(DelegatedExit::Success)
-        } else {
-            Ok(DelegatedExit::Failed(format_git_failure(
-                "git fetch",
-                output.status,
-                &output.stderr,
-            )))
-        }
-    })?;
+    let outcome =
+        transaction::run_delegated_with_hook(repo, command, false, Vec::new(), hook, move || {
+            let output = run_git_command(Some(&workdir), &args, false)?;
+            if output.status.success() {
+                Ok(DelegatedExit::Success)
+            } else {
+                Ok(DelegatedExit::Failed(format_git_failure(
+                    "git fetch",
+                    output.status,
+                    &output.stderr,
+                )))
+            }
+        })?;
 
     Ok(FetchOutcome {
         operation_id: outcome.operation_id,
@@ -324,6 +325,7 @@ pub fn pull_with_hook(
         repo,
         command,
         allow_conflict_rollback,
+        Vec::new(),
         hook,
         move || {
             let output = run_git_command(Some(&workdir), &args, false)?;
@@ -427,18 +429,19 @@ pub fn push_with_hook(
     );
 
     let workdir = repo.workdir().to_path_buf();
-    let outcome = transaction::run_delegated_with_hook(repo, command, false, hook, move || {
-        let output = run_git_command(Some(&workdir), &args, false)?;
-        if output.status.success() {
-            Ok(DelegatedExit::Success)
-        } else {
-            Ok(DelegatedExit::Failed(format_git_failure(
-                "git push",
-                output.status,
-                &output.stderr,
-            )))
-        }
-    })?;
+    let outcome =
+        transaction::run_delegated_with_hook(repo, command, false, Vec::new(), hook, move || {
+            let output = run_git_command(Some(&workdir), &args, false)?;
+            if output.status.success() {
+                Ok(DelegatedExit::Success)
+            } else {
+                Ok(DelegatedExit::Failed(format_git_failure(
+                    "git push",
+                    output.status,
+                    &output.stderr,
+                )))
+            }
+        })?;
 
     Ok(PushOutcome {
         operation_id: outcome.operation_id,
@@ -487,6 +490,18 @@ fn git_command() -> Command {
     cmd
 }
 
+fn apply_pager_flags(cmd: &mut Command) {
+    match crate::context::global().pager() {
+        crate::context::PagerChoice::Never => {
+            cmd.arg("--no-pager");
+        }
+        crate::context::PagerChoice::Always => {
+            cmd.arg("--paginate");
+        }
+        crate::context::PagerChoice::Default => {}
+    }
+}
+
 fn run_git_passthrough_impl(
     cwd: &Path,
     args: &[OsString],
@@ -496,6 +511,7 @@ fn run_git_passthrough_impl(
     if guard_ext_protocol {
         cmd.arg("-c").arg("protocol.ext.allow=never");
     }
+    apply_pager_flags(&mut cmd);
     cmd.args(args);
     cmd.current_dir(cwd);
     cmd.stdin(Stdio::inherit())
@@ -550,7 +566,11 @@ pub(crate) fn run_git_command_with_env(
     extra_env: &[(&str, &str)],
 ) -> Result<GitCommandOutput> {
     let mut cmd = git_command();
-    cmd.arg("-c").arg("protocol.ext.allow=never").args(args);
+    cmd.arg("-c").arg("protocol.ext.allow=never");
+    if !capture_stdout {
+        apply_pager_flags(&mut cmd);
+    }
+    cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -566,6 +586,8 @@ pub(crate) fn run_git_command_with_env(
             stderr: output.stderr,
         })
     } else {
+        // The child inherits stdio, so it owns paging for the passed-through
+        // command; `apply_pager_flags` above already chose the same policy.
         cmd.stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());

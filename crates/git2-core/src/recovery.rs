@@ -591,6 +591,31 @@ impl RecoveryStore {
         self.directory.open_child(name, true)
     }
 
+    /// Store the pseudo-state snapshot captured before `operation`.
+    pub(crate) fn put_pseudo_snapshot(&self, operation: ContentId, bytes: &[u8]) -> Result<()> {
+        self.directory.create_child("pseudo", false)?;
+        let dir = self.fanout_directory("pseudo", operation, true)?;
+        let hex = operation.to_hex();
+        dir.write_pointer(&hex[2..], bytes)
+    }
+
+    /// Read the pseudo-state snapshot captured before `operation`, when one was written.
+    pub(crate) fn read_pseudo_snapshot(&self, operation: ContentId) -> Result<Option<Vec<u8>>> {
+        if !self.directory.exists("pseudo")? {
+            return Ok(None);
+        }
+        let hex = operation.to_hex();
+        let parent = self.directory.open_child("pseudo", true)?;
+        if !parent.exists(&hex[..2])? {
+            return Ok(None);
+        }
+        let dir = parent.open_child(&hex[..2], true)?;
+        if !dir.exists(&hex[2..])? {
+            return Ok(None);
+        }
+        Ok(Some(dir.read(&hex[2..], MAX_OPERATION_BYTES)?))
+    }
+
     /// Return a handle to the store root for read-only scanning.
     pub(crate) fn root_dir(&self) -> Directory {
         self.directory.clone()

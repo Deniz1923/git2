@@ -45,6 +45,8 @@ pub(crate) fn run_status(
     find_renames: Option<RenameThreshold>,
     json: bool,
     paths: &[OsString],
+    color: Option<git2_core::color::ColorWhen>,
+    no_color: bool,
 ) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
@@ -73,13 +75,24 @@ pub(crate) fn run_status(
         json_out::print_json(&json_out::status_json(&status));
         return Ok(());
     }
+    let enabled = crate::color::resolve_color(
+        color,
+        no_color,
+        crate::color::ColorKind::Status,
+        Some(&repository),
+        false,
+    );
+    let palette = crate::color::palette(Some(&repository), enabled);
+    let _pager = crate::pager::start("status", false)?;
+    let colored = if nul { None } else { palette.as_ref() };
     io::stdout()
         .lock()
-        .write_all(&status.porcelain_v1(nul))
+        .write_all(&status.porcelain_v1_with(nul, colored))
         .context("could not write status to standard output")
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn run_diff(
     staged: bool,
     view: Option<&str>,
@@ -103,9 +116,22 @@ pub(crate) fn run_diff(
         format
             .apply(&mut render_options)
             .map_err(anyhow::Error::msg)?;
+        if render_options.stat && render_options.stat_width == 0 {
+            render_options.stat_width = crate::color::terminal_width();
+        }
         let renames = format
             .explicit_renames()
             .unwrap_or_else(|| apply_rename_config(&recovery));
+        let color_repository = LocalRepository::discover(recovery.workdir()).ok();
+        let word_diff_color = matches!(format.word_diff, Some(crate::cli::WordDiffArg::Color));
+        let enabled = crate::color::resolve_color(
+            format.color,
+            format.no_color,
+            crate::color::ColorKind::Diff,
+            color_repository.as_ref(),
+            word_diff_color,
+        );
+        let palette = crate::color::palette(color_repository.as_ref(), enabled);
         let render = ViewRenderOptions {
             stat_width: render_options.stat_width,
             format: render_options.format,
@@ -119,6 +145,7 @@ pub(crate) fn run_diff(
             word_diff: render_options.word_diff,
             word_diff_regex: render_options.word_diff_regex,
             algorithm: render_options.algorithm,
+            palette: palette.as_ref(),
         };
         let options = ViewDiffOptions {
             base_view,
@@ -135,6 +162,7 @@ pub(crate) fn run_diff(
         }
         let output = view_inspect::diff_views(&recovery, &cwd, &options)
             .context("could not calculate view diff")?;
+        let _pager = crate::pager::start("diff", true)?;
         return io::stdout()
             .lock()
             .write_all(&output)
@@ -151,6 +179,9 @@ pub(crate) fn run_diff(
         ..DiffOptions::default()
     };
     format.apply(&mut options).map_err(anyhow::Error::msg)?;
+    if options.stat && options.stat_width == 0 {
+        options.stat_width = crate::color::terminal_width();
+    }
     options.renames = format
         .explicit_renames()
         .unwrap_or_else(|| diff::configured_rewrites(&repository));
@@ -160,7 +191,18 @@ pub(crate) fn run_diff(
         json_out::print_json(&json_out::diff_git_stat_json(&report));
         return Ok(());
     }
+    let word_diff_color = matches!(format.word_diff, Some(crate::cli::WordDiffArg::Color));
+    let enabled = crate::color::resolve_color(
+        format.color,
+        format.no_color,
+        crate::color::ColorKind::Diff,
+        Some(&repository),
+        word_diff_color,
+    );
+    let palette = crate::color::palette(Some(&repository), enabled);
+    options.palette = palette.as_ref();
     let output = diff::diff(&repository, &cwd, &options).context("could not calculate diff")?;
+    let _pager = crate::pager::start("diff", true)?;
     io::stdout()
         .lock()
         .write_all(&output)
@@ -211,6 +253,7 @@ pub(crate) fn run_show(
             }
             return Ok(());
         }
+        let _pager = crate::pager::start("show", true)?;
         let mut stdout = io::stdout().lock();
         if let Some(path) = object {
             let cwd =
@@ -245,9 +288,22 @@ pub(crate) fn run_show(
     format
         .apply(&mut diff_options)
         .map_err(anyhow::Error::msg)?;
+    if diff_options.stat && diff_options.stat_width == 0 {
+        diff_options.stat_width = crate::color::terminal_width();
+    }
     diff_options.renames = format
         .explicit_renames()
         .unwrap_or_else(|| diff::configured_rewrites(&repository));
+    let word_diff_color = matches!(format.word_diff, Some(crate::cli::WordDiffArg::Color));
+    let enabled = crate::color::resolve_color(
+        format.color,
+        format.no_color,
+        crate::color::ColorKind::Diff,
+        Some(&repository),
+        word_diff_color,
+    );
+    let palette = crate::color::palette(Some(&repository), enabled);
+    diff_options.palette = palette.as_ref();
     let options = ShowOptions {
         oneline,
         format: pretty,
@@ -259,6 +315,7 @@ pub(crate) fn run_show(
     };
     let output =
         show::show_with(&repository, object_str, &options).context("could not show object")?;
+    let _pager = crate::pager::start("show", true)?;
     io::stdout()
         .lock()
         .write_all(&output)
@@ -313,10 +370,11 @@ fn run_add_patch(
     cwd: &std::path::Path,
     paths: &[OsString],
 ) -> anyhow::Result<()> {
+    let palette = patch_palette(repository);
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    git2_core::patch::add_with_hook(
+    git2_core::patch::add_with_hook_colored(
         repository,
         cwd,
         paths,
@@ -324,6 +382,7 @@ fn run_add_patch(
         &mut stdin,
         &mut stdout,
         &mut stderr,
+        palette.as_ref(),
         test_failpoint_hook(),
     )
     .context("could not stage hunks")?;
@@ -336,10 +395,11 @@ fn run_add_patch(
     cwd: &std::path::Path,
     paths: &[OsString],
 ) -> anyhow::Result<()> {
+    let palette = patch_palette(repository);
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    git2_core::patch::add_with_hook(
+    git2_core::patch::add_with_hook_colored(
         repository,
         cwd,
         paths,
@@ -347,10 +407,34 @@ fn run_add_patch(
         &mut stdin,
         &mut stdout,
         &mut stderr,
+        palette.as_ref(),
         |_| Ok(()),
     )
     .context("could not stage hunks")?;
     Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn patch_palette(repository: &LocalRepository) -> Option<git2_core::color::Palette> {
+    // Git only colors interactive prompts when stdout is a terminal.
+    if !crate::color::stdout_is_tty() {
+        return None;
+    }
+    let diff = crate::color::resolve_color(
+        None,
+        false,
+        crate::color::ColorKind::Diff,
+        Some(repository),
+        false,
+    );
+    let interactive = crate::color::resolve_color(
+        None,
+        false,
+        crate::color::ColorKind::Interactive,
+        Some(repository),
+        false,
+    );
+    crate::color::palette(Some(repository), diff || interactive)
 }
 
 #[cfg(unix)]
@@ -783,6 +867,14 @@ pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
     } else {
         Decorate::Auto
     };
+    let enabled = crate::color::resolve_color(
+        args.color,
+        args.no_color,
+        crate::color::ColorKind::Diff,
+        Some(&repository),
+        false,
+    );
+    let palette = crate::color::palette(Some(&repository), enabled);
     let query = LogQuery {
         revisions,
         paths,
@@ -808,6 +900,7 @@ pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
         stdout_is_tty: io::stdout().is_terminal(),
         graph: args.graph,
         stat: args.stat,
+        stat_width: crate::color::terminal_width(),
         patch: args.patch,
         name_only: args.name_only,
         name_status: args.name_status,
@@ -824,7 +917,9 @@ pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
             RewriteMode::Renames
         },
         rename_threshold: args.find_renames.map(|value| value.0),
+        palette,
     };
+    let _pager = crate::pager::start("log", true)?;
     let mut stdout = io::stdout().lock();
     log::run(&repository, &cwd, &query, &mut stdout).context("could not walk commit history")?;
     Ok(())

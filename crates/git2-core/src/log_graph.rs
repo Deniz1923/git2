@@ -27,6 +27,7 @@ enum State {
 #[derive(Debug, Clone, Copy, Default)]
 struct Column {
     commit: Option<GitOid>,
+    color: usize,
     is_merge_parent: bool,
 }
 
@@ -51,6 +52,8 @@ pub(crate) struct Graph {
     new_columns: Vec<Column>,
     mapping: Vec<i32>,
     old_mapping: Vec<i32>,
+    column_colors: Vec<Vec<u8>>,
+    default_column_color: usize,
 }
 
 struct Line {
@@ -83,13 +86,61 @@ impl Line {
 }
 
 impl Graph {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_colors(column_colors: Vec<Vec<u8>>) -> Self {
+        let default_column_color = column_colors.len().saturating_sub(1);
         Self {
             columns: vec![Column::default(); 30],
             new_columns: vec![Column::default(); 30],
             mapping: vec![-1; 60],
             old_mapping: vec![-1; 60],
+            column_colors,
+            default_column_color,
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
+    fn color_enabled(&self) -> bool {
+        !self.column_colors.is_empty()
+    }
+
+    fn reset_index(&self) -> usize {
+        self.column_colors.len()
+    }
+
+    fn current_column_color(&self) -> usize {
+        if self.color_enabled() {
+            self.default_column_color
+        } else {
+            self.reset_index()
+        }
+    }
+
+    fn increment_column_color(&mut self) {
+        if self.color_enabled() {
+            let count = self.column_colors.len();
+            self.default_column_color = (self.default_column_color + 1) % count;
+        }
+    }
+
+    fn find_commit_color(&self, commit: GitOid) -> usize {
+        self.columns
+            .iter()
+            .take(self.num_columns)
+            .find(|column| column.commit == Some(commit))
+            .map_or_else(|| self.current_column_color(), |column| column.color)
+    }
+
+    fn write_column(&self, line: &mut Line, color: usize, byte: u8) {
+        if self.color_enabled() && color < self.column_colors.len() {
+            line.buf.extend_from_slice(&self.column_colors[color]);
+            line.add(byte);
+            line.buf.extend_from_slice(crate::color::RESET);
+        } else {
+            line.add(byte);
         }
     }
 
@@ -119,6 +170,7 @@ impl Graph {
             let index = self.num_new_columns;
             self.num_new_columns += 1;
             self.new_columns[index].commit = Some(commit);
+            self.new_columns[index].color = self.find_commit_color(commit);
             self.new_columns[index].is_merge_parent = false;
             index
         };
@@ -168,12 +220,14 @@ impl Graph {
 
         let commit = self.commit.expect("graph commit is set before update");
         let mut seen_this = false;
+        let mut is_commit_in_columns = true;
         let mut i = 0;
         while i <= self.num_columns {
             let column_commit = if i == self.num_columns {
                 if seen_this {
                     break;
                 }
+                is_commit_in_columns = false;
                 commit
             } else {
                 self.columns[i].commit.expect("column has a commit")
@@ -185,6 +239,9 @@ impl Graph {
                 self.merge_layout = -1;
                 let parents = self.parents.clone();
                 for parent in parents {
+                    if self.num_parents > 1 || !is_commit_in_columns {
+                        self.increment_column_color();
+                    }
                     self.insert_into_new_columns(parent, Some(i));
                 }
                 if self.num_parents == 0 {
@@ -284,13 +341,12 @@ impl Graph {
         let commit = self.commit;
         for i in 0..self.num_columns {
             let column = self.columns[i];
-            line.add(b'|');
+            self.write_column(&mut line, column.color, b'|');
             if column.commit == commit && self.num_parents > 2 {
                 line.add_repeat(b' ', (self.num_parents - 2) * 2);
             } else {
                 line.add(b' ');
             }
-            let _ = i;
         }
         self.pad_horizontally(&mut line);
         self.prev_state = State::Padding;
@@ -319,8 +375,8 @@ impl Graph {
         let shown = match self.state {
             State::Padding => {
                 for index in 0..self.num_new_columns {
-                    line.add(b'|');
-                    let _ = index;
+                    let color = self.new_columns[index].color;
+                    self.write_column(&mut line, color, b'|');
                     line.add(b' ');
                 }
                 false
@@ -338,20 +394,21 @@ impl Graph {
                 let mut seen_this = false;
                 for i in 0..self.num_columns {
                     let column = self.columns[i];
+                    let color = column.color;
                     if column.commit == self.commit {
                         seen_this = true;
-                        line.add(b'|');
+                        self.write_column(&mut line, color, b'|');
                         line.add_repeat(b' ', self.expansion_row);
                     } else if seen_this && self.expansion_row == 0 {
                         if self.prev_state == State::PostMerge && self.prev_commit_index < i {
-                            line.add(b'\\');
+                            self.write_column(&mut line, color, b'\\');
                         } else {
-                            line.add(b'|');
+                            self.write_column(&mut line, color, b'|');
                         }
                     } else if seen_this && self.expansion_row > 0 {
-                        line.add(b'\\');
+                        self.write_column(&mut line, color, b'\\');
                     } else {
-                        line.add(b'|');
+                        self.write_column(&mut line, color, b'|');
                     }
                     line.add(b' ');
                 }
@@ -406,6 +463,7 @@ impl Graph {
                 self.columns[i].commit.expect("column has a commit")
             };
 
+            let color = self.columns[i].color;
             if column_commit == self.commit.expect("graph commit is set") {
                 seen_this = true;
                 line.add(b'*');
@@ -413,23 +471,23 @@ impl Graph {
                     self.draw_octopus_merge(line);
                 }
             } else if seen_this && self.edges_added > 1 {
-                line.add(b'\\');
+                self.write_column(line, color, b'\\');
             } else if seen_this && self.edges_added == 1 {
                 if self.prev_state == State::PostMerge
                     && self.prev_edges_added > 0
                     && self.prev_commit_index < i
                 {
-                    line.add(b'\\');
+                    self.write_column(line, color, b'\\');
                 } else {
-                    line.add(b'|');
+                    self.write_column(line, color, b'|');
                 }
             } else if self.prev_state == State::Collapsing
                 && self.old_mapping[2 * i + 1] == i as i32
                 && self.mapping[2 * i] < i as i32
             {
-                line.add(b'/');
+                self.write_column(line, color, b'/');
             } else {
-                line.add(b'|');
+                self.write_column(line, color, b'|');
             }
             line.add(b' ');
             i += 1;
@@ -440,13 +498,17 @@ impl Graph {
         for i in 0..self.num_dashed_parents() {
             let mapping_index = (self.commit_index + i + 2) * 2;
             let column = self.mapping[mapping_index] as usize;
-            let _ = column;
-            line.add(b'-');
-            line.add(if i == self.num_dashed_parents() - 1 {
-                b'.'
-            } else {
-                b'-'
-            });
+            let color = self.new_columns[column].color;
+            self.write_column(line, color, b'-');
+            self.write_column(
+                line,
+                color,
+                if i == self.num_dashed_parents() - 1 {
+                    b'.'
+                } else {
+                    b'-'
+                },
+            );
         }
     }
 
@@ -465,6 +527,7 @@ impl Graph {
                 self.columns[i].commit.expect("column has a commit")
             };
 
+            let color = self.columns[i].color;
             if column_commit == self.commit.expect("graph commit is set") {
                 seen_this = true;
                 let mut index = self.merge_layout as usize;
@@ -472,8 +535,8 @@ impl Graph {
                     let parent_column = self
                         .find_new_column(parent)
                         .expect("merge parent has a column");
-                    let _ = parent_column;
-                    line.add(MERGE_CHARS[index]);
+                    let parent_color = self.new_columns[parent_column].color;
+                    self.write_column(line, parent_color, MERGE_CHARS[index]);
                     if index == 2 {
                         if self.edges_added > 0 || parent != *self.parents.last().expect("parents")
                         {
@@ -488,13 +551,13 @@ impl Graph {
                 }
             } else if seen_this {
                 if self.edges_added > 0 {
-                    line.add(b'\\');
+                    self.write_column(line, color, b'\\');
                 } else {
-                    line.add(b'|');
+                    self.write_column(line, color, b'|');
                 }
                 line.add(b' ');
             } else {
-                line.add(b'|');
+                self.write_column(line, color, b'|');
                 if self.merge_layout != 0 || i + 1 != self.commit_index {
                     line.add(b' ');
                 }
@@ -557,8 +620,11 @@ impl Graph {
             let target = self.mapping[i];
             if target < 0 {
                 line.add(b' ');
-            } else if target * 2 == i as i32 {
-                line.add(b'|');
+                continue;
+            }
+            let color = self.new_columns[target as usize].color;
+            if target * 2 == i as i32 {
+                self.write_column(line, color, b'|');
             } else if Some(target) == Some(horizontal_edge_target)
                 && horizontal_edge.is_some_and(|edge| i != edge - 1)
             {
@@ -566,12 +632,12 @@ impl Graph {
                     self.mapping[i] = -1;
                 }
                 used_horizontal = true;
-                line.add(b'_');
+                self.write_column(line, color, b'_');
             } else {
                 if used_horizontal && horizontal_edge.is_some_and(|edge| i < edge) {
                     self.mapping[i] = -1;
                 }
-                line.add(b'/');
+                self.write_column(line, color, b'/');
             }
         }
     }

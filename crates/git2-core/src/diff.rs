@@ -75,6 +75,8 @@ pub enum WordDiffMode {
     Plain,
     /// `--word-diff=porcelain`.
     Porcelain,
+    /// `--word-diff=color`.
+    Color,
 }
 
 /// Line diff algorithm selected on the command line.
@@ -127,6 +129,8 @@ pub struct DiffOptions<'a> {
     pub commits: &'a [String],
     /// CWD-relative Git pathspecs; an empty slice means every path.
     pub paths: &'a [OsString],
+    /// Terminal color palette, or `None` for uncolored output.
+    pub palette: Option<&'a crate::color::Palette>,
 }
 
 impl Default for DiffOptions<'_> {
@@ -149,6 +153,7 @@ impl Default for DiffOptions<'_> {
             algorithm: DiffAlgorithm::Myers,
             commits: &[],
             paths: &[],
+            palette: None,
         }
     }
 }
@@ -171,6 +176,7 @@ pub(crate) struct RenderOptions {
     pub(crate) word_diff_regex: Option<String>,
     pub(crate) algorithm: DiffAlgorithm,
     pub(crate) worktree_new: bool,
+    pub(crate) palette: Option<crate::color::Palette>,
 }
 
 impl RenderOptions {
@@ -191,6 +197,7 @@ impl RenderOptions {
             word_diff_regex: options.word_diff_regex.map(ToOwned::to_owned),
             algorithm: options.algorithm,
             worktree_new,
+            palette: options.palette.cloned(),
         }
     }
 
@@ -2777,7 +2784,11 @@ pub(crate) fn render_output(
             DiffFormat::NameOnly | DiffFormat::NameStatus
         );
         if options.stat && !names_win {
-            out.extend_from_slice(&render_stat(patches, options.stat_width));
+            out.extend_from_slice(&render_stat(
+                patches,
+                options.stat_width,
+                options.palette.as_ref(),
+            ));
         }
         if options.shortstat && !names_win {
             append_shortstat(&mut out, patches);
@@ -2788,7 +2799,11 @@ pub(crate) fn render_output(
         return Ok(out);
     }
     if options.stat {
-        out.extend_from_slice(&render_stat(patches, options.stat_width));
+        out.extend_from_slice(&render_stat(
+            patches,
+            options.stat_width,
+            options.palette.as_ref(),
+        ));
     }
     if options.shortstat {
         append_shortstat(&mut out, patches);
@@ -2810,10 +2825,11 @@ pub(crate) fn render_output(
     Ok(out)
 }
 
-pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], _options: &RenderOptions) -> Vec<u8> {
+pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> Vec<u8> {
+    let palette = options.palette.as_ref();
     let mut out = Vec::new();
     for patch in patches {
-        if !append_patch_header(&mut out, patch) {
+        if !append_patch_header(&mut out, patch, palette) {
             continue;
         }
         let content_changed = match (patch.old, patch.new) {
@@ -2841,63 +2857,98 @@ pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], _options: &RenderOpt
         if patch.hunks.is_empty() {
             continue;
         }
-        append_file_labels(&mut out, patch);
-        append_line_hunks(&mut out, &patch.hunks);
+        append_file_labels(&mut out, patch, palette);
+        append_line_hunks(&mut out, &patch.hunks, palette);
     }
     out
 }
 
-fn append_patch_header(out: &mut Vec<u8>, patch: &PreparedPatch<'_>) -> bool {
-    out.extend_from_slice(b"diff --git ");
-    extend_quoted_two(out, b"a/", &patch.old_path);
-    out.push(b' ');
-    extend_quoted_two(out, b"b/", &patch.new_path);
+fn push_meta_line(out: &mut Vec<u8>, palette: Option<&crate::color::Palette>, line: &[u8]) {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    if let Some(palette) = palette {
+        crate::color::Palette::paint(out, &palette.diff_meta, line);
+    } else {
+        out.extend_from_slice(line);
+    }
     out.push(b'\n');
+}
+
+fn append_patch_header(
+    out: &mut Vec<u8>,
+    patch: &PreparedPatch<'_>,
+    palette: Option<&crate::color::Palette>,
+) -> bool {
+    let mut line = Vec::new();
+    line.extend_from_slice(b"diff --git ");
+    extend_quoted_two(&mut line, b"a/", &patch.old_path);
+    line.push(b' ');
+    extend_quoted_two(&mut line, b"b/", &patch.new_path);
+    push_meta_line(out, palette, &line);
 
     if let Some(rewrite) = patch.rewrite {
-        out.extend_from_slice(format!("similarity index {}%\n", rewrite.similarity).as_bytes());
+        push_meta_line(
+            out,
+            palette,
+            format!("similarity index {}%", rewrite.similarity).as_bytes(),
+        );
+        line.clear();
         match rewrite.kind {
             RewriteKind::Rename => {
-                out.extend_from_slice(b"rename from ");
-                out.extend_from_slice(&quote_c_style(&patch.old_path));
-                out.extend_from_slice(b"\nrename to ");
-                out.extend_from_slice(&quote_c_style(&patch.new_path));
-                out.push(b'\n');
+                line.extend_from_slice(b"rename from ");
+                line.extend_from_slice(&quote_c_style(&patch.old_path));
+                push_meta_line(out, palette, &line);
+                line.clear();
+                line.extend_from_slice(b"rename to ");
+                line.extend_from_slice(&quote_c_style(&patch.new_path));
+                push_meta_line(out, palette, &line);
             }
             RewriteKind::Copy => {
-                out.extend_from_slice(b"copy from ");
-                out.extend_from_slice(&quote_c_style(&patch.old_path));
-                out.extend_from_slice(b"\ncopy to ");
-                out.extend_from_slice(&quote_c_style(&patch.new_path));
-                out.push(b'\n');
+                line.extend_from_slice(b"copy from ");
+                line.extend_from_slice(&quote_c_style(&patch.old_path));
+                push_meta_line(out, palette, &line);
+                line.clear();
+                line.extend_from_slice(b"copy to ");
+                line.extend_from_slice(&quote_c_style(&patch.new_path));
+                push_meta_line(out, palette, &line);
             }
         }
     }
 
     match (patch.old, patch.new) {
         (None, Some(new)) => {
-            out.extend_from_slice(b"new file mode ");
-            extend_mode(out, new.mode);
-            out.push(b'\n');
-            extend_index_line(out, None, Some(new), None);
+            line.clear();
+            line.extend_from_slice(b"new file mode ");
+            extend_mode(&mut line, new.mode);
+            push_meta_line(out, palette, &line);
+            line.clear();
+            extend_index_line(&mut line, None, Some(new), None);
+            push_meta_line(out, palette, &line);
         }
         (Some(old), None) => {
-            out.extend_from_slice(b"deleted file mode ");
-            extend_mode(out, old.mode);
-            out.push(b'\n');
-            extend_index_line(out, Some(old), None, None);
+            line.clear();
+            line.extend_from_slice(b"deleted file mode ");
+            extend_mode(&mut line, old.mode);
+            push_meta_line(out, palette, &line);
+            line.clear();
+            extend_index_line(&mut line, Some(old), None, None);
+            push_meta_line(out, palette, &line);
         }
         (Some(old), Some(new)) => {
             if old.mode != new.mode {
-                out.extend_from_slice(b"old mode ");
-                extend_mode(out, old.mode);
-                out.extend_from_slice(b"\nnew mode ");
-                extend_mode(out, new.mode);
-                out.push(b'\n');
+                line.clear();
+                line.extend_from_slice(b"old mode ");
+                extend_mode(&mut line, old.mode);
+                push_meta_line(out, palette, &line);
+                line.clear();
+                line.extend_from_slice(b"new mode ");
+                extend_mode(&mut line, new.mode);
+                push_meta_line(out, palette, &line);
             }
             let suffix = (old.mode == new.mode).then_some(new.mode);
             if old.oid != new.oid {
-                extend_index_line(out, Some(old), Some(new), suffix);
+                line.clear();
+                extend_index_line(&mut line, Some(old), Some(new), suffix);
+                push_meta_line(out, palette, &line);
             }
         }
         (None, None) => return false,
@@ -2905,7 +2956,11 @@ fn append_patch_header(out: &mut Vec<u8>, patch: &PreparedPatch<'_>) -> bool {
     true
 }
 
-fn append_file_labels(out: &mut Vec<u8>, patch: &PreparedPatch<'_>) {
+fn append_file_labels(
+    out: &mut Vec<u8>,
+    patch: &PreparedPatch<'_>,
+    palette: Option<&crate::color::Palette>,
+) {
     let old_label = if patch.old.is_some() {
         quoted_file_label(b"a/", &patch.old_path)
     } else {
@@ -2916,35 +2971,116 @@ fn append_file_labels(out: &mut Vec<u8>, patch: &PreparedPatch<'_>) {
     } else {
         b"/dev/null".to_vec()
     };
-    out.extend_from_slice(b"--- ");
-    out.extend_from_slice(&old_label);
-    out.push(b'\n');
-    out.extend_from_slice(b"+++ ");
-    out.extend_from_slice(&new_label);
-    out.push(b'\n');
+    let mut line = Vec::new();
+    line.extend_from_slice(b"--- ");
+    line.extend_from_slice(&old_label);
+    push_meta_line(out, palette, &line);
+    line.clear();
+    line.extend_from_slice(b"+++ ");
+    line.extend_from_slice(&new_label);
+    push_meta_line(out, palette, &line);
 }
 
-fn append_line_hunks(out: &mut Vec<u8>, hunks: &[LineHunk]) {
-    for hunk in hunks {
-        out.extend_from_slice(b"@@ -");
-        out.extend_from_slice(hunk_range(hunk.before_start, hunk.before_len).as_bytes());
-        out.extend_from_slice(b" +");
-        out.extend_from_slice(hunk_range(hunk.after_start, hunk.after_len).as_bytes());
-        out.extend_from_slice(b" @@");
+fn append_hunk_header(out: &mut Vec<u8>, hunk: &LineHunk, palette: Option<&crate::color::Palette>) {
+    let mut line = Vec::new();
+    line.extend_from_slice(b"@@ -");
+    line.extend_from_slice(hunk_range(hunk.before_start, hunk.before_len).as_bytes());
+    line.extend_from_slice(b" +");
+    line.extend_from_slice(hunk_range(hunk.after_start, hunk.after_len).as_bytes());
+    line.extend_from_slice(b" @@");
+    if let Some(palette) = palette {
+        crate::color::Palette::paint(out, &palette.diff_frag, &line);
         if let Some(function) = &hunk.function {
             out.push(b' ');
-            out.extend_from_slice(function);
+            crate::color::Palette::paint(out, &palette.diff_func, function);
         }
         out.push(b'\n');
-        for (kind, content) in &hunk.lines {
-            out.push(match kind {
-                DiffLineKind::Context => b' ',
-                DiffLineKind::Add => b'+',
-                DiffLineKind::Remove => b'-',
-            });
-            out.extend_from_slice(content);
-            append_missing_newline(out, content);
+    } else {
+        if let Some(function) = &hunk.function {
+            line.push(b' ');
+            line.extend_from_slice(function);
         }
+        out.extend_from_slice(&line);
+        out.push(b'\n');
+    }
+}
+
+fn append_line_hunks(
+    out: &mut Vec<u8>,
+    hunks: &[LineHunk],
+    palette: Option<&crate::color::Palette>,
+) {
+    for hunk in hunks {
+        append_hunk_header(out, hunk, palette);
+        for (kind, content) in &hunk.lines {
+            let had_newline = content.ends_with(b"\n");
+            let text = content.strip_suffix(b"\n").unwrap_or(content);
+            match (palette, kind) {
+                (Some(palette), DiffLineKind::Add) => {
+                    crate::color::Palette::paint(out, &palette.diff_new, b"+");
+                    append_added_content(out, text, palette);
+                    out.push(b'\n');
+                }
+                (Some(palette), DiffLineKind::Remove) => {
+                    let mut line = vec![b'-'];
+                    line.extend_from_slice(text);
+                    crate::color::Palette::paint(out, &palette.diff_old, &line);
+                    out.push(b'\n');
+                }
+                (Some(palette), DiffLineKind::Context) => {
+                    let mut line = vec![b' '];
+                    line.extend_from_slice(text);
+                    crate::color::Palette::paint(out, &palette.diff_context, &line);
+                    out.push(b'\n');
+                }
+                (None, _) => {
+                    out.push(match kind {
+                        DiffLineKind::Context => b' ',
+                        DiffLineKind::Add => b'+',
+                        DiffLineKind::Remove => b'-',
+                    });
+                    out.extend_from_slice(content);
+                    append_missing_newline(out, content);
+                    continue;
+                }
+            }
+            if !had_newline {
+                let palette = palette.expect("colored branch is selected");
+                crate::color::Palette::paint(
+                    out,
+                    &palette.diff_context,
+                    b"\\ No newline at end of file",
+                );
+                out.push(b'\n');
+            }
+        }
+    }
+}
+
+fn append_added_content(out: &mut Vec<u8>, content: &[u8], palette: &crate::color::Palette) {
+    // Git leaves the indentation through the last leading tab uncolored; leading
+    // spaces alone stay in the colored middle segment.
+    let mut written = 0;
+    for (index, byte) in content.iter().enumerate() {
+        match byte {
+            b' ' => {}
+            b'\t' => written = index + 1,
+            _ => break,
+        }
+    }
+    if written > 0 {
+        out.extend_from_slice(&content[..written]);
+    }
+    let rest = &content[written..];
+    let mut end = rest.len();
+    while end > 0 && matches!(rest[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if end == rest.len() {
+        crate::color::Palette::paint(out, &palette.diff_new, rest);
+    } else {
+        crate::color::Palette::paint(out, &palette.diff_new, &rest[..end]);
+        crate::color::Palette::paint(out, &palette.diff_whitespace, &rest[end..]);
     }
 }
 
@@ -3134,9 +3270,10 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
         })?),
         None => None,
     };
+    let palette = options.palette.as_ref();
     let mut out = Vec::new();
     for patch in patches {
-        if !append_patch_header(&mut out, patch) {
+        if !append_patch_header(&mut out, patch, palette) {
             continue;
         }
         let content_changed = match (patch.old, patch.new) {
@@ -3164,18 +3301,9 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
         if patch.hunks.is_empty() {
             continue;
         }
-        append_file_labels(&mut out, patch);
+        append_file_labels(&mut out, patch, palette);
         for hunk in &patch.hunks {
-            out.extend_from_slice(b"@@ -");
-            out.extend_from_slice(hunk_range(hunk.before_start, hunk.before_len).as_bytes());
-            out.extend_from_slice(b" +");
-            out.extend_from_slice(hunk_range(hunk.after_start, hunk.after_len).as_bytes());
-            out.extend_from_slice(b" @@");
-            if let Some(function) = &hunk.function {
-                out.push(b' ');
-                out.extend_from_slice(function);
-            }
-            out.push(b'\n');
+            append_hunk_header(&mut out, hunk, palette);
             let mut old_text = Vec::new();
             let mut new_text = Vec::new();
             for (kind, content) in &hunk.lines {
@@ -3192,6 +3320,7 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
             match options.word_diff {
                 WordDiffMode::Plain => render_word_plain(&mut out, &segments),
                 WordDiffMode::Porcelain => render_word_porcelain(&mut out, &segments),
+                WordDiffMode::Color => render_word_color(&mut out, &segments, palette),
                 WordDiffMode::None => {}
             }
             if !out.ends_with(b"\n") {
@@ -3383,6 +3512,39 @@ fn append_marked(out: &mut Vec<u8>, text: &[u8], start_marker: &[u8], end_marker
         out.extend_from_slice(start_marker);
         out.extend_from_slice(&text[start..]);
         out.extend_from_slice(end_marker);
+    }
+}
+
+fn render_word_color(
+    out: &mut Vec<u8>,
+    segments: &[WordSeg],
+    palette: Option<&crate::color::Palette>,
+) {
+    for segment in segments {
+        match (segment.kind, palette) {
+            (WordSegKind::Context | WordSegKind::Remove | WordSegKind::Add, None) => {
+                out.extend_from_slice(&segment.text);
+            }
+            (WordSegKind::Context, Some(_)) => append_context_text(out, &segment.text),
+            (WordSegKind::Remove, Some(palette)) => {
+                append_marked(out, &segment.text, &palette.diff_old, crate::color::RESET);
+            }
+            (WordSegKind::Add, Some(palette)) => {
+                append_marked(out, &segment.text, &palette.diff_new, crate::color::RESET);
+            }
+        }
+    }
+}
+
+fn append_context_text(out: &mut Vec<u8>, text: &[u8]) {
+    for &byte in text {
+        if byte == b'\n'
+            && !out.ends_with(crate::color::RESET)
+            && !matches!(out.last(), Some(b' ' | b'\t'))
+        {
+            out.extend_from_slice(crate::color::RESET);
+        }
+        out.push(byte);
     }
 }
 
@@ -3623,7 +3785,7 @@ fn rename_label(old: &[u8], new: &[u8]) -> Vec<u8> {
 #[allow(clippy::cast_possible_wrap)]
 fn stat_layout(patches: &[PreparedPatch<'_>], width: usize) -> StatLayout {
     let mut max_change = 0_usize;
-    let mut bin_width = 8_usize;
+    let mut bin_width = 0_usize;
     let mut number_width = 0_usize;
     let mut names = Vec::with_capacity(patches.len());
     for patch in patches {
@@ -3680,6 +3842,7 @@ fn append_stat_line(
     patch: &PreparedPatch<'_>,
     name: &[u8],
     widths: &StatWidths,
+    palette: Option<&crate::color::Palette>,
 ) -> (usize, usize) {
     let (shown_name, prefix, available) = if name.len() > widths.name {
         let keep = widths.name.saturating_sub(3);
@@ -3730,13 +3893,26 @@ fn append_stat_line(
             plus = total - minus;
         }
     }
-    out.extend(std::iter::repeat_n(b'+', plus));
-    out.extend(std::iter::repeat_n(b'-', minus));
+    if let Some(palette) = palette {
+        if plus != 0 {
+            crate::color::Palette::paint(out, &palette.diff_new, &vec![b'+'; plus]);
+        }
+        if minus != 0 {
+            crate::color::Palette::paint(out, &palette.diff_old, &vec![b'-'; minus]);
+        }
+    } else {
+        out.extend(std::iter::repeat_n(b'+', plus));
+        out.extend(std::iter::repeat_n(b'-', minus));
+    }
     out.push(b'\n');
     (added, deleted)
 }
 
-pub(crate) fn render_stat(patches: &[PreparedPatch<'_>], width: usize) -> Vec<u8> {
+pub(crate) fn render_stat(
+    patches: &[PreparedPatch<'_>],
+    width: usize,
+    palette: Option<&crate::color::Palette>,
+) -> Vec<u8> {
     if patches.is_empty() {
         return Vec::new();
     }
@@ -3745,7 +3921,7 @@ pub(crate) fn render_stat(patches: &[PreparedPatch<'_>], width: usize) -> Vec<u8
     let mut total_added = 0_usize;
     let mut total_deleted = 0_usize;
     for (patch, name) in patches.iter().zip(layout.names.iter()) {
-        let (added, deleted) = append_stat_line(&mut out, patch, name, &layout.widths);
+        let (added, deleted) = append_stat_line(&mut out, patch, name, &layout.widths, palette);
         total_added += added;
         total_deleted += deleted;
     }

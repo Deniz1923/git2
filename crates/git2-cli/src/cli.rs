@@ -278,6 +278,21 @@ pub(crate) struct LogArgs {
     /// Git pathspecs relative to the current directory (after --).
     #[arg(last = true, value_name = "PATHSPEC")]
     pub(crate) paths: Vec<OsString>,
+
+    /// Color output (`always`, `never`, or `auto`).
+    #[arg(
+        long,
+        value_name = "WHEN",
+        num_args = 0..=1,
+        default_missing_value = "always",
+        require_equals = true,
+        conflicts_with = "no_color"
+    )]
+    pub(crate) color: Option<git2_core::color::ColorWhen>,
+
+    /// Disable colored output.
+    #[arg(long = "no-color")]
+    pub(crate) no_color: bool,
 }
 
 /// Word-diff rendering mode accepted by `--word-diff`.
@@ -286,6 +301,7 @@ pub(crate) struct LogArgs {
 pub(crate) enum WordDiffArg {
     Plain,
     Porcelain,
+    Color,
     None,
 }
 
@@ -298,11 +314,9 @@ impl FromStr for WordDiffArg {
             "plain" => Ok(Self::Plain),
             "porcelain" => Ok(Self::Porcelain),
             "none" => Ok(Self::None),
-            "color" => {
-                Err("--word-diff=color is not implemented; use plain or porcelain".to_owned())
-            }
+            "color" => Ok(Self::Color),
             other => Err(format!(
-                "invalid word-diff mode {other:?}; expected plain, porcelain, or none"
+                "invalid word-diff mode {other:?}; expected plain, porcelain, color, or none"
             )),
         }
     }
@@ -345,7 +359,7 @@ pub(crate) struct DiffCliArgs {
     #[arg(
         long,
         num_args = 0..=1,
-        default_missing_value = "80",
+        default_missing_value = "0",
         require_equals = true,
         value_name = "WIDTH"
     )]
@@ -440,6 +454,21 @@ pub(crate) struct DiffCliArgs {
     /// Suppress patch and stat output (`-s`).
     #[arg(short = 's', long = "no-patch")]
     pub(crate) no_patch: bool,
+
+    /// Color output (`always`, `never`, or `auto`).
+    #[arg(
+        long,
+        value_name = "WHEN",
+        num_args = 0..=1,
+        default_missing_value = "always",
+        require_equals = true,
+        conflicts_with = "no_color"
+    )]
+    pub(crate) color: Option<git2_core::color::ColorWhen>,
+
+    /// Disable colored output.
+    #[arg(long = "no-color")]
+    pub(crate) no_color: bool,
 }
 
 #[cfg(unix)]
@@ -476,7 +505,7 @@ impl DiffCliArgs {
     ) -> Result<(), String> {
         use git2_core::diff::{DiffAlgorithm, DiffFormat, WordDiffMode};
         options.stat = self.stat.is_some();
-        options.stat_width = self.stat.unwrap_or(80);
+        options.stat_width = self.stat.unwrap_or(0);
         options.format = if self.raw {
             DiffFormat::Raw
         } else if self.name_status {
@@ -505,6 +534,7 @@ impl DiffCliArgs {
         options.word_diff = match self.word_diff {
             Some(WordDiffArg::Plain) => WordDiffMode::Plain,
             Some(WordDiffArg::Porcelain) => WordDiffMode::Porcelain,
+            Some(WordDiffArg::Color) => WordDiffMode::Color,
             None if self.word_diff_regex.is_some() => WordDiffMode::Plain,
             Some(WordDiffArg::None) | None => WordDiffMode::None,
         };
@@ -866,6 +896,21 @@ pub(crate) enum Command {
         /// Git pathspecs limiting which changes are reported (use `--` for leading `-`).
         #[arg(value_name = "PATHSPEC")]
         paths: Vec<OsString>,
+
+        /// Color output (`always`, `never`, or `auto`).
+        #[arg(
+            long,
+            value_name = "WHEN",
+            num_args = 0..=1,
+            default_missing_value = "always",
+            require_equals = true,
+            conflicts_with = "no_color"
+        )]
+        color: Option<git2_core::color::ColorWhen>,
+
+        /// Disable colored output.
+        #[arg(long = "no-color")]
+        no_color: bool,
     },
 
     /// Show Git-style unified diffs or a compact change summary.
@@ -1342,6 +1387,21 @@ pub(crate) struct OplogArgs {
     /// Emit versioned RFC 8259 JSON instead of human-readable text.
     #[arg(long, conflicts_with = "oneline")]
     pub(crate) json: bool,
+
+    /// Color output (`always`, `never`, or `auto`).
+    #[arg(
+        long,
+        value_name = "WHEN",
+        num_args = 0..=1,
+        default_missing_value = "always",
+        require_equals = true,
+        conflicts_with = "no_color"
+    )]
+    pub(crate) color: Option<git2_core::color::ColorWhen>,
+
+    /// Disable colored output.
+    #[arg(long = "no-color")]
+    pub(crate) no_color: bool,
 }
 
 #[cfg(unix)]
