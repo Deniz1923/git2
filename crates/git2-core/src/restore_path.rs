@@ -53,11 +53,11 @@ pub struct PathRestoreOutcome {
 }
 
 #[derive(Clone, Copy)]
-struct IndexInfo {
-    stat: Stat,
-    flags: Flags,
-    mode: Mode,
-    oid: GitOid,
+pub(crate) struct IndexInfo {
+    pub(crate) stat: Stat,
+    pub(crate) flags: Flags,
+    pub(crate) mode: Mode,
+    pub(crate) oid: GitOid,
 }
 
 struct PreparedPath {
@@ -509,7 +509,7 @@ fn sanitize_target_files(
     Ok(())
 }
 
-fn extract_index_map(
+pub(crate) fn extract_index_map(
     index: &gix::index::State,
     format: ObjectFormat,
 ) -> Result<BTreeMap<BString, IndexInfo>> {
@@ -537,7 +537,7 @@ fn extract_index_map(
     Ok(map)
 }
 
-fn new_index_info(kind: FileKind, oid: GitOid, flags: Flags) -> IndexInfo {
+pub(crate) fn new_index_info(kind: FileKind, oid: GitOid, flags: Flags) -> IndexInfo {
     let mode = match kind {
         FileKind::Regular => Mode::FILE,
         FileKind::Executable => Mode::FILE_EXECUTABLE,
@@ -551,7 +551,7 @@ fn new_index_info(kind: FileKind, oid: GitOid, flags: Flags) -> IndexInfo {
     }
 }
 
-fn index_bytes_from_map(
+pub(crate) fn index_bytes_from_map(
     entries: &BTreeMap<BString, IndexInfo>,
     format: ObjectFormat,
 ) -> Result<Vec<u8>> {

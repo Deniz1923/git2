@@ -15,7 +15,9 @@ use gix::prelude::Find;
 use crate::object::{GitOid, ObjectFormat, ObjectKind, RawObject, hash_object_in};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::pathspec::{Pathspec, looks_like_pathspec, resolve_literal_args};
-use crate::recovery::{CapturePolicy, ContentId, FileKind, RecoveryStore, View, check_view_size};
+use crate::recovery::{
+    CapturePolicy, ContentId, FileKind, FileRecord, RecoveryStore, View, check_view_size,
+};
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
 use crate::reset::serialize_index;
 use crate::restore::{
@@ -1057,7 +1059,7 @@ fn rebuild_staged_index(
     serialize_index(&mut next, format)
 }
 
-type PendingBlobMap = BTreeMap<GitOid, (ContentId, Vec<u8>)>;
+pub(crate) type PendingBlobMap = BTreeMap<GitOid, (ContentId, Vec<u8>)>;
 
 fn collect_missing_blobs(staged: &BTreeMap<BString, PreparedBlob>) -> PendingBlobMap {
     let mut new_blobs = BTreeMap::new();
@@ -1103,25 +1105,58 @@ fn persist_stage_view(
     decoded_index: &gix::index::State,
     new_blobs: &PendingBlobMap,
 ) -> Result<ContentId> {
+    persist_view_with_blobs(
+        store,
+        objects,
+        live_view,
+        Some(new_index_bytes),
+        Some(decoded_index),
+        new_blobs,
+        &live_view.files,
+        &[],
+    )
+}
+
+/// Persist a view whose index and worktree files may introduce new Git blobs.
+///
+/// `new_blobs` maps a staged blob OID to its canonical loose-object bytes so the view can retain
+/// content that is not in the object database yet; the pending plan rehydrates it before writing
+/// the index. `cas_writes` adds any new worktree payloads referenced by `files`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn persist_view_with_blobs(
+    store: &RecoveryStore,
+    objects: &ObjectStore,
+    live_view: &View,
+    new_index_bytes: Option<&[u8]>,
+    decoded_index: Option<&gix::index::State>,
+    new_blobs: &PendingBlobMap,
+    files: &[FileRecord],
+    cas_writes: &[Vec<u8>],
+) -> Result<ContentId> {
     let known = known_cas_for_view(live_view);
+    for payload in cas_writes {
+        retention::persist_cas_with_known(store, payload, &known)?;
+    }
     let mut staged_cas_map = BTreeMap::new();
     for (&oid, (expected_content, canonical)) in new_blobs {
         let written = retention::persist_cas_with_known(store, canonical, &known)?;
         debug_assert_eq!(written, *expected_content);
         staged_cas_map.insert(oid, written);
     }
-    let index_id = retention::persist_cas_with_known(store, new_index_bytes, &known)?;
+    let index_id = new_index_bytes
+        .map(|bytes| retention::persist_cas_with_known(store, bytes, &known))
+        .transpose()?;
     let roots = retention::roots(
         live_view.head.as_slice(),
         &live_view.refs,
-        Some(decoded_index),
+        decoded_index,
         objects.object_format(),
     )?;
     check_view_size(
         live_view.head.len(),
         &live_view.refs,
-        true,
-        live_view.files.iter().map(|file| file.path.len()),
+        index_id.is_some(),
+        files.iter().map(|file| file.path.len()),
         roots.len(),
     )?;
     let retained_objects =
@@ -1129,15 +1164,15 @@ fn persist_stage_view(
     check_view_size(
         live_view.head.len(),
         &live_view.refs,
-        true,
-        live_view.files.iter().map(|file| file.path.len()),
+        index_id.is_some(),
+        files.iter().map(|file| file.path.len()),
         retained_objects.len(),
     )?;
     let view = View {
         head: live_view.head.clone(),
         refs: live_view.refs.clone(),
-        index: Some(index_id),
-        files: live_view.files.clone(),
+        index: index_id,
+        files: files.to_vec(),
         retained_objects,
         object_format: objects.object_format(),
     };

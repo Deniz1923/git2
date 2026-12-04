@@ -47,6 +47,8 @@ pub mod object;
 #[cfg(unix)]
 pub mod oplog;
 #[cfg(unix)]
+pub mod patch;
+#[cfg(unix)]
 pub mod patches;
 #[cfg(unix)]
 pub mod paths;

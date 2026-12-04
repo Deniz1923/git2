@@ -251,12 +251,12 @@ pub(crate) struct RewriteInfo {
 
 #[derive(Debug, Clone)]
 pub(crate) struct LineHunk {
-    before_start: u32,
+    pub(crate) before_start: u32,
     before_len: u32,
-    after_start: u32,
+    pub(crate) after_start: u32,
     after_len: u32,
-    lines: Vec<(DiffLineKind, Vec<u8>)>,
-    function: Option<Vec<u8>>,
+    pub(crate) lines: Vec<(DiffLineKind, Vec<u8>)>,
+    pub(crate) function: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -700,19 +700,17 @@ fn split_lines(data: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Git's default function-context rule: the nearest earlier line starting with a letter, `_`, or
+/// `$`, cut to 80 bytes and right-trimmed.
 fn function_context(lines: &[Vec<u8>], before_line: usize) -> Option<Vec<u8>> {
-    let mut index = before_line.min(lines.len());
-    while index > 0 {
-        index -= 1;
-        let line = &lines[index];
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
-        let content = line.strip_suffix(b"\r").unwrap_or(line);
-        if content.is_empty() || content[0].is_ascii_whitespace() {
-            continue;
-        }
-        return Some(content.to_vec());
-    }
-    None
+    lines[..before_line.min(lines.len())]
+        .iter()
+        .rev()
+        .find(|line| {
+            line.first()
+                .is_some_and(|&byte| byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$')
+        })
+        .map(|line| line[..line.len().min(80)].trim_ascii_end().to_vec())
 }
 
 fn align_parent(old: &[u8], new: &[u8]) -> ParentAlignment {
@@ -962,13 +960,13 @@ pub(crate) fn report_from_patches(patches: &[PreparedPatch<'_>]) -> DiffStatRepo
     }
 }
 
-struct AttrResolver<'repo> {
+pub(crate) struct AttrResolver<'repo> {
     repo: &'repo gix::Repository,
     stack: Option<gix::worktree::Stack>,
 }
 
 impl<'repo> AttrResolver<'repo> {
-    fn new(repo: &'repo gix::Repository, index: &gix::index::State) -> Self {
+    pub(crate) fn new(repo: &'repo gix::Repository, index: &gix::index::State) -> Self {
         let stack = repo
             .attributes_only(
                 index,
@@ -1042,7 +1040,7 @@ fn collect_sides(
     Ok((old, new))
 }
 
-fn read_index(meta: &CheckedRoot, format: ObjectFormat) -> Result<gix::index::State> {
+pub(crate) fn read_index(meta: &CheckedRoot, format: ObjectFormat) -> Result<gix::index::State> {
     let Some(bytes) = meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
         return Ok(gix::index::State::new(format.to_gix()));
     };
@@ -1051,7 +1049,7 @@ fn read_index(meta: &CheckedRoot, format: ObjectFormat) -> Result<gix::index::St
     Ok(index)
 }
 
-fn index_side(
+pub(crate) fn index_side(
     reader: &mut BoundedReader,
     index: &gix::index::State,
     specs: &Pathspec,
@@ -1110,7 +1108,7 @@ fn gitlink_file(oid: GitOid) -> SideFile {
     }
 }
 
-fn worktree_side(
+pub(crate) fn worktree_side(
     repo: &LocalRepository,
     reader: &mut BoundedReader,
     index: &gix::index::State,
@@ -1183,7 +1181,7 @@ fn read_worktree_entry(
     }
 }
 
-fn head_tree(
+pub(crate) fn head_tree(
     meta: &CheckedRoot,
     reader: &mut BoundedReader,
     specs: &Pathspec,
@@ -1215,7 +1213,7 @@ fn head_tree(
     tree_entries(tree, reader, specs, attributes)
 }
 
-fn tree_for_revision(
+pub(crate) fn tree_for_revision(
     repo: &LocalRepository,
     reader: &mut BoundedReader,
     rev: &str,
@@ -1441,11 +1439,23 @@ fn build_patch<'a>(
     })
 }
 
-fn side_is_binary(file: Option<&SideFile>) -> bool {
+pub(crate) fn side_is_binary(file: Option<&SideFile>) -> bool {
     file.is_some_and(|file| {
         file.binary
             .unwrap_or_else(|| file.data.iter().take(8000).any(|&byte| byte == 0))
     })
+}
+
+/// Collect hunks with three lines of context, using the algorithm and boundaries [`diff`] renders.
+pub(crate) fn collect_hunks(old: &[u8], new: &[u8]) -> Result<Vec<LineHunk>> {
+    let options = PatchOptions {
+        renames: RewriteMode::Off,
+        rename_threshold: None,
+        copy_threshold: None,
+        unified: 3,
+        algorithm: DiffAlgorithm::Myers,
+    };
+    Ok(compute_line_hunks(old, new, &options)?.0)
 }
 
 fn compute_line_hunks(
@@ -2476,7 +2486,7 @@ fn extend_mode(out: &mut Vec<u8>, mode: u32) {
     out.extend_from_slice(format!("{mode:o}").as_bytes());
 }
 
-fn quoted_two(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+pub(crate) fn quoted_two(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     let mut combined = Vec::with_capacity(prefix.len() + path.len());
     combined.extend_from_slice(prefix);
     combined.extend_from_slice(path);
@@ -2487,7 +2497,7 @@ fn extend_quoted_two(out: &mut Vec<u8>, prefix: &[u8], path: &[u8]) {
     out.extend_from_slice(&quoted_two(prefix, path));
 }
 
-fn quoted_file_label(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+pub(crate) fn quoted_file_label(prefix: &[u8], path: &[u8]) -> Vec<u8> {
     let mut out = quoted_two(prefix, path);
     if out.contains(&b' ') {
         out.push(b'\t');

@@ -37,6 +37,8 @@ mod log_rich_cli;
 mod mv_cli;
 #[cfg(unix)]
 mod network_cli;
+#[cfg(unix)]
+mod patch_mode_cli;
 mod patches_cli;
 #[cfg(unix)]
 mod plumbing_cli;

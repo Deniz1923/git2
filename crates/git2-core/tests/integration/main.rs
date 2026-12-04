@@ -37,6 +37,8 @@ mod mv;
 mod network;
 mod object_interop;
 #[cfg(unix)]
+mod patch_mode;
+#[cfg(unix)]
 mod patches;
 #[cfg(unix)]
 mod pathspec;

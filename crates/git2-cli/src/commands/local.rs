@@ -292,17 +292,66 @@ pub(crate) fn run_reset(soft: bool, _mixed: bool, hard: bool, commit: &str) -> a
 }
 
 #[cfg(unix)]
-pub(crate) fn run_add(all: bool, paths: &[OsString]) -> anyhow::Result<()> {
+pub(crate) fn run_add(all: bool, patch: bool, paths: &[OsString]) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    if patch {
+        return run_add_patch(&repository, &cwd, paths);
+    }
     let outcome =
         run_add_apply(&repository, &cwd, all, paths).context("could not stage changes")?;
     println!(
         "staged {} entries (removed {}) at view {} as operation {}",
         outcome.staged_count, outcome.removed_count, outcome.after_view, outcome.operation_id
     );
+    Ok(())
+}
+
+#[cfg(all(unix, debug_assertions))]
+fn run_add_patch(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    paths: &[OsString],
+) -> anyhow::Result<()> {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    git2_core::patch::add_with_hook(
+        repository,
+        cwd,
+        paths,
+        &git2_core::editor::EditorEnv::from_process(),
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+        test_failpoint_hook(),
+    )
+    .context("could not stage hunks")?;
+    Ok(())
+}
+
+#[cfg(all(unix, not(debug_assertions)))]
+fn run_add_patch(
+    repository: &LocalRepository,
+    cwd: &std::path::Path,
+    paths: &[OsString],
+) -> anyhow::Result<()> {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    git2_core::patch::add_with_hook(
+        repository,
+        cwd,
+        paths,
+        &git2_core::editor::EditorEnv::from_process(),
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+        |_| Ok(()),
+    )
+    .context("could not stage hunks")?;
     Ok(())
 }
 
@@ -1004,6 +1053,7 @@ fn forward_checkout_paths(head: &[OsString], paths: &[OsString]) -> anyhow::Resu
             view: None,
             staged: false,
             worktree: true,
+            patch: false,
             source: None,
             dry_run: false,
             json: false,
@@ -1022,6 +1072,7 @@ fn forward_checkout_paths(head: &[OsString], paths: &[OsString]) -> anyhow::Resu
                 view: None,
                 staged: true,
                 worktree: true,
+                patch: false,
                 source: Some(source.to_owned()),
                 dry_run: false,
                 json: false,
