@@ -472,6 +472,7 @@ pub(crate) fn run_git_passthrough_unrestricted(cwd: &Path, args: &[OsString]) ->
 /// overrides added later win) and any explicit `GIT_DIR`/`GIT_WORK_TREE`.
 fn git_command() -> Command {
     let mut cmd = Command::new("git");
+    crate::context::anchor_inherited_git_environment(&mut cmd);
     let context = crate::context::global();
     for entry in context.config_overrides() {
         let argument = entry.as_argument();

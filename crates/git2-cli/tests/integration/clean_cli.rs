@@ -63,6 +63,82 @@ fn init_adopted() -> tempfile::TempDir {
 }
 
 #[test]
+fn exclude_all_pathspec_matches_nothing() {
+    let directory = init_adopted();
+    fs::write(directory.path().join("u1.txt"), b"u1\n").unwrap();
+    fs::create_dir(directory.path().join("ud")).unwrap();
+    fs::write(directory.path().join("ud/u2.txt"), b"u2\n").unwrap();
+
+    let expected = git(
+        directory.path(),
+        &["clean", "-n", "-d", "--", ":(exclude)."],
+    );
+    assert_eq!(
+        stdout(&git2(
+            directory.path(),
+            &["clean", "-n", "-d", "--", ":(exclude)."],
+            None
+        )),
+        expected
+    );
+
+    let applied = git2(
+        directory.path(),
+        &["clean", "-f", "-d", "--", ":(exclude)."],
+        None,
+    );
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(String::from_utf8_lossy(&applied.stderr).is_empty());
+    assert!(directory.path().join("u1.txt").exists());
+    assert!(directory.path().join("ud/u2.txt").exists());
+}
+
+#[test]
+fn without_d_never_targets_an_untracked_directory_by_wildcard() {
+    let directory = init_adopted();
+    fs::create_dir(directory.path().join("logs.txt")).unwrap();
+    fs::write(directory.path().join("logs.txt/keep.me"), b"keep\n").unwrap();
+    fs::write(directory.path().join("u.txt"), b"u\n").unwrap();
+
+    let expected = git(directory.path(), &["clean", "-n", "--", "*.txt"]);
+    let actual = stdout(&git2(
+        directory.path(),
+        &["clean", "-n", "--", "*.txt"],
+        None,
+    ));
+    assert_eq!(actual, expected);
+    assert!(!actual.contains("logs.txt/"), "{actual:?}");
+
+    let applied = git2(directory.path(), &["clean", "-f", "--", "*.txt"], None);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(directory.path().join("logs.txt/keep.me").exists());
+    assert!(!directory.path().join("u.txt").exists());
+}
+
+#[test]
+fn pathspec_inside_an_untracked_directory_targets_it_like_git() {
+    let directory = init_adopted();
+    fs::create_dir(directory.path().join("logs.txt")).unwrap();
+    fs::write(directory.path().join("logs.txt/keep.me"), b"keep\n").unwrap();
+
+    let expected = git(directory.path(), &["clean", "-n", "--", "logs.txt/*"]);
+    let actual = stdout(&git2(
+        directory.path(),
+        &["clean", "-n", "--", "logs.txt/*"],
+        None,
+    ));
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn dry_run_is_the_default_and_f_switches_to_removal() {
     let directory = init_adopted();
     fs::write(directory.path().join("loose.txt"), b"loose\n").unwrap();

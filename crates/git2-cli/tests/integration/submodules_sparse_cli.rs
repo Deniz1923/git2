@@ -156,6 +156,23 @@ fn digest(path: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
 }
 
 #[test]
+fn checkout_of_an_unrelated_path_ignores_unselected_submodule_gitlinks() {
+    let (_dir, sub) = submodule_fixture();
+    let superproject = sub.parent().unwrap();
+    ok(superproject, &["adopt"]);
+    fs::write(superproject.join("root.txt"), b"changed\n").unwrap();
+
+    let output = git2(superproject, &["checkout", "HEAD", "--", "root.txt"]);
+    assert!(
+        output.status.success(),
+        "checkout of root.txt failed because an unselected submodule exists: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(superproject.join("root.txt")).unwrap(), b"root\n");
+    git(superproject, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
 fn cli_gitlink_status_add_commit_diff_show_reset_undo() {
     let (_dir, sub) = submodule_fixture();
     let superproject = sub.parent().unwrap();
