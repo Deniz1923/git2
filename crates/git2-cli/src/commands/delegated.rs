@@ -664,7 +664,7 @@ fn report_apply(outcome: &DelegateOutcome) -> anyhow::Result<()> {
                 let mut stderr = io::stderr().lock();
                 writeln!(
                     stderr,
-                    "Run `git2 recover --rollback` to undo, or resolve the conflicts and run `git2 recover` to finalize."
+                    "Run `git2 recover --rollback` to undo, or stage resolutions with `git2 add <path>` and run `git2 recover` to finalize."
                 )?;
             }
             std::process::exit(1);
@@ -696,7 +696,7 @@ fn report_am(outcome: &DelegateOutcome) -> anyhow::Result<()> {
                 let mut stderr = io::stderr().lock();
                 writeln!(
                     stderr,
-                    "Resolve them with `git add <path>`, then run `git2 am --continue`; run `git2 am --skip` to drop this patch; or run `git2 am --abort` to restore view {}",
+                    "Resolve them with `git2 add <path>`, then run `git2 am --continue`; run `git2 am --skip` to drop this patch; or run `git2 am --abort` to restore view {}",
                     outcome.before_view
                 )?;
             }
@@ -801,7 +801,7 @@ fn report_history(outcome: &HistoryOutcome, detail: &str, json: bool) -> anyhow:
                 }
                 writeln!(
                     stderr,
-                    "Resolve them with `git add <path>`, then run `git2 {} --continue`; or run `git2 {} --abort` to restore view {}",
+                    "Resolve them with `git2 add <path>`, then run `git2 {} --continue`; or run `git2 {} --abort` to restore view {}",
                     outcome.kind, outcome.kind, outcome.before_view
                 )?;
             }

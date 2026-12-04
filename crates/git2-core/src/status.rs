@@ -7,7 +7,8 @@ use std::path::Path;
 use bstr::BString;
 
 use crate::pathspec::Pathspec;
-use crate::repository::LocalRepository;
+use crate::recovery::MAX_CAS_BYTES;
+use crate::repository::{LocalRepository, decode_index_in};
 use crate::{Error, Result};
 
 /// One side of a two-column Git status entry.
@@ -40,6 +41,54 @@ impl StatusCode {
     }
 }
 
+/// Git's two-letter unmerged status for one path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictCode {
+    /// Both sides deleted the path (`DD`).
+    BothDeleted,
+    /// Added by us (`AU`).
+    AddedByUs,
+    /// Deleted by them (`UD`).
+    DeletedByThem,
+    /// Added by them (`UA`).
+    AddedByThem,
+    /// Deleted by us (`DU`).
+    DeletedByUs,
+    /// Both sides added the path (`AA`).
+    BothAdded,
+    /// Both sides modified the path (`UU`).
+    BothModified,
+}
+
+impl ConflictCode {
+    /// Return the two porcelain-v1 bytes for this conflict.
+    #[must_use]
+    pub const fn as_bytes(self) -> &'static [u8; 2] {
+        match self {
+            Self::BothDeleted => b"DD",
+            Self::AddedByUs => b"AU",
+            Self::DeletedByThem => b"UD",
+            Self::AddedByThem => b"UA",
+            Self::DeletedByUs => b"DU",
+            Self::BothAdded => b"AA",
+            Self::BothModified => b"UU",
+        }
+    }
+
+    fn from_stage_mask(mask: u8) -> Option<Self> {
+        Some(match mask {
+            1 => Self::BothDeleted,
+            2 => Self::AddedByUs,
+            3 => Self::DeletedByThem,
+            4 => Self::AddedByThem,
+            5 => Self::DeletedByUs,
+            6 => Self::BothAdded,
+            7 => Self::BothModified,
+            _ => return None,
+        })
+    }
+}
+
 /// Status for one byte-safe repository-relative path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusEntry {
@@ -51,6 +100,8 @@ pub struct StatusEntry {
     /// `path` is always the destination (current) path. This is `None` for every
     /// other change type.
     pub source_path: Option<BString>,
+    /// Git's two-letter unmerged status when the index has conflict stages.
+    pub conflict: Option<ConflictCode>,
 }
 
 /// Options controlling rename detection for [`LocalRepository::status_with_options`].
@@ -106,6 +157,22 @@ impl RepositoryStatus {
         let mut output = Vec::new();
         let terminator = if nul_terminated { 0 } else { b'\n' };
         for entry in &self.entries {
+            if let Some(conflict) = entry.conflict {
+                let code = conflict.as_bytes();
+                if let Some(palette) = palette {
+                    crate::color::Palette::paint(&mut output, &palette.status_changed, code);
+                } else {
+                    output.extend_from_slice(code);
+                }
+                output.push(b' ');
+                if nul_terminated {
+                    output.extend_from_slice(entry.path.as_ref());
+                } else {
+                    quote_c_style(entry.path.as_ref(), &mut output);
+                }
+                output.push(terminator);
+                continue;
+            }
             if entry.staged.is_none() && entry.worktree == Some(StatusCode::Untracked) {
                 let letter = b"??";
                 if let Some(palette) = palette {
@@ -271,6 +338,7 @@ impl LocalRepository {
                             staged: Some(StatusCode::Deleted),
                             worktree: None,
                             source_path: None,
+                            conflict: None,
                         });
                     }
                 }
@@ -279,6 +347,7 @@ impl LocalRepository {
         Ok(RepositoryStatus { entries })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn status_lines(
         &self,
         options: StatusOptions,
@@ -377,6 +446,27 @@ impl LocalRepository {
             }
         }
         let mut entries: Vec<StatusEntry> = entries.into_values().collect();
+        let conflicts = self.conflict_codes()?;
+        for (path, code) in conflicts {
+            let entry = entries
+                .iter_mut()
+                .find(|entry| entry.path.as_slice() == path.as_slice());
+            match entry {
+                Some(entry) => {
+                    entry.conflict = Some(code);
+                    entry.staged = None;
+                    entry.worktree = None;
+                    entry.source_path = None;
+                }
+                None => entries.push(StatusEntry {
+                    path: BString::from(path),
+                    staged: None,
+                    worktree: None,
+                    source_path: None,
+                    conflict: Some(code),
+                }),
+            }
+        }
         entries.sort_by(|left, right| {
             let left_untracked =
                 left.staged.is_none() && left.worktree == Some(StatusCode::Untracked);
@@ -388,6 +478,28 @@ impl LocalRepository {
         });
         Ok(RepositoryStatus { entries })
     }
+
+    /// Read unmerged index stages into Git's two-letter conflict codes.
+    fn conflict_codes(&self) -> Result<BTreeMap<Vec<u8>, ConflictCode>> {
+        let meta = self.meta_root()?;
+        let Some(bytes) = meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
+            return Ok(BTreeMap::new());
+        };
+        let index = decode_index_in(&bytes, self.object_format())?;
+        let mut masks = BTreeMap::<Vec<u8>, u8>::new();
+        for entry in index.entries() {
+            let stage = entry.stage_raw();
+            if stage == 0 {
+                continue;
+            }
+            let bit = 1_u8 << (stage.saturating_sub(1).min(2));
+            *masks.entry(entry.path(&index).to_vec()).or_default() |= bit;
+        }
+        Ok(masks
+            .into_iter()
+            .filter_map(|(path, mask)| ConflictCode::from_stage_mask(mask).map(|code| (path, code)))
+            .collect())
+    }
 }
 
 fn entry_for(entries: &mut BTreeMap<Vec<u8>, StatusEntry>, path: Vec<u8>) -> &mut StatusEntry {
@@ -396,6 +508,7 @@ fn entry_for(entries: &mut BTreeMap<Vec<u8>, StatusEntry>, path: Vec<u8>) -> &mu
         staged: None,
         worktree: None,
         source_path: None,
+        conflict: None,
     })
 }
 
@@ -412,12 +525,14 @@ mod tests {
                     staged: Some(StatusCode::Modified),
                     worktree: Some(StatusCode::Deleted),
                     source_path: None,
+                    conflict: None,
                 },
                 StatusEntry {
                     path: BString::from("new"),
                     staged: None,
                     worktree: Some(StatusCode::Untracked),
                     source_path: None,
+                    conflict: None,
                 },
             ],
         };
@@ -432,6 +547,7 @@ mod tests {
                 staged: Some(StatusCode::Renamed),
                 worktree: Some(StatusCode::Modified),
                 source_path: Some(BString::from("old\tname.txt")),
+                conflict: None,
             }],
         };
         assert_eq!(

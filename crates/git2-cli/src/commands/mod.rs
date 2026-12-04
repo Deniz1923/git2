@@ -73,16 +73,57 @@ pub(crate) fn ensure_no_pending() -> anyhow::Result<()> {
             phase_label(summary.phase),
             String::from_utf8_lossy(summary.command.as_ref()),
         );
-        // Native mutations are refused while a delegated rebase owns the worktree/index. The
-        // interactive workflow still needs an amend, so point at the Git command Git itself
-        // expects while stopped at an `edit` todo entry.
-        if summary.phase == PendingPhase::Delegated && summary.command.starts_with(b"rebase") {
+        // A stopped delegated operation is resolved with the same command family, not by
+        // replaying the whole journal. Native mutations stay refused, but the hint must name the
+        // step that actually finishes it.
+        if summary.phase == PendingPhase::Delegated && summary.conflict_state {
+            let kind = summary
+                .command
+                .split(|byte| *byte == b' ')
+                .next()
+                .map(String::from_utf8_lossy)
+                .unwrap_or_default();
+            message = format!(
+                "a stopped `{kind}` operation is in progress; stage resolutions with `git2 add <path>` and run `git2 {kind} --continue`, or restore the previous state with `git2 {kind} --abort`"
+            );
+        } else if summary.phase == PendingPhase::Delegated && summary.command.starts_with(b"rebase")
+        {
             message.push_str(
-                "; to amend the current commit during an interactive rebase stop, use `git commit --amend`",
+                "; to amend the current commit during an interactive rebase stop, use `git2 commit --amend`",
             );
         }
         return Err(CoreError::PendingTransaction(Box::new(PendingDetails {
             message,
+            tx_id: Some(summary.tx_id.to_hex()),
+            phase: Some(phase_label(summary.phase).to_owned()),
+            before_view: Some(summary.before_view.to_hex()),
+            conflict_state: summary.conflict_state,
+        }))
+        .into());
+    }
+    Ok(())
+}
+
+/// Refuse pending work for read-only commands, except a stopped delegated operation.
+///
+/// Read-only commands must remain usable to inspect conflicts, but a native journal in any phase
+/// still owns the index and worktree and must be reconciled first.
+#[cfg(unix)]
+pub(crate) fn ensure_no_pending_read_only() -> anyhow::Result<()> {
+    if let Ok(recovery) = RecoveryRepository::open(".")
+        && let Some(summary) =
+            transaction::pending(&recovery).context("could not inspect pending transaction")?
+    {
+        if summary.phase == PendingPhase::Delegated && summary.conflict_state {
+            return Ok(());
+        }
+        return Err(CoreError::PendingTransaction(Box::new(PendingDetails {
+            message: format!(
+                "a pending transaction {} ({}) exists for {}; run `git2 recover --status` or `git2 recover` first",
+                summary.tx_id,
+                phase_label(summary.phase),
+                String::from_utf8_lossy(summary.command.as_ref()),
+            ),
             tx_id: Some(summary.tx_id.to_hex()),
             phase: Some(phase_label(summary.phase).to_owned()),
             before_view: Some(summary.before_view.to_hex()),

@@ -220,6 +220,8 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 
 **Consequences:** No native merge engine is required (consistent with D013/D018). Conflict state is auditable via `recover --status` and recoverable via `recover` or `recover --rollback`. Revision arguments are UTF-8 strings while conflicting file paths remain raw bytes. Local commands still need no installed `git`; delegated history commands do.
 
+2026-12-04: A stopped operation is now inspectable and resolvable without leaving git2. Read-only commands use a separate `discover_read_only` handle that tolerates the in-progress markers and unmerged index stages; journaled mutations keep the strict handle. `add`, `rm`, and `commit` run inside the original `pending/delegated` record in the caller's directory, so `before_view` and `--abort` semantics are unchanged and no extra oplog operation is appended; a commit that clears the merge/cherry-pick/revert markers finalizes the record exactly like `--continue`. Foreign Git-started operations allow only `add`.
+
 ## D022 — explicit `redo`, short ID prefixes, and strict non-HEAD divergence policy
 
 **Context:** Double `undo` was the only way to redo, full 64-hex IDs were awkward to type, and an `undo` that silently merged or discarded user changes after an external edit would violate the non-destructive guarantee. These were open M14 decisions.

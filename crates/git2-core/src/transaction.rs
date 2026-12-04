@@ -46,7 +46,7 @@ pub(crate) use self::codec::{
 use self::codec::{LockOwner, encode_plan};
 pub(crate) use self::delegated::{
     DelegatedExit, capture_pseudo_state, has_git_conflict_state, run_delegated_continue_with_hook,
-    run_delegated_with_hook, write_pseudo_state,
+    run_delegated_step_with_hook, run_delegated_with_hook, write_pseudo_state,
 };
 use self::delegated::{recover_delegated, rollback_delegated};
 

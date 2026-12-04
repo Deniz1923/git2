@@ -478,7 +478,7 @@ pub(crate) fn run_recover(status: bool, rollback: bool, json: bool) -> anyhow::R
         println!("operation: {}", summary.operation_id);
         if summary.conflict_state {
             println!(
-                "conflict state: present (resolve in Git and run `git2 recover`, or abort with `git2 recover --rollback`)"
+                "conflict state: present (stage resolutions with `git2 add <path>`, then run `git2 recover` or the matching `--continue`; abort with `git2 recover --rollback`)"
             );
         }
         return Ok(());
@@ -563,10 +563,10 @@ pub(crate) fn run_oplog(args: &OplogArgs) -> anyhow::Result<()> {
         }
         recovery.store().clone()
     } else {
-        let repository = LocalRepository::discover(".")
+        let repository = LocalRepository::discover_read_only(".")
             .context("could not open this supported Git repository")?;
         repository
-            .import_external_changes()
+            .import_external_changes_if_safe()
             .context("could not import changes made outside git2")?;
         RecoveryStore::open(repository.git_dir()).context("repository is not adopted")?
     };
@@ -586,7 +586,7 @@ pub(crate) fn run_oplog(args: &OplogArgs) -> anyhow::Result<()> {
         ));
         return Ok(());
     }
-    let color_repository = LocalRepository::discover(".").ok();
+    let color_repository = LocalRepository::discover_read_only(".").ok();
     let enabled = crate::color::resolve_color(
         args.color,
         args.no_color,

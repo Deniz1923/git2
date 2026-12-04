@@ -722,17 +722,23 @@ Only full object IDs are accepted (40 hex for SHA-1, 64 hex for SHA-256).
 
 ## Delegated history commands (require installed `git`)
 
-These commands validate preconditions locally, import external changes, write `pending/delegated` with redacted command text, then delegate the conflict-prone work to installed `git` with strict argv, `-c protocol.ext.allow=never`, and non-interactive editors (`GIT_EDITOR=true`, `GIT_SEQUENCE_EDITOR=true`, `GIT_MERGE_AUTOEDIT=no`) unless an interactive rebase inherits them. The child runs in the caller's directory where relative operands matter (submodule and patch commands); history commands take revisions and run at the repository root. A clean result captures an after-view and appends one undoable `git2:<kind> ...` operation. A conflict leaves the pending record active, prints the unmerged paths as raw bytes on standard error with next steps, and **exits 1**:
+These commands validate preconditions locally, import external changes, write `pending/delegated` with redacted command text, then delegate the conflict-prone work to installed `git` with strict argv, `-c protocol.ext.allow=never`, and non-interactive editors (`GIT_EDITOR=true`, `GIT_SEQUENCE_EDITOR=true`, `GIT_MERGE_AUTOEDIT=no`) unless an interactive rebase inherits them. The child runs in the caller's directory where relative operands matter (submodule, patch, and conflict-resolution commands); history commands take revisions and run at the repository root. A clean result captures an after-view and appends one undoable `git2:<kind> ...` operation. A conflict leaves the pending record active, prints the unmerged paths as raw bytes on standard error with next steps, and **exits 1**:
 
 ```text
 <kind> <detail> stopped with conflicts in:
   <unmerged path bytes>
-Resolve them with `git add <path>`, then run `git2 <kind> --continue`; or run `git2 <kind> --abort` to restore view <64-hex>
+Resolve them with `git2 add <path>`, then run `git2 <kind> --continue`; or run `git2 <kind> --abort` to restore view <64-hex>
 ```
 
-Resolve with `git add` and run `--continue`, or discard with `--abort`. `--continue` reuses the original pending record so the finished operation keeps the original `before_view`; `--abort` restores that view byte-for-byte (including dirty untracked files) without calling the matching `git ... --abort`. Aborting after a staged conflict resolution (`git add`, which creates a `REUC` extension) is supported: the index is normalized to the captured raw bytes before any in-progress file is removed, so the abort cannot get stuck. Rerere data under `rr-cache/` is preserved, `REBASE_HEAD` and other transient markers are removed, and pre-existing `ORIG_HEAD` / `FETCH_HEAD` bytes are restored. `git2 recover --status` shows `phase: delegated` and `conflict state: present`; `git2 recover` finalizes a Git-resolved conflict as one operation and `git2 recover --rollback` restores the pre-command view with the same safeguards.
+Resolve with `git2 add` and run `--continue`, or discard with `--abort`. `--continue` reuses the original pending record so the finished operation keeps the original `before_view`; `--abort` restores that view byte-for-byte (including dirty untracked files) without calling the matching `git ... --abort`. Aborting after a staged conflict resolution (`git2 add`, which creates a `REUC` extension) is supported: the index is normalized to the captured raw bytes before any in-progress file is removed, so the abort cannot get stuck. Rerere data under `rr-cache/` is preserved, `REBASE_HEAD` and other transient markers are removed, and pre-existing `ORIG_HEAD` / `FETCH_HEAD` bytes are restored. `git2 recover --status` shows `phase: delegated` and `conflict state: present`; `git2 recover` finalizes a Git-resolved conflict as one operation and `git2 recover --rollback` restores the pre-command view with the same safeguards.
 
-All four require an adopted repository with no active git2 pending record and no foreign in-progress Git merge/rebase/cherry-pick/revert/sequencer state. Empty, NUL-containing, leading-dash, `ext::`, and private `refs/git2/` / `.git/git2` arguments are refused before mutation. Missing `git` on `PATH` is an explicit error.
+#### Working inside a stopped merge, rebase, cherry-pick, revert, or am
+
+Read-only inspection stays native and needs no adoption: `status` (including Git's `UU`, `AA`, `DU`, `UD`, `AU`, `UA`, and `DD` porcelain codes), `diff` (combined `diff --cc` output, `* Unmerged path`, `--staged`, `--name-only`, `--name-status`, and `--stat`), `log`, `show`, `branch`/`tag` listing, and `oplog`. A native journal in `Prepared`/`Applying`/`Finalizing` is still refused; only a stopped `pending/delegated` record is inspectable.
+
+`git2 add <pathspec>...` and `git2 add -A` run `git add` inside the caller's directory. When git2 owns the stopped record, the original `before_view` stays active, `--abort` still restores the pre-operation state, and no extra oplog operation is appended. `git2 rm <pathspec>...` runs `git rm` inside the record but refuses to delete a conflicted file whose live bytes match no index stage (save the edits or use `--cached`). `git2 commit [-m ...] [--amend] [--no-edit]` runs `git commit`; completing a merge, cherry-pick, or revert finalizes the record exactly like `--continue`, while a commit at an interactive rebase `edit` stop keeps the record active. Hooks follow the same policy as `--continue` (Git runs them; `--no-verify` skips). When ordinary Git started the operation, `add` is a direct `git add` passthrough; `rm` and `commit` refuse with a hint to finish with the tool that started it.
+
+`restore`, `checkout`, `switch`, `reset`, `stash`, `clean`, `mv`, `add -p`, and every other mutating command remain refused with the next `git2 add` / `--continue` / `--abort` step. Empty, NUL-containing, leading-dash, `ext::`, and private `refs/git2/` / `.git/git2` arguments are refused before mutation. Missing `git` on `PATH` is an explicit error.
 
 ### `git2 merge`
 
@@ -759,8 +765,8 @@ Runs a rebase through installed Git. A non-interactive rebase with no `-i` behav
 
 Interactive stops are explicit:
 
-- a conflict prints the raw unmerged paths, keeps `pending/delegated` active, and exits 1; resolve in Git and run `--continue`, or run `--abort`;
-- an `edit` (or `break`) stop exits 0 like Git, keeps the pending record and `.git/rebase-merge/`, and `--continue` resumes; native `git2 commit --amend` is refused during the stop with a hint to use `git commit --amend`;
+- a conflict prints the raw unmerged paths, keeps `pending/delegated` active, and exits 1; stage resolutions with `git2 add` and run `--continue`, or run `--abort`;
+- an `edit` (or `break`) stop exits 0 like Git, keeps the pending record and `.git/rebase-merge/`, and `--continue` resumes; `git2 commit --amend` works during the stop and keeps the record active;
 - `--skip` drops the current patch and continues;
 - `--edit-todo` opens the sequence editor and keeps the pending rebase; it prints that the rebase is still active;
 - `--abort` restores the exact pre-rebase view, including untracked files, without running `git rebase --abort`;
@@ -786,7 +792,7 @@ git2 revert --continue
 git2 revert --abort
 ```
 
-Reverts commits in the same delegated transaction. Conflicts offer `git add` / `git rm` followed by `--continue`, or `--abort`.
+Reverts commits in the same delegated transaction. Conflicts offer `git2 add` / `git2 rm` followed by `--continue`, or `--abort`.
 
 ## Patch commands (`apply`, `format-patch`, `am`)
 
