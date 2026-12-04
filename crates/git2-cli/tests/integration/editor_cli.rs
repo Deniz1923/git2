@@ -26,8 +26,9 @@ fn git2(directory: &Path, arguments: &[&str]) -> Output {
     git2_isolated(directory, arguments, &[])
 }
 
-fn git(directory: &Path, arguments: &[&str]) -> Output {
-    let output = Command::new("git")
+fn git_env(directory: &Path, arguments: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new("git");
+    command
         .args(arguments)
         .current_dir(directory)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -37,7 +38,11 @@ fn git(directory: &Path, arguments: &[&str]) -> Output {
         .env("GIT_COMMITTER_NAME", "Committer")
         .env("GIT_COMMITTER_EMAIL", "committer@example.invalid")
         .env("GIT_AUTHOR_DATE", "1700000000 +0000")
-        .env("GIT_COMMITTER_DATE", "1800000000 +0000")
+        .env("GIT_COMMITTER_DATE", "1800000000 +0000");
+    for &(name, value) in envs {
+        command.env(name, value);
+    }
+    let output = command
         .output()
         .expect("Git must be installed for CLI tests");
     assert!(
@@ -48,11 +53,29 @@ fn git(directory: &Path, arguments: &[&str]) -> Output {
     output
 }
 
-fn init_repo() -> tempfile::TempDir {
+fn git(directory: &Path, arguments: &[&str]) -> Output {
+    git_env(directory, arguments, &[])
+}
+
+fn commit_message(directory: &Path) -> Vec<u8> {
+    let raw = git(directory, &["cat-file", "commit", "HEAD"]).stdout;
+    let separator = raw
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .expect("commit has a message separator");
+    raw[separator + 2..].to_vec()
+}
+
+fn init_plain_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "--quiet", "-b", "main"]);
     git(dir.path(), &["config", "user.name", "Cfg"]);
     git(dir.path(), &["config", "user.email", "cfg@example.invalid"]);
+    dir
+}
+
+fn init_repo() -> tempfile::TempDir {
+    let dir = init_plain_repo();
     assert!(git2(dir.path(), &["adopt"]).status.success());
     dir
 }
@@ -292,6 +315,242 @@ fn cli_message_flags_and_template_copying() {
             .success()
     );
     git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn cli_commit_template_expands_home_and_aborts_when_unedited() {
+    let dir = init_repo();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("template.txt"), b"template message\n").unwrap();
+    fs::write(dir.path().join("f"), b"x\n").unwrap();
+    git(dir.path(), &["add", "f"]);
+    git(dir.path(), &["config", "commit.template", "~/template.txt"]);
+    let home = home.path().to_str().unwrap();
+
+    let untouched = git2_isolated(
+        dir.path(),
+        &["commit"],
+        &[("HOME", home), ("GIT_EDITOR", "true")],
+    );
+    assert!(!untouched.status.success());
+    assert!(
+        stderr(&untouched).contains("you did not edit the message"),
+        "{}",
+        stderr(&untouched)
+    );
+}
+
+#[test]
+fn cli_commit_template_matches_git_and_undoes() {
+    let real = init_plain_repo();
+    let ours = init_repo();
+    let tools = tempfile::tempdir().unwrap();
+    let template = tools.path().join("template.txt");
+    fs::write(&template, b"template message\n").unwrap();
+    for dir in [real.path(), ours.path()] {
+        fs::write(dir.join("f"), b"x\n").unwrap();
+        git(dir, &["add", "f"]);
+    }
+    for dir in [real.path(), ours.path()] {
+        assert!(
+            git(
+                dir,
+                &["config", "commit.template", template.to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+    }
+    let append = "#!/bin/sh\nprintf 'extra line\\n' >> \"$1\"\n";
+    let real_editor = script(tools.path(), "real-template.sh", append);
+    let our_editor = script(tools.path(), "our-template.sh", append);
+
+    git_env(
+        real.path(),
+        &["commit", "--quiet"],
+        &[("GIT_EDITOR", real_editor.to_str().unwrap())],
+    );
+    let committed = git2_isolated(
+        ours.path(),
+        &["commit"],
+        &[("GIT_EDITOR", our_editor.to_str().unwrap())],
+    );
+    assert!(committed.status.success(), "{}", stderr(&committed));
+    assert_eq!(
+        commit_message(ours.path()),
+        commit_message(real.path()),
+        "commit.template was ignored or cleaned differently"
+    );
+    git(ours.path(), &["fsck", "--full", "--strict"]);
+
+    let undo = git2(ours.path(), &["undo"]);
+    assert!(undo.status.success(), "{}", stderr(&undo));
+    assert!(
+        !Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(ours.path())
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "undo should remove the initial commit"
+    );
+}
+
+#[test]
+fn cli_commit_cleanup_config_and_default_match_git() {
+    let tools = tempfile::tempdir().unwrap();
+    let message = tools.path().join("message.txt");
+    fs::write(&message, b"  s  \n\n\nb\n# c\n").unwrap();
+    fs::write(
+        tools.path().join("scissors.txt"),
+        b"a\n# ------------------------ >8 ------------------------\nb\n",
+    )
+    .unwrap();
+    let cases: [(&str, &[&str], bool, &str); 8] = [
+        ("verbatim", &[], true, "message.txt"),
+        ("strip", &[], true, "message.txt"),
+        ("scissors", &[], true, "message.txt"),
+        ("scissors", &["-e"], true, "message.txt"),
+        ("verbatim", &["--cleanup=default"], true, "message.txt"),
+        ("verbatim", &["--cleanup=whitespace"], true, "message.txt"),
+        ("scissors", &[], false, "scissors.txt"),
+        ("bogus", &["--cleanup=strip"], true, "message.txt"),
+    ];
+    for (config, extra, editor, file) in cases {
+        let real = init_plain_repo();
+        let ours = init_repo();
+        for dir in [real.path(), ours.path()] {
+            fs::write(dir.join("f"), b"x\n").unwrap();
+            git(dir, &["add", "f"]);
+            assert!(
+                git(dir, &["config", "commit.cleanup", config])
+                    .status
+                    .success()
+            );
+        }
+        let source = tools.path().join(file);
+        let source = source.to_str().unwrap();
+        let mut real_args = vec!["commit", "--quiet", "-F", source];
+        real_args.extend_from_slice(extra);
+        let mut our_args = vec!["commit", "-F", source];
+        our_args.extend_from_slice(extra);
+        let envs = [("GIT_EDITOR", "true")];
+        if editor {
+            git_env(real.path(), &real_args, &envs);
+            let committed = git2_isolated(ours.path(), &our_args, &envs);
+            assert!(
+                committed.status.success(),
+                "config {config} args {extra:?}: {}",
+                stderr(&committed)
+            );
+        } else {
+            git_env(real.path(), &real_args, &[]);
+            let committed = git2_isolated(ours.path(), &our_args, &[]);
+            assert!(
+                committed.status.success(),
+                "config {config} args {extra:?}: {}",
+                stderr(&committed)
+            );
+        }
+        assert_eq!(
+            commit_message(ours.path()),
+            commit_message(real.path()),
+            "commit.cleanup/--cleanup case {config} {extra:?} differs from Git"
+        );
+        git(ours.path(), &["fsck", "--full", "--strict"]);
+    }
+}
+
+#[test]
+fn cli_commit_comment_char_auto_matches_git() {
+    let tools = tempfile::tempdir().unwrap();
+    let template = tools.path().join("template.txt");
+    fs::write(&template, b"# template line\nbody\n").unwrap();
+    let real = init_plain_repo();
+    let ours = init_repo();
+    for dir in [real.path(), ours.path()] {
+        assert!(
+            git(dir, &["config", "core.commentChar", "auto"])
+                .status
+                .success()
+        );
+        assert!(
+            git(
+                dir,
+                &["config", "commit.template", template.to_str().unwrap()]
+            )
+            .status
+            .success()
+        );
+        fs::write(dir.join("f"), b"x\n").unwrap();
+        git(dir, &["add", "f"]);
+    }
+    let real_capture = tools.path().join("real-template");
+    let our_capture = tools.path().join("our-template");
+    let real_editor = script(
+        tools.path(),
+        "real-auto.sh",
+        &format!(
+            "#!/bin/sh\ncp \"$1\" '{}'\nprintf 'extra\\n' >> \"$1\"\n",
+            real_capture.to_str().unwrap()
+        ),
+    );
+    let our_editor = script(
+        tools.path(),
+        "our-auto.sh",
+        &format!(
+            "#!/bin/sh\ncp \"$1\" '{}'\nprintf 'extra\\n' >> \"$1\"\n",
+            our_capture.to_str().unwrap()
+        ),
+    );
+    git_env(
+        real.path(),
+        &["commit", "--quiet"],
+        &[("GIT_EDITOR", real_editor.to_str().unwrap())],
+    );
+    let committed = git2_isolated(
+        ours.path(),
+        &["commit"],
+        &[("GIT_EDITOR", our_editor.to_str().unwrap())],
+    );
+    assert!(committed.status.success(), "{}", stderr(&committed));
+    let our_template = fs::read(&our_capture).unwrap();
+    assert!(
+        our_template.starts_with(b"# template line\nbody\n\n; Please enter"),
+        "auto did not switch the comment character: {}",
+        String::from_utf8_lossy(&our_template)
+    );
+    assert_eq!(commit_message(ours.path()), commit_message(real.path()));
+
+    // Without an editor, auto still protects a message whose lines start with '#'.
+    let real = init_plain_repo();
+    let ours = init_repo();
+    let message = tools.path().join("hash-message.txt");
+    fs::write(&message, b"#keep\n").unwrap();
+    for dir in [real.path(), ours.path()] {
+        assert!(
+            git(dir, &["config", "core.commentChar", "auto"])
+                .status
+                .success()
+        );
+        assert!(
+            git(dir, &["config", "commit.cleanup", "strip"])
+                .status
+                .success()
+        );
+        fs::write(dir.join("f"), b"x\n").unwrap();
+        git(dir, &["add", "f"]);
+    }
+    git_env(
+        real.path(),
+        &["commit", "--quiet", "-F", message.to_str().unwrap()],
+        &[],
+    );
+    let committed = git2(ours.path(), &["commit", "-F", message.to_str().unwrap()]);
+    assert!(committed.status.success(), "{}", stderr(&committed));
+    assert_eq!(commit_message(ours.path()), commit_message(real.path()));
+    assert_eq!(commit_message(ours.path()), b"#keep\n");
 }
 
 #[cfg(debug_assertions)]

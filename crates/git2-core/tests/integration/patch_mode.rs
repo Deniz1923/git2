@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs;
-use std::io::Cursor;
-use std::path::Path;
+use std::io::{BufRead, Cursor, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use git2_core::editor::EditorEnv;
@@ -233,7 +233,7 @@ fn add_patch_split_a_and_d_match_git() {
 }
 
 #[test]
-fn add_patch_refuses_unmatched_pathspec_without_writing() {
+fn add_patch_unmatched_pathspec_is_noop() {
     let (dir_git, dir_git2) = init_pair();
     for dir in [dir_git.path(), dir_git2.path()] {
         fs::write(dir.join("f.txt"), b"one\n").unwrap();
@@ -257,7 +257,10 @@ fn add_patch_refuses_unmatched_pathspec_without_writing() {
         &mut err,
         |_| Ok(()),
     );
-    assert!(result.is_err());
+    let outcome = result.unwrap();
+    assert!(outcome.operation_id.is_none());
+    assert_eq!(out, b"No changes.\n");
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
     assert_eq!(
         fs::read(dir_git2.path().join(".git/index")).unwrap(),
         before
@@ -480,6 +483,177 @@ fn add_patch_crlf_conversion_matches_git() {
     );
     let blob = git(dir_git2.path(), &["cat-file", "blob", ":f.txt"]);
     assert_eq!(blob, b"a\nB\nc\n");
+}
+
+#[test]
+fn add_patch_refuses_concurrent_index_update_during_prompt() {
+    let (dir_git, dir_git2) = init_pair();
+    for dir in [dir_git.path(), dir_git2.path()] {
+        fs::write(dir.join("f.txt"), b"a\nb\nc\n").unwrap();
+        git(dir, &["add", "f.txt"]);
+        git(dir, &["commit", "-q", "-m", "base"]);
+        fs::write(dir.join("f.txt"), b"a\nB\nc\n").unwrap();
+    }
+    let repo = LocalRepository::discover(dir_git2.path()).unwrap();
+    let adoption = repo.adopt(AdoptOptions::default()).unwrap();
+    let f_oid = String::from_utf8(git(dir_git2.path(), &["rev-parse", ":f.txt"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let mut input = ConcurrentIndexInput {
+        directory: dir_git2.path().to_owned(),
+        blob: f_oid.clone(),
+        raced: false,
+        inner: Cursor::new(b"y\nq\n".to_vec()),
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let error = patch::add_with_hook(
+        &repo,
+        dir_git2.path(),
+        &[],
+        &editor_env(),
+        &mut input,
+        &mut out,
+        &mut err,
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("repository changed during capture"),
+        "{error}"
+    );
+
+    // The concurrent entry survives byte-for-byte and the selected edit was not staged.
+    let entries = String::from_utf8(git(dir_git2.path(), &["ls-files", "--stage"])).unwrap();
+    assert!(
+        entries.lines().any(|line| line.contains("concurrent")),
+        "{entries}"
+    );
+    assert!(
+        entries
+            .lines()
+            .any(|line| line.ends_with("\tf.txt") && line.starts_with(&format!("100644 {f_oid} "))),
+        "f.txt was overwritten: {entries}"
+    );
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+    assert_eq!(store.head().unwrap(), adoption.operation_id);
+    assert!(!store.has_pending().unwrap());
+}
+
+#[test]
+fn restore_patch_refuses_concurrent_index_update_during_prompt() {
+    let (dir_git, dir_git2) = init_pair();
+    for dir in [dir_git.path(), dir_git2.path()] {
+        fs::write(dir.join("f.txt"), b"a\nb\nc\n").unwrap();
+        git(dir, &["add", "f.txt"]);
+        git(dir, &["commit", "-q", "-m", "base"]);
+        fs::write(dir.join("f.txt"), b"a\nB\nc\n").unwrap();
+    }
+    let repo = LocalRepository::discover(dir_git2.path()).unwrap();
+    let adoption = repo.adopt(AdoptOptions::default()).unwrap();
+    let f_oid = String::from_utf8(git(dir_git2.path(), &["rev-parse", ":f.txt"]))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let mut input = ConcurrentIndexInput {
+        directory: dir_git2.path().to_owned(),
+        blob: f_oid.clone(),
+        raced: false,
+        inner: Cursor::new(b"y\nq\n".to_vec()),
+    };
+    let options = PatchRestoreOptions {
+        staged: false,
+        worktree: true,
+        source: None,
+    };
+    let error = patch::restore_with_hook(
+        &repo,
+        dir_git2.path(),
+        &options,
+        &[],
+        &editor_env(),
+        &mut input,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("repository changed during capture"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read(dir_git2.path().join("f.txt")).unwrap(),
+        b"a\nB\nc\n",
+        "the worktree edit was restored despite the concurrent index update"
+    );
+    let entries = String::from_utf8(git(dir_git2.path(), &["ls-files", "--stage"])).unwrap();
+    assert!(
+        entries.lines().any(|line| line.contains("concurrent")),
+        "{entries}"
+    );
+    assert!(
+        entries
+            .lines()
+            .any(|line| line.ends_with("\tf.txt") && line.starts_with(&format!("100644 {f_oid} "))),
+        "f.txt was overwritten: {entries}"
+    );
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+    assert_eq!(store.head().unwrap(), adoption.operation_id);
+    assert!(!store.has_pending().unwrap());
+}
+
+struct ConcurrentIndexInput {
+    directory: PathBuf,
+    blob: String,
+    raced: bool,
+    inner: Cursor<Vec<u8>>,
+}
+
+impl Read for ConcurrentIndexInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let taken = {
+            let available = self.fill_buf()?;
+            let count = available.len().min(buf.len());
+            buf[..count].copy_from_slice(&available[..count]);
+            count
+        };
+        self.consume(taken);
+        Ok(taken)
+    }
+}
+
+impl BufRead for ConcurrentIndexInput {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if !self.raced {
+            self.raced = true;
+            let cacheinfo = format!("100644,{},concurrent", self.blob);
+            let output = Command::new("git")
+                .args(["update-index", "--add", "--cacheinfo"])
+                .arg(cacheinfo)
+                .current_dir(&self.directory)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()?;
+            assert!(
+                output.status.success(),
+                "concurrent git update-index failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.inner.consume(amount);
+    }
 }
 
 #[test]

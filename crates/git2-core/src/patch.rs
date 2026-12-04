@@ -18,7 +18,9 @@ use crate::diff::{self, AttrResolver, LineHunk, Side, SideFile};
 use crate::editor::{self, EditorEnv};
 use crate::object::{GitOid, ObjectKind, RawObject, hash_object_in};
 use crate::pathspec::Pathspec;
-use crate::recovery::{ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore};
+use crate::recovery::{
+    CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore,
+};
 use crate::repository::{LocalRepository, decode_index, validate_index};
 use crate::restore::{
     self, MAX_SYMLINK_TARGET_BYTES, decode_view_index_readonly, ensure_no_foreign_locks, file_map,
@@ -943,7 +945,8 @@ fn parse_edited_hunk(bytes: &[u8]) -> std::result::Result<Option<Hunk>, String> 
     let mut header: Option<(u32, u32, Vec<u8>)> = None;
     let mut lines: Vec<Line> = Vec::new();
     for raw in bytes.split(|&byte| byte == b'\n') {
-        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        // A trailing `\r` is content, not a line ending: CRLF files carry it inside the diff
+        // line. Git rejects an edit that turns LF lines into CRLF for the same reason.
         if raw.is_empty() {
             continue;
         }
@@ -1218,9 +1221,10 @@ const fn kind_from_mode(mode: Mode) -> FileKind {
 ///
 /// # Errors
 ///
-/// Returns an error if a pending transaction exists, an index entry is unmerged or has an
-/// unsupported mode, a pathspec does not match a tracked path, the editor fails, a selected
-/// hunk cannot be applied, or durable execution fails.
+/// Returns an error if a pending transaction exists, a selected index entry is unmerged or has
+/// an unsupported mode, ordinary Git changes state while prompts are open, the editor fails, a
+/// selected hunk cannot be applied, or durable execution fails. A pathspec that matches nothing
+/// is a no-op like Git's, not an error.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn add_with_hook(
     repo: &LocalRepository,
@@ -1263,8 +1267,8 @@ pub fn add_with_hook_colored(
     let base_index = live_index
         .clone()
         .unwrap_or_else(|| gix::index::State::new(repo.object_format().to_gix()));
-    refuse_unmerged(&base_index)?;
     let specs = Pathspec::parse(repo.workdir(), cwd, paths)?;
+    refuse_unmerged(&base_index, &specs)?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
 
@@ -1272,7 +1276,7 @@ pub fn add_with_hook_colored(
     let old = diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?;
     let new = diff::worktree_side(repo, &mut reader, &base_index, &specs, &mut attributes)?;
     let (files, binary_count) = collect_file_sessions(old, new, Labels::Normal)?;
-    refuse_unmatched(&specs)?;
+    refuse_gitlinks(&files)?;
     if files.is_empty() {
         report_no_text_changes(out, binary_count)?;
         return Ok(PatchOutcome {
@@ -1290,8 +1294,10 @@ pub fn add_with_hook_colored(
     };
     let mut sessions: Vec<SessionFile> = files;
     run_session(&session, &mut sessions, input, out, err)?;
+    ensure_view_unchanged(repo, policy, live_view_id)?;
 
-    let mut index_map = restore_path::extract_index_map(&base_index, repo.object_format())?;
+    let mut index_map =
+        restore_path::extract_index_map_preserving_gitlinks(&base_index, repo.object_format())?;
     let empty = BTreeMap::new();
     let mut new_blobs: PendingBlobMap = BTreeMap::new();
     let mut changed_files = 0_usize;
@@ -1394,9 +1400,10 @@ pub fn add_with_hook_colored(
 ///
 /// # Errors
 ///
-/// Returns an error if a pending transaction exists, the source revision is unknown, a pathspec
-/// matches no tracked path, the editor fails, a selected hunk cannot be applied to the requested
-/// surfaces, or durable execution fails.
+/// Returns an error if a pending transaction exists, the source revision is unknown, a selected
+/// index entry is unmerged or has an unsupported mode, ordinary Git changes state while prompts
+/// are open, the editor fails, a selected hunk cannot be applied to the requested surfaces, or
+/// durable execution fails. A pathspec that matches nothing is a no-op like Git's, not an error.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn restore_with_hook(
     repo: &LocalRepository,
@@ -1441,8 +1448,8 @@ pub fn restore_with_hook_colored(
     let base_index = live_index
         .clone()
         .unwrap_or_else(|| gix::index::State::new(repo.object_format().to_gix()));
-    refuse_unmerged(&base_index)?;
     let specs = Pathspec::parse(repo.workdir(), cwd, paths)?;
+    refuse_unmerged(&base_index, &specs)?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let meta = repo.meta_root()?;
@@ -1489,7 +1496,7 @@ pub fn restore_with_hook_colored(
         diff::worktree_side(repo, &mut reader, &base_index, &specs, &mut attributes)?
     };
     let (files, binary_count) = collect_file_sessions(old, new, labels)?;
-    refuse_unmatched(&specs)?;
+    refuse_gitlinks(&files)?;
     if files.is_empty() {
         report_no_text_changes(out, binary_count)?;
         return Ok(PatchOutcome {
@@ -1507,8 +1514,10 @@ pub fn restore_with_hook_colored(
     };
     let mut sessions: Vec<SessionFile> = files;
     run_session(&session, &mut sessions, input, out, err)?;
+    ensure_view_unchanged(repo, policy, live_view_id)?;
 
-    let mut index_map = restore_path::extract_index_map(&base_index, repo.object_format())?;
+    let mut index_map =
+        restore_path::extract_index_map_preserving_gitlinks(&base_index, repo.object_format())?;
     let mut new_blobs: PendingBlobMap = BTreeMap::new();
     let mut changed_paths: BTreeSet<BString> = BTreeSet::new();
 
@@ -1771,30 +1780,54 @@ fn report_no_text_changes(out: &mut dyn Write, binary_count: usize) -> Result<()
     Ok(())
 }
 
-fn refuse_unmatched(specs: &Pathspec) -> Result<()> {
-    if let Some(unmatched) = specs.unmatched().next() {
-        return Err(Error::UnsupportedRepository(format!(
-            "pathspec {} did not match any files",
-            escape_path_bytes(unmatched.as_slice())
-        )));
+fn refuse_unmerged(index: &gix::index::State, specs: &Pathspec) -> Result<()> {
+    for entry in index.entries() {
+        let path = entry.path(index);
+        if !specs.matches(path, false) {
+            continue;
+        }
+        if entry.stage_raw() != 0 {
+            return Err(Error::UnsupportedRepository(format!(
+                "unmerged entry for {} cannot be patched",
+                escape_path_bytes(path.as_bytes())
+            )));
+        }
     }
     Ok(())
 }
 
-fn refuse_unmerged(index: &gix::index::State) -> Result<()> {
-    for entry in index.entries() {
-        if entry.stage_raw() != 0 {
-            return Err(Error::UnsupportedRepository(format!(
-                "unmerged entry for {} cannot be patched",
-                escape_path_bytes(entry.path(index).as_bytes())
-            )));
+/// Refuse gitlinks that actually carry a change in this session.
+///
+/// An unchanged submodule entry is part of every index, so refusing the whole index would make
+/// `add -p` unusable in any repository with a submodule. Only a gitlink whose pinned commit or
+/// presence differs reaches a session; patching it would rewrite the gitlink as a blob.
+fn refuse_gitlinks(files: &[SessionFile]) -> Result<()> {
+    for file in files {
+        for side in [file.old.as_ref(), file.new.as_ref()].into_iter().flatten() {
+            if side.mode == 0o160_000 {
+                return Err(Error::UnsupportedRepository(format!(
+                    "submodule {} cannot be patched interactively",
+                    escape_path_bytes(file.path.as_slice())
+                )));
+            }
         }
-        if entry.mode == Mode::COMMIT {
-            return Err(Error::UnsupportedRepository(format!(
-                "submodule {} cannot be patched interactively",
-                escape_path_bytes(entry.path(index).as_bytes())
-            )));
-        }
+    }
+    Ok(())
+}
+
+/// Refuse when ordinary Git changed captured state while the user was answering prompts.
+///
+/// The target index is built from the index captured before the session, so writing it against
+/// a newer live view would silently drop that concurrent update. `plan_prepared` repeats this
+/// check; doing it here keeps the refusal ahead of the durable target-view write.
+fn ensure_view_unchanged(
+    repo: &LocalRepository,
+    policy: CapturePolicy,
+    expected: ContentId,
+) -> Result<()> {
+    let (current, _) = repo.capture_live_view_readonly(policy)?;
+    if current != expected {
+        return Err(crate::consistency::retry_error());
     }
     Ok(())
 }
