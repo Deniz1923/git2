@@ -268,6 +268,8 @@ fn every_supported_flag_matches_git_byte_for_byte() {
         &["log", "--date=iso", "-n", "1"],
         &["log", "--date=iso-strict", "-n", "1"],
         &["log", "--date=relative", "-n", "1"],
+        &["log", "--date=local", "-n", "2"],
+        &["log", "--format=%h%x09%an%x09%ar%d", "-n", "2"],
         &["log", "--date=short", "-n", "1"],
         &["log", "--date=raw", "-n", "1"],
         &["log", "--date=unix", "-n", "1"],

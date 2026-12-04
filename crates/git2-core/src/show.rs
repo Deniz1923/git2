@@ -245,11 +245,13 @@ fn append_commit_header(
     options: &ShowOptions<'_>,
 ) {
     if let Some(format) = options.format {
-        append_format(out, format, oid, commit);
-        if !out.ends_with(b"\n") {
+        if !format.is_empty() {
+            append_format(out, format, oid, commit);
+            if !out.ends_with(b"\n") {
+                out.push(b'\n');
+            }
             out.push(b'\n');
         }
-        out.push(b'\n');
         return;
     }
     if options.oneline {
@@ -296,13 +298,9 @@ fn append_commit_header(
     let body: &[u8] = commit.message.as_slice();
     let trimmed = body.strip_suffix(b"\n").unwrap_or(body);
     for line in trimmed.split(|&byte| byte == b'\n') {
-        if line.is_empty() {
-            out.push(b'\n');
-        } else {
-            out.extend_from_slice(b"    ");
-            out.extend_from_slice(line);
-            out.push(b'\n');
-        }
+        out.extend_from_slice(b"    ");
+        out.extend_from_slice(line);
+        out.push(b'\n');
     }
     out.push(b'\n');
 }
@@ -329,6 +327,33 @@ fn append_format(out: &mut Vec<u8>, format: &str, oid: GitOid, commit: &Commit) 
         match next {
             '%' => out.push(b'%'),
             'n' => out.push(b'\n'),
+            'x' => {
+                let high = chars.next();
+                let low = chars.next();
+                match (high, low) {
+                    (Some(high), Some(low))
+                        if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() =>
+                    {
+                        let text = format!("{high}{low}");
+                        if let Ok(value) = u8::from_str_radix(&text, 16) {
+                            out.push(value);
+                        } else {
+                            out.push(b'%');
+                            out.extend_from_slice(text.as_bytes());
+                        }
+                    }
+                    (high, low) => {
+                        out.push(b'%');
+                        out.push(b'x');
+                        if let Some(high) = high {
+                            out.extend_from_slice(high.to_string().as_bytes());
+                        }
+                        if let Some(low) = low {
+                            out.extend_from_slice(low.to_string().as_bytes());
+                        }
+                    }
+                }
+            }
             'H' => out.extend_from_slice(oid.to_hex().as_bytes()),
             'h' => out.extend_from_slice(&oid.to_hex().as_bytes()[..7]),
             'T' => out.extend_from_slice(commit.tree.to_hex().as_bytes()),

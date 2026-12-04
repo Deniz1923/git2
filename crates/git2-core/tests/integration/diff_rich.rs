@@ -551,3 +551,230 @@ fn byte_unsafe_rename_and_worktree_modes_match_git() {
     };
     assert_eq!(core_diff(root, &options), expected);
 }
+
+#[test]
+#[allow(clippy::format_push_string)]
+fn wide_stat_layout_matches_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    let long = "directory-with-a-fairly-long-name/file-name.rs";
+    fs::create_dir_all(root.join("directory-with-a-fairly-long-name")).unwrap();
+    let mut contents = String::new();
+    for index in 0..700 {
+        contents.push_str(&format!("line {index}\n"));
+    }
+    write(root, OsStr::new(long), contents.as_bytes());
+    write(root, OsStr::new("short.txt"), b"one\ntwo\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "--quiet", "-m", "base"]);
+
+    let mut grown = contents;
+    for index in 0..900 {
+        grown.push_str(&format!("added {index}\n"));
+    }
+    write(root, OsStr::new(long), grown.as_bytes());
+    write(root, OsStr::new("short.txt"), b"one\ntwo\nthree\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "--quiet", "-m", "wide"]);
+
+    let commits = ["HEAD~1".to_owned(), "HEAD".to_owned()];
+    for (args, options) in [
+        (
+            vec!["diff", "--stat", "HEAD~1", "HEAD"],
+            DiffOptions {
+                stat: true,
+                patch: false,
+                commits: &commits,
+                ..DiffOptions::default()
+            },
+        ),
+        (
+            vec!["diff", "--shortstat", "HEAD~1", "HEAD"],
+            DiffOptions {
+                shortstat: true,
+                patch: false,
+                commits: &commits,
+                ..DiffOptions::default()
+            },
+        ),
+    ] {
+        let expected = git(root, &args);
+        let actual = core_diff(root, &options);
+        assert_eq!(
+            actual,
+            expected,
+            "args {args:?}: {}",
+            String::from_utf8_lossy(&actual)
+        );
+    }
+}
+
+#[test]
+fn merge_show_omits_hunks_matching_a_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    write(root, OsStr::new("a.txt"), b"one\ntwo\nthree\n");
+    write(root, OsStr::new("b.txt"), b"one\ntwo\nthree\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "--quiet", "-m", "base"]);
+
+    git(root, &["checkout", "--quiet", "-b", "side"]);
+    write(root, OsStr::new("a.txt"), b"one\nside\nthree\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "--quiet", "-m", "side"]);
+
+    git(root, &["checkout", "--quiet", "main"]);
+    write(root, OsStr::new("b.txt"), b"one\nmain\nthree\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "--quiet", "-m", "main"]);
+    git(
+        root,
+        &["merge", "--quiet", "--no-ff", "side", "-m", "merge side"],
+    );
+
+    let actual = core_show(root, Some("HEAD"), &ShowOptions::default());
+    let expected = git(root, &["show", "HEAD"]);
+    assert_eq!(
+        actual,
+        expected,
+        "show merge: {}",
+        String::from_utf8_lossy(&actual)
+    );
+    assert!(!actual.windows(9).any(|window| window == b"diff --cc"));
+}
+
+#[test]
+#[allow(clippy::format_push_string)]
+fn basename_and_rename_limit_matching_match_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    for index in 0..4 {
+        let mut contents = String::new();
+        for line in 0..100 {
+            contents.push_str(&format!("line {line}\n"));
+        }
+        let path = root.join("old").join(format!("f{index}.txt"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+    }
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "--quiet", "-m", "base"]);
+
+    for index in 0..4 {
+        let old = root.join("old").join(format!("f{index}.txt"));
+        let new = root.join("new").join(format!("g{index}.txt"));
+        fs::create_dir_all(new.parent().unwrap()).unwrap();
+        let mut contents = fs::read(&old).unwrap();
+        contents.extend_from_slice(b"changed tail\n");
+        fs::remove_file(&old).unwrap();
+        fs::write(&new, contents).unwrap();
+    }
+    git(root, &["add", "-A"]);
+
+    for (args, options) in [
+        (
+            vec!["diff", "--cached", "--name-status", "-M"],
+            DiffOptions {
+                staged: true,
+                format: DiffFormat::NameStatus,
+                patch: false,
+                ..DiffOptions::default()
+            },
+        ),
+        (
+            vec!["diff", "--cached", "--stat", "-M"],
+            DiffOptions {
+                staged: true,
+                stat: true,
+                patch: false,
+                ..DiffOptions::default()
+            },
+        ),
+        (
+            vec!["diff", "--cached", "--numstat", "-M"],
+            DiffOptions {
+                staged: true,
+                format: DiffFormat::Numstat,
+                patch: false,
+                ..DiffOptions::default()
+            },
+        ),
+    ] {
+        let expected = git(root, &args);
+        let actual = core_diff(root, &options);
+        assert_eq!(
+            actual,
+            expected,
+            "args {args:?}: {}",
+            String::from_utf8_lossy(&actual)
+        );
+    }
+
+    git(root, &["config", "diff.renameLimit", "1"]);
+    let expected = git(root, &["diff", "--cached", "--name-status", "-M"]);
+    let actual = core_diff(
+        root,
+        &DiffOptions {
+            staged: true,
+            format: DiffFormat::NameStatus,
+            patch: false,
+            ..DiffOptions::default()
+        },
+    );
+    assert_eq!(
+        actual,
+        expected,
+        "limited rename detection: {}",
+        String::from_utf8_lossy(&actual)
+    );
+}
+
+#[test]
+fn name_status_skips_unchanged_blobs_even_when_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    init(root);
+    write(root, OsStr::new("unchanged.txt"), b"unchanged payload\n");
+    write(root, OsStr::new("wanted.txt"), b"before\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "--quiet", "-m", "base"]);
+    write(root, OsStr::new("wanted.txt"), b"after\n");
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "--quiet", "-m", "edit wanted"]);
+
+    let oid = git(root, &["rev-parse", "HEAD:unchanged.txt"]);
+    let oid = std::str::from_utf8(&oid).unwrap().trim();
+    let object = root.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+    fs::remove_file(object).unwrap();
+
+    let commits = ["HEAD~1".to_owned(), "HEAD".to_owned()];
+    let tree_options = DiffOptions {
+        format: DiffFormat::NameStatus,
+        patch: false,
+        renames: RewriteMode::Off,
+        commits: &commits,
+        ..DiffOptions::default()
+    };
+    assert_eq!(
+        core_diff(root, &tree_options),
+        git(
+            root,
+            &["diff", "--name-status", "--no-renames", "HEAD~1", "HEAD"]
+        )
+    );
+
+    write(root, OsStr::new("wanted.txt"), b"worktree\n");
+    let worktree_options = DiffOptions {
+        format: DiffFormat::NameStatus,
+        patch: false,
+        renames: RewriteMode::Off,
+        ..DiffOptions::default()
+    };
+    assert_eq!(
+        core_diff(root, &worktree_options),
+        git(root, &["diff", "--name-status", "--no-renames"])
+    );
+}

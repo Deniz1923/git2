@@ -299,6 +299,73 @@ fn cli_diff_disambiguates_revisions_and_paths_without_separator() {
 }
 
 #[test]
+#[allow(clippy::format_push_string)]
+fn cli_wide_stat_and_merge_show_match_git() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "--quiet", "-b", "main"]);
+    fs::create_dir_all(dir.path().join("directory-with-a-fairly-long-name")).unwrap();
+    let path = dir
+        .path()
+        .join("directory-with-a-fairly-long-name/file-name.rs");
+    let mut contents = String::new();
+    for index in 0..700 {
+        contents.push_str(&format!("line {index}\n"));
+    }
+    fs::write(&path, &contents).unwrap();
+    fs::write(dir.path().join("short.txt"), b"one\ntwo\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "base"]);
+    for index in 0..900 {
+        contents.push_str(&format!("added {index}\n"));
+    }
+    fs::write(&path, &contents).unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "wide"]);
+
+    for args in [
+        vec!["log", "--stat", "-1"],
+        vec!["show", "--stat", "HEAD"],
+        vec!["show", "--numstat", "HEAD"],
+    ] {
+        let expected = git(dir.path(), &args);
+        let actual = git2(dir.path(), &args);
+        assert!(
+            actual.status.success(),
+            "git2 {args:?}: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, expected, "git2 {args:?}");
+    }
+
+    fs::write(dir.path().join("a.txt"), b"one\ntwo\nthree\n").unwrap();
+    fs::write(dir.path().join("b.txt"), b"one\ntwo\nthree\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "merge base"]);
+    git(dir.path(), &["checkout", "--quiet", "-b", "side"]);
+    fs::write(dir.path().join("a.txt"), b"one\nside\nthree\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "side"]);
+    git(dir.path(), &["checkout", "--quiet", "main"]);
+    fs::write(dir.path().join("b.txt"), b"one\nmain\nthree\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "--quiet", "-m", "main"]);
+    git(
+        dir.path(),
+        &["merge", "--quiet", "--no-ff", "side", "-m", "merge side"],
+    );
+    for args in [vec!["show", "HEAD"], vec!["show", "--name-status", "HEAD"]] {
+        let expected = git(dir.path(), &args);
+        let actual = git2(dir.path(), &args);
+        assert!(
+            actual.status.success(),
+            "git2 {args:?}: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, expected, "git2 {args:?}");
+    }
+}
+
+#[test]
 fn hex_named_branch_is_not_shadowed_by_an_object_prefix() {
     let dir = setup();
     git(dir.path(), &["add", "-A"]);

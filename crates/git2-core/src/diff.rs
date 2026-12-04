@@ -17,7 +17,9 @@ use gix::diff::blob::{Algorithm, Diff, InternedInput, UnifiedDiff, sources};
 use gix::index::entry::{Flags, Mode};
 use regex::bytes::Regex;
 
-use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tree, TreeMode, hash_object_in};
+use crate::object::{
+    Commit, GitOid, ObjectFormat, ObjectKind, Tree, TreeEntry, TreeMode, hash_object_in,
+};
 use crate::paths::CheckedRoot;
 use crate::pathspec::{Pathspec, looks_like_pathspec, resolve_literal_args};
 use crate::recovery::{FileKind, MAX_CAS_BYTES};
@@ -113,6 +115,8 @@ pub struct DiffOptions<'a> {
     pub rename_threshold: Option<f32>,
     /// Copy similarity threshold in the range `0.0..=1.0`.
     pub copy_threshold: Option<f32>,
+    /// Maximum rename candidate matrix size (`diff.renameLimit`), or the Git default.
+    pub rename_limit: Option<usize>,
     /// Word-diff rendering mode.
     pub word_diff: WordDiffMode,
     /// Optional `--word-diff-regex` pattern.
@@ -139,6 +143,7 @@ impl Default for DiffOptions<'_> {
             renames: RewriteMode::Renames,
             rename_threshold: None,
             copy_threshold: None,
+            rename_limit: None,
             word_diff: WordDiffMode::None,
             word_diff_regex: None,
             algorithm: DiffAlgorithm::Myers,
@@ -161,6 +166,7 @@ pub(crate) struct RenderOptions {
     pub(crate) renames: RewriteMode,
     pub(crate) rename_threshold: Option<f32>,
     pub(crate) copy_threshold: Option<f32>,
+    pub(crate) rename_limit: usize,
     pub(crate) word_diff: WordDiffMode,
     pub(crate) word_diff_regex: Option<String>,
     pub(crate) algorithm: DiffAlgorithm,
@@ -180,6 +186,7 @@ impl RenderOptions {
             renames: options.renames,
             rename_threshold: options.rename_threshold,
             copy_threshold: options.copy_threshold,
+            rename_limit: options.rename_limit.unwrap_or(1000),
             word_diff: options.word_diff,
             word_diff_regex: options.word_diff_regex.map(ToOwned::to_owned),
             algorithm: options.algorithm,
@@ -192,9 +199,19 @@ impl RenderOptions {
             renames: self.renames,
             rename_threshold: self.rename_threshold,
             copy_threshold: self.copy_threshold,
+            rename_limit: self.rename_limit,
             unified: self.unified,
             algorithm: self.algorithm,
+            counts: self.format == DiffFormat::Patch
+                || self.format == DiffFormat::Numstat
+                || self.stat
+                || self.shortstat,
         }
+    }
+
+    fn needs_data(&self) -> bool {
+        !matches!(self.format, DiffFormat::NameOnly | DiffFormat::NameStatus)
+            || self.renames != RewriteMode::Off
     }
 }
 
@@ -233,6 +250,8 @@ pub(crate) struct SideFile {
     pub(crate) data: Vec<u8>,
     /// `Some(true)` for `-diff`/`binary` attributes, `Some(false)` for `diff`.
     pub(crate) binary: Option<bool>,
+    /// False when the entry is identical on both sides and its blob was never read.
+    pub(crate) loaded: bool,
 }
 
 pub(crate) type Side = BTreeMap<BString, SideFile>;
@@ -278,8 +297,10 @@ pub(crate) struct PatchOptions {
     renames: RewriteMode,
     rename_threshold: Option<f32>,
     copy_threshold: Option<f32>,
+    rename_limit: usize,
     unified: usize,
     algorithm: DiffAlgorithm,
+    counts: bool,
 }
 
 /// Resolve `git2 diff` positionals the way Git disambiguates revisions from paths.
@@ -434,10 +455,18 @@ pub fn diff_trees_with_paths(
     let index = read_index(&repo.meta_root()?, repo.object_format())
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
-    let old = tree_entries(old_tree, &mut reader, &specs, &mut attributes)?;
-    let new = tree_entries(new_tree, &mut reader, &specs, &mut attributes)?;
     let rendering = RenderOptions::from_diff(&options, false);
-    let prepared = prepare_patches(&old, &new, &specs, &rendering.patch_options())?;
+    let patch_options = rendering.patch_options();
+    let (old, new) = tree_pair_entries(
+        old_tree,
+        new_tree,
+        &mut reader,
+        &specs,
+        &mut attributes,
+        rendering.needs_data(),
+        patch_options.renames == RewriteMode::CopiesHarder,
+    )?;
+    let prepared = prepare_patches(&old, &new, &specs, &patch_options)?;
     render_output(&prepared, &rendering)
 }
 
@@ -445,6 +474,12 @@ fn resolved_diff_options<'a>(repo: &LocalRepository, options: &DiffOptions<'a>) 
     let mut resolved = *options;
     if resolved.renames == RewriteMode::Renames && resolved.rename_threshold.is_none() {
         resolved.renames = configured_rewrites(repo);
+    }
+    if resolved.rename_limit.is_none() {
+        let config = repo.inner.config_snapshot();
+        resolved.rename_limit = config
+            .integer("diff.renameLimit")
+            .and_then(|value| usize::try_from(value).ok());
     }
     resolved
 }
@@ -462,10 +497,18 @@ fn render_tree_diff(
     let index = read_index(&repo.meta_root()?, repo.object_format())
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
-    let old = tree_entries(old_tree, &mut reader, &Pathspec::default(), &mut attributes)?;
-    let new = tree_entries(new_tree, &mut reader, &Pathspec::default(), &mut attributes)?;
     let rendering = RenderOptions::from_diff(options, false);
-    let prepared = prepare_patches(&old, &new, &Pathspec::default(), &rendering.patch_options())?;
+    let patch_options = rendering.patch_options();
+    let (old, new) = tree_pair_entries(
+        old_tree,
+        new_tree,
+        &mut reader,
+        &Pathspec::default(),
+        &mut attributes,
+        rendering.needs_data(),
+        patch_options.renames == RewriteMode::CopiesHarder,
+    )?;
+    let prepared = prepare_patches(&old, &new, &Pathspec::default(), &patch_options)?;
     render_output(&prepared, &rendering)
 }
 
@@ -599,28 +642,64 @@ pub(crate) fn diff_trees_combined(
 
     let mut out = Vec::new();
     for (path, result_file) in &result {
-        if parents.iter().any(|side| !side.contains_key(path)) {
-            continue;
-        }
         let changed_in_all = parents.iter().all(|side| {
             side.get(path)
-                .is_some_and(|file| file.oid != result_file.oid || file.mode != result_file.mode)
+                .is_none_or(|file| file.oid != result_file.oid || file.mode != result_file.mode)
         });
         if !changed_in_all {
             continue;
         }
-        if parents.iter().any(|side| {
-            side.get(path)
-                .is_some_and(|file| side_is_binary(Some(file)))
-        }) || side_is_binary(Some(result_file))
+        let missing = SideFile {
+            mode: 0,
+            oid: result_file.oid.format().zero(),
+            data: Vec::new(),
+            binary: None,
+            loaded: true,
+        };
+        let old_files: Vec<SideFile> = parents
+            .iter()
+            .map(|side| side.get(path).cloned().unwrap_or_else(|| missing.clone()))
+            .collect();
+        if old_files.iter().any(|file| side_is_binary(Some(file)))
+            || side_is_binary(Some(result_file))
         {
             out.extend_from_slice(b"diff --cc ");
             out.extend_from_slice(&quote_c_style(path));
-            out.extend_from_slice(b"\nBinary files differ\n");
+            out.push(b'\n');
+            out.extend_from_slice(b"index ");
+            for (position, file) in old_files.iter().enumerate() {
+                if position != 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(&file.oid.to_hex().as_bytes()[..7]);
+            }
+            out.extend_from_slice(b"..");
+            out.extend_from_slice(&result_file.oid.to_hex().as_bytes()[..7]);
+            out.push(b'\n');
+            if old_files.iter().any(|file| file.mode != result_file.mode) {
+                if old_files.iter().all(|file| file.mode == 0) {
+                    out.extend_from_slice(b"new file mode ");
+                    out.extend_from_slice(format!("{:06o}", result_file.mode).as_bytes());
+                } else {
+                    out.extend_from_slice(b"mode ");
+                    for (position, file) in old_files.iter().enumerate() {
+                        if position != 0 {
+                            out.push(b',');
+                        }
+                        out.extend_from_slice(format!("{:06o}", file.mode).as_bytes());
+                    }
+                    if result_file.mode != 0 {
+                        out.extend_from_slice(b"..");
+                        out.extend_from_slice(format!("{:06o}", result_file.mode).as_bytes());
+                    }
+                }
+                out.push(b'\n');
+            }
+            out.extend_from_slice(b"Binary files differ\n");
             continue;
         }
-        let old_files: Vec<&SideFile> = parents.iter().filter_map(|side| side.get(path)).collect();
-        append_combined_patch(&mut out, path, &old_files, result_file, options);
+        let old_refs: Vec<&SideFile> = old_files.iter().collect();
+        append_combined_patch(&mut out, path, &old_refs, result_file, options);
     }
     Ok(out)
 }
@@ -658,24 +737,18 @@ pub(crate) fn diff_trees_combined_names(
     )?;
     let mut out = Vec::new();
     for (path, result_file) in &result {
-        if parents.iter().any(|side| !side.contains_key(path)) {
-            continue;
-        }
         if !parents.iter().all(|side| {
             side.get(path)
-                .is_some_and(|file| file.oid != result_file.oid || file.mode != result_file.mode)
+                .is_none_or(|file| file.oid != result_file.oid || file.mode != result_file.mode)
         }) {
             continue;
         }
         if status {
             for side in &parents {
-                let Some(file) = side.get(path) else {
-                    continue;
-                };
-                let letter = if file.mode & 0o170_000 == result_file.mode & 0o170_000 {
-                    b'M'
-                } else {
-                    b'T'
+                let letter = match side.get(path) {
+                    None => b'A',
+                    Some(file) if file.mode & 0o170_000 != result_file.mode & 0o170_000 => b'T',
+                    Some(_) => b'M',
                 };
                 out.push(letter);
             }
@@ -687,17 +760,35 @@ pub(crate) fn diff_trees_combined_names(
     Ok(out)
 }
 
-struct ParentAlignment {
-    map: Vec<Option<usize>>,
-    pos_before: Vec<usize>,
-    removed: Vec<bool>,
+#[derive(Clone)]
+struct LostLine {
+    text: Vec<u8>,
+    parent_map: u64,
+}
+
+struct CombinedState {
     lines: Vec<Vec<u8>>,
+    flags: Vec<u64>,
+    lost: Vec<Vec<LostLine>>,
+    p_lno: Vec<Vec<usize>>,
+    line_count: usize,
 }
 
 fn split_lines(data: &[u8]) -> Vec<Vec<u8>> {
     data.split_inclusive(|&byte| byte == b'\n')
         .map(<[u8]>::to_vec)
         .collect()
+}
+
+fn split_combined_lines(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines: Vec<Vec<u8>> = data
+        .split(|&byte| byte == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect();
+    if data.ends_with(b"\n") || data.is_empty() {
+        lines.pop();
+    }
+    lines
 }
 
 /// Git's default function-context rule: the nearest earlier line starting with a letter, `_`, or
@@ -713,47 +804,277 @@ fn function_context(lines: &[Vec<u8>], before_line: usize) -> Option<Vec<u8>> {
         .map(|line| line[..line.len().min(80)].trim_ascii_end().to_vec())
 }
 
-fn align_parent(old: &[u8], new: &[u8]) -> ParentAlignment {
-    let old_lines = split_lines(old);
-    let new_lines = split_lines(new);
-    let input = InternedInput::new(sources::byte_lines(old), sources::byte_lines(new));
-    let diff = Diff::compute(Algorithm::Myers, &input);
-    let mut map = vec![None; new_lines.len()];
-    let mut pos_before = vec![0; new_lines.len() + 1];
-    let mut removed = vec![false; old_lines.len()];
-    let mut old_pos = 0;
-    let mut new_pos = 0;
+fn coalesce_lost(base: &mut Vec<LostLine>, new: Vec<LostLine>) {
+    if new.is_empty() {
+        return;
+    }
+    if base.is_empty() {
+        *base = new;
+        return;
+    }
+    let n = base.len();
+    let m = new.len();
+    let mut lcs = vec![vec![0_u32; m + 1]; n + 1];
+    for i in 1..=n {
+        for j in 1..=m {
+            lcs[i][j] = if base[i - 1].text == new[j - 1].text {
+                lcs[i - 1][j - 1] + 1
+            } else {
+                lcs[i - 1][j].max(lcs[i][j - 1])
+            };
+        }
+    }
+    let mut merged = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (n, m);
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && base[i - 1].text == new[j - 1].text {
+            let mut line = base[i - 1].clone();
+            line.parent_map |= new[j - 1].parent_map;
+            merged.push(line);
+            i -= 1;
+            j -= 1;
+        } else if j > 0 && (i == 0 || lcs[i][j - 1] >= lcs[i - 1][j]) {
+            merged.push(new[j - 1].clone());
+            j -= 1;
+        } else {
+            merged.push(base[i - 1].clone());
+            i -= 1;
+        }
+    }
+    merged.reverse();
+    *base = merged;
+}
+
+fn mark_parent(
+    state: &mut CombinedState,
+    parent_data: &[u8],
+    result_data: &[u8],
+    parent_index: usize,
+) {
+    let parent_lines = split_combined_lines(parent_data);
+    let input = InternedInput::new(
+        sources::byte_lines(parent_data),
+        sources::byte_lines(result_data),
+    );
+    let mut diff = Diff::compute(Algorithm::Myers, &input);
+    diff.postprocess_lines(&input);
+    let mut raw_lost = vec![Vec::new(); state.lines.len()];
     for hunk in diff.hunks() {
         let before_start = hunk.before.start as usize;
         let before_end = hunk.before.end as usize;
+        let after_start = hunk.after.start as usize;
         let after_end = hunk.after.end as usize;
-        while old_pos < before_start && new_pos < new_lines.len() {
-            map[new_pos] = Some(old_pos);
-            pos_before[new_pos] = old_pos;
-            old_pos += 1;
-            new_pos += 1;
+        let bit = 1_u64 << parent_index;
+        let slot = if after_end == after_start {
+            (after_start + 1).max(1)
+        } else {
+            after_start
+        };
+        if slot < raw_lost.len() {
+            for line in parent_lines
+                .get(before_start..before_end)
+                .unwrap_or_default()
+            {
+                raw_lost[slot].push(LostLine {
+                    text: line.clone(),
+                    parent_map: bit,
+                });
+            }
         }
-        for item in removed.iter_mut().take(before_end).skip(before_start) {
-            *item = true;
+        for index in after_start..after_end {
+            if let Some(flag) = state.flags.get_mut(index) {
+                *flag |= bit;
+            }
         }
-        while new_pos < after_end {
-            pos_before[new_pos] = old_pos;
-            new_pos += 1;
-        }
-        old_pos = before_end;
     }
-    while new_pos < new_lines.len() {
-        map[new_pos] = Some(old_pos);
-        pos_before[new_pos] = old_pos;
-        old_pos += 1;
-        new_pos += 1;
+    for (slot, new) in raw_lost.into_iter().enumerate() {
+        coalesce_lost(&mut state.lost[slot], new);
     }
-    pos_before[new_lines.len()] = old_lines.len();
-    ParentAlignment {
-        map,
-        pos_before,
-        removed,
-        lines: old_lines,
+
+    let mask = 1_u64 << parent_index;
+    let mut parent_line = 1_usize;
+    for slot in 0..=state.line_count {
+        state.p_lno[parent_index][slot] = parent_line;
+        for line in &state.lost[slot] {
+            if line.parent_map & mask != 0 {
+                parent_line += 1;
+            }
+        }
+        if slot < state.line_count && state.flags[slot] & mask == 0 {
+            parent_line += 1;
+        }
+    }
+    state.p_lno[parent_index][state.line_count + 1] = parent_line;
+}
+
+fn adjust_hunk_tail(flags: &[u64], all_mask: u64, hunk_begin: usize, mut index: usize) -> usize {
+    if hunk_begin < index && flags[index - 1] & all_mask == 0 {
+        index -= 1;
+    }
+    index
+}
+
+fn find_next(
+    flags: &[u64],
+    mark: u64,
+    mut index: usize,
+    count: usize,
+    uninteresting: bool,
+) -> usize {
+    while index <= count {
+        let marked = flags[index] & mark != 0;
+        if marked != uninteresting {
+            return index;
+        }
+        index += 1;
+    }
+    index
+}
+
+fn give_combined_context(
+    flags: &mut [u64],
+    count: usize,
+    num_parent: usize,
+    context: usize,
+) -> bool {
+    let all_mask = (1_u64 << num_parent) - 1;
+    let mark = 1_u64 << num_parent;
+    let no_pre_delete = 2_u64 << num_parent;
+    let mut i = find_next(flags, mark, 0, count, false);
+    if count < i {
+        return false;
+    }
+    while i <= count {
+        let mut j = i.saturating_sub(context);
+        while j < i {
+            if flags[j] & mark == 0 {
+                flags[j] |= no_pre_delete;
+            }
+            flags[j] |= mark;
+            j += 1;
+        }
+        loop {
+            let mut j = find_next(flags, mark, i, count, true);
+            if count < j {
+                break;
+            }
+            let k = find_next(flags, mark, j, count, false);
+            j = adjust_hunk_tail(flags, all_mask, i, j);
+            if k < j + context {
+                while j < k {
+                    flags[j] |= mark;
+                    j += 1;
+                }
+                i = k;
+                continue;
+            }
+            i = k;
+            let k = if j + context < count + 1 {
+                j + context
+            } else {
+                count + 1
+            };
+            while j < k {
+                flags[j] |= mark;
+                j += 1;
+            }
+            break;
+        }
+    }
+    true
+}
+
+fn make_combined_hunks(state: &mut CombinedState, num_parent: usize, context: usize) -> bool {
+    let all_mask = (1_u64 << num_parent) - 1;
+    let mark = 1_u64 << num_parent;
+    let count = state.line_count;
+    for index in 0..=count {
+        if state.flags[index] & all_mask != 0 || !state.lost[index].is_empty() {
+            state.flags[index] |= mark;
+        } else {
+            state.flags[index] &= !mark;
+        }
+    }
+
+    let mut i = 0;
+    while i <= count {
+        while i <= count && state.flags[i] & mark == 0 {
+            i += 1;
+        }
+        if count < i {
+            break;
+        }
+        let hunk_begin = i;
+        let mut j = i + 1;
+        while j <= count {
+            if state.flags[j] & mark == 0 {
+                let mut lookahead = adjust_hunk_tail(&state.flags, all_mask, hunk_begin, j);
+                lookahead = if lookahead + context < count + 1 {
+                    lookahead + context
+                } else {
+                    count + 1
+                };
+                let mut contin = false;
+                while lookahead > 0 {
+                    lookahead -= 1;
+                    if lookahead >= j && state.flags[lookahead] & mark != 0 {
+                        contin = true;
+                        break;
+                    }
+                }
+                if !contin {
+                    break;
+                }
+                j = lookahead;
+            }
+            j += 1;
+        }
+        let hunk_end = j;
+
+        let mut same_diff = 0_u64;
+        let mut has_interesting = false;
+        let mut index = i;
+        while index < hunk_end && !has_interesting {
+            let mut this_diff = state.flags[index] & all_mask;
+            if this_diff != 0 {
+                if same_diff == 0 {
+                    same_diff = this_diff;
+                } else if same_diff != this_diff {
+                    has_interesting = true;
+                    break;
+                }
+            }
+            for line in &state.lost[index] {
+                this_diff = line.parent_map;
+                if same_diff == 0 {
+                    same_diff = this_diff;
+                } else if same_diff != this_diff {
+                    has_interesting = true;
+                    break;
+                }
+            }
+            index += 1;
+        }
+        if !has_interesting && same_diff != all_mask {
+            for index in hunk_begin..hunk_end {
+                state.flags[index] &= !mark;
+            }
+        }
+        i = hunk_end;
+    }
+    give_combined_context(&mut state.flags, count, num_parent, context)
+}
+
+fn hunk_comment_line(line: &[u8]) -> bool {
+    line.first()
+        .is_some_and(|&byte| byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$')
+}
+
+fn append_combined_bits(out: &mut Vec<u8>, bits: u64, num_parent: usize, marker: u8) {
+    let mut mask = 1_u64;
+    for _ in 0..num_parent {
+        out.push(if bits & mask != 0 { marker } else { b' ' });
+        mask <<= 1;
     }
 }
 
@@ -765,43 +1086,27 @@ fn append_combined_patch(
     result: &SideFile,
     options: &DiffOptions<'_>,
 ) {
-    let parents_lines: Vec<Vec<Vec<u8>>> =
-        parents.iter().map(|file| split_lines(&file.data)).collect();
-    let result_lines = split_lines(&result.data);
-    let alignments: Vec<ParentAlignment> = parents
-        .iter()
-        .map(|file| align_parent(&file.data, &result.data))
-        .collect();
-    let mut changed = vec![false; result_lines.len()];
-    for (index, item) in changed.iter_mut().enumerate() {
-        *item = alignments.iter().any(|align| align.map[index].is_none());
+    let result_lines = split_combined_lines(&result.data);
+    let count = result_lines.len();
+    let num_parent = parents.len();
+    let mut state = CombinedState {
+        lines: {
+            let mut lines = result_lines;
+            lines.resize(count + 2, Vec::new());
+            lines
+        },
+        flags: vec![0; count + 2],
+        lost: vec![Vec::new(); count + 2],
+        p_lno: vec![vec![0; count + 2]; num_parent],
+        line_count: count,
+    };
+    for (index, parent) in parents.iter().enumerate() {
+        mark_parent(&mut state, &parent.data, &result.data, index);
     }
-    if !changed.contains(&true) {
+    let mode_differs = parents.iter().any(|parent| parent.mode != result.mode);
+    let has_hunks = make_combined_hunks(&mut state, num_parent, options.unified);
+    if !has_hunks && !mode_differs {
         return;
-    }
-    let context = options.unified;
-    let mut regions = Vec::new();
-    let mut index = 0;
-    while index < changed.len() {
-        if !changed[index] {
-            index += 1;
-            continue;
-        }
-        let start = index.saturating_sub(context);
-        let mut end = index + 1;
-        while end < changed.len() && changed[end] {
-            end += 1;
-        }
-        end = (end + context).min(changed.len());
-        index = end;
-        if let Some(last) = regions.last_mut() {
-            let (_, last_end): &mut (usize, usize) = last;
-            if start <= *last_end {
-                *last_end = end;
-                continue;
-            }
-        }
-        regions.push((start, end));
     }
 
     let mut head = Vec::new();
@@ -818,121 +1123,116 @@ fn append_combined_patch(
     head.extend_from_slice(b"..");
     head.extend_from_slice(&result.oid.to_hex().as_bytes()[..7]);
     head.push(b'\n');
-    head.extend_from_slice(b"--- a/");
-    head.extend_from_slice(&quote_c_style(path));
-    head.push(b'\n');
+    if mode_differs {
+        let added = parents.iter().all(|parent| parent.mode == 0);
+        if added {
+            head.extend_from_slice(b"new file mode ");
+            head.extend_from_slice(format!("{:06o}", result.mode).as_bytes());
+        } else {
+            head.extend_from_slice(b"mode ");
+            for (position, parent) in parents.iter().enumerate() {
+                if position != 0 {
+                    head.push(b',');
+                }
+                head.extend_from_slice(format!("{:06o}", parent.mode).as_bytes());
+            }
+            if result.mode != 0 {
+                head.extend_from_slice(b"..");
+                head.extend_from_slice(format!("{:06o}", result.mode).as_bytes());
+            }
+        }
+        head.push(b'\n');
+    }
+    if parents.iter().all(|parent| parent.mode == 0) {
+        head.extend_from_slice(b"--- /dev/null\n");
+    } else {
+        head.extend_from_slice(b"--- a/");
+        head.extend_from_slice(&quote_c_style(path));
+        head.push(b'\n');
+    }
     head.extend_from_slice(b"+++ b/");
     head.extend_from_slice(&quote_c_style(path));
     head.push(b'\n');
     out.extend_from_slice(&head);
 
-    for (start, end) in regions {
-        out.extend_from_slice(b"@@@");
-        for (parent_index, align) in alignments.iter().enumerate() {
-            let pstart = align.pos_before[start];
-            let pend = if end < align.pos_before.len() {
-                align.pos_before[end]
-            } else {
-                align.lines.len()
-            };
+    let mark = 1_u64 << num_parent;
+    let no_pre_delete = 2_u64 << num_parent;
+    let mut lno = 0;
+    while lno <= count {
+        let mut hunk_comment: Option<Vec<u8>> = None;
+        while lno <= count && state.flags[lno] & mark == 0 {
+            if hunk_comment_line(&state.lines[lno]) {
+                hunk_comment = Some(state.lines[lno].clone());
+            }
+            lno += 1;
+        }
+        if count < lno {
+            break;
+        }
+        let mut hunk_end = lno + 1;
+        while hunk_end <= count && state.flags[hunk_end] & mark != 0 {
+            hunk_end += 1;
+        }
+        let mut rlines = hunk_end - lno;
+        if count < hunk_end {
+            rlines -= 1;
+        }
+
+        for _ in 0..=num_parent {
+            out.push(b'@');
+        }
+        for parent in 0..num_parent {
+            let start = state.p_lno[parent][lno];
+            let end = state.p_lno[parent][hunk_end];
             out.push(b' ');
             out.push(b'-');
-            out.extend_from_slice(
-                hunk_range(
-                    u32::try_from(pstart + 1).unwrap_or(u32::MAX),
-                    u32::try_from(pend.saturating_sub(pstart)).unwrap_or(u32::MAX),
-                )
-                .as_bytes(),
-            );
-            let _ = parent_index;
+            out.extend_from_slice(format!("{start},{}", end - start).as_bytes());
         }
         out.push(b' ');
         out.push(b'+');
-        out.extend_from_slice(
-            hunk_range(
-                u32::try_from(start + 1).unwrap_or(u32::MAX),
-                u32::try_from(end - start).unwrap_or(u32::MAX),
-            )
-            .as_bytes(),
-        );
-        out.extend_from_slice(b" @@@\n");
-
-        let mut cursors = vec![0_usize; parents.len()];
-        for (result_index, result_line) in result_lines.iter().enumerate().take(end).skip(start) {
-            let thresholds: Vec<usize> = alignments
-                .iter()
-                .map(|align| {
-                    if align.map[result_index].is_some() {
-                        align.pos_before[result_index]
-                    } else {
-                        align.pos_before[(result_index + 1).min(align.pos_before.len() - 1)]
-                    }
-                })
-                .collect();
-            for (parent_index, align) in alignments.iter().enumerate() {
-                while cursors[parent_index] < thresholds[parent_index] {
-                    let line_index = cursors[parent_index];
-                    cursors[parent_index] += 1;
-                    if !align.removed[line_index] {
-                        continue;
-                    }
-                    for (column, _) in parents.iter().enumerate() {
-                        out.push(if column == parent_index { b'-' } else { b' ' });
-                    }
-                    out.extend_from_slice(
-                        parents_lines[parent_index]
-                            .get(line_index)
-                            .map_or(&[][..], Vec::as_slice),
-                    );
-                    if parents_lines[parent_index]
-                        .get(line_index)
-                        .is_some_and(|line| !line.ends_with(b"\n"))
-                    {
-                        out.push(b'\n');
-                    }
+        out.extend_from_slice(format!("{},{}", lno + 1, rlines).as_bytes());
+        out.push(b' ');
+        for _ in 0..=num_parent {
+            out.push(b'@');
+        }
+        if let Some(comment) = hunk_comment {
+            let mut comment_end = 0;
+            for (index, &byte) in comment.iter().take(40).enumerate() {
+                if byte == b'\n' || byte == 0 {
+                    break;
+                }
+                if !byte.is_ascii_whitespace() {
+                    comment_end = index;
                 }
             }
-            let mut prefix = Vec::with_capacity(parents.len());
-            for align in &alignments {
-                prefix.push(if align.map[result_index].is_some() {
-                    b' '
-                } else {
-                    b'+'
-                });
-            }
-            out.extend_from_slice(&prefix);
-            out.extend_from_slice(result_line);
-            if !result_line.ends_with(b"\n") {
-                out.push(b'\n');
+            if comment_end != 0 {
+                out.push(b' ');
+                out.extend_from_slice(&comment[..comment_end]);
             }
         }
-        for (parent_index, align) in alignments.iter().enumerate() {
-            let pend = if end < align.pos_before.len() {
-                align.pos_before[end]
-            } else {
-                align.lines.len()
-            };
-            while cursors[parent_index] < pend {
-                let line_index = cursors[parent_index];
-                cursors[parent_index] += 1;
-                if !align.removed[line_index] {
-                    continue;
-                }
-                for (column, _) in parents.iter().enumerate() {
-                    out.push(if column == parent_index { b'-' } else { b' ' });
-                }
-                out.extend_from_slice(
-                    parents_lines[parent_index]
-                        .get(line_index)
-                        .map_or(&[][..], Vec::as_slice),
-                );
-                if parents_lines[parent_index]
-                    .get(line_index)
-                    .is_some_and(|line| !line.ends_with(b"\n"))
-                {
+        out.push(b'\n');
+
+        while lno < hunk_end {
+            let slot = lno;
+            lno += 1;
+            if state.flags[slot] & no_pre_delete == 0 {
+                for line in &state.lost[slot] {
+                    append_combined_bits(out, line.parent_map, num_parent, b'-');
+                    out.extend_from_slice(&line.text);
                     out.push(b'\n');
                 }
             }
+            if count < lno {
+                break;
+            }
+            if state.flags[slot] & ((1_u64 << num_parent) - 1) == 0 {
+                append_combined_bits(out, 0, num_parent, b'+');
+            } else {
+                let bits = state.flags[slot] & ((1_u64 << num_parent) - 1);
+                append_combined_bits(out, bits, num_parent, b'+');
+            }
+            out.extend_from_slice(&state.lines[slot]);
+            out.push(b'\n');
         }
     }
 }
@@ -1018,22 +1318,55 @@ fn collect_sides(
     if let [old_rev, new_rev] = options.commits {
         let index = read_index(meta, repo.object_format())?;
         let mut attributes = AttrResolver::new(&repo.inner, &index);
-        return Ok((
-            tree_for_revision(repo, reader, old_rev, specs, &mut attributes)?,
-            tree_for_revision(repo, reader, new_rev, specs, &mut attributes)?,
-        ));
+        let old_tree = tree_oid_for_revision(repo, reader, old_rev)?;
+        let new_tree = tree_oid_for_revision(repo, reader, new_rev)?;
+        let rendering = RenderOptions::from_diff(options, false);
+        let patch_options = rendering.patch_options();
+        return tree_pair_entries(
+            old_tree,
+            new_tree,
+            reader,
+            specs,
+            &mut attributes,
+            rendering.needs_data(),
+            patch_options.renames == RewriteMode::CopiesHarder,
+        );
     }
     let index = read_index(meta, repo.object_format())?;
     let mut attributes = AttrResolver::new(&repo.inner, &index);
+    let ids_only = options.renames == RewriteMode::Off
+        && matches!(
+            options.format,
+            DiffFormat::NameOnly | DiffFormat::NameStatus
+        )
+        && !options.stat
+        && !options.shortstat
+        && !options.summary;
     let old = if let Some(rev) = options.commits.first() {
-        tree_for_revision(repo, reader, rev, specs, &mut attributes)?
+        if ids_only {
+            tree_for_revision_ids(repo, reader, rev, specs, &mut attributes)?
+        } else {
+            tree_for_revision(repo, reader, rev, specs, &mut attributes)?
+        }
     } else if options.staged {
-        head_tree(meta, reader, specs, &mut attributes)?
+        if ids_only {
+            head_tree_ids(meta, reader, specs, &mut attributes)?
+        } else {
+            head_tree(meta, reader, specs, &mut attributes)?
+        }
+    } else if ids_only {
+        index_side_ids(reader, &index, specs, &mut attributes)?
     } else {
         index_side(reader, &index, specs, &mut attributes)?
     };
     let new = if options.staged {
-        index_side(reader, &index, specs, &mut attributes)?
+        if ids_only {
+            index_side_ids(reader, &index, specs, &mut attributes)?
+        } else {
+            index_side(reader, &index, specs, &mut attributes)?
+        }
+    } else if ids_only {
+        worktree_side_ids(repo, reader, &index, specs, &mut attributes)?
     } else {
         worktree_side(repo, reader, &index, specs, &mut attributes)?
     };
@@ -1055,14 +1388,47 @@ pub(crate) fn index_side(
     specs: &Pathspec,
     attributes: &mut AttrResolver<'_>,
 ) -> Result<Side> {
+    index_side_inner(reader, index, specs, attributes, true)
+}
+
+pub(crate) fn index_side_ids(
+    reader: &mut BoundedReader,
+    index: &gix::index::State,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+) -> Result<Side> {
+    index_side_inner(reader, index, specs, attributes, false)
+}
+
+fn index_side_inner(
+    reader: &mut BoundedReader,
+    index: &gix::index::State,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    load: bool,
+) -> Result<Side> {
     let mut out = Side::new();
     for entry in index.entries() {
         let path = entry.path(index);
         if specs.matches(path, false) {
-            out.insert(
-                path.to_owned(),
-                indexed_file(reader, path, entry, attributes)?,
-            );
+            if !load && entry.mode != Mode::COMMIT {
+                let oid = GitOid::from_raw(entry.id.as_slice(), reader.format())?;
+                out.insert(
+                    path.to_owned(),
+                    SideFile {
+                        mode: entry.mode.bits(),
+                        oid,
+                        data: Vec::new(),
+                        binary: None,
+                        loaded: false,
+                    },
+                );
+            } else {
+                out.insert(
+                    path.to_owned(),
+                    indexed_file(reader, path, entry, attributes)?,
+                );
+            }
         }
     }
     Ok(out)
@@ -1083,6 +1449,7 @@ fn indexed_file(
         oid,
         data: reader.read(oid)?.data,
         binary: attributes.binary(path),
+        loaded: true,
     })
 }
 
@@ -1105,6 +1472,7 @@ fn gitlink_file(oid: GitOid) -> SideFile {
         oid,
         data,
         binary: Some(false),
+        loaded: true,
     }
 }
 
@@ -1114,6 +1482,27 @@ pub(crate) fn worktree_side(
     index: &gix::index::State,
     specs: &Pathspec,
     attributes: &mut AttrResolver<'_>,
+) -> Result<Side> {
+    worktree_side_inner(repo, reader, index, specs, attributes, true)
+}
+
+pub(crate) fn worktree_side_ids(
+    repo: &LocalRepository,
+    reader: &mut BoundedReader,
+    index: &gix::index::State,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+) -> Result<Side> {
+    worktree_side_inner(repo, reader, index, specs, attributes, false)
+}
+
+fn worktree_side_inner(
+    repo: &LocalRepository,
+    reader: &mut BoundedReader,
+    index: &gix::index::State,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    load: bool,
 ) -> Result<Side> {
     let worktree = CheckedRoot::open(repo.workdir())?;
     let mut filter = RepoFilter::new_clean(repo, index)?;
@@ -1149,13 +1538,15 @@ pub(crate) fn worktree_side(
         } else {
             filter.convert_to_git(path, &captured.bytes, index)?
         };
+        let binary = if load { attributes.binary(path) } else { None };
         out.insert(
             path.to_owned(),
             SideFile {
                 mode,
                 oid: hash_object_in(ObjectKind::Blob, &data, reader.format()),
-                data,
-                binary: attributes.binary(path),
+                data: if load { data } else { Vec::new() },
+                binary,
+                loaded: load,
             },
         );
     }
@@ -1187,6 +1578,25 @@ pub(crate) fn head_tree(
     specs: &Pathspec,
     attributes: &mut AttrResolver<'_>,
 ) -> Result<Side> {
+    head_tree_inner(meta, reader, specs, attributes, true)
+}
+
+pub(crate) fn head_tree_ids(
+    meta: &CheckedRoot,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+) -> Result<Side> {
+    head_tree_inner(meta, reader, specs, attributes, false)
+}
+
+fn head_tree_inner(
+    meta: &CheckedRoot,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    load: bool,
+) -> Result<Side> {
     let raw = meta
         .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
         .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
@@ -1210,7 +1620,22 @@ pub(crate) fn head_tree(
             )));
         }
     };
-    tree_entries(tree, reader, specs, attributes)
+    if load {
+        tree_entries(tree, reader, specs, attributes)
+    } else {
+        let mut side = Side::new();
+        collect_single_tree(
+            tree,
+            &BString::default(),
+            reader,
+            specs,
+            attributes,
+            false,
+            &mut side,
+            &mut Vec::new(),
+        )?;
+        Ok(side)
+    }
 }
 
 pub(crate) fn tree_for_revision(
@@ -1220,18 +1645,465 @@ pub(crate) fn tree_for_revision(
     specs: &Pathspec,
     attributes: &mut AttrResolver<'_>,
 ) -> Result<Side> {
+    tree_for_revision_inner(repo, reader, rev, specs, attributes, true)
+}
+
+pub(crate) fn tree_for_revision_ids(
+    repo: &LocalRepository,
+    reader: &mut BoundedReader,
+    rev: &str,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+) -> Result<Side> {
+    tree_for_revision_inner(repo, reader, rev, specs, attributes, false)
+}
+
+fn tree_for_revision_inner(
+    repo: &LocalRepository,
+    reader: &mut BoundedReader,
+    rev: &str,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    load: bool,
+) -> Result<Side> {
+    let tree = tree_oid_for_revision(repo, reader, rev)?;
+    if load {
+        tree_entries(tree, reader, specs, attributes)
+    } else {
+        let mut side = Side::new();
+        collect_single_tree(
+            tree,
+            &BString::default(),
+            reader,
+            specs,
+            attributes,
+            false,
+            &mut side,
+            &mut Vec::new(),
+        )?;
+        Ok(side)
+    }
+}
+
+pub(crate) fn tree_oid_for_revision(
+    repo: &LocalRepository,
+    reader: &mut BoundedReader,
+    rev: &str,
+) -> Result<GitOid> {
     let oid = refs::resolve_revision_oid_with_reader(repo, reader, rev, true)?;
     let object = reader.read(oid)?;
-    let tree = match object.kind {
-        ObjectKind::Commit => Commit::parse(&object.data)?.tree,
-        ObjectKind::Tree => oid,
-        other => {
-            return Err(Error::UnsupportedRepository(format!(
-                "revision {rev:?} is a {other}, expected commit or tree"
-            )));
+    match object.kind {
+        ObjectKind::Commit => Ok(Commit::parse(&object.data)?.tree),
+        ObjectKind::Tree => Ok(oid),
+        other => Err(Error::UnsupportedRepository(format!(
+            "revision {rev:?} is a {other}, expected commit or tree"
+        ))),
+    }
+}
+
+/// Build both sides of a tree diff while avoiding blobs for identical subtrees and entries.
+///
+/// `need_data` is false for `--name-only`/`--name-status` without renames; `load_unchanged`
+/// keeps old-side content for `--find-copies-harder`.
+#[allow(clippy::too_many_arguments)]
+fn tree_pair_entries(
+    old_tree: GitOid,
+    new_tree: GitOid,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    need_data: bool,
+    load_unchanged: bool,
+) -> Result<(Side, Side)> {
+    let mut old = Side::new();
+    let mut new = Side::new();
+    let mut old_ancestors = Vec::new();
+    let mut new_ancestors = Vec::new();
+    collect_tree_pair(
+        Some(old_tree),
+        Some(new_tree),
+        &BString::default(),
+        reader,
+        specs,
+        attributes,
+        need_data,
+        load_unchanged,
+        &mut old,
+        &mut new,
+        &mut old_ancestors,
+        &mut new_ancestors,
+    )?;
+    Ok((old, new))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_tree_pair(
+    old: Option<GitOid>,
+    new: Option<GitOid>,
+    prefix: &BString,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    need_data: bool,
+    load_unchanged: bool,
+    old_side: &mut Side,
+    new_side: &mut Side,
+    old_ancestors: &mut Vec<GitOid>,
+    new_ancestors: &mut Vec<GitOid>,
+) -> Result<()> {
+    match (old, new) {
+        (Some(old_oid), Some(new_oid)) if old_oid == new_oid => collect_identical_tree(
+            old_oid,
+            prefix,
+            reader,
+            specs,
+            attributes,
+            load_unchanged,
+            old_side,
+            new_side,
+            old_ancestors,
+        ),
+        (Some(old_oid), Some(new_oid)) => {
+            let old_entries = read_tree_entries(old_oid, reader, old_ancestors)?;
+            let new_entries = read_tree_entries(new_oid, reader, new_ancestors)?;
+            let old_map: BTreeMap<BString, TreeEntry> = old_entries
+                .into_iter()
+                .map(|entry| (entry.name.clone(), entry))
+                .collect();
+            let new_map: BTreeMap<BString, TreeEntry> = new_entries
+                .into_iter()
+                .map(|entry| (entry.name.clone(), entry))
+                .collect();
+            let names: BTreeSet<BString> = old_map.keys().chain(new_map.keys()).cloned().collect();
+            for name in names {
+                let mut path = prefix.clone();
+                path.extend_from_slice(name.as_slice());
+                match (old_map.get(&name), new_map.get(&name)) {
+                    (Some(left), Some(right)) => {
+                        collect_entry_pair(
+                            left,
+                            right,
+                            &path,
+                            reader,
+                            specs,
+                            attributes,
+                            need_data,
+                            load_unchanged,
+                            old_side,
+                            new_side,
+                            old_ancestors,
+                            new_ancestors,
+                        )?;
+                    }
+                    (Some(entry), None) => collect_entry_single(
+                        entry,
+                        &path,
+                        reader,
+                        specs,
+                        attributes,
+                        need_data,
+                        old_side,
+                        old_ancestors,
+                        true,
+                    )?,
+                    (None, Some(entry)) => collect_entry_single(
+                        entry,
+                        &path,
+                        reader,
+                        specs,
+                        attributes,
+                        need_data,
+                        new_side,
+                        new_ancestors,
+                        true,
+                    )?,
+                    (None, None) => {}
+                }
+            }
+            Ok(())
         }
-    };
-    tree_entries(tree, reader, specs, attributes)
+        (Some(old_oid), None) => collect_single_tree(
+            old_oid,
+            prefix,
+            reader,
+            specs,
+            attributes,
+            need_data,
+            old_side,
+            old_ancestors,
+        ),
+        (None, Some(new_oid)) => collect_single_tree(
+            new_oid,
+            prefix,
+            reader,
+            specs,
+            attributes,
+            need_data,
+            new_side,
+            new_ancestors,
+        ),
+        (None, None) => Ok(()),
+    }
+}
+
+fn read_tree_entries(
+    oid: GitOid,
+    reader: &mut BoundedReader,
+    ancestors: &mut Vec<GitOid>,
+) -> Result<Vec<TreeEntry>> {
+    if ancestors.contains(&oid) {
+        return Err(Error::CorruptObject(format!(
+            "cycle in tree graph at {oid}"
+        )));
+    }
+    ancestors.push(oid);
+    let raw = reader.read(oid)?;
+    if raw.kind != ObjectKind::Tree {
+        return Err(Error::CorruptObject(format!(
+            "object {oid} is a {}, expected tree",
+            raw.kind
+        )));
+    }
+    let entries = Tree::parse_in(&raw.data, reader.format())?.entries;
+    ancestors.pop();
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_entry_pair(
+    old: &TreeEntry,
+    new: &TreeEntry,
+    path: &BString,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    need_data: bool,
+    load_unchanged: bool,
+    old_side: &mut Side,
+    new_side: &mut Side,
+    old_ancestors: &mut Vec<GitOid>,
+    new_ancestors: &mut Vec<GitOid>,
+) -> Result<()> {
+    let old_is_dir = old.mode == TreeMode::Directory;
+    let new_is_dir = new.mode == TreeMode::Directory;
+    match (old_is_dir, new_is_dir) {
+        (true, true) => {
+            let mut directory = path.clone();
+            if !specs.could_match_dir(&directory) {
+                return Ok(());
+            }
+            directory.push(b'/');
+            collect_tree_pair(
+                Some(old.oid),
+                Some(new.oid),
+                &directory,
+                reader,
+                specs,
+                attributes,
+                need_data,
+                load_unchanged,
+                old_side,
+                new_side,
+                old_ancestors,
+                new_ancestors,
+            )
+        }
+        (true, false) => {
+            let mut directory = path.clone();
+            if specs.could_match_dir(&directory) {
+                directory.push(b'/');
+                collect_single_tree(
+                    old.oid,
+                    &directory,
+                    reader,
+                    specs,
+                    attributes,
+                    need_data,
+                    old_side,
+                    old_ancestors,
+                )?;
+            }
+            push_tree_file(new_side, path, new, reader, attributes, need_data)
+        }
+        (false, true) => {
+            push_tree_file(old_side, path, old, reader, attributes, need_data)?;
+            let mut directory = path.clone();
+            if specs.could_match_dir(&directory) {
+                directory.push(b'/');
+                collect_single_tree(
+                    new.oid,
+                    &directory,
+                    reader,
+                    specs,
+                    attributes,
+                    need_data,
+                    new_side,
+                    new_ancestors,
+                )?;
+            }
+            Ok(())
+        }
+        (false, false) => {
+            if old.oid == new.oid && old.mode == new.mode {
+                if load_unchanged {
+                    push_tree_file(old_side, path, old, reader, attributes, true)?;
+                } else {
+                    push_placeholder(old_side, path, old);
+                }
+                push_placeholder(new_side, path, new);
+                Ok(())
+            } else {
+                push_tree_file(old_side, path, old, reader, attributes, need_data)?;
+                push_tree_file(new_side, path, new, reader, attributes, need_data)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_entry_single(
+    entry: &TreeEntry,
+    path: &BString,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    need_data: bool,
+    side: &mut Side,
+    ancestors: &mut Vec<GitOid>,
+    load: bool,
+) -> Result<()> {
+    if entry.mode == TreeMode::Directory {
+        let mut directory = path.clone();
+        if !specs.could_match_dir(&directory) {
+            return Ok(());
+        }
+        directory.push(b'/');
+        collect_single_tree(
+            entry.oid, &directory, reader, specs, attributes, need_data, side, ancestors,
+        )
+    } else {
+        push_tree_file(side, path, entry, reader, attributes, load && need_data)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_single_tree(
+    root: GitOid,
+    prefix: &BString,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    need_data: bool,
+    side: &mut Side,
+    ancestors: &mut Vec<GitOid>,
+) -> Result<()> {
+    let entries = read_tree_entries(root, reader, ancestors)?;
+    for entry in entries {
+        let mut path = prefix.clone();
+        path.extend_from_slice(entry.name.as_slice());
+        if entry.mode == TreeMode::Directory {
+            if !specs.could_match_dir(&path) {
+                continue;
+            }
+            path.push(b'/');
+            collect_single_tree(
+                entry.oid, &path, reader, specs, attributes, need_data, side, ancestors,
+            )?;
+        } else if specs.matches(&path, false) {
+            push_tree_file(side, &path, &entry, reader, attributes, need_data)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_identical_tree(
+    root: GitOid,
+    prefix: &BString,
+    reader: &mut BoundedReader,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    load_old: bool,
+    old_side: &mut Side,
+    new_side: &mut Side,
+    ancestors: &mut Vec<GitOid>,
+) -> Result<()> {
+    let entries = read_tree_entries(root, reader, ancestors)?;
+    for entry in entries {
+        let mut path = prefix.clone();
+        path.extend_from_slice(entry.name.as_slice());
+        if entry.mode == TreeMode::Directory {
+            if !specs.could_match_dir(&path) {
+                continue;
+            }
+            path.push(b'/');
+            collect_identical_tree(
+                entry.oid, &path, reader, specs, attributes, load_old, old_side, new_side,
+                ancestors,
+            )?;
+        } else if specs.matches(&path, false) {
+            if load_old {
+                push_tree_file(old_side, &path, &entry, reader, attributes, true)?;
+            } else {
+                push_placeholder(old_side, &path, &entry);
+            }
+            push_placeholder(new_side, &path, &entry);
+        }
+    }
+    Ok(())
+}
+
+fn push_placeholder(side: &mut Side, path: &BString, entry: &TreeEntry) {
+    if entry.mode == TreeMode::Gitlink {
+        side.insert(path.clone(), gitlink_file(entry.oid));
+        return;
+    }
+    side.insert(
+        path.clone(),
+        SideFile {
+            mode: mode_bits(entry.mode),
+            oid: entry.oid,
+            data: Vec::new(),
+            binary: None,
+            loaded: false,
+        },
+    );
+}
+
+fn push_tree_file(
+    side: &mut Side,
+    path: &BString,
+    entry: &TreeEntry,
+    reader: &mut BoundedReader,
+    attributes: &mut AttrResolver<'_>,
+    load: bool,
+) -> Result<()> {
+    if entry.mode == TreeMode::Gitlink {
+        side.insert(path.clone(), gitlink_file(entry.oid));
+        return Ok(());
+    }
+    if !load {
+        push_placeholder(side, path, entry);
+        return Ok(());
+    }
+    let blob = reader.read(entry.oid)?;
+    if blob.kind != ObjectKind::Blob {
+        return Err(Error::CorruptObject(format!(
+            "tree entry {path:?} points to a {}, expected blob",
+            blob.kind
+        )));
+    }
+    side.insert(
+        path.clone(),
+        SideFile {
+            mode: mode_bits(entry.mode),
+            oid: entry.oid,
+            data: blob.data,
+            binary: attributes.binary(path),
+            loaded: true,
+        },
+    );
+    Ok(())
 }
 
 fn tree_entries(
@@ -1288,6 +2160,7 @@ fn tree_entries(
                             oid: entry.oid,
                             data: blob.data,
                             binary,
+                            loaded: true,
                         },
                     );
                 }
@@ -1418,7 +2291,7 @@ fn build_patch<'a>(
         (Some(before), Some(after)) => before.oid != after.oid,
         _ => true,
     };
-    let (hunks, added, deleted) = if !content_changed || binary {
+    let (hunks, added, deleted) = if !content_changed || binary || !options.counts {
         (Vec::new(), 0, 0)
     } else {
         let before = old_file.map_or(&[][..], |file| file.data.as_slice());
@@ -1452,8 +2325,10 @@ pub(crate) fn collect_hunks(old: &[u8], new: &[u8]) -> Result<Vec<LineHunk>> {
         renames: RewriteMode::Off,
         rename_threshold: None,
         copy_threshold: None,
+        rename_limit: 1000,
         unified: 3,
         algorithm: DiffAlgorithm::Myers,
+        counts: true,
     };
     Ok(compute_line_hunks(old, new, &options)?.0)
 }
@@ -1570,99 +2445,200 @@ fn detect_rewrites(
         return Vec::new();
     }
 
-    let mut used = vec![false; sources.len()];
-    let mut matched_dest = vec![None; destinations.len()];
+    let source_hashes: Vec<BTreeMap<u32, u32>> = sources
+        .iter()
+        .map(|path| {
+            let file = old.get(path).expect("rename source exists");
+            spanhash(&file.data, !side_is_binary(Some(file)))
+        })
+        .collect();
+    let destination_hashes: Vec<BTreeMap<u32, u32>> = destinations
+        .iter()
+        .map(|path| {
+            let file = new.get(path).expect("rename destination exists");
+            spanhash(&file.data, !side_is_binary(Some(file)))
+        })
+        .collect();
+
+    let mut used_src = vec![false; sources.len()];
+    let mut matched_dest: Vec<Option<(usize, u32)>> = vec![None; destinations.len()];
+
+    // Exact renames first. Git walks its hash table from the end, and on equal
+    // `(unused, basename)` scores it keeps the first candidate it sees.
     for (dest_index, dest) in destinations.iter().enumerate() {
         let Some(new_file) = new.get(dest) else {
             continue;
         };
-        let mut best: Option<(usize, bool)> = None;
-        for (source_index, source) in sources.iter().enumerate() {
-            if used[source_index] && !copy_mode {
+        let mut best: Option<(usize, i32)> = None;
+        for source_index in (0..sources.len()).rev() {
+            if used_src[source_index] && !copy_mode {
                 continue;
             }
-            let Some(old_file) = old.get(source) else {
+            let Some(old_file) = old.get(&sources[source_index]) else {
                 continue;
             };
             if old_file.oid != new_file.oid || !modes_compatible(old_file.mode, new_file.mode) {
                 continue;
             }
-            let same_basename = basename(source) == basename(dest);
-            let score = (source_index, same_basename);
-            let better = match best {
-                None => true,
-                Some((best_index, best_basename)) => {
-                    (same_basename && !best_basename)
-                        || (same_basename == best_basename && source_index < best_index)
-                }
-            };
-            if better {
-                best = Some(score);
+            let score = i32::from(!used_src[source_index])
+                + i32::from(basename(&sources[source_index]) == basename(dest));
+            if best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((source_index, score));
+            }
+            if score == 2 {
+                break;
             }
         }
         if let Some((source_index, _)) = best {
             matched_dest[dest_index] = Some((source_index, 100));
             if !copy_mode {
-                used[source_index] = true;
-            }
-        }
-    }
-
-    if rename_threshold < 100 {
-        for (dest_index, dest) in destinations.iter().enumerate() {
-            if matched_dest[dest_index].is_some() {
-                continue;
-            }
-            let Some(new_file) = new.get(dest) else {
-                continue;
-            };
-            let mut best: Option<(usize, u32, bool)> = None;
-            for (source_index, source) in sources.iter().enumerate() {
-                if used[source_index] && !copy_mode {
-                    continue;
-                }
-                let Some(old_file) = old.get(source) else {
-                    continue;
-                };
-                if !modes_compatible(old_file.mode, new_file.mode) {
-                    continue;
-                }
-                let Some(score) = similarity_percent(old_file, new_file) else {
-                    continue;
-                };
-                let threshold = if copy_mode {
-                    copy_threshold
-                } else {
-                    rename_threshold
-                };
-                if score < threshold {
-                    continue;
-                }
-                let same_basename = basename(source) == basename(dest);
-                let better = match best {
-                    None => true,
-                    Some((best_index, best_score, best_basename)) => {
-                        score > best_score
-                            || (score == best_score && same_basename && !best_basename)
-                            || (score == best_score
-                                && same_basename == best_basename
-                                && source_index < best_index)
-                    }
-                };
-                if better {
-                    best = Some((source_index, score, same_basename));
-                }
-            }
-            if let Some((source_index, score, _)) = best {
-                matched_dest[dest_index] = Some((source_index, score));
-                if !copy_mode {
-                    used[source_index] = true;
-                }
+                used_src[source_index] = true;
             }
         }
     }
 
     let mut rewrites = Vec::new();
+    if !copy_mode && rename_threshold < 100 {
+        // diffcore-rename's basename-guided pass: pair unique basenames that
+        // are at least halfway between the minimum score and an exact match.
+        let min_basename_score = rename_threshold + (100 - rename_threshold) / 2;
+        let mut source_basenames: BTreeMap<Vec<u8>, Option<usize>> = BTreeMap::new();
+        for (index, path) in sources.iter().enumerate() {
+            if used_src[index] {
+                continue;
+            }
+            source_basenames
+                .entry(basename(path).to_vec())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(index));
+        }
+        let mut dest_basenames: BTreeMap<Vec<u8>, Option<usize>> = BTreeMap::new();
+        for (index, path) in destinations.iter().enumerate() {
+            if matched_dest[index].is_some() {
+                continue;
+            }
+            dest_basenames
+                .entry(basename(path).to_vec())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(index));
+        }
+        for source_index in 0..sources.len() {
+            if used_src[source_index] {
+                continue;
+            }
+            let base = basename(&sources[source_index]).to_vec();
+            let Some(Some(src_index)) = source_basenames.get(&base) else {
+                continue;
+            };
+            if *src_index != source_index {
+                continue;
+            }
+            let Some(Some(dest_index)) = dest_basenames.get(&base) else {
+                continue;
+            };
+            if matched_dest[*dest_index].is_some() {
+                continue;
+            }
+            let Some(old_file) = old.get(&sources[source_index]) else {
+                continue;
+            };
+            let Some(new_file) = new.get(&destinations[*dest_index]) else {
+                continue;
+            };
+            let score = similarity_from_hashes(
+                old_file,
+                new_file,
+                &source_hashes[source_index],
+                &destination_hashes[*dest_index],
+            );
+            if score < min_basename_score {
+                continue;
+            }
+            matched_dest[*dest_index] = Some((source_index, score));
+            used_src[source_index] = true;
+        }
+    }
+
+    // Inexact matching keeps up to four candidates per destination and then
+    // greedily assigns pairs from the globally best score down.
+    let remaining_destinations: Vec<usize> = (0..destinations.len())
+        .filter(|index| matched_dest[*index].is_none())
+        .collect();
+    let remaining_sources: Vec<usize> = (0..sources.len())
+        .filter(|index| copy_mode || !used_src[*index])
+        .collect();
+    let limit = options.rename_limit;
+    let limited = limit > 0
+        && remaining_destinations
+            .len()
+            .saturating_mul(remaining_sources.len())
+            > limit.saturating_mul(limit);
+    if !limited && !remaining_destinations.is_empty() && !remaining_sources.is_empty() {
+        let threshold = if copy_mode {
+            copy_threshold
+        } else {
+            rename_threshold
+        };
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for &dest_index in &remaining_destinations {
+            let Some(new_file) = new.get(&destinations[dest_index]) else {
+                continue;
+            };
+            let mut best: Vec<Candidate> = Vec::with_capacity(4);
+            for &source_index in &remaining_sources {
+                let Some(old_file) = old.get(&sources[source_index]) else {
+                    continue;
+                };
+                if !modes_compatible(old_file.mode, new_file.mode) {
+                    continue;
+                }
+                if rename_size_rejected(old_file.data.len(), new_file.data.len(), threshold) {
+                    continue;
+                }
+                let score = similarity_from_hashes(
+                    old_file,
+                    new_file,
+                    &source_hashes[source_index],
+                    &destination_hashes[dest_index],
+                );
+                if score < threshold {
+                    continue;
+                }
+                let candidate = Candidate {
+                    source: source_index,
+                    destination: dest_index,
+                    score,
+                    name_score: basename(&sources[source_index])
+                        == basename(&destinations[dest_index]),
+                };
+                if best.len() < 4 {
+                    best.push(candidate);
+                } else if let Some((worst_index, worst)) = best
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, left), (_, right)| compare_candidate(left, right))
+                    && compare_candidate(&candidate, worst) == std::cmp::Ordering::Greater
+                {
+                    best[worst_index] = candidate;
+                }
+            }
+            candidates.extend(best);
+        }
+        candidates.sort_by(|left, right| compare_candidate(right, left));
+        for candidate in candidates {
+            if matched_dest[candidate.destination].is_some() {
+                continue;
+            }
+            if !copy_mode && used_src[candidate.source] {
+                continue;
+            }
+            matched_dest[candidate.destination] = Some((candidate.source, candidate.score));
+            if !copy_mode {
+                used_src[candidate.source] = true;
+            }
+        }
+    }
+
     for (dest_index, matched) in matched_dest.into_iter().enumerate() {
         if let Some((source_index, similarity)) = matched {
             let kind = if new.contains_key(sources[source_index].as_slice()) {
@@ -1679,6 +2655,19 @@ fn detect_rewrites(
         }
     }
     rewrites
+}
+
+struct Candidate {
+    source: usize,
+    destination: usize,
+    score: u32,
+    name_score: bool,
+}
+
+fn compare_candidate(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
+    left.score
+        .cmp(&right.score)
+        .then_with(|| left.name_score.cmp(&right.name_score))
 }
 
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1701,28 +2690,31 @@ fn modes_compatible(left: u32, right: u32) -> bool {
     (left_regular && right_regular) || left == right
 }
 
-fn similarity_percent(old: &SideFile, new: &SideFile) -> Option<u32> {
-    if side_is_binary(Some(old)) || side_is_binary(Some(new)) {
-        return None;
-    }
-    let text = true;
-    let source = spanhash(&old.data, text);
-    let destination = spanhash(&new.data, text);
+fn rename_size_rejected(old_len: usize, new_len: usize, threshold: u32) -> bool {
+    let max_size = old_len.max(new_len) as u64;
+    let delta = old_len.abs_diff(new_len) as u64;
+    max_size * u64::from(100 - threshold) < delta * 100
+}
+
+fn similarity_from_hashes(
+    old: &SideFile,
+    new: &SideFile,
+    source: &BTreeMap<u32, u32>,
+    destination: &BTreeMap<u32, u32>,
+) -> u32 {
     let mut copied = 0_u64;
-    for (hash, source_count) in &source {
+    for (hash, source_count) in source {
         if let Some(destination_count) = destination.get(hash) {
             copied += u64::from((*source_count).min(*destination_count));
         }
     }
     let max_size = old.data.len().max(new.data.len()) as u64;
     if max_size == 0 {
-        return Some(100);
+        return 100;
     }
-    Some(
-        u32::try_from(copied * 100 / max_size)
-            .unwrap_or(100)
-            .min(100),
-    )
+    u32::try_from(copied * 100 / max_size)
+        .unwrap_or(100)
+        .min(100)
 }
 
 fn spanhash(data: &[u8], is_text: bool) -> BTreeMap<u32, u32> {
@@ -2011,10 +3003,7 @@ fn append_name_status(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>]) {
 
 fn numstat_label(patch: &PreparedPatch<'_>) -> Vec<u8> {
     if patch.rewrite.is_some() {
-        let mut label = quote_c_style(&patch.old_path);
-        label.extend_from_slice(b" => ");
-        label.extend_from_slice(&quote_c_style(&patch.new_path));
-        label
+        rename_label(&patch.old_path, &patch.new_path)
     } else {
         quote_c_style(&patch.path)
     }
@@ -2561,15 +3550,77 @@ struct StatLayout {
 
 fn stat_label(patch: &PreparedPatch<'_>) -> Vec<u8> {
     if patch.rewrite.is_some() {
-        let mut label = quote_c_style(&patch.old_path);
-        label.extend_from_slice(b" => ");
-        label.extend_from_slice(&quote_c_style(&patch.new_path));
-        label
+        rename_label(&patch.old_path, &patch.new_path)
     } else {
         quote_c_style(patch.path.as_slice())
     }
 }
 
+/// Git's `pprint_rename`: share the common directory prefix and file suffix.
+#[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+fn rename_label(old: &[u8], new: &[u8]) -> Vec<u8> {
+    if needs_quote(old) || needs_quote(new) {
+        let mut out = quote_c_style(old);
+        out.extend_from_slice(b" => ");
+        out.extend_from_slice(&quote_c_style(new));
+        return out;
+    }
+    let len_a = old.len();
+    let len_b = new.len();
+    let mut prefix = 0_usize;
+    let mut index = 0_usize;
+    while index < len_a && index < len_b && old[index] == new[index] {
+        if old[index] == b'/' {
+            prefix = index + 1;
+        }
+        index += 1;
+    }
+    let adjust = usize::from(prefix > 0);
+    let mut old_index = len_a as isize;
+    let mut new_index = len_b as isize;
+    let mut suffix = 0_usize;
+    loop {
+        let limit = prefix as isize - adjust as isize;
+        if limit > old_index || limit > new_index {
+            break;
+        }
+        let old_byte = if old_index >= 0 && (old_index as usize) < len_a {
+            old[old_index as usize]
+        } else {
+            0
+        };
+        let new_byte = if new_index >= 0 && (new_index as usize) < len_b {
+            new[new_index as usize]
+        } else {
+            0
+        };
+        if old_byte != new_byte {
+            break;
+        }
+        if old_byte == b'/' {
+            suffix = len_a - old_index as usize;
+        }
+        old_index -= 1;
+        new_index -= 1;
+    }
+    let a_mid = len_a.saturating_sub(prefix + suffix);
+    let b_mid = len_b.saturating_sub(prefix + suffix);
+    let mut out = Vec::new();
+    if prefix + suffix > 0 {
+        out.extend_from_slice(&old[..prefix]);
+        out.push(b'{');
+    }
+    out.extend_from_slice(&old[prefix..prefix + a_mid]);
+    out.extend_from_slice(b" => ");
+    out.extend_from_slice(&new[prefix..prefix + b_mid]);
+    if prefix + suffix > 0 {
+        out.push(b'}');
+        out.extend_from_slice(&old[len_a - suffix..]);
+    }
+    out
+}
+
+#[allow(clippy::cast_possible_wrap)]
 fn stat_layout(patches: &[PreparedPatch<'_>], width: usize) -> StatLayout {
     let mut max_change = 0_usize;
     let mut bin_width = 8_usize;
@@ -2593,6 +3644,8 @@ fn stat_layout(patches: &[PreparedPatch<'_>], width: usize) -> StatLayout {
     } else {
         bin_width - 4
     };
+    let width = if width == 0 { 80 } else { width };
+    let width = width.max(16 + 6 + number_width);
     let mut name_width = names.iter().map(Vec::len).max().unwrap_or(0);
     let total = name_width
         .saturating_add(number_width)
@@ -2600,14 +3653,15 @@ fn stat_layout(patches: &[PreparedPatch<'_>], width: usize) -> StatLayout {
         .saturating_add(graph_width);
     if total > width {
         let three_eighths = width * 3 / 8;
-        if graph_width > three_eighths.saturating_sub(number_width + 6) {
-            graph_width = three_eighths.saturating_sub(number_width + 6).max(6);
+        let cap = three_eighths as isize - (number_width as isize + 6);
+        if (graph_width as isize) > cap {
+            graph_width = usize::try_from(cap.max(6)).unwrap_or(6);
         }
         let remaining = width.saturating_sub(number_width + 6 + graph_width);
         if name_width > remaining {
             name_width = remaining;
         } else {
-            graph_width = remaining.saturating_sub(name_width);
+            graph_width = width - number_width - 6 - name_width;
         }
     }
     StatLayout {

@@ -80,13 +80,9 @@ impl LogEntry {
         let body: &[u8] = self.commit.message.as_ref();
         let trimmed = body.strip_suffix(b"\n").unwrap_or(body);
         for line in trimmed.split(|&byte| byte == b'\n') {
-            if line.is_empty() {
-                out.push(b'\n');
-            } else {
-                out.extend_from_slice(b"    ");
-                out.extend_from_slice(line);
-                out.push(b'\n');
-            }
+            out.extend_from_slice(b"    ");
+            out.extend_from_slice(line);
+            out.push(b'\n');
         }
         out.push(b'\n');
         out
@@ -184,6 +180,7 @@ pub enum DateMode {
     Iso,
     IsoStrict,
     Relative,
+    Local,
     Short,
     Raw,
     Unix,
@@ -1020,20 +1017,61 @@ impl Engine<'_> {
         reachable: &[GitOid],
         interesting: &HashSet<GitOid>,
     ) -> HashMap<GitOid, Vec<GitOid>> {
+        let reachable: HashSet<GitOid> = reachable.iter().copied().collect();
         let mut result = HashMap::new();
-        for oid in reachable {
+        for oid in &reachable {
+            if !interesting.contains(oid) {
+                result.insert(*oid, Vec::new());
+                continue;
+            }
             let follow = self
                 .cache
                 .get(oid)
                 .map(|entry| entry.follow.clone())
                 .unwrap_or_default();
-            let parents = follow
-                .into_iter()
-                .filter(|parent| interesting.contains(parent))
-                .collect();
+            let mut parents = Vec::new();
+            let mut seen = HashSet::new();
+            for parent in follow {
+                if reachable.contains(&parent) {
+                    self.flatten_graph_parent(
+                        parent,
+                        interesting,
+                        &reachable,
+                        &mut seen,
+                        &mut parents,
+                    );
+                }
+            }
             result.insert(*oid, parents);
         }
         result
+    }
+
+    fn flatten_graph_parent(
+        &self,
+        oid: GitOid,
+        interesting: &HashSet<GitOid>,
+        reachable: &HashSet<GitOid>,
+        seen: &mut HashSet<GitOid>,
+        out: &mut Vec<GitOid>,
+    ) {
+        if interesting.contains(&oid) {
+            if seen.insert(oid) {
+                out.push(oid);
+            }
+            return;
+        }
+        if !seen.insert(oid) {
+            return;
+        }
+        let Some(entry) = self.cache.get(&oid) else {
+            return;
+        };
+        for parent in &entry.follow {
+            if reachable.contains(parent) {
+                self.flatten_graph_parent(*parent, interesting, reachable, seen, out);
+            }
+        }
     }
 }
 
@@ -1773,6 +1811,18 @@ fn format_date(signature: &Signature, mode: DateMode) -> String {
             }
         }
         DateMode::Relative => relative_date(signature.timestamp),
+        DateMode::Local => {
+            let offset = local_offset_seconds(signature.timestamp)
+                .unwrap_or(i32::from(signature.timezone_offset_minutes) * 60);
+            let time = gix::date::Time::new(signature.timestamp, offset);
+            time.format(gix::date::time::CustomFormat::new("%a %b %-d %H:%M:%S %Y"))
+                .unwrap_or_else(|_| {
+                    format_git_date(
+                        signature.timestamp,
+                        i16::try_from(offset / 60).unwrap_or(signature.timezone_offset_minutes),
+                    )
+                })
+        }
         DateMode::Short => time
             .format(gix::date::time::format::SHORT)
             .unwrap_or_else(|_| {
@@ -1794,6 +1844,101 @@ fn format_date(signature: &Signature, mode: DateMode) -> String {
         }
         DateMode::Unix => signature.timestamp.to_string(),
     }
+}
+
+fn local_offset_seconds(timestamp: i64) -> Option<i32> {
+    let path = match std::env::var_os("TZ") {
+        Some(value) if value.is_empty() => return Some(0),
+        Some(value) => {
+            let text = value.to_string_lossy();
+            let text = text.strip_prefix(':').unwrap_or(&text);
+            std::path::PathBuf::from(text)
+        }
+        None => std::path::PathBuf::from("/etc/localtime"),
+    };
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::path::Path::new("/usr/share/zoneinfo").join(path)
+    };
+    let data = std::fs::read(path).ok()?;
+    tzif_offset_seconds(&data, timestamp)
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+fn tzif_offset_seconds(data: &[u8], timestamp: i64) -> Option<i32> {
+    if data.len() < 44 || &data[..4] != b"TZif" {
+        return None;
+    }
+    let version = data[4];
+    let read_header = |start: usize| -> Option<(i64, i64, i64, i64, i64, i64)> {
+        let values = data.get(start..start + 24)?;
+        let mut counts = [0_i64; 6];
+        for (index, slot) in counts.iter_mut().enumerate() {
+            let bytes: [u8; 4] = values[index * 4..index * 4 + 4].try_into().ok()?;
+            *slot = i64::from(u32::from_be_bytes(bytes));
+        }
+        Some((
+            counts[0], counts[1], counts[2], counts[3], counts[4], counts[5],
+        ))
+    };
+    let (isutcnt, isstdcnt, leapcnt, mut timecnt, mut typecnt, charcnt) = read_header(20)?;
+    let mut position = 44_usize;
+    let mut time_size = 4_usize;
+    if version >= b'2' {
+        position = position
+            .checked_add(usize::try_from(timecnt * time_size as i64).ok()?)?
+            .checked_add(usize::try_from(timecnt).ok()?)?
+            .checked_add(usize::try_from(typecnt * 6).ok()?)?
+            .checked_add(usize::try_from(charcnt).ok()?)?
+            .checked_add(usize::try_from(leapcnt * (time_size as i64 + 4)).ok()?)?
+            .checked_add(usize::try_from(isstdcnt + isutcnt).ok()?)?;
+        (_, _, _, timecnt, typecnt, _) = read_header(position + 20)?;
+        position += 44;
+        time_size = 8;
+    }
+    let transitions_end =
+        position.checked_add(usize::try_from(timecnt * time_size as i64).ok()?)?;
+    let indexes_end = transitions_end.checked_add(usize::try_from(timecnt).ok()?)?;
+    let types_end = indexes_end.checked_add(usize::try_from(typecnt * 6).ok()?)?;
+    if types_end > data.len() {
+        return None;
+    }
+    let mut types = Vec::new();
+    for index in 0..typecnt as usize {
+        let start = indexes_end + index * 6;
+        let offset = i32::from_be_bytes(data[start..start + 4].try_into().ok()?);
+        let is_dst = data[start + 4] != 0;
+        types.push((offset, is_dst));
+    }
+    let read_transition = |index: usize| -> Option<i64> {
+        let start = position + index * time_size;
+        if time_size == 8 {
+            Some(i64::from_be_bytes(data[start..start + 8].try_into().ok()?))
+        } else {
+            Some(i64::from(i32::from_be_bytes(
+                data[start..start + 4].try_into().ok()?,
+            )))
+        }
+    };
+    let mut offset = types
+        .iter()
+        .find(|(_, is_dst)| !is_dst)
+        .or_else(|| types.first())
+        .map_or(0, |(offset, _)| *offset);
+    for index in 0..timecnt as usize {
+        let transition = read_transition(index)?;
+        if transition > timestamp {
+            break;
+        }
+        let type_index = usize::from(*data.get(transitions_end + index)?);
+        offset = types.get(type_index).map_or(offset, |(offset, _)| *offset);
+    }
+    Some(offset)
 }
 
 fn relative_date(timestamp: i64) -> String {
@@ -1848,6 +1993,7 @@ fn count(value: i64, unit: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn expand_template(
     out: &mut Vec<u8>,
     template: &str,
@@ -1948,6 +2094,18 @@ fn expand_template(
             b'd' => append_paren_decoration(out, decoration),
             b'D' => out.extend_from_slice(decoration),
             b'n' => out.push(b'\n'),
+            b'x' => {
+                if let Some(hex) = bytes.get(index..index + 2)
+                    && let Ok(text) = std::str::from_utf8(hex)
+                    && let Ok(value) = u8::from_str_radix(text, 16)
+                {
+                    out.push(value);
+                    index += 2;
+                } else {
+                    out.push(b'%');
+                    out.push(b'x');
+                }
+            }
             b'%' => out.push(b'%'),
             other => {
                 out.push(b'%');
