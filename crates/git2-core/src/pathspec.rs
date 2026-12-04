@@ -201,6 +201,12 @@ impl Pathspec {
         })
     }
 
+    /// Return true when at least one pattern is not an exclusion.
+    #[must_use]
+    pub(crate) fn has_positive(&self) -> bool {
+        self.any_positive
+    }
+
     /// Iterate over positive patterns that have not matched any path so far.
     pub fn unmatched(&self) -> impl Iterator<Item = &BString> {
         self.entries

@@ -21,8 +21,8 @@ use crate::recovery::{CapturePolicy, ContentId, FileRecord, RecoveryStore, View}
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
 use crate::reset::{persist_target_view, serialize_index};
 use crate::restore::{
-    IgnoreProfile, decode_view_index_readonly, ensure_no_foreign_locks, file_map, join_rel,
-    mark_ancestors,
+    IgnoreProfile, capture_newly_unignored_files, decode_view_index_readonly,
+    ensure_no_foreign_locks, file_map, is_gitignore_path, join_rel, mark_ancestors,
 };
 use crate::transaction::{self, Action, EntryState, Failpoint, MutationPlan, escape_path_bytes};
 use crate::{Error, Result};
@@ -193,13 +193,15 @@ struct MoveUnit {
     /// Source, destination, and captured state of every worktree entry to move.
     worktree_moves: Vec<(BString, BString, EntryState)>,
     /// Source directories removed when the directory itself moves.
-    source_dirs: Vec<BString>,
+    source_dirs: Vec<(BString, Option<u32>)>,
     /// Destination directories created when the directory itself moves.
-    target_dirs: Vec<BString>,
+    target_dirs: Vec<(BString, Option<u32>)>,
     /// Destination path overwritten by `-f`, with its captured pre-move state.
     overwrite: Option<(BString, EntryState)>,
     /// Existing index entry at the destination that the moved entry replaces.
     replace_index: Option<BString>,
+    /// Index descendants removed because a file now occupies their parent path.
+    remove_index: Vec<BString>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,6 +238,10 @@ fn build_plan(
     }
 
     let resolved = resolve_literal_args(repo.workdir(), cwd, &options.paths)?;
+    let destination_had_separator = options
+        .paths
+        .last()
+        .is_some_and(|path| path.as_bytes().ends_with(b"/"));
     let Some((destination, sources)) = resolved.split_last() else {
         return Ok(plan);
     };
@@ -248,6 +254,22 @@ fn build_plan(
     let live_map = file_map(live_view);
     let worktree = CheckedRoot::open(repo.workdir())?;
     let dest_is_dir = entry_kind(&worktree, destination)? == Some(PathEntryKind::Directory);
+    let destination_with_separator = if destination_had_separator {
+        let mut padded = destination.clone();
+        padded.push(b'/');
+        Some(padded)
+    } else {
+        None
+    };
+
+    if destination_had_separator && !dest_is_dir && sources.len() > 1 {
+        plan.issue = Some(destination_not_directory(
+            destination_with_separator
+                .as_ref()
+                .expect("separator present"),
+        ));
+        return Ok(plan);
+    }
 
     if sources.len() > 1 && !dest_is_dir {
         plan.issue = Some(destination_not_directory(destination));
@@ -296,6 +318,7 @@ fn build_plan(
             options,
             &mut claimed_targets,
             policy,
+            destination_with_separator.as_ref(),
         )?;
         match built {
             Ok(unit) => {
@@ -324,10 +347,12 @@ fn build_plan(
         .iter()
         .map(|(source, _)| source.clone())
         .collect();
+    removed_index_paths.extend(all_index_moves.iter().map(|(_, target)| target.clone()));
     for unit in &units {
         if let Some(target) = &unit.replace_index {
             removed_index_paths.insert(target.clone());
         }
+        removed_index_paths.extend(unit.remove_index.iter().cloned());
     }
     let new_index_bytes = rebuild_index(
         &base_index,
@@ -374,8 +399,29 @@ fn build_plan(
         }
     }
 
-    let actions = build_actions(&units, live_view.index, new_index_id);
+    let actions = build_actions(&units, &worktree, live_view.index, new_index_id)?;
     ensure_no_foreign_locks(&repo.meta_root()?, &actions)?;
+
+    let mut cas_writes = Vec::new();
+    if persist_target
+        && units.iter().any(|unit| {
+            unit.worktree_moves.iter().any(|(source, target, _)| {
+                is_gitignore_path(source.as_slice()) || is_gitignore_path(target.as_slice())
+            })
+        })
+    {
+        cas_writes = capture_newly_unignored_files(
+            repo,
+            store,
+            &worktree,
+            live_view,
+            Some(&base_index),
+            &mut target_files,
+            &new_index,
+            policy,
+            None,
+        )?;
+    }
 
     let target_view_id = if persist_target {
         let objects = crate::store::ObjectStore::open(repo.git_dir())?;
@@ -388,7 +434,7 @@ fn build_plan(
             live_view.refs.clone(),
             Some(&new_index_bytes),
             target_files.into_values().collect(),
-            Vec::new(),
+            cas_writes,
         )?
     } else {
         let view = View {
@@ -530,6 +576,7 @@ fn validate_and_build(
     options: &MvOptions,
     claimed_targets: &mut BTreeSet<BString>,
     policy: CapturePolicy,
+    destination_with_separator: Option<&BString>,
 ) -> Result<std::result::Result<MoveUnit, BString>> {
     if source.is_empty() {
         return Ok(Err(build_message(
@@ -644,18 +691,20 @@ fn validate_and_build(
             .iter()
             .filter_map(|(path, _)| {
                 live_map.get(path).map(|state| {
-                    (
+                    let mut state = *state;
+                    state.mode = entry_permissions(worktree, path)?;
+                    Ok((
                         path.clone(),
                         relocate(path, source.as_slice(), target.as_slice()),
-                        *state,
-                    )
+                        state,
+                    ))
                 })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let source_dirs = scan.dirs;
         let target_dirs = source_dirs
             .iter()
-            .map(|dir| relocate(dir, source.as_slice(), target.as_slice()))
+            .map(|(dir, mode)| (relocate(dir, source.as_slice(), target.as_slice()), *mode))
             .collect();
         MoveUnit {
             target: target.clone(),
@@ -666,6 +715,7 @@ fn validate_and_build(
             target_dirs,
             overwrite: None,
             replace_index: None,
+            remove_index: Vec::new(),
         }
     } else {
         if lookup.conflicted.contains(source.as_slice()) {
@@ -699,7 +749,7 @@ fn validate_and_build(
                 escape_path_bytes(source.as_slice())
             ))));
         }
-        let Some(state) = live_map.get(source) else {
+        let Some(mut state) = live_map.get(source).copied() else {
             return Ok(Err(build_message(
                 b"bad source, source=",
                 source,
@@ -707,15 +757,17 @@ fn validate_and_build(
                 target,
             )));
         };
+        state.mode = entry_permissions(worktree, source)?;
         MoveUnit {
             target: target.clone(),
             is_dir: false,
             index_moves: vec![(source.clone(), target.clone())],
-            worktree_moves: vec![(source.clone(), target.clone(), *state)],
+            worktree_moves: vec![(source.clone(), target.clone(), state)],
             source_dirs: Vec::new(),
             target_dirs: Vec::new(),
             overwrite: None,
             replace_index: None,
+            remove_index: Vec::new(),
         }
     };
 
@@ -751,24 +803,32 @@ fn validate_and_build(
                 Some(_) => return Ok(Err(rename_failed(source, target, "Not a directory"))),
             }
         }
-        if lookup
-            .tracked_under(target.as_slice())
-            .iter()
-            .any(|path| path != target)
-            || lookup.contains(target)
-        {
-            return Ok(Err(build_message(
-                b"destination already exists, source=",
-                source,
-                b", destination=",
-                target,
-            )));
+        if lookup.contains(target) {
+            if lookup.gitlinks.contains(target.as_slice()) {
+                return Ok(Err(custom_refusal(format!(
+                    "cannot overwrite submodule index entry {} without editing .gitmodules",
+                    escape_path_bytes(target.as_slice())
+                ))));
+            }
+            // The destination worktree entry is gone, so the directory replaces a stale
+            // index entry at the same path. Tracked descendants stay valid below it.
+            unit.replace_index = Some(target.clone());
         }
         return Ok(Ok(unit));
     }
 
     // A single file or symlink source.
     let destination_kind = entry_kind(worktree, target)?;
+    if let Some(display) = destination_with_separator
+        && destination_kind != Some(PathEntryKind::Directory)
+    {
+        return Ok(Err(build_message(
+            b"destination directory does not exist, source=",
+            source,
+            b", destination=",
+            display,
+        )));
+    }
     let had_index_entry = lookup.contains(target.as_slice());
     unit.overwrite = match destination_kind {
         Some(PathEntryKind::Directory) => {
@@ -797,7 +857,11 @@ fn validate_and_build(
                 )));
             }
             match live_map.get(target) {
-                Some(state) => Some((target.clone(), *state)),
+                Some(state) => {
+                    let mut state = *state;
+                    state.mode = entry_permissions(worktree, target)?;
+                    Some((target.clone(), state))
+                }
                 None => {
                     return Ok(Err(custom_refusal(format!(
                         "ignored destination {} cannot be overwritten; git2 recovery does not capture ignored files",
@@ -828,18 +892,13 @@ fn validate_and_build(
                     }
                 }
             }
-            if lookup
+            // The destination worktree entry is absent. Any tracked descendants cannot
+            // exist on disk, so Git replaces them: a file now occupies their parent.
+            unit.remove_index = lookup
                 .tracked_under(target.as_slice())
-                .iter()
-                .any(|path| path != target)
-            {
-                return Ok(Err(build_message(
-                    b"destination already exists, source=",
-                    source,
-                    b", destination=",
-                    target,
-                )));
-            }
+                .into_iter()
+                .filter(|path| path.as_slice() != target.as_slice())
+                .collect();
             None
         }
     };
@@ -857,9 +916,10 @@ fn validate_and_build(
 
 fn build_actions(
     units: &[MoveUnit],
+    worktree: &CheckedRoot,
     live_index: Option<ContentId>,
     new_index: ContentId,
-) -> Vec<Action> {
+) -> Result<Vec<Action>> {
     let mut actions = Vec::new();
     let mut removals: Vec<(BString, EntryState)> = units
         .iter()
@@ -877,37 +937,45 @@ fn build_actions(
         });
     }
 
-    let mut source_dirs: Vec<BString> = units
-        .iter()
-        .flat_map(|unit| unit.source_dirs.iter().cloned())
-        .collect();
-    source_dirs.sort_by(|left, right| reverse_path_order(left, right));
-    source_dirs.dedup();
+    let mut source_dirs: BTreeMap<BString, Option<u32>> = BTreeMap::new();
+    for unit in units {
+        for (path, mode) in &unit.source_dirs {
+            source_dirs.insert(path.clone(), *mode);
+        }
+    }
+    let mut source_dirs: Vec<(BString, Option<u32>)> = source_dirs.into_iter().collect();
+    source_dirs.sort_by(|left, right| reverse_path_order(&left.0, &right.0));
     actions.extend(
         source_dirs
             .into_iter()
-            .map(|path| Action::RemoveEmptyDir { path }),
+            .map(|(path, mode)| Action::RemoveEmptyDir { path, mode }),
     );
 
-    let mut target_dirs: BTreeSet<BString> = BTreeSet::new();
+    let mut target_dirs: BTreeMap<BString, Option<u32>> = BTreeMap::new();
     for unit in units {
         if unit.is_dir {
-            target_dirs.extend(unit.target_dirs.iter().cloned());
+            for (path, mode) in &unit.target_dirs {
+                target_dirs.insert(path.clone(), *mode);
+            }
         } else {
-            mark_ancestors(&unit.target, &mut target_dirs);
+            let mut ancestors = BTreeSet::new();
+            mark_ancestors(&unit.target, &mut ancestors);
+            for path in ancestors {
+                target_dirs.entry(path).or_insert(None);
+            }
         }
     }
-    let mut target_dirs: Vec<BString> = target_dirs.into_iter().collect();
+    let mut target_dirs: Vec<(BString, Option<u32>)> = target_dirs.into_iter().collect();
     target_dirs.sort_by(|left, right| {
-        component_count(left)
-            .cmp(&component_count(right))
-            .then_with(|| left.cmp(right))
+        component_count(left.0.as_slice())
+            .cmp(&component_count(right.0.as_slice()))
+            .then_with(|| left.0.cmp(&right.0))
     });
-    actions.extend(
-        target_dirs
-            .into_iter()
-            .map(|path| Action::EnsureDir { path }),
-    );
+    for (path, mode) in target_dirs {
+        if entry_kind(worktree, path.as_slice())? != Some(PathEntryKind::Directory) {
+            actions.push(Action::EnsureDir { path, mode });
+        }
+    }
 
     let mut writes: Vec<(BString, Option<EntryState>, EntryState)> = Vec::new();
     for unit in units {
@@ -930,7 +998,7 @@ fn build_actions(
             target: new_index,
         });
     }
-    actions
+    Ok(actions)
 }
 
 fn reverse_path_order(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
@@ -981,7 +1049,7 @@ fn rebuild_index(
 }
 
 struct DirectoryScan {
-    dirs: Vec<BString>,
+    dirs: Vec<(BString, Option<u32>)>,
     files: Vec<(BString, PathEntryKind)>,
 }
 
@@ -991,7 +1059,8 @@ fn scan_directory(worktree: &CheckedRoot, source: &[u8]) -> Result<DirectoryScan
     let mut queue = VecDeque::new();
     queue.push_back(BString::from(source.to_vec()));
     while let Some(dir) = queue.pop_front() {
-        dirs.push(dir.clone());
+        let mode = entry_permissions(worktree, dir.as_slice())?;
+        dirs.push((dir.clone(), mode));
         for (name, kind) in worktree.list_dir_entries(dir.as_slice())? {
             let path = join_rel(dir.as_slice(), name.as_slice());
             if name.as_slice() == b".git" {
@@ -1006,9 +1075,13 @@ fn scan_directory(worktree: &CheckedRoot, source: &[u8]) -> Result<DirectoryScan
             }
         }
     }
-    dirs.sort_by(|left, right| reverse_path_order(left, right));
+    dirs.sort_by(|left, right| reverse_path_order(&left.0, &right.0));
     files.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(DirectoryScan { dirs, files })
+}
+
+fn entry_permissions(worktree: &CheckedRoot, path: &[u8]) -> Result<Option<u32>> {
+    worktree.entry_permissions(path)
 }
 
 fn ignore_profile<'a>(

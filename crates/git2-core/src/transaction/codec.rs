@@ -15,9 +15,9 @@ use crate::recovery::{
 };
 use crate::{Error, Result};
 
-const PLAN_MAGIC: &[u8] = b"git2-plan\0\x01";
+const PLAN_MAGIC: &[u8] = b"git2-plan\0\x03";
 /// Versioned plan header for SHA-256 repositories; an object-format byte follows.
-const PLAN_MAGIC_V2: &[u8] = b"git2-plan\0\x02";
+const PLAN_MAGIC_V2: &[u8] = b"git2-plan\0\x04";
 const PENDING_MAGIC: &[u8] = b"git2-pending\0\x01";
 const PENDING_MAGIC_V2: &[u8] = b"git2-pending\0\x02";
 /// Current delegated record: an object-format byte follows, then body and pseudo-state section.
@@ -26,11 +26,24 @@ pub(super) const DELEGATED_MAGIC_V4: &[u8] = b"git2-delegated\0\x04";
 pub(super) const MAX_PSEUDO_FILES: usize = 16;
 
 /// Expected or target state of one captured worktree entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `mode` is an optional publish hint with the exact Unix permission bits. It is not part of
+/// entry identity: recovery views capture kind and content only, so equality deliberately
+/// ignores it.
+#[derive(Debug, Clone, Copy)]
 pub struct EntryState {
     pub kind: FileKind,
     pub content: ContentId,
+    pub mode: Option<u32>,
 }
+
+impl PartialEq for EntryState {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.content == other.content
+    }
+}
+
+impl Eq for EntryState {}
 
 /// One primitive checked action in the constrained mutation plan vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,9 +63,13 @@ pub enum Action {
     },
     EnsureDir {
         path: BString,
+        /// Exact permission bits for a directory this transaction creates.
+        mode: Option<u32>,
     },
     RemoveEmptyDir {
         path: BString,
+        /// Exact permission bits to restore if this removal is rolled back.
+        mode: Option<u32>,
     },
     WriteIndex {
         expected_before: Option<ContentId>,
@@ -813,21 +830,22 @@ fn encoded_action_size(action: &Action, format: ObjectFormat) -> Result<usize> {
             size = add_sizes(
                 size,
                 1 + if expected_before.is_some() {
-                    1 + DIGEST_LEN
+                    1 + DIGEST_LEN + 4
                 } else {
                     0
                 },
             )?;
-            size = add_sizes(size, 1 + DIGEST_LEN)?;
+            size = add_sizes(size, 1 + DIGEST_LEN + 4)?;
         }
         Action::RemoveWorktreeEntry { path, .. } => {
             size = add_sizes(size, size_of::<u64>())?;
             size = add_sizes(size, checked_field(path.len(), "action path")?)?;
-            size = add_sizes(size, 1 + DIGEST_LEN)?;
+            size = add_sizes(size, 1 + DIGEST_LEN + 4)?;
         }
-        Action::EnsureDir { path } | Action::RemoveEmptyDir { path } => {
+        Action::EnsureDir { path, .. } | Action::RemoveEmptyDir { path, .. } => {
             size = add_sizes(size, size_of::<u64>())?;
             size = add_sizes(size, checked_field(path.len(), "action dir")?)?;
+            size = add_sizes(size, 4)?;
         }
         Action::WriteIndex {
             expected_before, ..
@@ -932,13 +950,11 @@ fn encode_action(out: &mut Vec<u8>, action: &Action, format: ObjectFormat) {
             match expected_before {
                 Some(state) => {
                     out.push(1);
-                    out.push(state.kind.code());
-                    out.extend_from_slice(state.content.as_bytes());
+                    encode_entry_state(out, *state);
                 }
                 None => out.push(0),
             }
-            out.push(target.kind.code());
-            out.extend_from_slice(target.content.as_bytes());
+            encode_entry_state(out, *target);
         }
         Action::RemoveWorktreeEntry {
             path,
@@ -946,16 +962,17 @@ fn encode_action(out: &mut Vec<u8>, action: &Action, format: ObjectFormat) {
         } => {
             out.push(3);
             write_bytes(out, path.as_ref());
-            out.push(expected_before.kind.code());
-            out.extend_from_slice(expected_before.content.as_bytes());
+            encode_entry_state(out, *expected_before);
         }
-        Action::EnsureDir { path } => {
+        Action::EnsureDir { path, mode } => {
             out.push(4);
             write_bytes(out, path.as_ref());
+            encode_optional_mode(out, *mode);
         }
-        Action::RemoveEmptyDir { path } => {
+        Action::RemoveEmptyDir { path, mode } => {
             out.push(5);
             write_bytes(out, path.as_ref());
+            encode_optional_mode(out, *mode);
         }
         Action::WriteIndex {
             expected_before,
@@ -1026,6 +1043,16 @@ fn encode_action(out: &mut Vec<u8>, action: &Action, format: ObjectFormat) {
     }
 }
 
+fn encode_entry_state(out: &mut Vec<u8>, state: EntryState) {
+    out.push(state.kind.code());
+    out.extend_from_slice(state.content.as_bytes());
+    encode_optional_mode(out, state.mode);
+}
+
+fn encode_optional_mode(out: &mut Vec<u8>, mode: Option<u32>) {
+    out.extend_from_slice(&mode.unwrap_or(u32::MAX).to_le_bytes());
+}
+
 fn encode_opt_bytes(out: &mut Vec<u8>, value: Option<&BString>) {
     match value {
         Some(bytes) => {
@@ -1092,9 +1119,11 @@ fn decode_action(input: &mut &[u8], format: ObjectFormat) -> Result<Action> {
         }),
         4 => Ok(Action::EnsureDir {
             path: read_bytes(input)?,
+            mode: decode_optional_mode(input)?,
         }),
         5 => Ok(Action::RemoveEmptyDir {
             path: read_bytes(input)?,
+            mode: decode_optional_mode(input)?,
         }),
         6 => {
             let expected_before = match take_byte(input)? {
@@ -1149,7 +1178,24 @@ fn decode_action(input: &mut &[u8], format: ObjectFormat) -> Result<Action> {
 fn decode_entry_state(input: &mut &[u8]) -> Result<EntryState> {
     let kind = FileKind::from_code(take_byte(input)?)?;
     let content = read_content_id(input, "entry content")?;
-    Ok(EntryState { kind, content })
+    Ok(EntryState {
+        kind,
+        content,
+        mode: decode_optional_mode(input)?,
+    })
+}
+
+fn decode_optional_mode(input: &mut &[u8]) -> Result<Option<u32>> {
+    let mode = u32::from_le_bytes(read_fixed::<4>(input, "entry mode")?);
+    if mode == u32::MAX {
+        return Ok(None);
+    }
+    if mode & !0o7777 != 0 {
+        return Err(Error::CorruptRecovery(format!(
+            "invalid entry permission bits {mode:#o}"
+        )));
+    }
+    Ok(Some(mode))
 }
 
 fn decode_opt_bytes(input: &mut &[u8], noun: &str) -> Result<Option<BString>> {

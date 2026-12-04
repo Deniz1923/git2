@@ -346,6 +346,7 @@ fn prepare(
                 let state = transaction::EntryState {
                     kind: *kind,
                     content: ContentId::for_bytes(&worktree_bytes),
+                    mode: None,
                 };
                 if live_map.get(path) != Some(&state) {
                     bytes.insert(state.content, worktree_bytes.clone());

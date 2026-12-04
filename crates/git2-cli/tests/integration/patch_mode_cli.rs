@@ -321,6 +321,40 @@ fn cli_restore_patch_worktree_staged_and_source() {
 }
 
 #[test]
+fn cli_restore_patch_unignores_untracked_files_after_rewriting_gitignore() {
+    let (dir_git, dir_git2) = init_pair();
+    for dir in [dir_git.path(), dir_git2.path()] {
+        fs::write(dir.join(".gitignore"), b"").unwrap();
+        git_ok(dir, &["add", ".gitignore"]);
+        git_ok(dir, &["commit", "-q", "-m", "base"]);
+        fs::write(dir.join("secret.log"), b"ignored\n").unwrap();
+        fs::write(dir.join(".gitignore"), b"*.log\n").unwrap();
+    }
+    let adopt = git2(dir_git2.path(), &["adopt"], b"");
+    assert!(adopt.status.success());
+
+    let oracle = git(dir_git.path(), &["restore", "-p"], b"y\nq\n");
+    assert!(oracle.status.success());
+    let ours = git2(dir_git2.path(), &["restore", "-p"], b"y\nq\n");
+    assert!(
+        ours.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ours.stderr)
+    );
+    assert_eq!(fs::read(dir_git2.path().join(".gitignore")).unwrap(), b"");
+    assert_eq!(
+        git_ok(
+            dir_git.path(),
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all",]
+        ),
+        git_ok(
+            dir_git2.path(),
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all",]
+        )
+    );
+}
+
+#[test]
 fn cli_add_patch_failpoint_during_index_write_recovers() {
     let (dir_git, dir_git2) = init_pair();
     for dir in [dir_git.path(), dir_git2.path()] {

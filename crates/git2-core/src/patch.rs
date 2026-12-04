@@ -1520,6 +1520,7 @@ pub fn restore_with_hook(
                 let state = transaction::EntryState {
                     kind,
                     content: ContentId::for_bytes(&worktree_bytes),
+                    mode: None,
                 };
                 if live_map.get(&file.path) != Some(&state) {
                     cas_writes.push(worktree_bytes.clone());
@@ -1546,6 +1547,26 @@ pub fn restore_with_hook(
             after_view: None,
             changed_files: 0,
         });
+    }
+
+    if worktree
+        && changed_paths
+            .iter()
+            .any(|path| restore::is_gitignore_path(path.as_slice()))
+    {
+        let worktree_root = crate::paths::CheckedRoot::open(repo.workdir())?;
+        let payloads = restore::capture_newly_unignored_files(
+            repo,
+            &store,
+            &worktree_root,
+            &live_view,
+            Some(&base_index),
+            &mut target_files,
+            &decoded,
+            policy,
+            Some(&target_bytes),
+        )?;
+        cas_writes.extend(payloads);
     }
 
     let files: Vec<FileRecord> = target_files.into_values().collect();

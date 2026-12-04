@@ -655,6 +655,7 @@ fn collect_hard_target_blobs(
         let state = EntryState {
             kind: *kind,
             content: ContentId::for_bytes(&worktree_bytes),
+            mode: None,
         };
         if *kind != FileKind::Symlink && is_gitignore_path(path.as_slice()) {
             gitignores.push((path.clone(), worktree_bytes.clone()));
@@ -788,6 +789,7 @@ fn inspect_hard_worktree(
                         let disk_state = EntryState {
                             kind: captured.kind,
                             content: ContentId::for_bytes(&captured.bytes),
+                            mode: None,
                         };
                         if disk_state == *target_state {
                             scan.reclassified_keep.insert(rel);
@@ -814,6 +816,7 @@ fn inspect_hard_worktree(
                         let disk_state = EntryState {
                             kind: captured.kind,
                             content: ContentId::for_bytes(&captured.bytes),
+                            mode: None,
                         };
                         scan.newly_exposed_ignored
                             .push((rel.clone(), disk_state, captured.bytes));

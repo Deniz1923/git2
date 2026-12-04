@@ -935,8 +935,8 @@ fn empty_dir_helper_tracks_only_fully_removed_children() {
 
 #[test]
 fn ambiguous_pathspec_order_and_duplicate_flags_are_stable() {
-    // Exercise an exclude-only pathspec and duplicate arguments: both must keep the index
-    // untouched and exit cleanly, without treating the exclude as an unmatched pathspec.
+    // An exclude-only pathspec implicitly selects "." and therefore needs -r. Duplicate
+    // arguments must still resolve to one entry.
     let directory = init_repo();
     fs::write(directory.path().join("a.txt"), b"a\n").unwrap();
     fs::write(directory.path().join("b.txt"), b"b\n").unwrap();
@@ -945,10 +945,21 @@ fn ambiguous_pathspec_order_and_duplicate_flags_are_stable() {
     let repo = LocalRepository::discover(directory.path()).unwrap();
     repo.adopt(AdoptOptions::default()).unwrap();
 
-    let plan = rm::plan(
+    let error = rm::plan(
         &repo,
         directory.path(),
         &options(&[":!a.txt"], false, false, false),
+    )
+    .unwrap_err();
+    assert_eq!(
+        rm_message(&error),
+        "fatal: not removing '.' recursively without -r"
+    );
+
+    let plan = rm::plan(
+        &repo,
+        directory.path(),
+        &options(&[":!a.txt"], true, false, false),
     )
     .unwrap();
     assert_eq!(plan.entries.len(), 1);

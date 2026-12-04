@@ -475,7 +475,7 @@ fn build_actions(
     actions.extend(
         dir_removals
             .into_iter()
-            .map(|path| Action::RemoveEmptyDir { path }),
+            .map(|path| Action::RemoveEmptyDir { path, mode: None }),
     );
     actions
 }
