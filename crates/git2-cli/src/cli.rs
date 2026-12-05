@@ -944,6 +944,10 @@ pub(crate) enum Command {
         #[command(flatten)]
         format: DiffCliArgs,
 
+        /// Force the default dense combined diff for merge commits (`--cc`).
+        #[arg(long)]
+        cc: bool,
+
         /// Emit versioned RFC 8259 JSON diffstat (`--stat` is required).
         #[arg(long, requires = "stat")]
         json: bool,
