@@ -360,6 +360,9 @@ impl LocalRepository {
         options: StatusOptions,
         patterns: Vec<BString>,
     ) -> Result<RepositoryStatus> {
+        if self.ref_storage() == crate::recovery::RefStorage::Reftable {
+            return self.reftable_status_lines(options, patterns);
+        }
         // Commands that need per-file entries run on an expanded index. gix reads the
         // on-disk index by default, so inject the expanded state explicitly.
         let index_state = if let Some(bytes) = self
@@ -427,45 +430,17 @@ impl LocalRepository {
                     entry_for(&mut entries, path).worktree = Some(code);
                 }
                 gix::status::Item::TreeIndex(change) => {
-                    let (code, source) = match &change {
-                        gix::diff::index::Change::Addition { .. } => (StatusCode::Added, None),
-                        gix::diff::index::Change::Deletion { .. } => (StatusCode::Deleted, None),
-                        gix::diff::index::Change::Modification {
-                            previous_entry_mode,
-                            entry_mode,
-                            ..
-                        } => {
-                            let code = if (*previous_entry_mode == gix::index::entry::Mode::SYMLINK)
-                                == (*entry_mode == gix::index::entry::Mode::SYMLINK)
-                            {
-                                StatusCode::Modified
-                            } else {
-                                StatusCode::TypeChanged
-                            };
-                            (code, None)
-                        }
-                        gix::diff::index::Change::Rewrite {
-                            source_location,
-                            copy,
-                            ..
-                        } => {
-                            let code = if *copy {
-                                StatusCode::Copied
-                            } else {
-                                StatusCode::Renamed
-                            };
-                            (code, Some(BString::from(source_location.as_ref().to_vec())))
-                        }
-                    };
-                    let path = change.location().to_vec();
-                    let entry = entry_for(&mut entries, path);
-                    entry.staged = Some(code);
-                    if source.is_some() {
-                        entry.source_path = source;
-                    }
+                    apply_tree_index_change(&mut entries, &change);
                 }
             }
         }
+        self.finalize_status_entries(entries)
+    }
+
+    fn finalize_status_entries(
+        &self,
+        entries: BTreeMap<Vec<u8>, StatusEntry>,
+    ) -> Result<RepositoryStatus> {
         let mut entries: Vec<StatusEntry> = entries.into_values().collect();
         let conflicts = self.conflict_info()?;
         let conflict_paths: Vec<Vec<u8>> = conflicts.codes.keys().cloned().collect();
@@ -547,6 +522,93 @@ impl LocalRepository {
         Ok(RepositoryStatus { entries })
     }
 
+    /// Compute the reftable `HEAD` tree id without relying on gix's ref lookup.
+    fn reftable_head_tree(&self) -> Result<Option<gix::ObjectId>> {
+        let view = self.live_ref_view()?;
+        let trimmed = crate::reset::trim_newline(view.head.as_slice());
+        let head_oid = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
+            crate::refs::resolve_view_ref(&view, target)?.1
+        } else {
+            Some(crate::object::GitOid::from_hex(trimmed)?)
+        };
+        let Some(head_oid) = head_oid else {
+            return Ok(None);
+        };
+        let objects = crate::store::ObjectStore::open(self.git_dir())?;
+        let mut reader = objects.bounded_reader(crate::retention::MAX_OBJECT_BYTES)?;
+        let commit_oid = crate::refs::peel_to_commit(&mut reader, head_oid)?;
+        let object = reader.read(commit_oid)?;
+        let tree = crate::object::Commit::parse(&object.data)?.tree;
+        Ok(Some(gix::ObjectId::from_bytes_or_panic(tree.as_slice())))
+    }
+
+    /// Status for a reftable repository. gix's status platform reads `HEAD` and submodule state
+    /// through the ref store, which it cannot do for reftable, so both sides are driven with an
+    /// explicitly resolved tree and a no-op submodule resolver.
+    fn reftable_status_lines(
+        &self,
+        options: StatusOptions,
+        patterns: Vec<BString>,
+    ) -> Result<RepositoryStatus> {
+        let mut entries = BTreeMap::<Vec<u8>, StatusEntry>::new();
+        let index = match self
+            .meta_root()?
+            .read_file_raw(b"index", MAX_CAS_BYTES as u64)?
+        {
+            Some(bytes) => {
+                let index = decode_index_in(&bytes, self.object_format())?;
+                crate::repository::validate_index_with(&index, true)?;
+                crate::repository::expand_index_from_git_dir(self.git_dir(), &index)?
+            }
+            None => gix::index::State::new(self.object_format().to_gix()),
+        };
+        let dirwalk = self
+            .inner
+            .dirwalk_options()
+            .map_err(|error| Error::Gix(error.to_string()))?
+            .emit_untracked(gix::dir::walk::EmissionMode::Matching);
+        let mut worktree = WorktreeEntries::default();
+        let mut progress = gix::progress::Discard;
+        let should_interrupt = std::sync::atomic::AtomicBool::new(false);
+        self.inner
+            .index_worktree_status(
+                &index,
+                patterns,
+                &mut worktree,
+                gix::status::plumbing::index_as_worktree::traits::FastEq,
+                NoSubmodules,
+                &mut progress,
+                &should_interrupt,
+                gix::status::index_worktree::Options {
+                    sorting: None,
+                    dirwalk_options: Some(dirwalk),
+                    rewrites: None,
+                    thread_limit: Some(1),
+                },
+            )
+            .map_err(|error| Error::Gix(error.to_string()))?;
+        for (summary, path) in worktree.items {
+            apply_index_worktree_change(&mut entries, Some(summary), path);
+        }
+        if let Some(tree) = self.reftable_head_tree()? {
+            let renames = if options.find_renames {
+                gix::status::tree_index::TrackRenames::Given(gix::diff::Rewrites {
+                    percentage: Some(options.rename_threshold.unwrap_or(0.5)),
+                    ..gix::diff::Rewrites::default()
+                })
+            } else {
+                gix::status::tree_index::TrackRenames::Disabled
+            };
+            self.inner
+                .tree_index_status(&tree, &index, None, renames, |change, _, _| {
+                    apply_tree_index_change(&mut entries, &change);
+                    Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
+                })
+                .map_err(|error| Error::Gix(error.to_string()))?;
+        }
+        self.finalize_status_entries(entries)
+    }
+
     /// Read unmerged index stages into Git's two-letter conflict codes.
     fn conflict_info(&self) -> Result<ConflictInfo> {
         let meta = self.meta_root()?;
@@ -604,6 +666,111 @@ fn stage_zero_worktree_code(
                 Ok(StatusCode::Unmerged)
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct WorktreeEntries {
+    items: Vec<(gix::status::index_worktree::iter::Summary, Vec<u8>)>,
+}
+
+impl<'a> gix::status::plumbing::index_as_worktree_with_renames::VisitEntry<'a> for WorktreeEntries {
+    type ContentChange = <gix::status::plumbing::index_as_worktree::traits::FastEq as gix::status::plumbing::index_as_worktree::traits::CompareBlobs>::Output;
+    type SubmoduleStatus = ();
+
+    fn visit_entry(
+        &mut self,
+        entry: gix::status::plumbing::index_as_worktree_with_renames::Entry<
+            'a,
+            Self::ContentChange,
+            Self::SubmoduleStatus,
+        >,
+    ) {
+        if let Some(summary) = entry.summary() {
+            self.items
+                .push((summary, entry.destination_rela_path().to_vec()));
+        }
+    }
+}
+
+/// A resolver that never reports submodule state; reftable worktrees cannot contain submodules
+/// that gix could resolve without reading reftable refs.
+#[derive(Clone)]
+struct NoSubmodules;
+
+impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for NoSubmodules {
+    type Output = ();
+    type Error = std::io::Error;
+
+    fn status(
+        &mut self,
+        _entry: &gix::index::Entry,
+        _rela_path: &bstr::BStr,
+    ) -> std::result::Result<Option<Self::Output>, Self::Error> {
+        Ok(None)
+    }
+}
+
+fn apply_index_worktree_change(
+    entries: &mut BTreeMap<Vec<u8>, StatusEntry>,
+    summary: Option<gix::status::index_worktree::iter::Summary>,
+    path: Vec<u8>,
+) {
+    let Some(summary) = summary else {
+        return;
+    };
+    let code = match summary {
+        gix::status::index_worktree::iter::Summary::Removed => StatusCode::Deleted,
+        gix::status::index_worktree::iter::Summary::Added => StatusCode::Untracked,
+        gix::status::index_worktree::iter::Summary::IntentToAdd => StatusCode::Added,
+        gix::status::index_worktree::iter::Summary::Modified => StatusCode::Modified,
+        gix::status::index_worktree::iter::Summary::TypeChange => StatusCode::TypeChanged,
+        gix::status::index_worktree::iter::Summary::Renamed => StatusCode::Renamed,
+        gix::status::index_worktree::iter::Summary::Copied => StatusCode::Copied,
+        gix::status::index_worktree::iter::Summary::Conflict => StatusCode::Unmerged,
+    };
+    entry_for(entries, path).worktree = Some(code);
+}
+
+fn apply_tree_index_change(
+    entries: &mut BTreeMap<Vec<u8>, StatusEntry>,
+    change: &gix::diff::index::ChangeRef<'_, '_>,
+) {
+    let (code, source) = match change {
+        gix::diff::index::ChangeRef::Addition { .. } => (StatusCode::Added, None),
+        gix::diff::index::ChangeRef::Deletion { .. } => (StatusCode::Deleted, None),
+        gix::diff::index::ChangeRef::Modification {
+            previous_entry_mode,
+            entry_mode,
+            ..
+        } => {
+            let code = if (*previous_entry_mode == gix::index::entry::Mode::SYMLINK)
+                == (*entry_mode == gix::index::entry::Mode::SYMLINK)
+            {
+                StatusCode::Modified
+            } else {
+                StatusCode::TypeChanged
+            };
+            (code, None)
+        }
+        gix::diff::index::ChangeRef::Rewrite {
+            source_location,
+            copy,
+            ..
+        } => {
+            let code = if *copy {
+                StatusCode::Copied
+            } else {
+                StatusCode::Renamed
+            };
+            (code, Some(BString::from(source_location.as_ref().to_vec())))
+        }
+    };
+    let path = change.location().to_vec();
+    let entry = entry_for(entries, path);
+    entry.staged = Some(code);
+    if source.is_some() {
+        entry.source_path = source;
     }
 }
 

@@ -61,6 +61,11 @@ pub(crate) fn ensure_no_foreign_locks(git_dir: &Path) -> Result<()> {
             return Err(lock_error(name));
         }
     }
+    if root.entry_kind(b"reftable")?.is_some()
+        && root.entry_kind(b"reftable/tables.list.lock")?.is_some()
+    {
+        return Err(lock_error(b"reftable/tables.list.lock"));
+    }
     let mut directories = vec![BString::from(b"refs".to_vec())];
     while let Some(directory) = directories.pop() {
         for (name, kind) in root.list_dir_entries(directory.as_slice())? {
@@ -113,6 +118,12 @@ impl MetadataFingerprint {
                     refs.push((full, bytes));
                 }
             }
+        }
+        if root.entry_kind(b"reftable")?.is_some() {
+            let list = root
+                .read_file_raw(b"reftable/tables.list", MAX_FIELD_BYTES as u64)?
+                .unwrap_or_default();
+            refs.push((BString::from(b"reftable/tables.list".to_vec()), list));
         }
         refs.sort_by(|left, right| left.0.cmp(&right.0));
         Ok(Self { head, index, refs })

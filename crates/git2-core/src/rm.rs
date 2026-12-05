@@ -16,7 +16,7 @@ use crate::pathspec::Pathspec;
 use crate::recovery::{ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View};
 use crate::refs;
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
-use crate::reset::{flatten_tree, persist_target_view, resolve_ref_chain, trim_newline};
+use crate::reset::{flatten_tree, persist_target_view, trim_newline};
 use crate::restore::{
     IgnoreProfile, capture_newly_unignored_files, component_count, decode_view_index_readonly,
     ensure_no_foreign_locks, file_map, is_gitignore_path, join_rel,
@@ -427,6 +427,7 @@ fn prepare_rm(
             Some(&new_index_bytes),
             target_files.into_values().collect(),
             cas_writes,
+            live_view.ref_storage,
         )?;
         return Ok(PreparedRm {
             entries: selected
@@ -508,7 +509,7 @@ fn refuse_unsafe_paths(
 ) -> Result<()> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let (head_files, head_gitlinks) = head_entries(repo, &mut reader, live_view)?;
+    let (head_files, head_gitlinks) = head_entries(&mut reader, live_view)?;
     let worktree = CheckedRoot::open(repo.workdir())?;
     let mut filter = RepoFilter::new_clean(repo, index)?;
     let trust_filemode = repo.trust_filemode();
@@ -623,15 +624,10 @@ fn push_error_files(out: &mut String, files: &[BString], singular: &str, plural:
 type HeadFiles = BTreeMap<BString, (FileKind, GitOid)>;
 type HeadGitlinks = BTreeMap<BString, GitOid>;
 
-fn head_entries(
-    repo: &LocalRepository,
-    reader: &mut BoundedReader,
-    view: &View,
-) -> Result<(HeadFiles, HeadGitlinks)> {
-    let meta = CheckedRoot::open(repo.git_dir())?;
+fn head_entries(reader: &mut BoundedReader, view: &View) -> Result<(HeadFiles, HeadGitlinks)> {
     let trimmed = trim_newline(view.head.as_slice());
     let commit = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = resolve_ref_chain(&meta, target, view.object_format)?;
+        let (_, oid) = refs::resolve_view_ref(view, target)?;
         match oid {
             Some(oid) => refs::peel_to_commit(reader, oid)?,
             None => return Ok((BTreeMap::new(), BTreeMap::new())),

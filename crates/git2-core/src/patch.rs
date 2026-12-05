@@ -1462,7 +1462,6 @@ pub fn restore_with_hook_colored(
     refuse_unmerged(&base_index, &specs)?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let meta = repo.meta_root()?;
 
     let (staged, worktree) = (options.staged, options.worktree);
     let worktree = worktree || !staged;
@@ -1494,7 +1493,7 @@ pub fn restore_with_hook_colored(
             diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?
         }
     } else if staged {
-        diff::head_tree(&meta, &mut reader, &specs, &mut attributes)?
+        diff::head_tree(repo, &mut reader, &specs, &mut attributes)?
     } else {
         diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?
     };

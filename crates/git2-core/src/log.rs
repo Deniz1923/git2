@@ -1239,7 +1239,6 @@ fn collect_tips(
     let mut seen = HashSet::new();
     tips.retain(|oid| seen.insert(*oid));
     if query.selects_refs() {
-        let meta = repo.meta_root()?;
         let mut prefixes = Vec::new();
         if query.all {
             prefixes.push(&b"refs/"[..]);
@@ -1258,7 +1257,7 @@ fn collect_tips(
             }
         }
         for prefix in prefixes {
-            for (_, oid) in refs::read_refs_with_prefix(&meta, prefix, repo.object_format())? {
+            for (_, oid) in refs::read_refs_with_prefix(repo, prefix)? {
                 if let Ok(commit) = refs::peel_to_commit(reader, oid)
                     && seen.insert(commit)
                 {
@@ -2264,13 +2263,12 @@ struct Decorations {
 impl Decorations {
     fn collect(repo: &LocalRepository, reader: &mut BoundedReader, mode: Decorate) -> Result<Self> {
         let mut map: HashMap<GitOid, Vec<DecoPart>> = HashMap::new();
-        let meta = repo.meta_root()?;
-        let all = refs::read_refs_with_prefix(&meta, b"refs/", repo.object_format())?;
+        let all = refs::read_refs_with_prefix(repo, b"refs/")?;
         let mut refs_sorted: Vec<_> = all.into_iter().collect();
         refs_sorted.sort_by(|left, right| right.0.cmp(&left.0));
 
-        let raw_head = meta.read_file_raw(b"HEAD", crate::recovery::MAX_CAS_BYTES as u64)?;
-        let head_target = raw_head.as_deref().and_then(refs::direct_head_symref);
+        let raw_head = repo.logical_head_bytes()?;
+        let head_target = refs::direct_head_symref(raw_head.as_slice());
         let mut head_label: Option<(GitOid, Vec<DecoPart>)> = None;
         if let Some(target) = head_target.as_ref() {
             let short = target
@@ -2289,7 +2287,8 @@ impl Decorations {
                 label.extend(decoration_label(target.as_slice(), mode));
                 head_label = Some((commit, label));
             }
-        } else if let Some(raw) = raw_head.as_deref() {
+        } else {
+            let raw = raw_head.as_slice();
             let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
             if let Ok(oid) = GitOid::from_hex(trimmed)
                 && let Ok(commit) = refs::peel_to_commit(reader, oid)

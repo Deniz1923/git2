@@ -191,7 +191,17 @@ pub fn apply_with_options_with_hook(
 }
 
 fn resolve_amend_head(repo: &LocalRepository, reader: &mut BoundedReader) -> Result<GitOid> {
-    if repo.inner.head().is_ok_and(|head| head.is_unborn()) {
+    if repo.ref_storage() == crate::recovery::RefStorage::Reftable {
+        let view = repo.live_ref_view()?;
+        let trimmed = crate::reset::trim_newline(view.head.as_slice());
+        if let Some(target) = trimmed.strip_prefix(b"ref: ")
+            && crate::refs::resolve_view_ref(&view, target)?.1.is_none()
+        {
+            return Err(Error::UnsupportedRepository(
+                "nothing to amend (unborn HEAD)".to_owned(),
+            ));
+        }
+    } else if repo.inner.head().is_ok_and(|head| head.is_unborn()) {
         return Err(Error::UnsupportedRepository(
             "nothing to amend (unborn HEAD)".to_owned(),
         ));

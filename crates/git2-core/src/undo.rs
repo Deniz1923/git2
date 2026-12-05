@@ -196,7 +196,10 @@ pub(crate) fn apply_for(
         }
     }
     let current_pseudo = if target_pseudo.is_some() {
-        Some(transaction::capture_pseudo_state(&repo.meta_root()?)?)
+        Some(transaction::capture_pseudo_state(
+            &repo.meta_root()?,
+            repo.ref_storage(),
+        )?)
     } else {
         None
     };
@@ -206,7 +209,7 @@ pub(crate) fn apply_for(
         store.put_pseudo_snapshot(operation, &state.encode()?)?;
     }
     if let Some(state) = target_pseudo {
-        transaction::write_pseudo_state(&repo.meta_root()?, &state, operation)?;
+        transaction::write_pseudo_state(&repo.meta_root()?, &state, operation, repo.ref_storage())?;
     }
     Ok((operation, plan.target_view, kept_submodule_modules))
 }

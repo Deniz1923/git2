@@ -541,25 +541,100 @@ fn refuses_shallow_and_partially_cloned_repositories() {
 }
 
 #[test]
-fn refuses_reftable() {
-    // A reftable reference store is a different on-disk format.
-    let reftable = tempfile::tempdir().unwrap();
-    let reftable_worktree = reftable.path().join("reftable");
+fn adopts_reftable_and_synthesizes_files_shaped_state() {
+    use git2_core::recovery::RefStorage;
+
+    let directory = tempfile::tempdir().unwrap();
+    let worktree = directory.path().join("reftable");
     git(
-        reftable.path(),
+        directory.path(),
         &[
             "init",
             "--quiet",
+            "-b",
+            "main",
             "--ref-format=reftable",
-            reftable_worktree.to_str().unwrap(),
+            worktree.to_str().unwrap(),
         ],
     );
-    std::fs::write(reftable_worktree.join("file.txt"), b"reftable\n").unwrap();
-    git(&reftable_worktree, &["add", "file.txt"]);
-    assert_refused_before_sidecar(
-        "reftable",
-        &reftable_worktree,
-        &reftable_worktree.join(".git"),
+    git(&worktree, &["config", "user.name", "git2 test"]);
+    git(&worktree, &["config", "user.email", "git2@example.invalid"]);
+    std::fs::write(worktree.join("file.txt"), b"reftable\n").unwrap();
+    git(&worktree, &["add", "file.txt"]);
+    commit(&worktree, "initial");
+
+    let repository = LocalRepository::discover(&worktree).unwrap();
+    assert_eq!(repository.ref_storage(), RefStorage::Reftable);
+    let adoption = repository.adopt(AdoptOptions::default()).unwrap();
+    let store = RecoveryStore::open(worktree.join(".git")).unwrap();
+    let view = store.read_view(adoption.view_id).unwrap();
+    assert_eq!(view.ref_storage, RefStorage::Reftable);
+    assert_eq!(view.head, b"ref: refs/heads/main\n".as_slice());
+    assert!(
+        view.refs
+            .iter()
+            .any(|(name, _)| name.as_slice() == b"refs/heads/main")
+    );
+    assert!(
+        !view
+            .refs
+            .iter()
+            .any(|(name, _)| name.as_slice() == b"packed-refs")
+    );
+    // The on-disk placeholder Git keeps for older clients is never consulted or written.
+    assert_eq!(
+        std::fs::read(worktree.join(".git/HEAD")).unwrap(),
+        b"ref: refs/heads/.invalid\n"
+    );
+}
+
+#[test]
+fn refuses_a_linked_worktree_of_a_reftable_repository() {
+    let directory = tempfile::tempdir().unwrap();
+    let worktree = directory.path().join("main");
+    git(
+        directory.path(),
+        &[
+            "init",
+            "--quiet",
+            "-b",
+            "main",
+            "--ref-format=reftable",
+            worktree.to_str().unwrap(),
+        ],
+    );
+    git(&worktree, &["config", "user.name", "git2 test"]);
+    git(&worktree, &["config", "user.email", "git2@example.invalid"]);
+    std::fs::write(worktree.join("file.txt"), b"reftable\n").unwrap();
+    git(&worktree, &["add", "file.txt"]);
+    commit(&worktree, "initial");
+    let linked = directory.path().join("linked");
+    git(
+        &worktree,
+        &["worktree", "add", "--quiet", linked.to_str().unwrap()],
+    );
+    let Err(error) = LocalRepository::discover(&linked) else {
+        panic!("a linked worktree of a reftable repository must be refused");
+    };
+    assert!(
+        matches!(&error, Error::UnsupportedRepository(message) if message.contains("linked worktrees")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn refuses_unknown_reference_storage_values() {
+    let directory = repository();
+    let config = directory.path().join(".git/config");
+    let mut bytes = std::fs::read(&config).unwrap();
+    bytes.extend_from_slice(b"[extensions]\n\trefStorage = unsafe\n");
+    std::fs::write(&config, bytes).unwrap();
+    let Err(error) = LocalRepository::discover(directory.path()) else {
+        panic!("an unknown extensions.refStorage value must be refused");
+    };
+    assert!(
+        matches!(&error, Error::UnsupportedRepository(message) if message.contains("extensions.refStorage")),
+        "{error:?}"
     );
 }
 

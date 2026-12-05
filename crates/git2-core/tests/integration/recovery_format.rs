@@ -29,6 +29,7 @@ fn sample_view() -> View {
         index: None,
         files: Vec::new(),
         object_format: ObjectFormat::Sha1,
+        ref_storage: git2_core::recovery::RefStorage::Files,
         retained_objects: Vec::new(),
     }
 }

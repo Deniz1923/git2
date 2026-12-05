@@ -309,6 +309,9 @@ fn ref_target(bytes: &[u8]) -> Result<Target<'_>> {
 }
 
 fn check_ref_name(name: &BStr) -> Result<()> {
+    if crate::refs::is_pseudo_ref(name.as_bytes()) {
+        return Ok(());
+    }
     if !name.starts_with(b"refs/") {
         return Err(metadata_error("ref name must start with refs/"));
     }

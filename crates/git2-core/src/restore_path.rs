@@ -17,7 +17,7 @@ use crate::recovery::{
 };
 use crate::refs;
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
-use crate::reset::{flatten_tree, persist_target_view, resolve_ref_chain, trim_newline};
+use crate::reset::{flatten_tree, persist_target_view, trim_newline};
 use crate::restore::{
     self, IgnoreProfile, MAX_SYMLINK_TARGET_BYTES, decode_view_index_readonly,
     ensure_no_foreign_locks, file_map, gitlink_set, tracked_set,
@@ -155,6 +155,7 @@ pub fn apply_with_hook(
         prepared.index_bytes.as_deref(),
         prepared.view.files.clone(),
         prepared.cas_writes.clone(),
+        prepared.view.ref_storage,
     )?;
     debug_assert_eq!(target, prepared.view_id()?);
 
@@ -225,10 +226,9 @@ fn prepare(
 
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let meta = repo.meta_root()?;
     let source_tree = match options.source.as_deref() {
         Some(rev) => resolve_source_tree(repo, &mut reader, rev)?,
-        None if staged => head_tree(&meta, &mut reader, &live_view)?,
+        None if staged => head_tree(&mut reader, &live_view)?,
         None => index_tree(&base_index, repo.object_format())?,
     };
 
@@ -411,6 +411,7 @@ fn prepare(
             files: target_files.values().cloned().collect(),
             retained_objects: Vec::new(),
             object_format: repo.object_format(),
+            ref_storage: live_view.ref_storage,
         };
         let excludes = repo.global_excludes_file()?;
         let case = if repo.ignore_case() {
@@ -481,6 +482,7 @@ fn prepare(
         files: target_files.into_values().collect(),
         retained_objects,
         object_format: repo.object_format(),
+        ref_storage: repo.ref_storage(),
     };
     Ok(PreparedPath {
         live_view_id,
@@ -657,10 +659,10 @@ struct TreeContents {
     gitlinks: BTreeMap<BString, GitOid>,
 }
 
-fn head_tree(meta: &CheckedRoot, reader: &mut BoundedReader, view: &View) -> Result<TreeContents> {
+fn head_tree(reader: &mut BoundedReader, view: &View) -> Result<TreeContents> {
     let trimmed = trim_newline(view.head.as_slice());
     let commit = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = resolve_ref_chain(meta, target, view.object_format)?;
+        let (_, oid) = refs::resolve_view_ref(view, target)?;
         match oid {
             Some(oid) => refs::peel_to_commit(reader, oid)?,
             None => {

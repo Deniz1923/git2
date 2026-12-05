@@ -509,6 +509,7 @@ fn change_summary_tracks_ref_additions_updates_deletions_and_head_moves() {
         index: None,
         files: Vec::new(),
         object_format: ObjectFormat::Sha1,
+        ref_storage: git2_core::recovery::RefStorage::Files,
         retained_objects: Vec::new(),
     };
     let after = View {
@@ -526,6 +527,7 @@ fn change_summary_tracks_ref_additions_updates_deletions_and_head_moves() {
         index: None,
         files: Vec::new(),
         object_format: ObjectFormat::Sha1,
+        ref_storage: git2_core::recovery::RefStorage::Files,
         retained_objects: Vec::new(),
     };
     let before_id = store.put_view(&before).unwrap();
