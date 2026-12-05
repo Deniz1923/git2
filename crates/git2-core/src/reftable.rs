@@ -1,0 +1,1664 @@
+//! Standalone implementation of Git's reftable reference storage format.
+//!
+//! The module decodes a repository's `reftable/tables.list` stack into merged refs and
+//! reflogs, and encodes a single new table that Git can append to the stack. It is not yet
+//! wired into repository discovery or the pending journal.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bstr::BString;
+use flate2::write::ZlibEncoder;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
+
+use crate::object::{GitOid, ObjectFormat};
+use crate::{Error, Result};
+
+const MAGIC: &[u8; 4] = b"REFT";
+const HEADER_V1: usize = 24;
+const HEADER_V2: usize = 28;
+const FOOTER_V1: usize = 68;
+const FOOTER_V2: usize = 72;
+const DEFAULT_BLOCK_SIZE: usize = 4096;
+const RESTART_INTERVAL: usize = 16;
+
+type BlockMeta = (Vec<u8>, u64);
+const MAX_TABLE_BYTES: usize = crate::recovery::MAX_CAS_BYTES;
+const MAX_LIST_BYTES: usize = crate::recovery::MAX_FIELD_BYTES;
+const MAX_TABLES: usize = 4096;
+const BLOCK_REF: u8 = b'r';
+const BLOCK_LOG: u8 = b'g';
+const BLOCK_INDEX: u8 = b'i';
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A leaf value stored for a reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefValue {
+    /// A direct object reference, plus the peeled object for annotated tags.
+    Oid { oid: GitOid, peeled: Option<GitOid> },
+    /// A symbolic reference target.
+    Symref(BString),
+}
+
+/// One reference record read from a table. `None` is a deletion tombstone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefEntry {
+    pub name: BString,
+    pub value: Option<RefValue>,
+    pub update_index: u64,
+}
+
+/// One reflog record read from a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogRecord {
+    pub refname: BString,
+    pub update_index: u64,
+    pub value: LogValue,
+}
+
+/// A reflog value. Deletions remove an entry with the same key from older tables.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogValue {
+    Deletion,
+    Update {
+        old_oid: GitOid,
+        new_oid: GitOid,
+        name: BString,
+        email: BString,
+        time: u64,
+        tz_offset: i16,
+        message: BString,
+    },
+}
+
+/// The decoded contents of one immutable reftable file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableData {
+    pub format: ObjectFormat,
+    pub min_update_index: u64,
+    pub max_update_index: u64,
+    pub refs: Vec<RefEntry>,
+    pub logs: Vec<LogRecord>,
+}
+
+/// Metadata about one table in a repository's stack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableInfo {
+    pub name: BString,
+    pub format: ObjectFormat,
+    pub min_update_index: u64,
+    pub max_update_index: u64,
+}
+
+/// A merged view of the whole reftable stack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefStack {
+    pub format: ObjectFormat,
+    pub refs: BTreeMap<BString, RefValue>,
+    /// Entries are newest first, matching Git's reflog order.
+    pub logs: BTreeMap<BString, Vec<LogRecord>>,
+    pub tables: Vec<TableInfo>,
+}
+
+/// A writer update. `None` deletes `name`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefUpdate {
+    pub name: BString,
+    pub value: Option<RefValue>,
+}
+
+/// Decode one complete reftable file, verifying its header, footer, CRC-32 and restart
+/// offsets. Object and index blocks are skipped.
+///
+/// # Errors
+///
+/// Returns [`Error::CorruptObject`] for malformed or truncated input.
+pub fn decode_table(bytes: &[u8]) -> Result<TableData> {
+    let header = decode_header(bytes)?;
+    let footer = decode_footer(bytes, &header)?;
+    let footer_start = bytes.len() - header.footer_size;
+    let first_type = if header.size < footer_start {
+        Some(bytes[header.size])
+    } else {
+        None
+    };
+
+    let mut refs = Vec::new();
+    let mut logs = Vec::new();
+    match first_type {
+        Some(BLOCK_REF) => {
+            let boundary = first_boundary(footer_start, [footer.ref_index, footer.obj, footer.log]);
+            refs = decode_ref_section(bytes, &header, boundary)?;
+        }
+        Some(BLOCK_LOG) | None => {}
+        Some(other) => {
+            return Err(corrupt(format!(
+                "reftable starts with unknown block type {other:#04x}"
+            )));
+        }
+    }
+
+    let log_start = if first_type == Some(BLOCK_LOG) && footer.log == 0 {
+        Some((0_usize, header.size))
+    } else if footer.log != 0 {
+        Some((
+            usize::try_from(footer.log)
+                .map_err(|_| corrupt("reftable log position overflow".to_owned()))?,
+            0,
+        ))
+    } else {
+        None
+    };
+    if let Some((start, header_off)) = log_start {
+        let boundary = if footer.log_index == 0 {
+            footer_start
+        } else {
+            usize::try_from(footer.log_index)
+                .map_err(|_| corrupt("reftable log index position overflow".to_owned()))?
+        };
+        logs = decode_log_section(bytes, &header, start, header_off, boundary)?;
+    }
+
+    Ok(TableData {
+        format: header.format,
+        min_update_index: header.min_update_index,
+        max_update_index: header.max_update_index,
+        refs,
+        logs,
+    })
+}
+
+/// Encode one immutable reftable file. The output is unaligned (`block_size = 0`), includes
+/// a ref or log index when a section has more than one block, and omits object indexes.
+///
+/// # Errors
+///
+/// Returns an error for duplicate keys, out-of-range update indexes, mismatched object
+/// formats, or records too large for a block.
+pub fn encode_table(table: &TableData) -> Result<Vec<u8>> {
+    if table.min_update_index > table.max_update_index {
+        return Err(Error::UnsupportedRepository(
+            "reftable min update index exceeds max".to_owned(),
+        ));
+    }
+    let mut refs = table.refs.clone();
+    refs.sort_by(|left, right| left.name.cmp(&right.name));
+    for pair in refs.windows(2) {
+        if pair[0].name == pair[1].name {
+            return Err(Error::UnsupportedRepository(
+                "duplicate reference name in reftable update".to_owned(),
+            ));
+        }
+    }
+    let mut logs = table.logs.clone();
+    logs.sort_by(|left, right| {
+        left.refname
+            .cmp(&right.refname)
+            .then_with(|| right.update_index.cmp(&left.update_index))
+    });
+    for pair in logs.windows(2) {
+        if pair[0].refname == pair[1].refname && pair[0].update_index == pair[1].update_index {
+            return Err(Error::UnsupportedRepository(
+                "duplicate reflog key in reftable update".to_owned(),
+            ));
+        }
+    }
+
+    for entry in &refs {
+        if entry.name.is_empty() || entry.name.contains(&0) {
+            return Err(Error::UnsupportedRepository(
+                "invalid reftable reference name".to_owned(),
+            ));
+        }
+        validate_ref_value(entry.value.as_ref(), table.format)?;
+    }
+    for log in &logs {
+        if log.refname.is_empty() || log.refname.contains(&0) {
+            return Err(Error::UnsupportedRepository(
+                "invalid reftable reflog name".to_owned(),
+            ));
+        }
+        if let LogValue::Update {
+            old_oid, new_oid, ..
+        } = &log.value
+            && (old_oid.format() != table.format || new_oid.format() != table.format)
+        {
+            return Err(Error::UnsupportedRepository(
+                "reftable object id format does not match the table".to_owned(),
+            ));
+        }
+    }
+
+    let header = encode_header(table, table.format);
+    let header_size = header.len();
+    let mut out = Vec::new();
+    let mut ref_index_position = 0_u64;
+
+    if !refs.is_empty() {
+        let blocks = encode_ref_section(&mut out, &header, &refs, table)?;
+        if blocks.len() > 1 {
+            ref_index_position = encode_index_section(&mut out, blocks)?;
+        }
+    }
+
+    let mut log_position = 0_u64;
+    let mut log_index_position = 0_u64;
+    if !logs.is_empty() {
+        let (first, blocks) = encode_log_section(&mut out, &header, &logs)?;
+        log_position = first;
+        if blocks.len() > 1 {
+            log_index_position = encode_index_section(&mut out, blocks)?;
+        }
+    }
+
+    if out.is_empty() {
+        out.extend_from_slice(&header);
+    }
+
+    let mut footer = Vec::with_capacity(header_size + 44);
+    footer.extend_from_slice(&header);
+    put_be64(&mut footer, ref_index_position);
+    put_be64(&mut footer, 0);
+    put_be64(&mut footer, 0);
+    put_be64(&mut footer, log_position);
+    put_be64(&mut footer, log_index_position);
+    let crc = crc32(&footer);
+    put_be32(&mut footer, crc);
+    out.extend_from_slice(&footer);
+    Ok(out)
+}
+
+/// Read and merge the reftable stack below `common_dir` (a repository's common Git
+/// directory).
+///
+/// # Errors
+///
+/// Returns an error when `tables.list` or a listed table is missing, unsafe, oversized, or
+/// corrupt, or when tables use different object formats.
+pub fn read_stack(common_dir: &Path) -> Result<RefStack> {
+    let dir = common_dir.join("reftable");
+    let names = read_table_list(&dir)?;
+    if names.len() > MAX_TABLES {
+        return Err(Error::UnsupportedRepository(
+            "reftable stack has too many tables".to_owned(),
+        ));
+    }
+    let mut tables = Vec::with_capacity(names.len());
+    let mut formats = Vec::with_capacity(names.len());
+    for name in &names {
+        let bytes = read_table_file(&dir, name)?;
+        let table = decode_table(&bytes)?;
+        formats.push(table.format);
+        tables.push((name.clone(), table));
+    }
+    let format = formats.first().copied().unwrap_or(ObjectFormat::Sha1);
+    if formats.iter().any(|other| *other != format) {
+        return Err(corrupt(
+            "reftable stack mixes mismatched hash formats".to_owned(),
+        ));
+    }
+
+    let mut refs = BTreeMap::new();
+    let mut log_map: BTreeMap<(BString, u64), LogValue> = BTreeMap::new();
+    let mut infos = Vec::with_capacity(tables.len());
+    for (name, table) in &tables {
+        infos.push(TableInfo {
+            name: name.clone(),
+            format: table.format,
+            min_update_index: table.min_update_index,
+            max_update_index: table.max_update_index,
+        });
+        for entry in &table.refs {
+            match &entry.value {
+                Some(value) => {
+                    refs.insert(entry.name.clone(), value.clone());
+                }
+                None => {
+                    refs.remove(&entry.name);
+                }
+            }
+        }
+        for log in &table.logs {
+            let key = (log.refname.clone(), log.update_index);
+            if matches!(log.value, LogValue::Deletion) {
+                log_map.remove(&key);
+            } else {
+                log_map.insert(key, log.value.clone());
+            }
+        }
+    }
+
+    let mut logs: BTreeMap<BString, Vec<LogRecord>> = BTreeMap::new();
+    for ((refname, update_index), value) in log_map {
+        logs.entry(refname.clone()).or_default().push(LogRecord {
+            refname,
+            update_index,
+            value,
+        });
+    }
+    for entries in logs.values_mut() {
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.update_index));
+    }
+
+    Ok(RefStack {
+        format,
+        refs,
+        logs,
+        tables: infos,
+    })
+}
+
+/// Return the `update_index` the next appended table must use.
+///
+/// # Errors
+///
+/// Returns an error when the stack cannot be read or its last header is corrupt.
+pub fn next_update_index(common_dir: &Path) -> Result<u64> {
+    let dir = common_dir.join("reftable");
+    let names = read_table_list(&dir)?;
+    let Some(last) = names.last() else {
+        return Ok(1);
+    };
+    let bytes = read_table_file(&dir, last)?;
+    let header = decode_header(&bytes)?;
+    header
+        .max_update_index
+        .checked_add(1)
+        .ok_or_else(|| corrupt("reftable update index overflow".to_owned()))
+}
+
+/// Append one new table to the stack using the spec's update transaction. Ref updates and
+/// log entries are all stamped with the next update index.
+///
+/// # Errors
+///
+/// Returns an error if the stack is locked, cannot be read, or the new table cannot be
+/// written and published durably.
+pub fn append_updates(
+    common_dir: &Path,
+    format: ObjectFormat,
+    updates: &[RefUpdate],
+    logs: &[LogRecord],
+) -> Result<u64> {
+    if updates.is_empty() && logs.is_empty() {
+        return Err(Error::UnsupportedRepository(
+            "refusing to append an empty reftable".to_owned(),
+        ));
+    }
+    validate_append_input(format, updates, logs)?;
+    let dir = common_dir.join("reftable");
+    ensure_reftable_dir(&dir)?;
+    let lock_path = dir.join("tables.list.lock");
+    let lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::UnsupportedRepository("reftable stack is locked".to_owned())
+            } else {
+                Error::Io(error)
+            }
+        })?;
+
+    let result = append_locked(&dir, &lock_path, lock, format, updates, logs);
+    if result.is_err() {
+        let _ = fs::remove_file(&lock_path);
+    }
+    result
+}
+
+fn validate_append_input(
+    format: ObjectFormat,
+    updates: &[RefUpdate],
+    logs: &[LogRecord],
+) -> Result<()> {
+    let mut names: Vec<&[u8]> = updates
+        .iter()
+        .map(|update| update.name.as_slice())
+        .collect();
+    names.sort_unstable();
+    for name in &names {
+        if name.is_empty() || name.contains(&0) {
+            return Err(Error::UnsupportedRepository(
+                "invalid reftable reference name".to_owned(),
+            ));
+        }
+    }
+    if names.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::UnsupportedRepository(
+            "duplicate reference name in reftable update".to_owned(),
+        ));
+    }
+    for update in updates {
+        validate_ref_value(update.value.as_ref(), format)?;
+    }
+    let mut log_names: Vec<&[u8]> = logs.iter().map(|log| log.refname.as_slice()).collect();
+    log_names.sort_unstable();
+    for name in &log_names {
+        if name.is_empty() || name.contains(&0) {
+            return Err(Error::UnsupportedRepository(
+                "invalid reftable reflog name".to_owned(),
+            ));
+        }
+    }
+    if log_names.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::UnsupportedRepository(
+            "duplicate reflog name in one reftable transaction".to_owned(),
+        ));
+    }
+    for log in logs {
+        if let LogValue::Update {
+            old_oid, new_oid, ..
+        } = &log.value
+            && (old_oid.format() != format || new_oid.format() != format)
+        {
+            return Err(Error::UnsupportedRepository(
+                "reftable object id format does not match the table".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn append_locked(
+    dir: &Path,
+    lock_path: &Path,
+    mut lock: File,
+    format: ObjectFormat,
+    updates: &[RefUpdate],
+    logs: &[LogRecord],
+) -> Result<u64> {
+    let names = read_table_list(dir)?;
+    let update_index = match names.last() {
+        Some(last) => {
+            let bytes = read_table_file(dir, last)?;
+            let header = decode_header(&bytes)?;
+            if header.format != format {
+                return Err(Error::UnsupportedRepository(
+                    "reftable stack object format does not match the new table".to_owned(),
+                ));
+            }
+            header.max_update_index.checked_add(1)
+        }
+        None => Some(1),
+    }
+    .ok_or_else(|| corrupt("reftable update index overflow".to_owned()))?;
+
+    let mut refs: Vec<RefEntry> = updates
+        .iter()
+        .map(|update| RefEntry {
+            name: update.name.clone(),
+            value: update.value.clone(),
+            update_index,
+        })
+        .collect();
+    refs.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut log_records: Vec<LogRecord> = logs
+        .iter()
+        .map(|log| LogRecord {
+            refname: log.refname.clone(),
+            update_index,
+            value: log.value.clone(),
+        })
+        .collect();
+    log_records.sort_by(|left, right| left.refname.cmp(&right.refname));
+
+    let table = TableData {
+        format,
+        min_update_index: update_index,
+        max_update_index: update_index,
+        refs,
+        logs: log_records,
+    };
+    let bytes = encode_table(&table)?;
+
+    let temp_name = temp_name();
+    let temp_path = dir.join(&temp_name);
+    write_new_file(&temp_path, &bytes)?;
+    let final_name = match publish_table(dir, &temp_path, update_index, update_index) {
+        Ok(name) => name,
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+    };
+
+    let mut list = Vec::new();
+    for name in &names {
+        list.extend_from_slice(name.as_slice());
+        list.push(b'\n');
+    }
+    list.extend_from_slice(final_name.as_slice());
+    list.push(b'\n');
+
+    if let Err(error) = lock.write_all(&list).and_then(|()| lock.sync_all()) {
+        let _ = fs::remove_file(dir.join(std::ffi::OsStr::from_bytes(final_name.as_slice())));
+        let _ = fs::remove_file(lock_path);
+        return Err(Error::Io(error));
+    }
+    drop(lock);
+
+    fs::rename(lock_path, dir.join("tables.list"))?;
+    sync_dir(dir)?;
+    Ok(update_index)
+}
+
+fn ensure_reftable_dir(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(Error::UnsupportedRepository(
+            "reftable path must be a real directory".to_owned(),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(dir)?;
+            sync_dir(
+                dir.parent()
+                    .ok_or_else(|| corrupt("reftable directory has no parent".to_owned()))?,
+            )
+        }
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let result = (|| {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+fn publish_table(dir: &Path, temp: &Path, min: u64, max: u64) -> Result<BString> {
+    for _ in 0..100 {
+        let name = format!("0x{min:012x}-0x{max:012x}-{:08x}.ref", random_u32());
+        let path = dir.join(&name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+        fs::rename(temp, &path)?;
+        sync_dir(dir)?;
+        return Ok(BString::from(name.into_bytes()));
+    }
+    Err(Error::UnsupportedRepository(
+        "could not allocate a unique reftable file name".to_owned(),
+    ))
+}
+
+fn temp_name() -> String {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".tmp-{}-{counter}", std::process::id())
+}
+
+fn random_u32() -> u32 {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.subsec_nanos());
+    let mut value = counter
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(u64::from(nanos))
+        .wrapping_add(u64::from(std::process::id()));
+    value ^= value >> 33;
+    value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    value ^= value >> 33;
+    (value & 0xffff_ffff) as u32
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+fn read_table_list(dir: &Path) -> Result<Vec<BString>> {
+    let path = dir.join("tables.list");
+    let bytes = match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if !metadata.file_type().is_file() {
+                return Err(Error::UnsupportedRepository(
+                    "reftable tables.list must be a regular file".to_owned(),
+                ));
+            }
+            if metadata.len() > MAX_LIST_BYTES as u64 {
+                return Err(Error::UnsupportedRepository(
+                    "reftable tables.list is too large".to_owned(),
+                ));
+            }
+            fs::read(&path)?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    let mut names = Vec::new();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        validate_table_name(line)?;
+        names.push(BString::from(line.to_vec()));
+    }
+    Ok(names)
+}
+
+fn read_table_file(dir: &Path, name: &BString) -> Result<Vec<u8>> {
+    validate_table_name(name.as_slice())?;
+    let path = dir.join(std::ffi::OsStr::from_bytes(name.as_slice()));
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.file_type().is_file() {
+        return Err(Error::UnsupportedRepository(
+            "reftable table must be a regular file".to_owned(),
+        ));
+    }
+    if metadata.len() > MAX_TABLE_BYTES as u64 {
+        return Err(Error::UnsupportedRepository(
+            "reftable table is too large".to_owned(),
+        ));
+    }
+    Ok(fs::read(path)?)
+}
+
+fn validate_table_name(name: &[u8]) -> Result<()> {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
+    {
+        return Err(corrupt("unsafe reftable table name".to_owned()));
+    }
+    Ok(())
+}
+
+struct Header {
+    version: u8,
+    size: usize,
+    footer_size: usize,
+    block_size: usize,
+    min_update_index: u64,
+    max_update_index: u64,
+    format: ObjectFormat,
+}
+
+struct Footer {
+    ref_index: u64,
+    obj: u64,
+    log: u64,
+    log_index: u64,
+}
+
+fn decode_header(bytes: &[u8]) -> Result<Header> {
+    if bytes.len() < 5 || &bytes[..4] != MAGIC {
+        return Err(corrupt("reftable magic is invalid".to_owned()));
+    }
+    let version = bytes[4];
+    let (header_size, footer_size) = match version {
+        1 => (HEADER_V1, FOOTER_V1),
+        2 => (HEADER_V2, FOOTER_V2),
+        other => {
+            return Err(corrupt(format!("unsupported reftable version {other}")));
+        }
+    };
+    if bytes.len() < header_size + footer_size {
+        return Err(corrupt("reftable file is truncated".to_owned()));
+    }
+    let block_size = read_be24(bytes, 5)?;
+    let min_update_index = read_be64(bytes, 8)?;
+    let max_update_index = read_be64(bytes, 16)?;
+    if min_update_index > max_update_index {
+        return Err(corrupt("reftable min update index exceeds max".to_owned()));
+    }
+    let format = if version == 1 {
+        ObjectFormat::Sha1
+    } else {
+        match &bytes[24..28] {
+            b"sha1" => ObjectFormat::Sha1,
+            b"s256" => ObjectFormat::Sha256,
+            _ => {
+                return Err(corrupt("unsupported reftable hash identifier".to_owned()));
+            }
+        }
+    };
+    Ok(Header {
+        version,
+        size: header_size,
+        footer_size,
+        block_size,
+        min_update_index,
+        max_update_index,
+        format,
+    })
+}
+
+fn decode_footer(bytes: &[u8], header: &Header) -> Result<Footer> {
+    let start = bytes.len() - header.footer_size;
+    let footer = &bytes[start..];
+    if &footer[..4] != MAGIC {
+        return Err(corrupt("reftable footer magic is invalid".to_owned()));
+    }
+    if footer[4] != header.version {
+        return Err(corrupt(
+            "reftable footer version disagrees with header".to_owned(),
+        ));
+    }
+    if footer[..header.size] != bytes[..header.size] {
+        return Err(corrupt(
+            "reftable footer header copy disagrees with header".to_owned(),
+        ));
+    }
+    let computed = crc32(&footer[..footer.len() - 4]);
+    let stored = read_be32(footer, footer.len() - 4)?;
+    if computed != stored {
+        return Err(corrupt("reftable footer CRC-32 mismatch".to_owned()));
+    }
+
+    let mut offset = header.size;
+    let ref_index_position = read_be64(footer, offset)?;
+    offset += 8;
+    let obj_field = read_be64(footer, offset)?;
+    offset += 8;
+    let obj_position = obj_field >> 5;
+    let obj_index_position = read_be64(footer, offset)?;
+    offset += 8;
+    let log_position = read_be64(footer, offset)?;
+    offset += 8;
+    let log_index_position = read_be64(footer, offset)?;
+
+    let file_end = u64::try_from(start).unwrap_or(u64::MAX);
+    for (label, value) in [
+        ("ref index", ref_index_position),
+        ("object", obj_position),
+        ("object index", obj_index_position),
+        ("log", log_position),
+        ("log index", log_index_position),
+    ] {
+        if value > file_end {
+            return Err(corrupt(format!(
+                "reftable {label} position lies past the footer"
+            )));
+        }
+        if value != 0 && value < header.size as u64 {
+            return Err(corrupt(format!(
+                "reftable {label} position lies inside the header"
+            )));
+        }
+    }
+    Ok(Footer {
+        ref_index: ref_index_position,
+        obj: obj_position,
+        log: log_position,
+        log_index: log_index_position,
+    })
+}
+
+fn first_boundary(footer_start: usize, positions: [u64; 3]) -> usize {
+    let mut boundary = footer_start;
+    for position in positions {
+        if position != 0 {
+            let position = usize::try_from(position).unwrap_or(usize::MAX);
+            if position < boundary {
+                boundary = position;
+            }
+        }
+    }
+    boundary
+}
+
+fn decode_ref_section(bytes: &[u8], header: &Header, boundary: usize) -> Result<Vec<RefEntry>> {
+    let mut refs = Vec::new();
+    let mut start = 0_usize;
+    let mut header_off = header.size;
+    let mut last_name: Option<Vec<u8>> = None;
+    while start < boundary {
+        if start + header_off + 4 > bytes.len() {
+            return Err(corrupt("reftable ref block header is truncated".to_owned()));
+        }
+        let block_type = bytes[start + header_off];
+        if block_type != BLOCK_REF {
+            break;
+        }
+        let block_len = read_be24(bytes, start + header_off + 1)?;
+        if block_len < header_off + 6 {
+            return Err(corrupt("reftable ref block is too short".to_owned()));
+        }
+        let end = start
+            .checked_add(block_len)
+            .ok_or_else(|| corrupt("reftable ref block length overflow".to_owned()))?;
+        if end > bytes.len() || end > boundary {
+            return Err(corrupt(
+                "reftable ref block extends past its section".to_owned(),
+            ));
+        }
+        let block = &bytes[start..end];
+        let block_refs = decode_ref_block(block, header_off, header)?;
+        for entry in block_refs {
+            if let Some(previous) = &last_name
+                && entry.name.as_slice() <= previous.as_slice()
+            {
+                return Err(corrupt(
+                    "reftable ref records are not strictly sorted".to_owned(),
+                ));
+            }
+            last_name = Some(entry.name.as_slice().to_vec());
+            refs.push(entry);
+        }
+
+        let candidate = end;
+        let next = aligned_or_exact(bytes, start, candidate, header.block_size, boundary);
+        if next <= start {
+            return Err(corrupt("reftable ref block made no progress".to_owned()));
+        }
+        start = next;
+        header_off = 0;
+    }
+    if refs.is_empty() {
+        return Err(corrupt("reftable has no ref records".to_owned()));
+    }
+    Ok(refs)
+}
+
+fn decode_log_section(
+    bytes: &[u8],
+    header: &Header,
+    start: usize,
+    mut header_off: usize,
+    boundary: usize,
+) -> Result<Vec<LogRecord>> {
+    let mut logs = Vec::new();
+    let mut position = start;
+    while position < boundary {
+        if position + header_off + 4 > bytes.len() {
+            return Err(corrupt("reftable log block header is truncated".to_owned()));
+        }
+        if bytes[position + header_off] != BLOCK_LOG {
+            return Err(corrupt(
+                "reftable log section contains a non-log block".to_owned(),
+            ));
+        }
+        let block_len = read_be24(bytes, position + header_off + 1)?;
+        if block_len < header_off + 6 {
+            return Err(corrupt("reftable log block is too short".to_owned()));
+        }
+        let payload_start = position
+            .checked_add(header_off + 4)
+            .ok_or_else(|| corrupt("reftable log block offset overflow".to_owned()))?;
+        if payload_start > boundary {
+            return Err(corrupt(
+                "reftable log block extends past its section".to_owned(),
+            ));
+        }
+        let expected = block_len - (header_off + 4);
+        let input = &bytes[payload_start..boundary];
+        let (inflated, consumed) = inflate(input, expected)?;
+        let mut block = Vec::with_capacity(block_len);
+        block.extend_from_slice(&bytes[position..payload_start]);
+        block.extend_from_slice(&inflated);
+        if block.len() != block_len {
+            return Err(corrupt("reftable log block size mismatch".to_owned()));
+        }
+        logs.extend(decode_log_block(&block, header_off, header)?);
+
+        let next = payload_start
+            .checked_add(consumed)
+            .ok_or_else(|| corrupt("reftable log block length overflow".to_owned()))?;
+        if next <= position {
+            return Err(corrupt("reftable log block made no progress".to_owned()));
+        }
+        position = next;
+        header_off = 0;
+    }
+    Ok(logs)
+}
+
+fn aligned_or_exact(
+    bytes: &[u8],
+    start: usize,
+    candidate: usize,
+    block_size: usize,
+    boundary: usize,
+) -> usize {
+    if block_size == 0 || candidate >= boundary {
+        return candidate.min(boundary);
+    }
+    let aligned = start.saturating_add(block_size);
+    if aligned <= boundary
+        && candidate < aligned
+        && bytes[candidate..aligned].iter().all(|byte| *byte == 0)
+    {
+        aligned
+    } else {
+        candidate
+    }
+}
+
+fn decode_ref_block(block: &[u8], header_off: usize, header: &Header) -> Result<Vec<RefEntry>> {
+    let (restart_off, restart_offsets) = block_restarts(block, header_off)?;
+    let mut refs = Vec::new();
+    let mut position = header_off + 4;
+    let mut last_key = Vec::new();
+    let mut starts = HashSet::new();
+    while position < restart_off {
+        starts.insert(position);
+        let (value_type, name) = decode_key(block, &mut position, restart_off, &mut last_key)?;
+        let delta = get_varint(block, &mut position, restart_off)?;
+        let update_index = header
+            .min_update_index
+            .checked_add(delta)
+            .ok_or_else(|| corrupt("reftable ref update index overflow".to_owned()))?;
+        if update_index > header.max_update_index {
+            return Err(corrupt(
+                "reftable ref update index exceeds table maximum".to_owned(),
+            ));
+        }
+        let value = match value_type {
+            0 => None,
+            1 => Some(RefValue::Oid {
+                oid: read_oid(block, &mut position, restart_off, header.format)?,
+                peeled: None,
+            }),
+            2 => Some(RefValue::Oid {
+                oid: read_oid(block, &mut position, restart_off, header.format)?,
+                peeled: Some(read_oid(block, &mut position, restart_off, header.format)?),
+            }),
+            3 => {
+                let length = get_varint(block, &mut position, restart_off)?;
+                let length = usize::try_from(length)
+                    .map_err(|_| corrupt("reftable symref length overflow".to_owned()))?;
+                let end = position
+                    .checked_add(length)
+                    .ok_or_else(|| corrupt("reftable symref length overflow".to_owned()))?;
+                if end > restart_off {
+                    return Err(corrupt("reftable symref target is truncated".to_owned()));
+                }
+                let target = BString::from(&block[position..end]);
+                position = end;
+                Some(RefValue::Symref(target))
+            }
+            other => {
+                return Err(corrupt(format!("unknown reftable ref value type {other}")));
+            }
+        };
+        if name.is_empty() {
+            return Err(corrupt("reftable ref name is empty".to_owned()));
+        }
+        refs.push(RefEntry {
+            name: BString::from(name),
+            value,
+            update_index,
+        });
+    }
+    if position != restart_off {
+        return Err(corrupt(
+            "reftable ref block records overrun its restart table".to_owned(),
+        ));
+    }
+    if !restart_offsets.is_subset(&starts) {
+        return Err(corrupt(
+            "reftable ref restart offset does not point at a record".to_owned(),
+        ));
+    }
+    Ok(refs)
+}
+
+fn decode_log_block(block: &[u8], header_off: usize, header: &Header) -> Result<Vec<LogRecord>> {
+    let (restart_off, restart_offsets) = block_restarts(block, header_off)?;
+    let mut logs = Vec::new();
+    let mut position = header_off + 4;
+    let mut last_key = Vec::new();
+    let mut starts = HashSet::new();
+    let mut previous_key: Option<Vec<u8>> = None;
+    while position < restart_off {
+        starts.insert(position);
+        let (value_type, key) = decode_key(block, &mut position, restart_off, &mut last_key)?;
+        if let Some(previous) = &previous_key
+            && key.as_slice() <= previous.as_slice()
+        {
+            return Err(corrupt(
+                "reftable log records are not strictly sorted".to_owned(),
+            ));
+        }
+        previous_key = Some(key.clone());
+        if key.len() <= 9 || key[key.len() - 9] != 0 {
+            return Err(corrupt("reftable log key is malformed".to_owned()));
+        }
+        let refname = BString::from(&key[..key.len() - 9]);
+        let mut reversed = [0_u8; 8];
+        reversed.copy_from_slice(&key[key.len() - 8..]);
+        let update_index = !u64::from_be_bytes(reversed);
+        if update_index > header.max_update_index {
+            return Err(corrupt(
+                "reftable log update index exceeds table maximum".to_owned(),
+            ));
+        }
+        let value = match value_type {
+            0 => LogValue::Deletion,
+            1 => {
+                let old_oid = read_oid(block, &mut position, restart_off, header.format)?;
+                let new_oid = read_oid(block, &mut position, restart_off, header.format)?;
+                let name = read_string(block, &mut position, restart_off)?;
+                let email = read_string(block, &mut position, restart_off)?;
+                let time = get_varint(block, &mut position, restart_off)?;
+                if position + 2 > restart_off {
+                    return Err(corrupt("reftable log timezone is truncated".to_owned()));
+                }
+                let tz_offset = i16::from_be_bytes([block[position], block[position + 1]]);
+                position += 2;
+                let message = read_string(block, &mut position, restart_off)?;
+                LogValue::Update {
+                    old_oid,
+                    new_oid,
+                    name,
+                    email,
+                    time,
+                    tz_offset,
+                    message,
+                }
+            }
+            other => {
+                return Err(corrupt(format!("unknown reftable log value type {other}")));
+            }
+        };
+        logs.push(LogRecord {
+            refname,
+            update_index,
+            value,
+        });
+    }
+    if position != restart_off {
+        return Err(corrupt(
+            "reftable log block records overrun its restart table".to_owned(),
+        ));
+    }
+    if !restart_offsets.is_subset(&starts) {
+        return Err(corrupt(
+            "reftable log restart offset does not point at a record".to_owned(),
+        ));
+    }
+    Ok(logs)
+}
+
+fn block_restarts(block: &[u8], header_off: usize) -> Result<(usize, HashSet<usize>)> {
+    if block.len() < header_off + 6 {
+        return Err(corrupt("reftable block is too short".to_owned()));
+    }
+    let count = usize::from(read_be16(block, block.len() - 2)?);
+    let restart_off = block
+        .len()
+        .checked_sub(2 + 3 * count)
+        .ok_or_else(|| corrupt("reftable restart table is too large".to_owned()))?;
+    if restart_off < header_off + 4 || restart_off > block.len() - 2 {
+        return Err(corrupt(
+            "reftable restart table offset is invalid".to_owned(),
+        ));
+    }
+    if count == 0 {
+        return Err(corrupt("reftable block has no restart points".to_owned()));
+    }
+    let mut offsets = HashSet::with_capacity(count);
+    let mut previous = None;
+    let mut first = true;
+    for index in 0..count {
+        let offset = read_be24(block, restart_off + 3 * index)?;
+        if offset < header_off + 4 || offset >= restart_off {
+            return Err(corrupt(
+                "reftable restart offset is out of range".to_owned(),
+            ));
+        }
+        if let Some(previous) = previous
+            && offset <= previous
+        {
+            return Err(corrupt(
+                "reftable restart offsets are not ascending".to_owned(),
+            ));
+        }
+        if first && offset != header_off + 4 {
+            return Err(corrupt(
+                "reftable first restart offset does not point at the first record".to_owned(),
+            ));
+        }
+        first = false;
+        previous = Some(offset);
+        offsets.insert(offset);
+    }
+    Ok((restart_off, offsets))
+}
+
+fn decode_key(
+    block: &[u8],
+    position: &mut usize,
+    end: usize,
+    last_key: &mut Vec<u8>,
+) -> Result<(u8, Vec<u8>)> {
+    let prefix = get_varint(block, position, end)?;
+    let prefix = usize::try_from(prefix)
+        .map_err(|_| corrupt("reftable key prefix length overflow".to_owned()))?;
+    let suffix_and_type = get_varint(block, position, end)?;
+    let suffix = usize::try_from(suffix_and_type >> 3)
+        .map_err(|_| corrupt("reftable key suffix length overflow".to_owned()))?;
+    let value_type = (suffix_and_type & 0x7) as u8;
+    if prefix > last_key.len() || *position + suffix > end {
+        return Err(corrupt("reftable key is truncated".to_owned()));
+    }
+    let mut key = Vec::with_capacity(prefix + suffix);
+    key.extend_from_slice(&last_key[..prefix]);
+    key.extend_from_slice(&block[*position..*position + suffix]);
+    *position += suffix;
+    *last_key = key.clone();
+    Ok((value_type, key))
+}
+
+fn read_oid(
+    block: &[u8],
+    position: &mut usize,
+    end: usize,
+    format: ObjectFormat,
+) -> Result<GitOid> {
+    let length = format.raw_len();
+    if *position + length > end {
+        return Err(corrupt("reftable object id is truncated".to_owned()));
+    }
+    let oid = GitOid::from_raw(&block[*position..*position + length], format)?;
+    *position += length;
+    Ok(oid)
+}
+
+fn read_string(block: &[u8], position: &mut usize, end: usize) -> Result<BString> {
+    let length = get_varint(block, position, end)?;
+    let length = usize::try_from(length)
+        .map_err(|_| corrupt("reftable string length overflow".to_owned()))?;
+    if *position + length > end {
+        return Err(corrupt("reftable string is truncated".to_owned()));
+    }
+    let value = BString::from(&block[*position..*position + length]);
+    *position += length;
+    Ok(value)
+}
+
+fn get_varint(block: &[u8], position: &mut usize, end: usize) -> Result<u64> {
+    if *position >= end {
+        return Err(corrupt("reftable varint is truncated".to_owned()));
+    }
+    let mut value = u64::from(block[*position] & 0x7f);
+    let mut byte = block[*position];
+    *position += 1;
+    while byte & 0x80 != 0 {
+        value = value
+            .checked_add(1)
+            .and_then(|value| value.checked_mul(128))
+            .ok_or_else(|| corrupt("reftable varint overflow".to_owned()))?;
+        if *position >= end {
+            return Err(corrupt("reftable varint is truncated".to_owned()));
+        }
+        byte = block[*position];
+        value |= u64::from(byte & 0x7f);
+        *position += 1;
+    }
+    Ok(value)
+}
+
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    let mut buffer = [0_u8; 10];
+    let mut position = buffer.len() - 1;
+    buffer[position] = (value & 0x7f) as u8;
+    while {
+        value >>= 7;
+        value != 0
+    } {
+        value -= 1;
+        position -= 1;
+        buffer[position] = 0x80 | (value & 0x7f) as u8;
+    }
+    out.extend_from_slice(&buffer[position..]);
+}
+
+fn inflate(input: &[u8], expected: usize) -> Result<(Vec<u8>, usize)> {
+    let mut output = vec![0_u8; expected];
+    let mut decompress = Decompress::new(true);
+    let status = decompress
+        .decompress(input, &mut output, FlushDecompress::Finish)
+        .map_err(|error| corrupt(format!("reftable log zlib error: {error}")))?;
+    let produced = usize::try_from(decompress.total_out())
+        .map_err(|_| corrupt("reftable log output size overflow".to_owned()))?;
+    let consumed = usize::try_from(decompress.total_in())
+        .map_err(|_| corrupt("reftable log input size overflow".to_owned()))?;
+    if status != Status::StreamEnd || produced != expected {
+        return Err(corrupt(
+            "reftable log block inflated size does not match its header".to_owned(),
+        ));
+    }
+    Ok((output, consumed))
+}
+
+fn encode_header(table: &TableData, format: ObjectFormat) -> Vec<u8> {
+    let version = match format {
+        ObjectFormat::Sha1 => 1,
+        ObjectFormat::Sha256 => 2,
+    };
+    let mut header = Vec::with_capacity(if version == 1 { HEADER_V1 } else { HEADER_V2 });
+    header.extend_from_slice(MAGIC);
+    header.push(version);
+    put_be24(&mut header, 0);
+    put_be64(&mut header, table.min_update_index);
+    put_be64(&mut header, table.max_update_index);
+    if version == 2 {
+        header.extend_from_slice(b"s256");
+    }
+    header
+}
+
+fn encode_ref_section(
+    out: &mut Vec<u8>,
+    header: &[u8],
+    refs: &[RefEntry],
+    table: &TableData,
+) -> Result<Vec<BlockMeta>> {
+    let mut blocks = Vec::new();
+    let mut block_start = out.len();
+    let mut writer = BlockWriter::new(BLOCK_REF, header.len(), Some(header));
+    for entry in refs {
+        validate_ref_value(entry.value.as_ref(), table.format)?;
+        let delta = entry
+            .update_index
+            .checked_sub(table.min_update_index)
+            .ok_or_else(|| {
+                Error::UnsupportedRepository(
+                    "reftable ref update index precedes the table minimum".to_owned(),
+                )
+            })?;
+        if entry.update_index > table.max_update_index {
+            return Err(Error::UnsupportedRepository(
+                "reftable ref update index exceeds the table maximum".to_owned(),
+            ));
+        }
+        let mut value = Vec::new();
+        put_varint(&mut value, delta);
+        let value_type = match &entry.value {
+            None => 0,
+            Some(RefValue::Oid { oid, peeled: None }) => {
+                value.extend_from_slice(oid.as_slice());
+                1
+            }
+            Some(RefValue::Oid {
+                oid,
+                peeled: Some(peeled),
+            }) => {
+                value.extend_from_slice(oid.as_slice());
+                value.extend_from_slice(peeled.as_slice());
+                2
+            }
+            Some(RefValue::Symref(target)) => {
+                put_varint(&mut value, target.len() as u64);
+                value.extend_from_slice(target.as_slice());
+                3
+            }
+        };
+        if !writer.add(entry.name.as_slice(), value_type, &value) {
+            if writer.entries == 0 {
+                return Err(Error::UnsupportedRepository(
+                    "reftable ref record is too large for a block".to_owned(),
+                ));
+            }
+            let (block, last_key) = writer.finish();
+            blocks.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
+            out.extend_from_slice(&block);
+            block_start = out.len();
+            writer = BlockWriter::new(BLOCK_REF, 0, None);
+            if !writer.add(entry.name.as_slice(), value_type, &value) {
+                return Err(Error::UnsupportedRepository(
+                    "reftable ref record is too large for a block".to_owned(),
+                ));
+            }
+        }
+    }
+    if writer.entries > 0 {
+        let (block, last_key) = writer.finish();
+        blocks.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
+        out.extend_from_slice(&block);
+    }
+    Ok(blocks)
+}
+
+fn encode_log_section(
+    out: &mut Vec<u8>,
+    header: &[u8],
+    logs: &[LogRecord],
+) -> Result<(u64, Vec<BlockMeta>)> {
+    let first = u64::try_from(out.len()).unwrap_or(u64::MAX);
+    let header_off = if out.is_empty() { header.len() } else { 0 };
+    let mut blocks = Vec::new();
+    let mut block_start = out.len();
+    let mut writer = BlockWriter::new(
+        BLOCK_LOG,
+        header_off,
+        if header_off == 0 { None } else { Some(header) },
+    );
+    for log in logs {
+        let (value_type, key, value) = encode_log(log);
+        if !writer.add(&key, value_type, &value) {
+            if writer.entries == 0 {
+                return Err(Error::UnsupportedRepository(
+                    "reftable log record is too large for a block".to_owned(),
+                ));
+            }
+            let (block, last_key) = writer.finish();
+            blocks.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
+            append_log_block(out, &block, header_off)?;
+            block_start = out.len();
+            writer = BlockWriter::new(BLOCK_LOG, 0, None);
+            if !writer.add(&key, value_type, &value) {
+                return Err(Error::UnsupportedRepository(
+                    "reftable log record is too large for a block".to_owned(),
+                ));
+            }
+        }
+    }
+    if writer.entries > 0 {
+        let (block, last_key) = writer.finish();
+        blocks.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
+        append_log_block(out, &block, header_off)?;
+    }
+    Ok((first, blocks))
+}
+
+fn append_log_block(out: &mut Vec<u8>, block: &[u8], header_off: usize) -> Result<()> {
+    out.extend_from_slice(&block[..header_off + 4]);
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(&block[header_off + 4..])?;
+    out.extend_from_slice(&encoder.finish()?);
+    Ok(())
+}
+
+fn encode_log(log: &LogRecord) -> (u8, Vec<u8>, Vec<u8>) {
+    let mut key = log.refname.as_slice().to_vec();
+    key.push(0);
+    key.extend_from_slice(&(!log.update_index).to_be_bytes());
+    let mut value = Vec::new();
+    let value_type = match &log.value {
+        LogValue::Deletion => 0,
+        LogValue::Update {
+            old_oid,
+            new_oid,
+            name,
+            email,
+            time,
+            tz_offset,
+            message,
+        } => {
+            value.extend_from_slice(old_oid.as_slice());
+            value.extend_from_slice(new_oid.as_slice());
+            put_string(&mut value, name);
+            put_string(&mut value, email);
+            put_varint(&mut value, *time);
+            value.extend_from_slice(&tz_offset.to_be_bytes());
+            put_string(&mut value, message);
+            1
+        }
+    };
+    (value_type, key, value)
+}
+
+fn put_string(out: &mut Vec<u8>, value: &BString) {
+    put_varint(out, value.len() as u64);
+    out.extend_from_slice(value.as_slice());
+}
+
+fn validate_ref_value(value: Option<&RefValue>, format: ObjectFormat) -> Result<()> {
+    match value {
+        None => Ok(()),
+        Some(RefValue::Symref(target)) => {
+            if target.is_empty() || target.contains(&0) {
+                return Err(Error::UnsupportedRepository(
+                    "invalid reftable symref target".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        Some(RefValue::Oid { oid, peeled }) => {
+            if oid.format() != format || peeled.is_some_and(|peeled| peeled.format() != format) {
+                return Err(Error::UnsupportedRepository(
+                    "reftable object id format does not match the table".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn encode_index_section(out: &mut Vec<u8>, mut records: Vec<BlockMeta>) -> Result<u64> {
+    loop {
+        let level_start = u64::try_from(out.len()).unwrap_or(u64::MAX);
+        let mut produced = Vec::new();
+        let mut block_start = out.len();
+        let mut writer = BlockWriter::new(BLOCK_INDEX, 0, None);
+        for (key, offset) in records {
+            let mut value = Vec::new();
+            put_varint(&mut value, offset);
+            if !writer.add(&key, 0, &value) {
+                if writer.entries == 0 {
+                    return Err(Error::UnsupportedRepository(
+                        "reftable index record is too large for a block".to_owned(),
+                    ));
+                }
+                let (block, last_key) = writer.finish();
+                produced.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
+                out.extend_from_slice(&block);
+                block_start = out.len();
+                writer = BlockWriter::new(BLOCK_INDEX, 0, None);
+                if !writer.add(&key, 0, &value) {
+                    return Err(Error::UnsupportedRepository(
+                        "reftable index record is too large for a block".to_owned(),
+                    ));
+                }
+            }
+        }
+        if writer.entries > 0 {
+            let (block, last_key) = writer.finish();
+            produced.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
+            out.extend_from_slice(&block);
+        }
+        if produced.len() <= 1 {
+            return Ok(level_start);
+        }
+        records = produced;
+    }
+}
+
+struct BlockWriter {
+    buffer: Vec<u8>,
+    header_off: usize,
+    restarts: Vec<usize>,
+    last_key: Vec<u8>,
+    entries: usize,
+}
+
+impl BlockWriter {
+    fn new(block_type: u8, header_off: usize, header: Option<&[u8]>) -> Self {
+        let mut buffer = Vec::with_capacity(DEFAULT_BLOCK_SIZE);
+        if header_off > 0 {
+            if let Some(header) = header {
+                buffer.extend_from_slice(header);
+            } else {
+                buffer.resize(header_off, 0);
+            }
+        }
+        buffer.push(block_type);
+        buffer.extend_from_slice(&[0, 0, 0]);
+        Self {
+            buffer,
+            header_off,
+            restarts: Vec::new(),
+            last_key: Vec::new(),
+            entries: 0,
+        }
+    }
+
+    fn add(&mut self, key: &[u8], value_type: u8, value: &[u8]) -> bool {
+        let restart = self.entries.is_multiple_of(RESTART_INTERVAL);
+        let previous: &[u8] = if restart { &[] } else { &self.last_key };
+        let prefix = common_prefix(previous, key);
+        let suffix = &key[prefix..];
+        let is_restart = prefix == 0;
+        let mut record = Vec::with_capacity(key.len() + value.len() + 4);
+        put_varint(&mut record, prefix as u64);
+        put_varint(
+            &mut record,
+            ((suffix.len() as u64) << 3) | u64::from(value_type),
+        );
+        record.extend_from_slice(suffix);
+        record.extend_from_slice(value);
+        let needed = 2 + 3 * (self.restarts.len() + usize::from(is_restart)) + record.len();
+        if needed > DEFAULT_BLOCK_SIZE.saturating_sub(self.buffer.len()) {
+            return false;
+        }
+        let start = self.buffer.len();
+        self.buffer.extend_from_slice(&record);
+        if is_restart {
+            self.restarts.push(start);
+        }
+        self.last_key = key.to_vec();
+        self.entries += 1;
+        true
+    }
+
+    fn finish(mut self) -> (Vec<u8>, Vec<u8>) {
+        for restart in &self.restarts {
+            put_be24(&mut self.buffer, *restart as u64);
+        }
+        put_be16(
+            &mut self.buffer,
+            u16::try_from(self.restarts.len()).unwrap_or(u16::MAX),
+        );
+        let length = self.buffer.len();
+        let offset = self.header_off + 1;
+        self.buffer[offset] = u8::try_from((length >> 16) & 0xff).unwrap_or(0);
+        self.buffer[offset + 1] = u8::try_from((length >> 8) & 0xff).unwrap_or(0);
+        self.buffer[offset + 2] = u8::try_from(length & 0xff).unwrap_or(0);
+        (self.buffer, self.last_key)
+    }
+}
+
+fn common_prefix(left: &[u8], right: &[u8]) -> usize {
+    left.iter()
+        .zip(right.iter())
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+fn read_be16(bytes: &[u8], offset: usize) -> Result<u16> {
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| corrupt("reftable offset overflow".to_owned()))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| corrupt("reftable read is truncated".to_owned()))?;
+    Ok(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_be24(bytes: &[u8], offset: usize) -> Result<usize> {
+    let end = offset
+        .checked_add(3)
+        .ok_or_else(|| corrupt("reftable offset overflow".to_owned()))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| corrupt("reftable read is truncated".to_owned()))?;
+    Ok((usize::from(slice[0]) << 16) | (usize::from(slice[1]) << 8) | usize::from(slice[2]))
+}
+
+fn read_be32(bytes: &[u8], offset: usize) -> Result<u32> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| corrupt("reftable offset overflow".to_owned()))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| corrupt("reftable read is truncated".to_owned()))?;
+    Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_be64(bytes: &[u8], offset: usize) -> Result<u64> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| corrupt("reftable offset overflow".to_owned()))?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| corrupt("reftable read is truncated".to_owned()))?;
+    let mut value = [0_u8; 8];
+    value.copy_from_slice(slice);
+    Ok(u64::from_be_bytes(value))
+}
+
+fn put_be16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_be24(out: &mut Vec<u8>, value: u64) {
+    out.push(((value >> 16) & 0xff) as u8);
+    out.push(((value >> 8) & 0xff) as u8);
+    out.push((value & 0xff) as u8);
+}
+
+fn put_be32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn put_be64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn corrupt(message: impl std::fmt::Display) -> Error {
+    Error::CorruptObject(format!("reftable: {message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{crc32, get_varint, put_varint};
+
+    #[test]
+    fn crc_matches_zlib() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn varints_round_trip() {
+        for value in [
+            0,
+            1,
+            0x7f,
+            0x80,
+            0x1234,
+            0xffff_ffff,
+            u64::MAX,
+            0x1234_5678_9abc_def0,
+        ] {
+            let mut bytes = Vec::new();
+            put_varint(&mut bytes, value);
+            let mut position = 0;
+            assert_eq!(
+                get_varint(&bytes, &mut position, bytes.len()).unwrap(),
+                value
+            );
+            assert_eq!(position, bytes.len());
+        }
+    }
+}
