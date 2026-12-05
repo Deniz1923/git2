@@ -868,7 +868,11 @@ fn read_template_index(repo: &LocalRepository) -> Result<Option<gix::index::Stat
     else {
         return Ok(None);
     };
-    Ok(Some(decode_index_in(&bytes, repo.object_format())?))
+    let index = decode_index_in(&bytes, repo.object_format())?;
+    Ok(Some(crate::repository::expand_index_from_git_dir(
+        repo.git_dir(),
+        &index,
+    )?))
 }
 
 fn staged_status_entries(

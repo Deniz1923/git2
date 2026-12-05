@@ -70,6 +70,8 @@ mod scan_concurrency_cli;
 mod sha256_cli;
 #[cfg(unix)]
 mod signing_cli;
+#[cfg(unix)]
+mod sparse_index_cli;
 #[cfg(all(unix, debug_assertions))]
 mod stage_cli;
 #[cfg(unix)]

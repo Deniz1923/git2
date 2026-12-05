@@ -75,6 +75,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_sparse_index"
+path = "fuzz_targets/fuzz_sparse_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_reftable"
 path = "fuzz_targets/fuzz_reftable.rs"
 test = false

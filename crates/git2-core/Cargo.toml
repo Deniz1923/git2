@@ -23,6 +23,8 @@ gix-pack.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+gix.workspace = true
+sha1.workspace = true
 tempfile = "3.27.0"
 
 [lints]

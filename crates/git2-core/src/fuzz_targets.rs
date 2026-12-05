@@ -100,6 +100,21 @@ pub fn fuzz_git_objects_and_index(data: &[u8]) {
     }
 }
 
+/// Fuzz target 10: decode, validate, and expand raw sparse-index bytes.
+///
+/// Expansion uses an empty tree for every referenced object: the fuzzer cannot provide a
+/// real object database, but this still exercises sparse-directory validation and the
+/// expansion/reordering path without touching the filesystem.
+pub fn fuzz_sparse_index(data: &[u8]) {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        let Ok(index) = crate::repository::decode_index_in(data, format) else {
+            continue;
+        };
+        let _ = crate::repository::validate_index_with(&index, true);
+        let _ = crate::repository::expand_sparse_index_for_fuzz(&index, format);
+    }
+}
+
 /// Fuzz target 9: parse JSON inputs, round-trip valid trees, and verify byte-field encoding.
 pub fn fuzz_json_codec(data: &[u8]) {
     if let Ok(parsed) = json::parse(data) {
