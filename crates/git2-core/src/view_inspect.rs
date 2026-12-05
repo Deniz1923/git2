@@ -16,7 +16,7 @@ use bstr::BString;
 
 use crate::diff::{
     self, DiffAlgorithm, DiffFormat, DiffStatReport, RenderOptions, RewriteMode, Side, SideFile,
-    WordDiffMode,
+    SubmoduleMode, WordDiffMode,
 };
 use crate::object::{ObjectFormat, ObjectKind, hash_object_in};
 use crate::oplog::escape_message_bytes;
@@ -114,6 +114,7 @@ impl ViewDiffOptions<'_> {
             word_diff: self.render.word_diff,
             word_diff_regex: self.render.word_diff_regex.map(ToOwned::to_owned),
             algorithm: self.render.algorithm,
+            submodule: SubmoduleMode::Short,
             worktree_new: false,
             palette: self.render.palette.cloned(),
             quote_path: true,

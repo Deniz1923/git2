@@ -885,7 +885,10 @@ fn prepare_status_index(
     (index, skipped)
 }
 
-fn submodule_head_oid(workdir: &Path, rela_path: &[u8]) -> std::io::Result<Option<GitOid>> {
+pub(crate) fn submodule_head_oid(
+    workdir: &Path,
+    rela_path: &[u8],
+) -> std::io::Result<Option<GitOid>> {
     let submodule = workdir.join(std::ffi::OsStr::from_bytes(rela_path));
     let dot_git = submodule.join(".git");
     let metadata = match std::fs::symlink_metadata(&dot_git) {

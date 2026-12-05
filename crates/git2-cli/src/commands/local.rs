@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use git2_core::amend::{self, AmendMessage};
-use git2_core::branch::{self, BranchOutcome, InProgressHead};
+use git2_core::branch::{self, BranchList, BranchOutcome, BranchUpstream, InProgressHead};
 use git2_core::checkout as checkout_core;
 use git2_core::clean::{self, CleanOptions};
 use git2_core::commit::{self, CommitOptions, CommitOutcome};
@@ -228,7 +228,11 @@ fn apply_rename_config(recovery: &RecoveryRepository) -> git2_core::diff::Rewrit
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
 pub(crate) fn run_show(
     view: Option<&str>,
     format: &DiffCliArgs,
@@ -238,7 +242,8 @@ pub(crate) fn run_show(
     first_parent: bool,
     cc: bool,
     json: bool,
-    object: Option<&OsStr>,
+    args: &[OsString],
+    paths: &[OsString],
 ) -> anyhow::Result<()> {
     ensure_no_pending_read_only()?;
     if let Some(raw_view) = view {
@@ -246,6 +251,13 @@ pub(crate) fn run_show(
         let store = view_inspect::bound_store(&recovery);
         let view_id = view_inspect::resolve_view_id(&store, raw_view)
             .with_context(|| format!("could not resolve --view {raw_view}"))?;
+        if !paths.is_empty() {
+            bail!("usage: git2 show --view <view> [<path>] (one path, no `--` separator)");
+        }
+        if args.len() > 1 {
+            bail!("usage: git2 show --view <view> [<path>]");
+        }
+        let object = args.first().map(OsString::as_os_str);
         if json {
             if let Some(path) = object {
                 let cwd = std::env::current_dir()
@@ -289,14 +301,17 @@ pub(crate) fn run_show(
         }
         return Ok(());
     }
-    let object_str = object
-        .map(|raw| {
-            raw.to_str()
-                .context("object or revision argument must be valid UTF-8")
-        })
-        .transpose()?;
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
     let repository = LocalRepository::discover_read_only(".")
         .context("could not open this supported Git repository")?;
+    let separator = crate::effective_has_separator();
+    let (commits, resolved_paths) = repository
+        .resolve_show_args(&cwd, args, paths, separator)
+        .context("could not resolve show arguments")?;
+    if commits.len() > 1 {
+        bail!("git2 show accepts at most one revision");
+    }
+    let object = commits.first().map(String::as_str);
     let mut diff_options = DiffOptions::default();
     format
         .apply(&mut diff_options)
@@ -324,10 +339,11 @@ pub(crate) fn run_show(
         first_parent,
         no_patch: format.no_patch,
         cc,
+        paths: &resolved_paths,
         diff: diff_options,
     };
     let output = repository
-        .show_with(object_str, &options)
+        .show_with_paths(&cwd, object, &options)
         .context("could not show object")?;
     let _pager = crate::pager::start("show", true)?;
     io::stdout()
@@ -1234,53 +1250,63 @@ pub(crate) fn run_branch(args: &BranchArgs) -> anyhow::Result<()> {
         let listing = repository
             .list_branches()
             .context("could not list branches")?;
+        let enabled = crate::color::resolve_color(
+            args.color,
+            args.no_color,
+            crate::color::ColorKind::Branch,
+            Some(&repository),
+            false,
+        );
+        let palette = crate::color::palette(Some(&repository), enabled);
         let mut stdout = io::stdout().lock();
-        if let Some(state) = &listing.in_progress_head {
-            match state {
-                InProgressHead::Rebase {
-                    branch: Some(branch),
-                } => {
-                    stdout.write_all(b"* (no branch, rebasing ")?;
-                    stdout.write_all(branch.as_slice())?;
-                    stdout.write_all(b")")?;
-                }
-                InProgressHead::Bisect {
-                    branch: Some(branch),
-                } => {
-                    stdout.write_all(b"* (no branch, bisect started on ")?;
-                    stdout.write_all(branch.as_slice())?;
-                    stdout.write_all(b")")?;
-                }
-                InProgressHead::Rebase { branch: None }
-                | InProgressHead::Bisect { branch: None } => {
-                    stdout.write_all(b"* (no branch)")?;
-                }
+        let rows = branch_rows(&listing, args.all, args.remotes);
+        let width = if args.verbose > 0 {
+            rows.iter().map(|row| row.name.len()).max().unwrap_or(0)
+        } else {
+            0
+        };
+        for row in &rows {
+            stdout.write_all(if row.current { b"* " } else { b"  " })?;
+            let mut label = row.name.clone();
+            while label.len() < width {
+                label.push(b' ');
             }
-            if args.verbose
-                && let Some((oid, subject)) = &listing.detached_head
-            {
-                write!(stdout, " {} ", &oid.to_hex()[..7])?;
-                stdout.write_all(subject.as_slice())?;
-            }
-            writeln!(stdout)?;
-        } else if let Some((oid, subject)) = &listing.detached_head {
-            let short = &oid.to_hex()[..7];
-            if args.verbose {
-                write!(stdout, "* (HEAD detached at {short}) ")?;
-                stdout.write_all(subject.as_slice())?;
-                writeln!(stdout)?;
+            if let Some(palette) = palette.as_ref() {
+                let slot = if row.current {
+                    &palette.branch_current
+                } else if row.remote {
+                    &palette.branch_remote
+                } else {
+                    &palette.branch_local
+                };
+                let mut painted = Vec::new();
+                git2_core::color::Palette::paint(&mut painted, slot, &label);
+                stdout.write_all(&painted)?;
             } else {
-                writeln!(stdout, "* (HEAD detached at {short})")?;
+                stdout.write_all(&label)?;
             }
-        }
-        for entry in &listing.branches {
-            let marker = if entry.is_current { '*' } else { ' ' };
-            write!(stdout, "{marker} ")?;
-            stdout.write_all(entry.name.as_slice())?;
-            if args.verbose {
-                let short = &entry.oid.to_hex()[..7];
-                write!(stdout, " {short} ")?;
-                stdout.write_all(entry.subject.as_slice())?;
+            if let Some(alias) = &row.alias {
+                stdout.write_all(b" -> ")?;
+                stdout.write_all(alias)?;
+                writeln!(stdout)?;
+                continue;
+            }
+            if args.verbose > 0 {
+                if let Some(oid) = row.oid {
+                    write!(stdout, " {}", &oid.to_hex()[..7])?;
+                }
+                if let Some(upstream) = row.upstream.as_ref() {
+                    #[allow(clippy::option_if_let_else)]
+                    if let Some(palette) = palette.as_ref() {
+                        append_branch_upstream(&mut stdout, upstream, args.verbose, Some(palette))?;
+                    } else {
+                        append_branch_upstream(&mut stdout, upstream, args.verbose, None)?;
+                    }
+                }
+                if let Some(subject) = &row.subject {
+                    stdout.write_all(b" ")?;
+                    stdout.write_all(subject.as_slice())?;
+                }
             }
             writeln!(stdout)?;
         }
@@ -1324,7 +1350,7 @@ pub(crate) fn run_branch(args: &BranchArgs) -> anyhow::Result<()> {
     if args.args.is_empty() {
         bail!("internal error: branch listing should have been handled read-only");
     }
-    if args.verbose {
+    if args.verbose > 0 {
         bail!("--verbose cannot be combined with branch creation");
     }
     let (name, start_point) = match args.args.as_slice() {
@@ -1340,6 +1366,148 @@ pub(crate) fn run_branch(args: &BranchArgs) -> anyhow::Result<()> {
         outcome.after_view, outcome.operation_id
     );
     Ok(())
+}
+
+struct BranchRow {
+    name: Vec<u8>,
+    oid: Option<git2_core::object::GitOid>,
+    subject: Option<Vec<u8>>,
+    current: bool,
+    remote: bool,
+    upstream: Option<BranchUpstream>,
+    alias: Option<Vec<u8>>,
+}
+
+fn branch_rows(listing: &BranchList, all: bool, remotes: bool) -> Vec<BranchRow> {
+    let mut rows = Vec::new();
+    if !remotes {
+        if let Some(state) = &listing.in_progress_head {
+            let mut name = b"(no branch".to_vec();
+            match state {
+                InProgressHead::Rebase {
+                    branch: Some(branch),
+                } => {
+                    name.extend_from_slice(b", rebasing ");
+                    name.extend_from_slice(branch.as_slice());
+                }
+                InProgressHead::Bisect {
+                    branch: Some(branch),
+                } => {
+                    name.extend_from_slice(b", bisect started on ");
+                    name.extend_from_slice(branch.as_slice());
+                }
+                InProgressHead::Rebase { branch: None }
+                | InProgressHead::Bisect { branch: None } => {}
+            }
+            name.push(b')');
+            rows.push(BranchRow {
+                name,
+                oid: listing.detached_head.as_ref().map(|(oid, _)| *oid),
+                subject: listing
+                    .detached_head
+                    .as_ref()
+                    .map(|(_, subject)| subject.to_vec()),
+                current: true,
+                remote: false,
+                upstream: None,
+                alias: None,
+            });
+        } else if let Some((oid, subject)) = &listing.detached_head {
+            rows.push(BranchRow {
+                name: format!("(HEAD detached at {})", &oid.to_hex()[..7]).into_bytes(),
+                oid: Some(*oid),
+                subject: Some(subject.to_vec()),
+                current: true,
+                remote: false,
+                upstream: None,
+                alias: None,
+            });
+        }
+    }
+    if !remotes || all {
+        for entry in &listing.branches {
+            rows.push(BranchRow {
+                name: entry.name.to_vec(),
+                oid: Some(entry.oid),
+                subject: Some(entry.subject.to_vec()),
+                current: entry.is_current,
+                remote: false,
+                upstream: entry.upstream.clone(),
+                alias: entry.alias.clone().map(|alias| alias.to_vec()),
+            });
+        }
+    }
+    if all || remotes {
+        for entry in &listing.remote_branches {
+            let mut name = Vec::new();
+            if all {
+                name.extend_from_slice(b"remotes/");
+            }
+            name.extend_from_slice(entry.name.as_slice());
+            rows.push(BranchRow {
+                name,
+                oid: Some(entry.oid),
+                subject: Some(entry.subject.to_vec()),
+                current: false,
+                remote: true,
+                upstream: None,
+                alias: entry.alias.clone().map(|alias| alias.to_vec()),
+            });
+        }
+    }
+    rows
+}
+
+fn branch_tracking_state(upstream: &BranchUpstream) -> Option<String> {
+    if upstream.gone {
+        return Some("gone".to_owned());
+    }
+    if upstream.ahead == 0 && upstream.behind == 0 {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(2);
+    if upstream.ahead != 0 {
+        parts.push(format!("ahead {}", upstream.ahead));
+    }
+    if upstream.behind != 0 {
+        parts.push(format!("behind {}", upstream.behind));
+    }
+    Some(parts.join(", "))
+}
+
+fn append_branch_upstream(
+    out: &mut impl Write,
+    upstream: &BranchUpstream,
+    verbose: u8,
+    palette: Option<&git2_core::color::Palette>,
+) -> io::Result<()> {
+    let state = branch_tracking_state(upstream);
+    let mut bytes = Vec::new();
+    if verbose < 2 {
+        if let Some(state) = state {
+            bytes.extend_from_slice(b" [");
+            bytes.extend_from_slice(state.as_bytes());
+            bytes.push(b']');
+        }
+    } else {
+        bytes.push(b' ');
+        bytes.push(b'[');
+        if let Some(palette) = palette {
+            git2_core::color::Palette::paint(
+                &mut bytes,
+                &palette.branch_upstream,
+                upstream.name.as_slice(),
+            );
+        } else {
+            bytes.extend_from_slice(upstream.name.as_slice());
+        }
+        if let Some(state) = state {
+            bytes.extend_from_slice(b": ");
+            bytes.extend_from_slice(state.as_bytes());
+        }
+        bytes.push(b']');
+    }
+    out.write_all(&bytes)
 }
 
 #[cfg(unix)]
