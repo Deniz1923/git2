@@ -713,6 +713,21 @@ pub(crate) fn validate_created_submodule(
     Ok(true)
 }
 
+/// Resolve the Git directory that owns a submodule's objects.
+///
+/// A checked-out submodule's `.git` marker points at `.git/modules/<name>`; a deinitialized
+/// one has no marker, so fall back to the module directory recorded in `.gitmodules`.
+pub(crate) fn module_git_dir(workdir: &Path, common: &Path, path: &[u8]) -> Option<PathBuf> {
+    let submodule = workdir.join(Path::new(OsStr::from_bytes(path)));
+    if let Ok(Some((git_dir, _common))) = crate::status::submodule_git_dirs(&submodule) {
+        return Some(git_dir);
+    }
+    let path = BString::from(path);
+    module_candidates(workdir, common, &path)
+        .into_iter()
+        .find(|dir| dir.is_dir())
+}
+
 /// Candidate `.git/modules/<name>` directories for a created submodule path.
 fn module_candidates(workdir: &Path, common: &Path, path: &BString) -> Vec<PathBuf> {
     let mut names = BTreeSet::new();
