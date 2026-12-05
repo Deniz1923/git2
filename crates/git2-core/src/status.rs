@@ -6,6 +6,7 @@ use std::path::Path;
 
 use bstr::BString;
 
+use crate::object::GitOid;
 use crate::pathspec::Pathspec;
 use crate::recovery::MAX_CAS_BYTES;
 use crate::repository::{LocalRepository, decode_index_in};
@@ -87,6 +88,12 @@ impl ConflictCode {
             _ => return None,
         })
     }
+}
+
+struct ConflictInfo {
+    index: gix::index::State,
+    codes: BTreeMap<Vec<u8>, ConflictCode>,
+    stage_zero: BTreeMap<Vec<u8>, (u32, GitOid)>,
 }
 
 /// Status for one byte-safe repository-relative path.
@@ -446,8 +453,45 @@ impl LocalRepository {
             }
         }
         let mut entries: Vec<StatusEntry> = entries.into_values().collect();
-        let conflicts = self.conflict_codes()?;
-        for (path, code) in conflicts {
+        let conflicts = self.conflict_info()?;
+        let conflict_paths: Vec<Vec<u8>> = conflicts.codes.keys().cloned().collect();
+        for (path, code) in conflicts.codes {
+            if let Some(&(mode, oid)) = conflicts.stage_zero.get(&path) {
+                // Git keeps the unmerged staged letter but reports the worktree column from the
+                // ordinary stage-0 entry, which is how a malformed stage-0-plus-stages index
+                // renders as `AM`, `UM`, or `UD` rather than a single conflict code.
+                let worktree = stage_zero_worktree_code(
+                    self,
+                    &path,
+                    mode,
+                    oid,
+                    &conflicts.index,
+                    self.object_format(),
+                )?;
+                let position = if let Some(position) = entries
+                    .iter()
+                    .position(|entry| entry.path.as_slice() == path.as_slice())
+                {
+                    position
+                } else {
+                    entries.push(StatusEntry {
+                        path: BString::from(path),
+                        staged: None,
+                        worktree: None,
+                        source_path: None,
+                        conflict: None,
+                    });
+                    entries.len() - 1
+                };
+                let entry = &mut entries[position];
+                if entry.staged.is_none() {
+                    entry.staged = Some(StatusCode::Unmerged);
+                }
+                entry.worktree = Some(worktree);
+                entry.conflict = None;
+                entry.source_path = None;
+                continue;
+            }
             let entry = entries
                 .iter_mut()
                 .find(|entry| entry.path.as_slice() == path.as_slice());
@@ -467,6 +511,16 @@ impl LocalRepository {
                 }),
             }
         }
+        // A conflicted path replaced by a directory stays opaque: Git does not walk it as an
+        // untracked directory, so no child below a conflict is reported separately.
+        entries.retain(|entry| {
+            entry.worktree != Some(StatusCode::Untracked)
+                || !conflict_paths.iter().any(|conflict| {
+                    entry.path.len() > conflict.len()
+                        && entry.path.starts_with(conflict)
+                        && entry.path[conflict.len()] == b'/'
+                })
+        });
         entries.sort_by(|left, right| {
             let left_untracked =
                 left.staged.is_none() && left.worktree == Some(StatusCode::Untracked);
@@ -480,25 +534,62 @@ impl LocalRepository {
     }
 
     /// Read unmerged index stages into Git's two-letter conflict codes.
-    fn conflict_codes(&self) -> Result<BTreeMap<Vec<u8>, ConflictCode>> {
+    fn conflict_info(&self) -> Result<ConflictInfo> {
         let meta = self.meta_root()?;
         let Some(bytes) = meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
-            return Ok(BTreeMap::new());
+            return Ok(ConflictInfo {
+                index: gix::index::State::new(self.object_format().to_gix()),
+                codes: BTreeMap::new(),
+                stage_zero: BTreeMap::new(),
+            });
         };
         let index = decode_index_in(&bytes, self.object_format())?;
         let mut masks = BTreeMap::<Vec<u8>, u8>::new();
+        let mut stage_zero = BTreeMap::new();
         for entry in index.entries() {
+            let path = entry.path(&index).to_vec();
             let stage = entry.stage_raw();
             if stage == 0 {
+                let oid = GitOid::from_raw(entry.id.as_slice(), self.object_format())
+                    .unwrap_or_else(|_| self.object_format().zero());
+                stage_zero.insert(path, (entry.mode.bits(), oid));
                 continue;
             }
             let bit = 1_u8 << (stage.saturating_sub(1).min(2));
-            *masks.entry(entry.path(&index).to_vec()).or_default() |= bit;
+            *masks.entry(path).or_default() |= bit;
         }
-        Ok(masks
+        let codes = masks
             .into_iter()
             .filter_map(|(path, mask)| ConflictCode::from_stage_mask(mask).map(|code| (path, code)))
-            .collect())
+            .collect();
+        Ok(ConflictInfo {
+            index,
+            codes,
+            stage_zero,
+        })
+    }
+}
+
+fn stage_zero_worktree_code(
+    repo: &LocalRepository,
+    path: &[u8],
+    mode: u32,
+    oid: GitOid,
+    index: &gix::index::State,
+    format: crate::object::ObjectFormat,
+) -> Result<StatusCode> {
+    match crate::diff::worktree_entry_identity(repo, path, index, mode, format)? {
+        None => Ok(StatusCode::Deleted),
+        Some((worktree_mode, worktree_oid)) => {
+            if worktree_mode & 0o170_000 != mode & 0o170_000 {
+                Ok(StatusCode::TypeChanged)
+            } else if worktree_mode != mode || worktree_oid != oid {
+                Ok(StatusCode::Modified)
+            } else {
+                // The worktree agrees with the stage-0 entry, so Git keeps the unmerged letter.
+                Ok(StatusCode::Unmerged)
+            }
+        }
     }
 }
 

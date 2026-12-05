@@ -539,6 +539,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             staged,
             view,
             format,
+            cc: _,
             json,
             args,
             paths,
