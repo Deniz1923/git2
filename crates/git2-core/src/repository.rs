@@ -1958,51 +1958,34 @@ fn draft_to_view(
     Ok((view, file_count, content_bytes))
 }
 
-/// Read `extensions.refStorage` from a Git config file without a full repository open.
+/// Read `extensions.refStorage` from the effective Git config without a full repository open.
+///
+/// This follows `include.path`, `includeIf`, and `config.worktree` exactly like repository
+/// discovery does; a hand-written parser would silently pick the wrong backend when the
+/// extension lives in an included file.
 ///
 /// # Errors
 ///
 /// Returns an error for an unsupported value or when the config cannot be read.
 pub(crate) fn ref_storage_from_config(common_dir: &Path) -> Result<RefStorage> {
-    let path = common_dir.join("config");
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RefStorage::Files);
-        }
-        Err(error) => return Err(Error::Io(error)),
+    let config = gix::config::File::from_git_dir(common_dir.to_path_buf()).map_err(|error| {
+        Error::Gix(format!(
+            "could not read Git configuration from {}: {error}",
+            common_dir.join("config").display()
+        ))
+    })?;
+    let Some(value) = config.string("extensions.refstorage") else {
+        return Ok(RefStorage::Files);
     };
-    let mut section = Vec::new();
-    for raw in bytes.split(|&byte| byte == b'\n') {
-        let line = raw.trim_ascii();
-        if line.is_empty() || line.starts_with(b"#") || line.starts_with(b";") {
-            continue;
-        }
-        if line.starts_with(b"[") && line.ends_with(b"]") {
-            section = line[1..line.len() - 1].trim_ascii().to_ascii_lowercase();
-            continue;
-        }
-        if section != b"extensions" {
-            continue;
-        }
-        let Some(equal) = line.iter().position(|&byte| byte == b'=') else {
-            continue;
-        };
-        let key = line[..equal].trim_ascii();
-        if !key.eq_ignore_ascii_case(b"refstorage") {
-            continue;
-        }
-        let value = line[equal + 1..].trim_ascii();
-        return match value {
-            value if value.eq_ignore_ascii_case(b"files") => Ok(RefStorage::Files),
-            value if value.eq_ignore_ascii_case(b"reftable") => Ok(RefStorage::Reftable),
-            other => Err(Error::UnsupportedRepository(format!(
-                "extensions.refStorage = {:?} is not supported (expected files or reftable)",
-                String::from_utf8_lossy(other)
-            ))),
-        };
+    let value: &[u8] = value.as_ref();
+    match value {
+        value if value.eq_ignore_ascii_case(b"files") => Ok(RefStorage::Files),
+        value if value.eq_ignore_ascii_case(b"reftable") => Ok(RefStorage::Reftable),
+        other => Err(Error::UnsupportedRepository(format!(
+            "extensions.refStorage = {:?} is not supported (expected files or reftable)",
+            String::from_utf8_lossy(other)
+        ))),
     }
-    Ok(RefStorage::Files)
 }
 
 pub(crate) fn current_timestamp_seconds() -> i64 {

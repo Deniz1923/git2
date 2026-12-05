@@ -1565,6 +1565,7 @@ fn apply_reftable_append_reflog(
     let value = crate::reftable::parse_reflog_line(line)?;
     let mut logs = Vec::new();
     let mut target = destination;
+    let mut rename = false;
     if let Some(source) = move_from {
         let source = reftable_refname_from_log(source)?;
         // Mirror the files backend: a D/F rename leaves the old log in place and appends there.
@@ -1574,6 +1575,7 @@ fn apply_reftable_append_reflog(
         {
             target = source;
         } else {
+            rename = true;
             let stack = crate::reftable::read_stack(&ctx.common_dir)?;
             if let Some(entries) = stack.logs.get(source) {
                 for entry in entries {
@@ -1594,14 +1596,33 @@ fn apply_reftable_append_reflog(
             }
         }
     }
-    if replay && reftable_newest_log_matches(ctx, target, &value)? {
-        return Ok(());
+    if rename {
+        // Git encodes a rename as a zero-new-oid deletion followed by a zero-old-oid creation,
+        // both under the new name, so `@{N}` numbering matches the files backend.
+        let (deletion, creation) = rename_log_values(&value)?;
+        if replay && reftable_newest_log_matches(ctx, target, &creation)? {
+            return Ok(());
+        }
+        logs.push(crate::reftable::LogRecord {
+            refname: BString::from(target),
+            update_index: 0,
+            value: deletion,
+        });
+        logs.push(crate::reftable::LogRecord {
+            refname: BString::from(target),
+            update_index: 0,
+            value: creation,
+        });
+    } else {
+        if replay && reftable_newest_log_matches(ctx, target, &value)? {
+            return Ok(());
+        }
+        logs.push(crate::reftable::LogRecord {
+            refname: BString::from(target),
+            update_index: 0,
+            value,
+        });
     }
-    logs.push(crate::reftable::LogRecord {
-        refname: BString::from(target),
-        update_index: 0,
-        value,
-    });
     let target_path = if target == destination {
         path
     } else {
@@ -1627,6 +1648,51 @@ fn apply_reftable_append_reflog(
         &logs,
     )?;
     Ok(())
+}
+
+/// Turn a files-format rename line into Git's reftable deletion/creation pair.
+fn rename_log_values(
+    value: &crate::reftable::LogValue,
+) -> Result<(crate::reftable::LogValue, crate::reftable::LogValue)> {
+    let crate::reftable::LogValue::Update {
+        old_oid,
+        new_oid,
+        name,
+        email,
+        time,
+        tz_offset,
+        message,
+    } = value
+    else {
+        return Err(Error::CorruptRecovery(
+            "rename reflog entry is not an update".to_owned(),
+        ));
+    };
+    let oid = if new_oid.is_zero() {
+        *old_oid
+    } else {
+        *new_oid
+    };
+    let zero = oid.format().zero();
+    let deletion = crate::reftable::LogValue::Update {
+        old_oid: oid,
+        new_oid: zero,
+        name: name.clone(),
+        email: email.clone(),
+        time: *time,
+        tz_offset: *tz_offset,
+        message: message.clone(),
+    };
+    let creation = crate::reftable::LogValue::Update {
+        old_oid: zero,
+        new_oid: oid,
+        name: name.clone(),
+        email: email.clone(),
+        time: *time,
+        tz_offset: *tz_offset,
+        message: message.clone(),
+    };
+    Ok((deletion, creation))
 }
 
 fn apply_reftable_remove_reflog(ctx: &TxContext<'_>, path: &[u8]) -> Result<()> {

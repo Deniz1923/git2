@@ -53,6 +53,8 @@ mod reflog;
 #[cfg(unix)]
 mod reftable;
 #[cfg(unix)]
+mod reftable_review;
+#[cfg(unix)]
 mod reset_undo;
 #[cfg(unix)]
 mod restore;
