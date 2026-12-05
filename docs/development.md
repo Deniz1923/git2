@@ -96,7 +96,7 @@ git --version
 │   │       ├── fixtures/
 │   │       └── integration/
 │   │           ├── main.rs
-│   │           └── ... (48 test modules in one harness binary)
+│   │           └── ... (52 test modules in one harness binary)
 │   └── git2-cli/
 │       ├── src/
 │       │   ├── main.rs
@@ -117,7 +117,7 @@ git --version
 │       └── tests/
 │           └── integration/
 │               ├── main.rs
-│               └── ... (50 test modules in one harness binary)
+│               └── ... (57 test modules in one harness binary)
 ├── docs/
 ├── fuzz/
 │   ├── Cargo.toml
@@ -189,7 +189,7 @@ Module responsibilities:
 - `switch`: native 2-tree `switch` (`-c` / `-C` / `--detach`) with dirty-worktree overwrite protection and `post-checkout`;
 - `tag`: native lightweight and annotated `tag` listing, creation (optionally signed), editor messages, and deletion;
 - `trace`: zero-overhead, thread-scoped runtime trace capture for exporting TLA+ protocol sequences from failpoint/recovery suites;
-- `transaction` (`codec`, `delegated`): pure pending/plan/delegated binary codecs, 4-phase pending journal, crash recovery, 13 checked primitive actions including reflog appends, delegated conflict/rollback lifecycle, v5 created paths, and bounded pseudo-state snapshots;
+- `transaction` (`codec`, `delegated`): pure pending/plan/delegated binary codecs, 4-phase pending journal, crash recovery, 13 checked primitive actions including reflog appends, delegated conflict/rollback lifecycle, v6 created paths with rollback provenance, and bounded pseudo-state snapshots;
 - `undo`: semantic-index `undo` / redo over completed operations with actionable divergence refusals;
 - `verify`: strictly read-only integrity audit of `.git/git2/` records, chains, horizons, pending state, and retained Git object closures;
 - `view_inspect`: read-only `show --view` and `diff --view` inspection directly over `.git/git2/` CAS payloads;
@@ -381,6 +381,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `stash.rs`: Git-byte-identical stash commits/reflogs, three-way apply, drop/pop rewrites, malformed-log and conflict refusals, undo, submodule/sparse/linked-worktree behavior, and failpoints.
   - `scan_concurrency.rs`: warm-cache reads, racy-clean/coarse-timestamp re-hashing, corrupt-cache rebuild, config opt-out, byte-unsafe paths, foreign-lock refusals, touched-path rechecks, and concurrent ordinary-Git stress.
   - `linked_worktrees.rs`: `.git`-file/common-dir discovery, per-worktree sidecars, shared-ref routing, checked-out-elsewhere refusals, separate Git dirs, and crash matrices.
+  - `reftable_worktrees.rs`, `reftable_review.rs`, `sparse_index_review.rs`, `patch_stash_review.rs`: reftable linked worktrees, reftable codec review regressions, sparse-index review regressions, and patch-mode navigation / `stash --index` regressions.
   - `reftable.rs`, `sparse_index.rs`: reftable codec parity with Git (multi-block, SHA-256, compaction, corruption) and sparse-index expansion/collapse/retention.
   - `submodules_sparse.rs`: gitlink adoption/status/add/commit/diff/switch/reset/clean/undo, sparse cone/non-cone policy, retention survival, and failpoints.
   - `submodule.rs`: delegated `submodule add`/`update` refusal-before-mutation (dirty targets, `ext::` URLs), superproject recovery/undo, and kept nested module history.
@@ -393,6 +394,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
   - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.
   - `init_cli.rs`, `rm_cli.rs`, `mv_cli.rs`, `checkout_cli.rs`, `global_options_cli.rs`, `editor_cli.rs`, `range_diff_cli.rs`, `plumbing_cli.rs`, `patches_cli.rs`, `worktree_cli.rs`, `bisect_cli.rs`, `completion_cli.rs`: native init/rm/mv, strict checkout shims/refusals, global/environment context and alias policy, editor commit/amend/tag, range-diff `--op`, plumbing refusals, patch/worktree/bisect lifecycles, and completion/manpage output.
+  - `status_formats_cli.rs`, `status_review_cli.rs`, `show_branch_submodule_cli.rs`, `log_reflog_cli.rs`, `log_review_cli.rs`, `rollback_safety_cli.rs`, `reftable_review_cli.rs`: long/short/porcelain v2 status, `show` pathspecs, colored `branch`, submodule diffs, `log -g`, rollback provenance and abort safety, and reftable review regressions, all checked against Git.
   - `reftable_cli.rs`, `sparse_index_cli.rs`, `conflict_review_cli.rs`, `conflict_lifecycle_cli.rs`: reftable workflows (status, commit, branch/tag/switch, reset/stash/gc/undo, delegated merge/rebase, crash recovery, compaction) and sparse-index workflows checked against Git, plus regression tests from the conflict-support review rounds.
   - `color_pager_cli.rs`, `conflict_cli.rs`, `log_rich_cli.rs`, `patch_mode_cli.rs`, `rebase_interactive_cli.rs`, `submodule_cli.rs`: byte-identical color/pager behavior and quiet pipe exits, rich `log` CLI parity, scripted `add -p`/`restore -p`, interactive rebase editor/stops/recovery, and submodule status/add/update/undo flows.
   - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`, `surgical_view_cli.rs`, `json_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, SHA-256 64-hex output with failpoint recovery, Milestone 20 surgical recovery/`verify`/`sidecar` workflows, and Milestone 21 `--json`/tags/structured exit codes (`0`–`6`).

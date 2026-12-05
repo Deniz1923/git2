@@ -20,7 +20,7 @@ This roadmap is an engineering plan organized by release milestone toward a **fu
 ### Recovery format evolution policy
 
 To avoid stranding daily-driver repositories with months of local history:
-- Milestones **20–22** shipped under format `3\n`. The audit fix bumps the current marker to **format `4\n`** and refuses formats 1–3, because format-3 views captured in linked worktrees could contain another worktree's private refs. Milestones **23–25** kept `.git/git2/` strictly **additive within format `4\n`**, using versioned record headers and optional top-level metadata files (following the precedent set by M15 `horizon` and M18 SHA-256 v3 views). M25 added delegated record v5 (created paths), plan v3/v4 mode hints, and the additive `pseudo/` snapshot namespace without changing the marker.
+- Milestones **20–22** shipped under format `3\n`. The audit fix bumps the current marker to **format `4\n`** and refuses formats 1–3, because format-3 views captured in linked worktrees could contain another worktree's private refs. Milestones **23–25** kept `.git/git2/` strictly **additive within format `4\n`**, using versioned record headers and optional top-level metadata files (following the precedent set by M15 `horizon` and M18 SHA-256 v3 views). M25 added delegated record v5 (created paths), plan v3/v4 mode hints, and the additive `pseudo/` snapshot namespace without changing the marker; the M26 follow-up replaced it with v6 (rollback provenance) and added view record v4 (reftable).
 - Whenever a later storage change (such as M28 packed/delta CAS) requires incrementing the sidecar marker to format `5\n`, that milestone **must** ship an explicit, verified, non-destructive `git2 sidecar migrate` command alongside refusal-by-default for unmigrated writes—never forcing users to discard or manually archive their history.
 
 ### Explicit non-goals (current track)
@@ -297,8 +297,8 @@ Close the everyday Git ergonomics gap—including pathspecs, full revision synta
 - **Honest deviations:**
   - Line diffs may choose different but equivalent hunks than Git on large rewrites; supported `--diff-algorithm` values are `myers`, `minimal`, and `histogram`, while `--patience` and `--diff-algorithm=patience` are refused.
   - `git2 log` supports the flags listed above, not Git's full history-filtering surface (for example `--cherry-pick`, `--ancestry-path`, `--boundary`, notes, and signature display).
-  - `git2 branch` output is not colored, and git2 has no Git-style long `status` format.
-  - Interactive patch prompts omit Git's `j`/`J`/`k`/`K`/`g`/`/` navigation; line-by-line `y`/`n`/`q`/`a`/`d`/`s`/`e`/`p`/`P`/`?` behavior is Git-compatible.
+  - `git2 branch` output is not colored, and git2 has no Git-style long `status` format. *(Resolved 2026-12-05.)*
+  - Interactive patch prompts omit Git's `j`/`J`/`k`/`K`/`g`/`/` navigation; line-by-line `y`/`n`/`q`/`a`/`d`/`s`/`e`/`p`/`P`/`?` behavior is Git-compatible. *(Navigation added 2026-12-05.)*
 
 ### Milestone 25 — Curated Delegated Tail & Script Plumbing
 
@@ -333,7 +333,7 @@ Eliminate common real-world repository refusals in [compatibility.md](compatibil
 **Status: Delivered (2026-12-05)**
 
 - **Deliverables:**
-  - **Reftable reference storage (`extensions.refStorage = reftable`):** capture, verify, and transactionally restore reftable ref state alongside reflog integration and additive format-4 versioned view records, matching Git's ref visibility and locking semantics. **Delivered:** git2 reads and writes the stack natively, compacts it after its own writes, and refuses linked worktrees of reftable repositories.
+  - **Reftable reference storage (`extensions.refStorage = reftable`):** capture, verify, and transactionally restore reftable ref state alongside reflog integration and additive format-4 versioned view records, matching Git's ref visibility and locking semantics. **Delivered:** git2 reads and writes the stack natively, compacts it after its own writes, and supports linked worktrees with per-worktree stacks.
   - **Sparse indexes (`index.sparse = true`, `sdir` entries):** decode, semantically validate, retain reachable tree objects for collapsed sparse directory entries, and restore sparse indexes cleanly in `status`, `add`, `commit`, `switch`, `restore`, `stash`, and `undo`. **Delivered** in cone mode; non-cone sparse indexes stay refused.
   - Extend M22's TLA+ transaction specs and `cargo-fuzz` targets to cover reftable and sparse-index codecs. **Delivered:** `ReftableStack.tla`, `SparseTreeRetention.tla`, and the `fuzz_reftable` / `fuzz_sparse_index` targets.
 - **Exit criteria:**

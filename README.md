@@ -56,7 +56,7 @@ The current build implements all of `v0.1` plus Milestones 11–26: private form
 
 ## Supported environment
 
-Linux is the tested target. git2 supports non-bare SHA-1 and SHA-256 repositories, linked worktrees and `git init --separate-git-dir` layouts, sparse checkouts (with a regular index or a cone-mode sparse index), reftable reference storage, and submodule gitlinks treated as opaque pinned pointers. It still refuses bare repositories, symlinked or unrecognized `.git` entries, non-cone sparse indexes, linked worktrees of reftable repositories, partial clones, mixed-hash repositories (`extensions.compatObjectFormat`), nested/uninitialized submodules, and mutating commands while a merge/rebase-like operation is in progress. Read-only inspection (`status`, `diff`, `log`, `show`, `branch`/`tag` listing, `oplog`) and `add`/`rm`/`commit` conflict resolution remain available in that state. Delegated history, patch, worktree, submodule, and bisect commands manage their own `pending/delegated` state; a bisect session is supported and native commands keep working during it. A mutation refuses before writing if it would move a branch checked out in another worktree. `git2 submodule add`/`update` recover the superproject only; nested `.git/modules/...` contents are outside recovery views.
+Linux is the tested target. git2 supports non-bare SHA-1 and SHA-256 repositories, linked worktrees and `git init --separate-git-dir` layouts, sparse checkouts (with a regular index or a cone-mode sparse index), reftable reference storage (including linked worktrees), and submodule gitlinks treated as opaque pinned pointers. It still refuses bare repositories, symlinked or unrecognized `.git` entries, non-cone sparse indexes, partial clones, mixed-hash repositories (`extensions.compatObjectFormat`), nested/uninitialized submodules, and mutating commands while a merge/rebase-like operation is in progress. Read-only inspection (`status`, `diff`, `log`, `show`, `branch`/`tag` listing, `oplog`) and `add`/`rm`/`commit` conflict resolution remain available in that state. Delegated history, patch, worktree, submodule, and bisect commands manage their own `pending/delegated` state; a bisect session is supported and native commands keep working during it. A mutation refuses before writing if it would move a branch checked out in another worktree. `git2 submodule add`/`update` recover the superproject only; nested `.git/modules/...` contents are outside recovery views.
 
 Each worktree keeps its own sidecar at `<git_dir>/git2/` — `.git/git2/` for the main worktree and `.git/worktrees/<id>/git2/` for a linked one — while refs and objects resolve through the common dir. Plain **`git worktree remove` deletes that worktree's sidecar**; use `git2 worktree remove`/`prune`, which archive it first (or pass `--discard-recovery`), or export it with `git2 sidecar export <archive>`.
 
@@ -70,14 +70,13 @@ Object retention has its own bounds (128 MiB per Git object payload, 1,000,000 d
 
 - Still experimental: recovery metadata is clone-local, ignored files and repository config are outside the guarantee, and there is no background watcher.
 - While a merge, rebase, cherry-pick, revert, or `am` is stopped, read-only `status`, `diff`, `log`, `show`, `branch`/`tag` listing, and `oplog` keep working, including Git's unmerged status codes and combined `diff --cc` output. `git2 add` stages resolutions (and `git2 commit` finishes a git2-started merge, cherry-pick, or revert); `git2 rm` removes conflicted paths only when the live bytes are recoverable from an index stage, and otherwise suggests `--cached`. Other mutations stay refused with the next `git2 add` / `--continue` / `--abort` step.
-- `git2 show` does not take pathspecs.
 - Native line diffs may choose different but equivalent hunks than Git on large rewrites; `--patience` is refused.
-- `git2 branch` output is uncolored, and there is no long `status` format.
-- Interactive patch prompts omit Git's `j`/`J`/`k`/`K`/`g`/`/` navigation.
+- Interactive patch prompts have no `>`/`<` file navigation, and `P` prints without a pager.
 - `range-diff` delegates to installed Git, and `!` shell aliases are refused.
 - `submodule add`/`update` recover the superproject only; nested repository contents are not captured or rolled back.
 - `rebase -i` delegates todo execution to installed Git, refuses `--quit`, and cannot combine `--json` with interactive todo editing.
-- `stash` has no `--index`, and partial clones, shallow clones, and mixed-hash repositories are refused.
+- `diff --submodule=diff` is refused, `status.renames=copies` does not detect copies, and `show` takes one revision.
+- Partial clones, shallow clones, and mixed-hash repositories are refused.
 
 See the [compatibility matrix](docs/compatibility.md) for the full list.
 

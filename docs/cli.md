@@ -27,7 +27,7 @@ git2 [-C <path>]... [-c <name>=<value>]... [--git-dir <path>] [--work-tree <path
 
 ### Color and pager
 
-Native renderers (`diff`, `log`, `show`, `status`, `oplog`, and interactive patches) emit Git-compatible ANSI color. `--color[=auto|always|never]` overrides the decision, `--no-color` disables it, and `--color` without a value means `always`. `auto` (the default) enables color only when stdout is a terminal and `TERM` is not `dumb`. Configuration is read in Git's order: `color.diff`, `color.status`, `color.interactive`, or `color.ui` for the command family, with per-slot overrides (`color.diff.meta`, `color.diff.old`, `color.diff.new`, `color.status.added`, `color.decorate.branch`, `color.interactive.prompt`, `log.graphColors`, and git2's own `git2.oplog.color.id`, `git2.oplog.color.kind`, `git2.oplog.color.summary`, `git2.oplog.color.message`). `--word-diff=color` implies color unless `--no-color` is given. Non-TTY output, `-z`, `--json`, and porcelain-only formats emit no escape bytes. `git2 branch` output is uncolored.
+Native renderers (`diff`, `log`, `show`, `status`, `oplog`, and interactive patches) emit Git-compatible ANSI color. `--color[=auto|always|never]` overrides the decision, `--no-color` disables it, and `--color` without a value means `always`. `auto` (the default) enables color only when stdout is a terminal and `TERM` is not `dumb`. Configuration is read in Git's order: `color.diff`, `color.status`, `color.interactive`, or `color.ui` for the command family, with per-slot overrides (`color.diff.meta`, `color.diff.old`, `color.diff.new`, `color.status.added`, `color.decorate.branch`, `color.interactive.prompt`, `log.graphColors`, and git2's own `git2.oplog.color.id`, `git2.oplog.color.kind`, `git2.oplog.color.summary`, `git2.oplog.color.message`). `--word-diff=color` implies color unless `--no-color` is given. Non-TTY output, `-z`, `--json`, and porcelain-only formats emit no escape bytes. `git2 branch` follows `color.branch` and the `color.branch.*` slots.
 
 The pager is automatic when stdout is a terminal. `diff`, `log`, `show`, and `oplog` page by default; `status` pages only when `pager.status` enables it. Selection follows Git: `pager.<command>` (with `false` disabling and any other value enabling or naming a command), then `GIT_PAGER`, `core.pager`, `PAGER`, and finally `less` (with `LESS=FRX` and `LV=-c` supplied when unset). An empty pager value or `cat` disables paging. `--no-pager` disables it and `-p`/`--paginate` forces it. A pager that quits early or a consumer that closes the pipe exits quietly: status `0` when a pager was used, otherwise `141` (`SIGPIPE`).
 
@@ -171,39 +171,21 @@ Earlier formats 1–3 are refused untouched; format 4 keeps the format-3 view/op
 ## `git2 status`
 
 ```text
-git2 status [-z|--nul] [-M|--find-renames[=<n>]] [--json] [--color[=<when>]] [--no-color] [--] [<pathspec>...]
+git2 status [-s|--short | --long | --porcelain[=v1|v2]] [-b|--branch] [-z|--nul] [-M|--find-renames[=<n>]]
+            [-u|--untracked-files[=no|normal|all]] [--ignored[=no|traditional|matching]] [--json]
+            [--color[=<when>]] [--no-color] [--] [<pathspec>...]
 ```
 
-Shows a path-sorted two-column status derived from HEAD → index and index → worktree comparisons.
+Shows HEAD → index and index → worktree changes in Git's formats:
 
-The internal status model uses familiar porcelain codes:
+- Plain `git2 status` (or `--long`) prints Git's long format byte-for-byte: branch and upstream lines (ahead/behind/diverged/gone), in-progress merge, rebase, cherry-pick, revert, `am`, and bisect paragraphs, the `Changes to be committed`, `Unmerged paths`, `Changes not staged for commit`, and `Untracked files` sections with Git's hints (`advice.statusHints`), and the trailing summary. Paths are relative to the current directory unless `status.relativePaths=false`.
+- `-s`/`--short` prints the two-column format (cwd-relative paths); `--porcelain` / `--porcelain=v1` prints it with repository-relative paths and never colors; `--porcelain=v2` prints Git's `1`/`2`/`u`/`?`/`!` records with mode, object-ID, rename-score, and submodule (`N...` / `S<c><m><u>`) fields. `-b` adds the `## <branch>...<upstream> [ahead N, behind M]` line, or the `# branch.*` headers in v2. `-z` NUL-terminates records.
+- `-u` selects the untracked mode (`normal` collapses untracked directories, as Git does by default; `all` lists every file; `no` hides them). `--ignored` lists ignored paths (`traditional` collapses directories; `matching` lists matching files; `matching` with `-uno` is refused like Git).
+- Configuration follows Git: `status.short`, `status.branch`, `status.showUntrackedFiles`, `status.renames` / `diff.renames` (rename detection on by default; `copies` enables renames only), and `status.relativePaths`. `-M[<n>]` sets the rename threshold.
+- During a stopped merge or rebase, unmerged entries use Git's `UU`, `AA`, `DU`, `UD`, `AU`, `UA`, and `DD` codes (and `u` records in v2).
+- `--json` emits the versioned report described under [Global behavior](#global-behavior); `--color` colors the long and short formats like `color.status`. `status` does not page unless `pager.status` enables it.
 
-| Code | Meaning |
-| --- | --- |
-| `A` | Added |
-| `M` | Modified |
-| `D` | Deleted |
-| `T` | Type changed |
-| `R` | Renamed |
-| `C` | Copied |
-| `U` | Unmerged |
-| `??` | Untracked |
-
-Repository validation refuses an unresolved multi-stage index before status, so `U` is modeled but not currently part of the supported CLI path.
-
-The first column is the index relative to HEAD; the second is the worktree relative to the index.
-
-Options:
-
-- `-z`, `--nul`: terminate each record with NUL. Path bytes are not quoted or transcoded and this is the required mode for robust scripting.
-- `-M`, `--find-renames[=<n>]`: detect staged renames between HEAD and the index. With no value the similarity threshold is Git's default 50%. Values follow Git's `parse_rename_score`: bare digits are a fraction of ten (`-M9` is 90%, `-M100` is 10%), a trailing `%` makes the number a literal percentage (`-M100%` requires an exact rename), and a `.` restarts the fraction (`-M.9` is 90%). A parsed score of zero (`-M0`, `-M0%`) falls back to the 50% default. An invalid value is refused by the argument parser.
-- `--color[=<when>]` / `--no-color`: color the two-column output. `-z` output is never colored. `status` does not page by default; set `pager.status` to enable a pager, and `-p`/`--paginate` still forces one.
-
-With `-M`, porcelain v1 renders a rename as `R  <source> -> <destination>`; with `-z` it renders `R  <destination>\0<source>\0`, and combined states such as `RM` are preserved. Non-`-z` output applies Git's full C-style quoting to **every** path field (spaces, tabs, newlines, control bytes, `"`, `\`, and bytes ≥ 0x80 become octal escapes) instead of writing raw bytes. Without `-M`, rewrite tracking is explicitly disabled: delete/add pairs are shown even when `status.renames` or `diff.renames` is set in config. Only HEAD→index rewrites are detected; index→worktree and intent-to-add renames are not, and no copy detection is exposed.
-
-Optional pathspecs limit the report like `git status -- <pathspec>...`, using the shared [pathspec syntax](#pathspec-syntax) (default shell globs, `:(top)`/`:/`, `:(exclude)`/`:!`/`:^`, `:(literal)`, `:(glob)`, `:(icase)`, and combinations). Rename detection runs before filtering: when both sides of a detected `-M` rename match, the rename is kept; matching only the source reports a staged deletion and matching only the destination reports a staged addition. Unmatched pathspecs are not an error. `--` separates options from pathspecs that begin with `-`.
-
-On an adopted repository, `status` first imports a changed current state as one `external-git` recovery operation, retaining the current Git object closure in the sidecar. On an unadopted supported repository, it only calculates status. External imports use the same stat-cached, multi-phase-consistent capture as checkpoints and refuse before recording anything if an ordinary Git lock is present. Submodule states match `git status --porcelain=v1` defaults (including ` M sub`, `M  sub`, and `diff.ignoreSubmodules` / per-submodule `ignore`), and skip-worktree entries are ignored as Git ignores them.
+Optional pathspecs limit the report like `git status -- <pathspec>...`, using the shared [pathspec syntax](#pathspec-syntax). On an adopted repository, `status` first imports a changed current state as one `external-git` recovery operation; on an unadopted supported repository it only calculates status. External imports use the same stat-cached, multi-phase-consistent capture as checkpoints and refuse before recording anything if an ordinary Git lock is present. Submodule states match Git (new commits, modified and untracked content, `diff.ignoreSubmodules` / per-submodule `ignore`), including reftable submodules and sparse checkouts.
 
 ## `git2 diff`
 
@@ -385,7 +367,7 @@ Behavior:
 
 ### Interactive patch mode
 
-`git2 add -p` and `git2 restore -p` share one line-based prompt engine. For `add`, the prompt is `Stage this hunk`; for `restore`, it is `Discard this hunk from worktree`, `Unstage this hunk`, or `Discard this hunk from index and worktree`, matching Git. Git's `j`/`J`/`k`/`K`/`g`/`/` navigation keys are not implemented; the remaining prompt letters are shown in the prompt. Prompts and patches are colored only when stdout is a terminal and color is enabled; patch mode never starts a pager. Every completed session is one journaled operation (`git2:add ...` or `git2:restore ...`), so `git2 undo` and crash recovery cover the whole selection. An empty selection appends no operation.
+`git2 add -p` and `git2 restore -p` share one line-based prompt engine. For `add`, the prompt is `Stage this hunk`; for `restore`, it is `Discard this hunk from worktree`, `Unstage this hunk`, or `Discard this hunk from index and worktree`, matching Git. Git's `j`/`J`/`k`/`K`/`g`/`/` navigation keys work as in Git, and the prompt lists only the letters valid at the current hunk; `>`/`<` file navigation is not implemented. Prompts and patches are colored only when stdout is a terminal and color is enabled; patch mode never starts a pager. Every completed session is one journaled operation (`git2:add ...` or `git2:restore ...`), so `git2 undo` and crash recovery cover the whole selection. An empty selection appends no operation.
 
 ## `git2 rm`
 
@@ -436,7 +418,7 @@ Refusals before any mutation include unadopted repositories, pending transaction
 ## `git2 stash`
 
 ```text
-git2 stash [push [-u|--include-untracked] [-m <msg>]] | list | show [-p] [<stash>] | apply [<stash>] | pop [<stash>] | drop [<stash>]
+git2 stash [push [-u|--include-untracked] [-m <msg>]] | list | show [-p] [<stash>] | apply [--index] [<stash>] | pop [--index] [<stash>] | drop [<stash>]
 ```
 
 Saves staged, unstaged, and (with `-u`) non-ignored untracked changes as Git-compatible stash commits (`I`, optional `U`, and `W` parents), updates `refs/stash` and its reflog, and resets the index/worktree to `HEAD`. `-m <msg>` produces the `On <branch>: <msg>` worktree-commit message instead of `WIP on <branch>`; `-u` and `-m` also work on bare `git2 stash` (the default push). All mutations run in one undoable journaled transaction (`git2:stash-push`, `git2:stash-apply`, `git2:stash-pop`, `git2:stash-drop`), and `git2 undo` restores refs, index, worktree, and the stash list byte-for-byte.
@@ -444,7 +426,7 @@ Saves staged, unstaged, and (with `-u`) non-ignored untracked changes as Git-com
 - `git2 stash` / `git2 stash push [-u] [-m <msg>]`: prints `Saved working directory and index state <message>`. With no local changes it prints `No local changes to save`, appends nothing, and exits 0. A detached `HEAD` uses `(no branch)`.
 - `git2 stash list`: prints `stash@{N}: <message>` newest first, reading `.git/logs/refs/stash` directly. A malformed reflog is refused.
 - `git2 stash show [-p] [<stash>]`: prints the diffstat of `stash^1..stash`, or the unified patch with `-p`. `<stash>` accepts `stash@{N}`, `refs/stash@{N}`, or `N`, and defaults to `stash@{0}`.
-- `git2 stash apply [<stash>]`: three-way applies with base `stash^1`, ours the current index, and theirs the stash worktree tree using `gix` tree merging. New files are staged, modifications stay unstaged, and files from an untracked parent are restored. It does not change the ref or reflog and records `git2:stash-apply`; success is silent.
+- `git2 stash apply [<stash>]`: three-way applies with base `stash^1`, ours the current index, and theirs the stash worktree tree using `gix` tree merging. New files are staged, modifications stay unstaged, and files from an untracked parent are restored. It does not change the ref or reflog and records `git2:stash-apply`; success is silent. With `--index` (also on `pop`) the stashed index is recreated as well, including file↔gitlink changes; a dirty index or an index patch that does not apply is refused before any mutation with Git's `Conflicts in index. Try without --index.` / local-changes messages.
 - `git2 stash pop [<stash>]`: applies and drops in one transaction (`git2:stash-pop`), printing `Dropped refs/stash@{N} (<oid>)`.
 - `git2 stash drop [<stash>]`: removes the selected reflog entry with `git reflog delete --rewrite --updateref` semantics (rewriting the next entry's old OID, updating or deleting `refs/stash`, deleting the log when empty). It prints `Dropped refs/stash@{N} (<oid>)`, records `git2:stash-drop`, and `git2 undo` restores the exact prior log.
 
@@ -524,11 +506,13 @@ Formatting and filtering:
 - `--color[=<when>]`/`--no-color` color the header, decorations, graph, patch, and stat according to `color.diff.*`, `color.decorate.*`, and `log.graphColors`. `log` pages by default on a terminal.
 
 `git2 log` refuses a pending transaction, unborn `HEAD`, malformed arguments, invalid dates, and unsupported combinations before writing anything. It never mutates Git state or the sidecar, and it works in repositories that were never adopted.
+- `-g`/`--walk-reflogs` walks reflogs instead of history (default `HEAD`; named refs, `--all`, `--branches`, `--tags`, `--remotes`, and other worktrees' `HEAD` in linked worktrees), for files and reftable repositories. Selectors `<ref>@{N}`, `<ref>@{<date>}`, `@{N}` (current branch), `@{-N}`, and `@{upstream}`/`@{u}` start the walk where Git does. Formats support `%gd`, `%gD`, `%gs`, `%gn`, `%ge`, `%gN`, `%gE` (`.mailmap` in the worktree); `--grep-reflog` filters reflog messages. Combinations Git refuses (`-g` with `--graph`, ranges, `--reverse`, topo/date ordering) are refused with Git's message.
+- `--raw`, `--numstat`, `-C[<n>]`/`--find-copies`, and `--find-copies-harder` render per-commit changes like Git.
 
 ## `git2 branch`
 
 ```text
-git2 branch [-v|-vv] [-a|--all | -r|--remotes] [--color[=<when>] | --no-color]
+git2 branch [-v|-vv] [-a|--all | -r|--remotes] [-l|--list [<pattern>...]] [--color[=<when>] | --no-color]
 git2 branch <name> [<start-point>]
 git2 branch (-d|--delete | -D) <branch-name>
 git2 branch (-m|--move) [<old-branch>] <new-branch>

@@ -82,6 +82,13 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Fixed
 
+- Gap fixes after Milestone 26 (each reviewed against Git):
+  - `status`: Git's long format by default, `--porcelain=v2`, `-b`, `--ignored[=traditional|matching]`, `-u<mode>`, Git's `normal` untracked default, `status.short`/`branch`/`renames`/`showUntrackedFiles`/`relativePaths`, cwd-relative paths, and submodule content state in every format.
+  - `show [<rev>] [--] <pathspec>...`; colored `branch` with `-a`/`-r`/`-v`/`-vv`/`--list` and the `+` marker for other worktrees; submodule changes in `diff`/`show` (`--submodule=short|log`, `-dirty`, `(commits not present)`).
+  - Native `log -g` / `--walk-reflogs` with reflog selectors and `%g` placeholders; `log --raw`/`--numstat`/`-C`; `log --name-status` about 8x faster via subtree skipping and bounded object caches that refresh the pack list on a miss.
+  - `add -p`/`restore -p` navigation (`j`/`J`/`k`/`K`/`g`/`/`) and `stash apply`/`pop --index`.
+  - Linked worktrees of reftable repositories.
+  - Safety: `--abort` no longer loses edits to files that were untracked before the operation; crash rollback removes only provably created worktrees/submodules (delegated record v6); `rm --cached`/`mv` below symlinked directories; deterministic concurrency, stash, and sparse-index tests.
 - Milestone 26 (reftable and sparse indexes):
   - Reftable reference storage (SHA-1 and SHA-256): a bounded native reader/writer (`reftable.rs`), files-shaped capture, journal ref and reflog writes as appended tables under `tables.list.lock`, geometric auto-compaction after git2 writes, and view record v4 carrying the ref backend; restoring across `git refs migrate` and linked worktrees of reftable repositories are refused.
   - Cone-mode sparse indexes: raw capture, `sdir` validation, one shared expansion helper for every index consumer, collapse on write when `index.sparse = true`, and retention of collapsed trees so `undo` survives `git gc --prune=now`.
