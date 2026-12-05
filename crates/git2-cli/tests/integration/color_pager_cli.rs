@@ -124,9 +124,14 @@ fn colored_log_and_status_match_git_byte_for_byte() {
     assert_success(&actual, "colored log stat");
     assert_eq!(actual.stdout, git(dir.path(), &stat));
 
-    let actual = git2(dir.path(), &["status", "--color=always"]);
+    let actual = git2(dir.path(), &["status", "-s", "--color=always"]);
     assert_success(&actual, "colored status");
     let expected = git(dir.path(), &["-c", "color.status=always", "status", "-s"]);
+    assert_eq!(actual.stdout, expected);
+
+    let actual = git2(dir.path(), &["status", "--color=always"]);
+    assert_success(&actual, "colored long status");
+    let expected = git(dir.path(), &["-c", "color.status=always", "status"]);
     assert_eq!(actual.stdout, expected);
 }
 

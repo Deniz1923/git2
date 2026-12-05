@@ -83,6 +83,8 @@ mod stage_cli;
 #[cfg(unix)]
 mod stash_cli;
 #[cfg(unix)]
+mod status_formats_cli;
+#[cfg(unix)]
 mod status_renames_cli;
 #[cfg(unix)]
 mod storage_gc_cli;

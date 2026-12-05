@@ -25,7 +25,7 @@ use git2_core::show::ShowOptions;
 use git2_core::signing::SignRequest;
 use git2_core::stage::{self, AddOutcome};
 use git2_core::stash::{self, StashOptions};
-use git2_core::status::StatusOptions;
+use git2_core::status::{StatusFormat, StatusOptions, StatusRenderOptions, UntrackedMode};
 use git2_core::switch::{self, SwitchOutcome, SwitchTarget};
 use git2_core::tag::{self, TagOutcome};
 use git2_core::transaction::RecoveryRepository;
@@ -41,7 +41,11 @@ use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
 
 #[cfg(unix)]
-#[allow(clippy::fn_params_excessive_bools)]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 pub(crate) fn run_status(
     nul: bool,
     find_renames: Option<RenameThreshold>,
@@ -49,7 +53,11 @@ pub(crate) fn run_status(
     paths: &[OsString],
     color: Option<git2_core::color::ColorWhen>,
     no_color: bool,
-    porcelain: bool,
+    short: bool,
+    porcelain: Option<&str>,
+    branch: bool,
+    ignored: Option<&str>,
+    untracked_files: Option<&str>,
 ) -> anyhow::Result<()> {
     ensure_no_pending_read_only()?;
     let repository = LocalRepository::discover_read_only(".")
@@ -59,9 +67,48 @@ pub(crate) fn run_status(
             .import_external_changes_if_safe()
             .context("could not import changes made outside git2")?;
     }
+    let format = if let Some(porcelain) = porcelain {
+        if porcelain == "v2" {
+            StatusFormat::PorcelainV2
+        } else {
+            StatusFormat::PorcelainV1
+        }
+    } else if short {
+        StatusFormat::Short
+    } else if nul {
+        StatusFormat::PorcelainV1
+    } else {
+        StatusFormat::Long
+    };
+    let default_untracked = if matches!(format, StatusFormat::Long | StatusFormat::PorcelainV2) {
+        UntrackedMode::Normal
+    } else {
+        UntrackedMode::All
+    };
+    let untracked = match untracked_files {
+        Some("no") => UntrackedMode::No,
+        Some("normal") => UntrackedMode::Normal,
+        Some("all") => UntrackedMode::All,
+        Some(other) => bail!("invalid untracked-files mode {other:?}"),
+        None => default_untracked,
+    };
+    let include_ignored = ignored.is_some_and(|mode| mode != "no");
+    let rename_threshold = find_renames.map(|threshold| threshold.0);
+    let find_renames = find_renames.is_some()
+        || (!json && matches!(format, StatusFormat::Long | StatusFormat::PorcelainV2));
+    let compute_untracked =
+        if !json && format == StatusFormat::Long && untracked == UntrackedMode::No {
+            UntrackedMode::Normal
+        } else if json {
+            UntrackedMode::All
+        } else {
+            untracked
+        };
     let options = StatusOptions {
-        find_renames: find_renames.is_some(),
-        rename_threshold: find_renames.map(|threshold| threshold.0),
+        find_renames,
+        rename_threshold,
+        untracked: compute_untracked,
+        include_ignored: !json && include_ignored,
     };
     let status = if paths.is_empty() {
         repository
@@ -87,14 +134,38 @@ pub(crate) fn run_status(
     );
     let palette = crate::color::palette(Some(&repository), enabled);
     let _pager = crate::pager::start("status", false)?;
-    let colored = if nul || porcelain {
+    let colored = if nul
+        || matches!(
+            format,
+            StatusFormat::PorcelainV1 | StatusFormat::PorcelainV2
+        ) {
         None
     } else {
         palette.as_ref()
     };
+    let quote_high_bytes = repository
+        .config_string("core.quotePath")
+        .is_none_or(|value| {
+            !matches!(
+                value.as_slice(),
+                b"" | b"0" | b"false" | b"False" | b"FALSE" | b"no" | b"off"
+            )
+        });
+    let render = StatusRenderOptions {
+        format,
+        nul,
+        branch,
+        untracked,
+        include_ignored,
+        color: colored,
+        quote_high_bytes,
+    };
+    let output = repository
+        .render_status(&status, &render)
+        .context("could not render status")?;
     io::stdout()
         .lock()
-        .write_all(&status.porcelain_v1_with(nul, colored))
+        .write_all(&output)
         .context("could not write status to standard output")
 }
 

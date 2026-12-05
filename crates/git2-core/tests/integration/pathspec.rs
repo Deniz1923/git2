@@ -540,6 +540,7 @@ fn status_pathspec_magic_matches_git_porcelain() {
                 StatusOptions {
                     find_renames: true,
                     rename_threshold: None,
+                    ..StatusOptions::default()
                 },
                 &cwd,
                 &paths,

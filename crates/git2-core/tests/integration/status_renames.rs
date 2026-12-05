@@ -105,6 +105,7 @@ fn git2_status(
     let options = StatusOptions {
         find_renames,
         rename_threshold: threshold.map(|value| value.fraction),
+        ..StatusOptions::default()
     };
     LocalRepository::discover(directory)
         .unwrap()

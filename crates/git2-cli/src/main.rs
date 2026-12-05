@@ -523,8 +523,12 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             paths,
             color,
             no_color,
-            short: _,
+            short,
+            long: _,
             porcelain,
+            branch,
+            ignored,
+            untracked_files,
         } => run_status(
             nul,
             find_renames,
@@ -532,7 +536,11 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             &paths,
             color,
             no_color,
-            porcelain.is_some(),
+            short,
+            porcelain.as_deref(),
+            branch,
+            ignored.as_deref(),
+            untracked_files.as_deref(),
         ),
         #[cfg(unix)]
         Command::Diff {
