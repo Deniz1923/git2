@@ -159,6 +159,9 @@ fn entry_fingerprint(root: &CheckedRoot, path: &[u8], limit: u64) -> Result<Entr
     let kind = match root.entry_kind(path) {
         Ok(kind) => kind,
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => None,
+        // A tracked path below a symlinked directory is absent from the worktree; the symlink
+        // itself is a separate entry and is never traversed for a write.
+        Err(Error::UnsupportedRepository(message)) if message.contains("crosses a symlink") => None,
         Err(error) => return Err(error),
     };
     let Some(kind) = kind else {

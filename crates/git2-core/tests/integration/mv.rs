@@ -935,3 +935,138 @@ fn skip_worktree_entries_are_refused_with_a_clear_message() {
     );
     assert_eq!(snapshot_worktree(directory.path()), before);
 }
+
+fn symlinked_source_fixture() -> tempfile::TempDir {
+    let directory = init_repo();
+    fs::create_dir(directory.path().join("linkdir")).unwrap();
+    fs::write(directory.path().join("linkdir/a.txt"), b"tracked\n").unwrap();
+    git(directory.path(), &["add", "linkdir/a.txt"]);
+    git(
+        directory.path(),
+        &["commit", "-q", "-m", "symlinked source"],
+    );
+    fs::remove_dir_all(directory.path().join("linkdir")).unwrap();
+    directory
+}
+
+#[test]
+fn moving_a_file_through_a_symlinked_parent_is_refused_before_mutation() {
+    let directory = symlinked_source_fixture();
+    let repo = LocalRepository::discover(directory.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    fs::create_dir(directory.path().join("realdir")).unwrap();
+    fs::write(directory.path().join("realdir/a.txt"), b"real bytes\n").unwrap();
+    symlink("realdir", directory.path().join("linkdir")).unwrap();
+    let before = snapshot_worktree(directory.path());
+    let before_index = git_ls_files_bytes(directory.path());
+
+    let err = mv::apply(
+        &repo,
+        directory.path(),
+        &options(false, false, false, &["linkdir/a.txt", "moved.txt"]),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("source is beyond a symbolic link"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(snapshot_worktree(directory.path()), before);
+    assert_eq!(git_ls_files_bytes(directory.path()), before_index);
+    assert!(
+        transaction::pending(&RecoveryRepository::open(directory.path()).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn source_below_a_missing_symlink_target_matches_git_bad_source() {
+    let left = symlinked_source_fixture();
+    let right = symlinked_source_fixture();
+    let repo = LocalRepository::discover(left.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    for directory in [left.path(), right.path()] {
+        symlink("missing", directory.join("linkdir")).unwrap();
+    }
+    let before = snapshot_worktree(left.path());
+    let before_index = git_ls_files_bytes(left.path());
+
+    let err = mv::apply(
+        &repo,
+        left.path(),
+        &options(false, false, false, &["linkdir/a.txt", "moved.txt"]),
+    )
+    .unwrap_err();
+    let oracle = git_cmd(
+        right.path(),
+        &[
+            OsStr::new("mv"),
+            OsStr::new("linkdir/a.txt"),
+            OsStr::new("moved.txt"),
+        ],
+    );
+    assert!(!oracle.status.success());
+    let oracle_message = String::from_utf8_lossy(&oracle.stderr);
+    assert!(
+        oracle_message.contains("bad source, source=linkdir/a.txt, destination=moved.txt"),
+        "{oracle_message}"
+    );
+    assert!(
+        err.to_string()
+            .contains("bad source, source=linkdir/a.txt, destination=moved.txt"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(snapshot_worktree(left.path()), before);
+    assert_eq!(git_ls_files_bytes(left.path()), before_index);
+    assert!(
+        transaction::pending(&RecoveryRepository::open(left.path()).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn destination_below_a_symlinked_directory_matches_git_refusal() {
+    let (left, right) = twin_repos();
+    let repo = LocalRepository::discover(left.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    for directory in [left.path(), right.path()] {
+        fs::create_dir(directory.join("realdir")).unwrap();
+        symlink("realdir", directory.join("linkdir")).unwrap();
+    }
+    let before = snapshot_worktree(left.path());
+    let before_index = git_ls_files_bytes(left.path());
+
+    let err = mv::apply(
+        &repo,
+        left.path(),
+        &options(false, false, false, &["a.txt", "linkdir/a.txt"]),
+    )
+    .unwrap_err();
+    let oracle = git_cmd(
+        right.path(),
+        &[
+            OsStr::new("mv"),
+            OsStr::new("a.txt"),
+            OsStr::new("linkdir/a.txt"),
+        ],
+    );
+    assert!(!oracle.status.success());
+    let oracle_message = String::from_utf8_lossy(&oracle.stderr);
+    assert!(
+        oracle_message.contains("destination is beyond a symbolic link"),
+        "{oracle_message}"
+    );
+    assert!(
+        err.to_string()
+            .contains("destination is beyond a symbolic link"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(snapshot_worktree(left.path()), before);
+    assert_eq!(git_ls_files_bytes(left.path()), before_index);
+    assert!(
+        transaction::pending(&RecoveryRepository::open(left.path()).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}

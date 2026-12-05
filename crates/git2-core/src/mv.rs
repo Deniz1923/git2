@@ -7,7 +7,8 @@
 //! refused instead of moving bytes that `git2 undo` could not restore.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -252,7 +253,17 @@ fn build_plan(
     let lookup = IndexLookup::new(&base_index);
     let live_map = file_map(live_view);
     let worktree = CheckedRoot::open(repo.workdir())?;
-    let dest_is_dir = entry_kind(&worktree, destination)? == Some(PathEntryKind::Directory);
+    let dest_is_dir = match lookup_kind(&worktree, repo.workdir(), destination)? {
+        KindLookup::Kind(Some(PathEntryKind::Directory)) => true,
+        KindLookup::Kind(_) => false,
+        KindLookup::BeyondSymlink { .. } => {
+            plan.issue = Some(destination_beyond_symlink(
+                sources.first().expect("sources checked non-empty"),
+                destination,
+            ));
+            return Ok(plan);
+        }
+    };
     let destination_with_separator = if destination_had_separator {
         let mut padded = destination.clone();
         padded.push(b'/');
@@ -583,7 +594,19 @@ fn validate_and_build(
             target,
         )));
     }
-    let Some(source_kind) = entry_kind(worktree, source)? else {
+    let source_kind = match lookup_kind(worktree, repo.workdir(), source.as_slice())? {
+        KindLookup::Kind(kind) => kind,
+        KindLookup::BeyondSymlink { leaf_exists: true } => {
+            return Ok(Err(build_message(
+                b"source is beyond a symbolic link, source=",
+                source,
+                b", destination=",
+                target,
+            )));
+        }
+        KindLookup::BeyondSymlink { leaf_exists: false } => None,
+    };
+    let Some(source_kind) = source_kind else {
         return Ok(Err(build_message(
             b"bad source, source=",
             source,
@@ -779,25 +802,36 @@ fn validate_and_build(
     claimed_targets.insert(target.clone());
 
     if unit.is_dir {
-        if entry_kind(worktree, target)?.is_some() {
-            return Ok(Err(build_message(
-                b"destination already exists, source=",
-                source,
-                b", destination=",
-                target,
-            )));
+        match lookup_kind(worktree, repo.workdir(), target.as_slice())? {
+            KindLookup::Kind(Some(_)) => {
+                return Ok(Err(build_message(
+                    b"destination already exists, source=",
+                    source,
+                    b", destination=",
+                    target,
+                )));
+            }
+            KindLookup::Kind(None) => {}
+            KindLookup::BeyondSymlink { .. } => {
+                return Ok(Err(destination_beyond_symlink(source, target)));
+            }
         }
         if let Some(parent) = parent_path(target).filter(|parent| !parent.is_empty()) {
-            match entry_kind(worktree, parent)? {
-                Some(PathEntryKind::Directory) => {}
-                None => {
+            match lookup_kind(worktree, repo.workdir(), parent)? {
+                KindLookup::Kind(Some(PathEntryKind::Directory)) => {}
+                KindLookup::Kind(None) => {
                     return Ok(Err(rename_failed(
                         source,
                         target,
                         "No such file or directory",
                     )));
                 }
-                Some(_) => return Ok(Err(rename_failed(source, target, "Not a directory"))),
+                KindLookup::Kind(Some(_)) => {
+                    return Ok(Err(rename_failed(source, target, "Not a directory")));
+                }
+                KindLookup::BeyondSymlink { .. } => {
+                    return Ok(Err(destination_beyond_symlink(source, target)));
+                }
             }
         }
         if lookup.contains(target) {
@@ -815,7 +849,12 @@ fn validate_and_build(
     }
 
     // A single file or symlink source.
-    let destination_kind = entry_kind(worktree, target)?;
+    let destination_kind = match lookup_kind(worktree, repo.workdir(), target.as_slice())? {
+        KindLookup::Kind(kind) => kind,
+        KindLookup::BeyondSymlink { .. } => {
+            return Ok(Err(destination_beyond_symlink(source, target)));
+        }
+    };
     if let Some(display) = destination_with_separator
         && destination_kind != Some(PathEntryKind::Directory)
     {
@@ -869,9 +908,9 @@ fn validate_and_build(
         }
         None => {
             if let Some(parent) = parent_path(target).filter(|parent| !parent.is_empty()) {
-                match entry_kind(worktree, parent)? {
-                    Some(PathEntryKind::Directory) => {}
-                    None => {
+                match lookup_kind(worktree, repo.workdir(), parent)? {
+                    KindLookup::Kind(Some(PathEntryKind::Directory)) => {}
+                    KindLookup::Kind(None) => {
                         return Ok(Err(build_message(
                             b"destination directory does not exist, source=",
                             source,
@@ -879,13 +918,16 @@ fn validate_and_build(
                             target,
                         )));
                     }
-                    Some(_) => {
+                    KindLookup::Kind(Some(_)) => {
                         return Ok(Err(build_message(
                             b"destination is not a directory, source=",
                             source,
                             b", destination=",
                             target,
                         )));
+                    }
+                    KindLookup::BeyondSymlink { .. } => {
+                        return Ok(Err(destination_beyond_symlink(source, target)));
                     }
                 }
             }
@@ -1104,6 +1146,35 @@ fn ignore_profile<'a>(
     )
 }
 
+/// A source or destination lookup that distinguishes a real entry from one reached only by
+/// traversing a symlinked parent directory.
+enum KindLookup {
+    Kind(Option<PathEntryKind>),
+    BeyondSymlink { leaf_exists: bool },
+}
+
+fn lookup_kind(worktree: &CheckedRoot, workdir: &Path, path: &[u8]) -> Result<KindLookup> {
+    match entry_kind(worktree, path) {
+        Ok(kind) => Ok(KindLookup::Kind(kind)),
+        Err(Error::UnsupportedRepository(message)) if message.contains("crosses a symlink") => {
+            let leaf_exists = match fs::symlink_metadata(workdir.join(OsStr::from_bytes(path))) {
+                Ok(_) => true,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    false
+                }
+                Err(error) => return Err(error.into()),
+            };
+            Ok(KindLookup::BeyondSymlink { leaf_exists })
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn entry_kind(worktree: &CheckedRoot, path: &[u8]) -> Result<Option<PathEntryKind>> {
     if path.is_empty() {
         return Ok(Some(PathEntryKind::Directory));
@@ -1134,6 +1205,15 @@ fn relocate(path: &[u8], source: &[u8], target: &[u8]) -> BString {
     out.extend_from_slice(target);
     out.extend_from_slice(suffix);
     BString::from(out)
+}
+
+fn destination_beyond_symlink(source: &[u8], target: &[u8]) -> BString {
+    build_message(
+        b"destination is beyond a symbolic link, source=",
+        source,
+        b", destination=",
+        target,
+    )
 }
 
 fn build_message(prefix: &[u8], source: &[u8], middle: &[u8], destination: &[u8]) -> BString {

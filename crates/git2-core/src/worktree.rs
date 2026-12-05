@@ -563,20 +563,42 @@ fn normalize_absolute(path: &Path) -> PathBuf {
     out
 }
 
+/// Result of validating a path recorded as created by `worktree add`.
+pub(crate) enum WorktreeRollback {
+    /// The path does not exist, so there is nothing to remove.
+    Missing,
+    /// The command created an empty directory but no usable admin entry (killed early).
+    Empty,
+    /// A validated linked worktree and its admin id.
+    Linked(OsString),
+}
+
 /// Validate a linked worktree that the delegated record proved did not exist before the command.
 ///
-/// Returns the admin id when the worktree exists and is safe to remove.
+/// A kill can leave an empty target directory before Git writes the admin entry, or a partial
+/// checkout whose admin entry exists. Both are removable when the directory is provably the
+/// command's own; anything else is refused with the path to inspect.
 pub(crate) fn validate_created_worktree(
     workdir: &Path,
     common: &Path,
     target: &Path,
-) -> Result<Option<OsString>> {
-    if fs::symlink_metadata(target).is_err() {
-        return Ok(None);
-    }
-    if fs::symlink_metadata(target).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+) -> Result<WorktreeRollback> {
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WorktreeRollback::Missing);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() {
         return Err(Error::UnsupportedRepository(format!(
             "refusing to remove {} during rollback: it is a symlink",
+            target.display()
+        )));
+    }
+    if !metadata.is_dir() {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {} during rollback: it is not a directory",
             target.display()
         )));
     }
@@ -588,29 +610,69 @@ pub(crate) fn validate_created_worktree(
             target.display()
         )));
     }
-    let Some((id, admin)) = find_admin(common, target, Some(&target_canon))? else {
+    if fs::read_dir(target)?.next().is_none()
+        && find_admin(common, target, Some(&target_canon))?.is_none()
+        && admin_from_target_git_file(common, target).is_none()
+    {
+        // Git creates the target before it can register any files; an empty directory cannot
+        // hold user work, so a killed early command leaves it safe to remove.
+        return Ok(WorktreeRollback::Empty);
+    }
+    let admin = find_admin(common, target, Some(&target_canon))?
+        .or_else(|| admin_from_target_git_file(common, target));
+    let Some((id, admin)) = admin else {
         return Err(Error::UnsupportedRepository(format!(
-            "refusing to remove {} during rollback: it is not a linked worktree created by this command",
+            "refusing to remove {} during rollback: it is not a linked worktree created by this command. Check that it contains no files you need, then delete the directory and run the rollback again",
             target.display()
         )));
     };
+    if !admin.join("gitdir").exists() {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {} during rollback: its admin entry is incomplete. Check that the directory contains no files you need, then delete it and run the rollback again",
+            target.display()
+        )));
+    }
     if admin.join("locked").exists() {
         return Err(Error::UnsupportedRepository(format!(
             "refusing to remove locked worktree {} during rollback",
             target.display()
         )));
     }
-    if !checkout_is_disposable(&target_canon)? {
+    if !checkout_is_disposable_with_git_dir(&target_canon, &admin)? {
         return Err(Error::UnsupportedRepository(format!(
             "refusing to remove {} during rollback: it holds local changes or commits that are not safely elsewhere; save what you need, run `git worktree remove --force` on it, and run the rollback again",
             target.display()
         )));
     }
-    Ok(Some(id))
+    Ok(WorktreeRollback::Linked(id))
 }
 
-/// Remove a validated linked worktree and its admin entry.
-pub(crate) fn remove_created_worktree(common: &Path, target: &Path, id: &OsStr) -> Result<()> {
+/// Recover the admin id from a target `.git` file when Git was killed before writing `gitdir`.
+fn admin_from_target_git_file(common: &Path, target: &Path) -> Option<(OsString, PathBuf)> {
+    let bytes = fs::read(target.join(".git")).ok()?;
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    let value = bytes.strip_prefix(b"gitdir: ")?;
+    let gitdir = PathBuf::from(OsStr::from_bytes(value));
+    let gitdir = if gitdir.is_absolute() {
+        gitdir
+    } else {
+        target.join(gitdir)
+    };
+    let admin = fs::canonicalize(gitdir).ok()?;
+    let root = fs::canonicalize(common.join("worktrees")).ok()?;
+    if admin.parent()? != root {
+        return None;
+    }
+    Some((admin.file_name()?.to_os_string(), admin))
+}
+
+/// Remove a validated empty target directory and any admin entry it names.
+pub(crate) fn remove_created_worktree(
+    common: &Path,
+    target: &Path,
+    id: Option<&OsStr>,
+) -> Result<()> {
     let target_canon = fs::canonicalize(target)?;
     let parent = target_canon
         .parent()
@@ -619,8 +681,10 @@ pub(crate) fn remove_created_worktree(common: &Path, target: &Path, id: &OsStr) 
         .file_name()
         .ok_or_else(|| Error::UnsupportedRepository("worktree path has no name".to_owned()))?;
     CheckedRoot::open(parent)?.remove_tree_no_follow(leaf.as_bytes())?;
-    let admin_root = CheckedRoot::open(&common.join("worktrees"))?;
-    admin_root.remove_tree_no_follow(id.as_bytes())?;
+    if let Some(id) = id {
+        let admin_root = CheckedRoot::open(&common.join("worktrees"))?;
+        admin_root.remove_tree_no_follow(id.as_bytes())?;
+    }
     Ok(())
 }
 
@@ -629,9 +693,25 @@ pub(crate) fn remove_created_worktree(common: &Path, target: &Path, id: &OsStr) 
 /// Files missing from an unfinished checkout are fine. Any added, changed, untracked, or ignored
 /// file, and any commit that only this checkout's `HEAD` reaches, is treated as user work.
 pub(crate) fn checkout_is_disposable(target: &Path) -> Result<bool> {
+    checkout_is_disposable_with(target, None)
+}
+
+/// Like [`checkout_is_disposable`], for a partial checkout whose `.git` marker is not written yet.
+pub(crate) fn checkout_is_disposable_with_git_dir(target: &Path, git_dir: &Path) -> Result<bool> {
+    checkout_is_disposable_with(target, Some(git_dir))
+}
+
+fn checkout_is_disposable_with(target: &Path, git_dir: Option<&Path>) -> Result<bool> {
     let run = |args: &[&str]| {
-        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        run_git_command_for_parsing(Some(target), &args)
+        let mut full: Vec<OsString> = Vec::with_capacity(args.len() + 2);
+        if let Some(git_dir) = git_dir {
+            full.push(OsString::from("--git-dir"));
+            full.push(git_dir.as_os_str().to_os_string());
+            full.push(OsString::from("--work-tree"));
+            full.push(target.as_os_str().to_os_string());
+        }
+        full.extend(args.iter().map(OsString::from));
+        run_git_command_for_parsing(Some(target), &full)
     };
     if !run(&["rev-parse", "--verify", "--quiet", "HEAD"])?
         .status

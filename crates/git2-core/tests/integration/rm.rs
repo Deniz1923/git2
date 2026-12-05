@@ -983,3 +983,140 @@ fn constants_and_formatting_are_byte_safe() {
         b"rm 'bad\nname_\xff'\n"
     );
 }
+
+fn symlinked_index_fixture() -> tempfile::TempDir {
+    let directory = init_repo();
+    fs::create_dir(directory.path().join("linkdir")).unwrap();
+    fs::write(directory.path().join("linkdir/a.txt"), b"tracked\n").unwrap();
+    git(directory.path(), &["add", "linkdir/a.txt"]);
+    git(directory.path(), &["commit", "-q", "-m", "symlinked index"]);
+    directory
+}
+
+#[test]
+fn cached_removal_below_a_symlinked_directory_is_index_only() {
+    let left = symlinked_index_fixture();
+    let right = symlinked_index_fixture();
+    let repo = LocalRepository::discover(left.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    for directory in [left.path(), right.path()] {
+        fs::remove_dir_all(directory.join("linkdir")).unwrap();
+        fs::create_dir(directory.join("realdir")).unwrap();
+        fs::write(directory.join("realdir/a.txt"), b"real bytes\n").unwrap();
+        symlink("realdir", directory.join("linkdir")).unwrap();
+    }
+    let before_index = git_stdout_bytes(left.path(), &["ls-files", "--stage", "-z"]);
+    let before_target = fs::read(left.path().join("realdir/a.txt")).unwrap();
+
+    let outcome = rm::apply(
+        &repo,
+        left.path(),
+        &options(&["linkdir/a.txt"], false, false, true),
+    )
+    .unwrap();
+    git(right.path(), &["rm", "--cached", "--", "linkdir/a.txt"]);
+
+    assert_eq!(lines(&outcome.entries), b"rm 'linkdir/a.txt'\n");
+    assert_eq!(
+        git_stdout_bytes(left.path(), &["ls-files", "--stage", "-z"]),
+        git_stdout_bytes(right.path(), &["ls-files", "--stage", "-z"])
+    );
+    assert_eq!(
+        git_stdout_bytes(left.path(), &["status", "--porcelain=v1", "-z"]),
+        git_stdout_bytes(right.path(), &["status", "--porcelain=v1", "-z"])
+    );
+    assert_eq!(
+        fs::read(left.path().join("realdir/a.txt")).unwrap(),
+        before_target
+    );
+    assert!(
+        fs::symlink_metadata(left.path().join("linkdir"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    undo::apply(&repo).unwrap();
+    assert_eq!(
+        git_stdout_bytes(left.path(), &["ls-files", "--stage", "-z"]),
+        before_index
+    );
+    git(left.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn plain_removal_never_deletes_through_a_symlink() {
+    let directory = symlinked_index_fixture();
+    let repo = LocalRepository::discover(directory.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    fs::remove_dir_all(directory.path().join("linkdir")).unwrap();
+    fs::create_dir(directory.path().join("realdir")).unwrap();
+    fs::write(directory.path().join("realdir/a.txt"), b"real bytes\n").unwrap();
+    symlink("realdir", directory.path().join("linkdir")).unwrap();
+    let before_index = git_stdout_bytes(directory.path(), &["ls-files", "--stage", "-z"]);
+    let before_snapshot = snapshot_worktree(directory.path());
+
+    let error = rm::apply(
+        &repo,
+        directory.path(),
+        &options(&["linkdir/a.txt"], false, false, false),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("beyond a symbolic link"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(snapshot_worktree(directory.path()), before_snapshot);
+    assert_eq!(
+        git_stdout_bytes(directory.path(), &["ls-files", "--stage", "-z"]),
+        before_index
+    );
+    assert!(
+        transaction::pending(&RecoveryRepository::open(directory.path()).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn plain_removal_below_a_missing_symlink_target_matches_git_index_only() {
+    let left = symlinked_index_fixture();
+    let right = symlinked_index_fixture();
+    let repo = LocalRepository::discover(left.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    for directory in [left.path(), right.path()] {
+        fs::remove_dir_all(directory.join("linkdir")).unwrap();
+        symlink("missing", directory.join("linkdir")).unwrap();
+    }
+    let before_index = git_stdout_bytes(left.path(), &["ls-files", "--stage", "-z"]);
+
+    rm::apply(
+        &repo,
+        left.path(),
+        &options(&["linkdir/a.txt"], false, false, false),
+    )
+    .unwrap();
+    git(right.path(), &["rm", "--", "linkdir/a.txt"]);
+
+    assert_eq!(
+        git_stdout_bytes(left.path(), &["ls-files", "--stage", "-z"]),
+        git_stdout_bytes(right.path(), &["ls-files", "--stage", "-z"])
+    );
+    assert_eq!(
+        git_stdout_bytes(left.path(), &["status", "--porcelain=v1", "-z"]),
+        git_stdout_bytes(right.path(), &["status", "--porcelain=v1", "-z"])
+    );
+    assert!(
+        fs::symlink_metadata(left.path().join("linkdir"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    undo::apply(&repo).unwrap();
+    assert_eq!(
+        git_stdout_bytes(left.path(), &["ls-files", "--stage", "-z"]),
+        before_index
+    );
+    git(left.path(), &["fsck", "--full", "--strict"]);
+}

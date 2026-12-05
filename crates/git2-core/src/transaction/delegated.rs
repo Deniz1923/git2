@@ -611,7 +611,7 @@ pub(super) fn rollback_delegated(
     let kept_untracked = if preserve_untracked {
         untracked_created_files(repo, store, &before_view, &live_tracked)?
     } else {
-        Vec::new()
+        PreservedUntracked::default()
     };
     // The record proves these paths did not exist before the child ran. Validate every one
     // before removing any, so a refusal leaves the whole live state intact.
@@ -621,12 +621,18 @@ pub(super) fn rollback_delegated(
         match created.kind {
             CreatedKind::Worktree => {
                 let target = PathBuf::from(OsStr::from_bytes(created.path.as_slice()));
-                if let Some(id) = crate::worktree::validate_created_worktree(
+                match crate::worktree::validate_created_worktree(
                     repo.workdir(),
                     repo.common_dir(),
                     &target,
                 )? {
-                    worktree_removals.push((target, id));
+                    crate::worktree::WorktreeRollback::Missing => {}
+                    crate::worktree::WorktreeRollback::Empty => {
+                        worktree_removals.push((target, None));
+                    }
+                    crate::worktree::WorktreeRollback::Linked(id) => {
+                        worktree_removals.push((target, Some(id)));
+                    }
                 }
             }
             CreatedKind::SubmoduleWorktree => {
@@ -641,7 +647,7 @@ pub(super) fn rollback_delegated(
         }
     }
     for (target, id) in &worktree_removals {
-        crate::worktree::remove_created_worktree(repo.common_dir(), target, id)?;
+        crate::worktree::remove_created_worktree(repo.common_dir(), target, id.as_deref())?;
     }
     for path in &submodule_removals {
         crate::submodule::remove_created_submodule(repo.workdir(), path)?;
@@ -713,13 +719,7 @@ pub(super) fn rollback_delegated(
     )?;
     crate::restore::ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
 
-    let actions = crate::restore::preserve_untracked_actions(
-        plan.actions,
-        &kept_untracked
-            .iter()
-            .map(|file| file.path.clone())
-            .collect(),
-    );
+    let actions = crate::restore::preserve_untracked_actions(plan.actions, &kept_untracked.paths);
     let mut context = TxContext::new(
         &repo.layout(),
         repo.workdir(),
@@ -740,7 +740,7 @@ pub(super) fn rollback_delegated(
     let actual_before = live_repo.capture_and_persist_view(store)?;
     if preserve_untracked {
         let actual_view = store.read_view(actual_before)?;
-        verify_preserved_untracked(&actual_view, &before_view, &kept_untracked)?;
+        verify_preserved_untracked(&actual_view, &before_view, &kept_untracked.paths)?;
     } else if actual_before != record.before_view {
         return Err(Error::CorruptRecovery(format!(
             "rolled-back state hashes to view {actual_before}, expected {}",
@@ -755,27 +755,67 @@ pub(super) fn rollback_delegated(
     })
 }
 
+/// Untracked worktree paths an explicit `--abort` must leave untouched.
+#[derive(Default)]
+struct PreservedUntracked {
+    /// Paths abort must not rewrite or remove, whether or not they exist live.
+    paths: BTreeSet<BString>,
+}
+
 fn untracked_created_files(
     repo: &RecoveryRepository,
     store: &RecoveryStore,
     before_view: &crate::recovery::View,
-    tracked: &BTreeSet<BString>,
-) -> Result<Vec<FileRecord>> {
+    live_tracked: &BTreeSet<BString>,
+) -> Result<PreservedUntracked> {
     // Stay read-only: the operation markers are still present, and the index may still carry
     // resolve-undo records from a staged conflict resolution.
     let live_repo = LocalRepository::discover_read_only(repo.workdir())?;
     let live_files = live_repo.capture_live_files_readonly(store.policy()?)?;
-    let before_paths: BTreeSet<&[u8]> = before_view
+    let before_tracked = view_tracked_paths(store, before_view)?;
+    let before_map: BTreeMap<&[u8], &FileRecord> = before_view
         .files
         .iter()
-        .map(|file| file.path.as_slice())
+        .map(|file| (file.path.as_slice(), file))
         .collect();
-    Ok(live_files
-        .into_iter()
-        .filter(|file| {
-            !before_paths.contains(file.path.as_slice()) && !tracked.contains(file.path.as_slice())
-        })
-        .collect())
+    let mut preserved = PreservedUntracked::default();
+    for file in &live_files {
+        // A path the live index tracks belongs to the stopped operation, not to a user edit.
+        if live_tracked.contains(&file.path) {
+            continue;
+        }
+        let existed_untracked = before_map
+            .get(file.path.as_slice())
+            .is_some_and(|_| !before_tracked.contains(&file.path));
+        if existed_untracked || !before_map.contains_key(file.path.as_slice()) {
+            preserved.paths.insert(file.path.clone());
+        }
+    }
+    // Git leaves an untracked file the user deleted during the operation deleted. Dropping the
+    // restore write keeps that deletion instead of resurrecting the before-view bytes.
+    let live_paths: BTreeSet<&[u8]> = live_files.iter().map(|file| file.path.as_slice()).collect();
+    for file in &before_view.files {
+        if !before_tracked.contains(&file.path)
+            && !live_tracked.contains(&file.path)
+            && !live_paths.contains(file.path.as_slice())
+        {
+            preserved.paths.insert(file.path.clone());
+        }
+    }
+    Ok(preserved)
+}
+
+fn view_tracked_paths(
+    store: &RecoveryStore,
+    view: &crate::recovery::View,
+) -> Result<BTreeSet<BString>> {
+    let Some(index_id) = view.index else {
+        return Ok(BTreeSet::new());
+    };
+    let bytes = store.read_content_bounded(index_id, MAX_CAS_BYTES)?;
+    let index = decode_index_in(&bytes, view.object_format)?;
+    let index = crate::repository::expand_index_from_view(store, view, &index)?;
+    Ok(crate::restore::tracked_set(Some(&index)))
 }
 
 fn live_index_paths(git_meta: &CheckedRoot, format: ObjectFormat) -> Result<BTreeSet<BString>> {
@@ -796,7 +836,7 @@ fn live_index_paths(git_meta: &CheckedRoot, format: ObjectFormat) -> Result<BTre
 fn verify_preserved_untracked(
     actual: &crate::recovery::View,
     before: &crate::recovery::View,
-    kept: &[FileRecord],
+    preserved: &BTreeSet<BString>,
 ) -> Result<()> {
     if actual.head != before.head
         || actual.refs != before.refs
@@ -814,16 +854,16 @@ fn verify_preserved_untracked(
         .iter()
         .map(|file| (file.path.as_slice(), file))
         .collect();
-    let kept_map: BTreeMap<&[u8], &FileRecord> = kept
-        .iter()
-        .map(|file| (file.path.as_slice(), file))
-        .collect();
     let actual_map: BTreeMap<&[u8], &FileRecord> = actual
         .files
         .iter()
         .map(|file| (file.path.as_slice(), file))
         .collect();
     for (path, file) in &before_map {
+        if preserved.contains(file.path.as_slice()) {
+            // The user may have edited or removed a pre-existing untracked file; Git keeps that.
+            continue;
+        }
         if actual_map.get(path) != Some(file) {
             return Err(Error::CorruptRecovery(format!(
                 "aborted state lost tracked path {}",
@@ -831,22 +871,14 @@ fn verify_preserved_untracked(
             )));
         }
     }
-    for (path, file) in &actual_map {
-        if before_map.contains_key(path) {
+    for path in actual_map.keys() {
+        if before_map.contains_key(path) || preserved.contains(*path) {
             continue;
         }
-        let Some(expected) = kept_map.get(path) else {
-            return Err(Error::CorruptRecovery(format!(
-                "aborted state gained unexpected path {}",
-                crate::transaction::escape_path_bytes(path)
-            )));
-        };
-        if expected != file {
-            return Err(Error::CorruptRecovery(format!(
-                "aborted state changed kept path {}",
-                crate::transaction::escape_path_bytes(path)
-            )));
-        }
+        return Err(Error::CorruptRecovery(format!(
+            "aborted state gained unexpected path {}",
+            crate::transaction::escape_path_bytes(path)
+        )));
     }
     Ok(())
 }
