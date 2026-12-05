@@ -672,6 +672,7 @@ pub(super) fn rollback_delegated(
     super::ensure_no_other_worktree_branch(
         &repo.layout(),
         record.object_format,
+        repo.ref_storage(),
         &metadata_actions,
     )?;
 
@@ -912,6 +913,11 @@ pub(super) fn ensure_no_git_lock_files(layout: &GitLayout) -> Result<()> {
     ensure_no_git_lock_files_in(&git_meta, b"refs")?;
     if layout.is_linked() {
         let common = CheckedRoot::open(layout.common_dir())?;
+        if common.entry_kind(b"reftable")?.is_some()
+            && common.entry_kind(b"reftable/tables.list.lock")?.is_some()
+        {
+            return Err(foreign_lock_error(b"reftable/tables.list.lock"));
+        }
         ensure_no_git_lock_files_in(&common, b"refs")?;
     }
     Ok(())

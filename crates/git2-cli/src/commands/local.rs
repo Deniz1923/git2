@@ -818,14 +818,25 @@ pub(crate) fn run_stash(args: StashArgs) -> anyhow::Result<()> {
                 .context("could not show the stash")?;
             io::stdout().lock().write_all(&output)?;
         }
-        Some(StashCommand::Apply { stash }) => {
-            stash::apply_with_hook(&repository, stash.as_deref(), false, test_failpoint_hook())
-                .context("could not apply the stash")?;
+        Some(StashCommand::Apply { index, stash }) => {
+            stash::apply_with_hook(
+                &repository,
+                stash.as_deref(),
+                false,
+                index,
+                test_failpoint_hook(),
+            )
+            .context("could not apply the stash")?;
         }
-        Some(StashCommand::Pop { stash }) => {
-            let outcome =
-                stash::apply_with_hook(&repository, stash.as_deref(), true, test_failpoint_hook())
-                    .context("could not pop the stash")?;
+        Some(StashCommand::Pop { index, stash }) => {
+            let outcome = stash::apply_with_hook(
+                &repository,
+                stash.as_deref(),
+                true,
+                index,
+                test_failpoint_hook(),
+            )
+            .context("could not pop the stash")?;
             io::stdout().lock().write_all(&outcome.message)?;
             println!();
         }

@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -74,20 +75,7 @@ fn editor_env() -> EditorEnv {
     }
 }
 
-fn normalize_prompts(mut bytes: Vec<u8>) -> Vec<u8> {
-    for needle in [&b",k"[..], b",K", b",j", b",J", b",g", b",/"] {
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut index = 0;
-        while index < bytes.len() {
-            if bytes[index..].starts_with(needle) {
-                index += needle.len();
-            } else {
-                out.push(bytes[index]);
-                index += 1;
-            }
-        }
-        bytes = out;
-    }
+fn normalize_prompts(bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
@@ -228,6 +216,130 @@ fn add_patch_split_a_and_d_match_git() {
         assert_eq!(
             git(dir_git.path(), &["ls-files", "--stage", "-z"]),
             git(dir_git2.path(), &["ls-files", "--stage", "-z"])
+        );
+    }
+}
+
+fn prepare_navigation_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+    let (dir_git, dir_git2) = init_pair();
+    for dir in [dir_git.path(), dir_git2.path()] {
+        let mut base = String::new();
+        for line in 1..=40 {
+            writeln!(base, "{line}").unwrap();
+        }
+        fs::write(dir.join("f.txt"), base).unwrap();
+        git(dir, &["add", "f.txt"]);
+        git(dir, &["commit", "-q", "-m", "base"]);
+        fs::write(
+            dir.join("f.txt"),
+            "1\n2\nTHREE\n4\n5\n6\n7\n8\n9\nTEN\n11\n12\n13\n14\n15\n16\n17\n18\n19\nTWENTY\n21\n22\n23\n24\n25\n26\n27\n28\n29\nTHIRTY\n31\n32\n33\n34\n35\n36\n37\n38\n39\n40\n",
+        )
+        .unwrap();
+    }
+    (dir_git, dir_git2)
+}
+
+#[test]
+fn add_patch_navigation_keys_match_git() {
+    let cases: [&[u8]; 13] = [
+        b"j\nq\n",
+        b"J\nJ\nJ\nq\n",
+        b"k\nq\n",
+        b"K\nK\nq\n",
+        b"n\nk\ny\nq\n",
+        b"g\n2\nq\n",
+        b"g3\nq\n",
+        b"/TEN\nq\n",
+        b"/\nTEN\nq\n",
+        b"J\n?\nq\n",
+        b"P\nq\n",
+        b"y\nK\nn\nq\n",
+        b"n\nK\ny\nq\n",
+    ];
+    for answers in cases {
+        let (dir_git, dir_git2) = prepare_navigation_pair();
+        let repo = LocalRepository::discover(dir_git2.path()).unwrap();
+        repo.adopt(AdoptOptions::default()).unwrap();
+
+        let oracle = git_with_input(dir_git.path(), &["add", "-p"], answers).stdout;
+        let (result, ours, err) = run_add_patch(&repo, dir_git2.path(), answers);
+        result.unwrap();
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            ours,
+            oracle,
+            "answers {:?}",
+            String::from_utf8_lossy(answers)
+        );
+        assert_eq!(
+            git(dir_git.path(), &["ls-files", "--stage", "-z"]),
+            git(dir_git2.path(), &["ls-files", "--stage", "-z"]),
+            "answers {:?}",
+            String::from_utf8_lossy(answers)
+        );
+        git(dir_git2.path(), &["fsck", "--full", "--strict"]);
+    }
+}
+
+#[test]
+fn restore_patch_navigation_matches_git() {
+    let (dir_git, dir_git2) = init_pair();
+    for dir in [dir_git.path(), dir_git2.path()] {
+        fs::write(
+            dir.join("f.txt"),
+            b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n",
+        )
+        .unwrap();
+        git(dir, &["add", "f.txt"]);
+        git(dir, &["commit", "-q", "-m", "base"]);
+        fs::write(
+            dir.join("f.txt"),
+            b"1\nTWO\n3\n4\n5\n6\n7\n8\nNINE\n10\n11\n12\n",
+        )
+        .unwrap();
+    }
+    let repo = LocalRepository::discover(dir_git2.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    let options = PatchRestoreOptions {
+        staged: false,
+        worktree: true,
+        source: None,
+    };
+    let answers = b"J\nk\ny\nq\n";
+    let oracle = git_with_input(dir_git.path(), &["restore", "-p"], answers).stdout;
+    let (result, ours, err) = run_restore_patch(&repo, dir_git2.path(), &options, &[], answers);
+    result.unwrap();
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    assert_eq!(ours, oracle);
+    assert_eq!(
+        fs::read(dir_git.path().join("f.txt")).unwrap(),
+        fs::read(dir_git2.path().join("f.txt")).unwrap()
+    );
+    git(dir_git2.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn add_patch_navigation_errors_match_git() {
+    for answers in [&b"k\nq\n"[..], b"K\nq\n", b"g\nq\n", b"/\nq\n", b"?\nq\n"] {
+        let (dir_git, dir_git2) = init_pair();
+        for dir in [dir_git.path(), dir_git2.path()] {
+            fs::write(dir.join("f.txt"), b"one\ntwo\n").unwrap();
+            git(dir, &["add", "f.txt"]);
+            git(dir, &["commit", "-q", "-m", "base"]);
+            fs::write(dir.join("f.txt"), b"ONE\ntwo\n").unwrap();
+        }
+        let repo = LocalRepository::discover(dir_git2.path()).unwrap();
+        repo.adopt(AdoptOptions::default()).unwrap();
+
+        let oracle = git_with_input(dir_git.path(), &["add", "-p"], answers).stdout;
+        let (result, ours, err) = run_add_patch(&repo, dir_git2.path(), answers);
+        result.unwrap();
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            ours,
+            oracle,
+            "answers {:?}",
+            String::from_utf8_lossy(answers)
         );
     }
 }

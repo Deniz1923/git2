@@ -310,6 +310,217 @@ fn apply_matches_git_index_and_worktree() {
 }
 
 #[test]
+fn apply_index_restores_stashed_index_like_git_and_undoes() {
+    for pop in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (git_dir, core_dir) = prepare_pair(temp.path());
+        push_both(&git_dir, &core_dir, true, None);
+        let before = (
+            fs::read(core_dir.join(".git/index")).unwrap(),
+            status_z(&core_dir),
+            worktree_digest(&core_dir),
+            stash_log(&core_dir),
+        );
+
+        let mut args = vec!["stash", "apply"];
+        if pop {
+            args[1] = "pop";
+        }
+        args.push("--index");
+        let git_output = run_git(&git_dir, &args);
+        assert!(
+            git_output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&git_output.stderr)
+        );
+        stash::apply_with_hook(&repo(&core_dir), None, pop, true, |_| Ok(())).unwrap();
+
+        assert_eq!(status_z(&git_dir), status_z(&core_dir), "pop={pop} status");
+        assert_eq!(
+            ls_files_z(&git_dir),
+            ls_files_z(&core_dir),
+            "pop={pop} index"
+        );
+        assert_eq!(
+            worktree_digest(&git_dir),
+            worktree_digest(&core_dir),
+            "pop={pop} worktree"
+        );
+        assert_eq!(stash_log(&git_dir), stash_log(&core_dir), "pop={pop} log");
+        fsck(&core_dir);
+
+        if !pop {
+            undo::apply(&repo(&core_dir)).unwrap();
+            assert_eq!(fs::read(core_dir.join(".git/index")).unwrap(), before.0);
+            assert_eq!(status_z(&core_dir), before.1);
+            assert_eq!(worktree_digest(&core_dir), before.2);
+            assert_eq!(stash_log(&core_dir), before.3);
+        }
+    }
+}
+
+#[test]
+fn apply_index_conflict_is_refused_before_any_mutation() {
+    let temp = tempfile::tempdir().unwrap();
+    let (git_dir, core_dir) = prepare_pair(temp.path());
+    for dir in [&git_dir, &core_dir] {
+        fs::remove_file(dir.join("a.txt")).unwrap();
+        fs::remove_file(dir.join("new.txt")).unwrap();
+        fs::remove_file(dir.join("untracked.txt")).unwrap();
+        fs::write(dir.join("a.txt"), b"line1\nline2\nline3\n").unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "base lines"]);
+        fs::write(dir.join("a.txt"), b"stashed1\nline2\nline3\n").unwrap();
+        git(dir, &["add", "a.txt"]);
+    }
+    push_both(&git_dir, &core_dir, false, None);
+    for dir in [&git_dir, &core_dir] {
+        git(dir, &["reset", "--hard", "-q", "HEAD"]);
+        fs::write(dir.join("a.txt"), b"local1\nline2\nline3\n").unwrap();
+        git(dir, &["add", "a.txt"]);
+    }
+    let status_before = status_z(&core_dir);
+    let index_before = ls_files_z(&core_dir);
+    let log_before = stash_log(&core_dir);
+
+    let git_output = run_git(&git_dir, &["stash", "apply", "--index"]);
+    assert!(!git_output.status.success());
+    assert!(
+        String::from_utf8_lossy(&git_output.stderr)
+            .to_lowercase()
+            .contains("conflicts in index. try without --index."),
+        "{}",
+        String::from_utf8_lossy(&git_output.stderr)
+    );
+    let error =
+        stash::apply_with_hook(&repo(&core_dir), None, false, true, |_| Ok(())).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Conflicts in index. Try without --index."),
+        "{error}"
+    );
+    assert_eq!(status_z(&core_dir), status_before);
+    assert_eq!(ls_files_z(&core_dir), index_before);
+    assert_eq!(stash_log(&core_dir), log_before);
+    fsck(&core_dir);
+}
+
+#[test]
+fn apply_index_refuses_when_patch_context_differs_like_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let (git_dir, core_dir) = prepare_pair(temp.path());
+    for dir in [&git_dir, &core_dir] {
+        fs::remove_file(dir.join("a.txt")).unwrap();
+        fs::remove_file(dir.join("new.txt")).unwrap();
+        fs::remove_file(dir.join("untracked.txt")).unwrap();
+        fs::write(dir.join("a.txt"), b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n").unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", "base lines"]);
+        fs::write(dir.join("a.txt"), b"1\n2\n3\n4\nFIVE\n6\n7\n8\n9\n10\n").unwrap();
+        git(dir, &["add", "a.txt"]);
+    }
+    push_both(&git_dir, &core_dir, false, None);
+    for dir in [&git_dir, &core_dir] {
+        git(dir, &["reset", "--hard", "-q", "HEAD"]);
+        fs::write(dir.join("a.txt"), b"1\n2\n3\nFOUR\n5\n6\n7\n8\n9\n10\n").unwrap();
+        git(dir, &["add", "a.txt"]);
+    }
+    let status_before = status_z(&core_dir);
+    let index_before = ls_files_z(&core_dir);
+
+    let git_output = run_git(&git_dir, &["stash", "apply", "--index"]);
+    assert!(
+        !git_output.status.success(),
+        "Git unexpectedly restored a conflicting index"
+    );
+    let error =
+        stash::apply_with_hook(&repo(&core_dir), None, false, true, |_| Ok(())).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Conflicts in index. Try without --index."),
+        "{error}"
+    );
+    assert_eq!(status_z(&core_dir), status_before);
+    assert_eq!(ls_files_z(&core_dir), index_before);
+    fsck(&core_dir);
+}
+
+#[test]
+fn failpoint_apply_index_then_undo_restores_state() {
+    let targets = [
+        Failpoint::AfterPrepare,
+        Failpoint::BeforeFinalize,
+        Failpoint::BeforePendingCleanup,
+    ];
+    for target in targets {
+        let temp = tempfile::tempdir().unwrap();
+        let (git_dir, core_dir) = prepare_pair(temp.path());
+        push_both(&git_dir, &core_dir, false, None);
+        let before = (
+            status_z(&core_dir),
+            ls_files_z(&core_dir),
+            worktree_digest(&core_dir),
+            stash_log(&core_dir),
+        );
+
+        let error = stash::apply_with_hook(&repo(&core_dir), None, false, true, |fp| {
+            if fp == target {
+                Err(Error::Io(std::io::Error::other("injected failpoint")))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(error.is_err(), "failpoint {target:?} did not fire");
+        let recovery = RecoveryRepository::open(&core_dir).unwrap();
+        let outcome = transaction::recover(&recovery).unwrap();
+        assert!(!recovery.store().has_pending().unwrap(), "{target:?}");
+        if matches!(outcome, transaction::RecoveryOutcome::Finalized { .. }) {
+            undo::apply(&repo(&core_dir)).unwrap();
+        }
+        assert_eq!(status_z(&core_dir), before.0, "failpoint {target:?}");
+        assert_eq!(ls_files_z(&core_dir), before.1, "failpoint {target:?}");
+        assert_eq!(worktree_digest(&core_dir), before.2, "failpoint {target:?}");
+        assert_eq!(stash_log(&core_dir), before.3, "failpoint {target:?}");
+    }
+}
+
+#[test]
+fn sha256_apply_index_restores_index_like_git() {
+    let temp = tempfile::tempdir().unwrap();
+    let git_dir = temp.path().join("git");
+    let core_dir = temp.path().join("core");
+    for dir in [&git_dir, &core_dir] {
+        fs::create_dir_all(dir).unwrap();
+        git(
+            dir,
+            &["init", "--quiet", "-b", "main", "--object-format=sha256"],
+        );
+        git(dir, &["config", "maintenance.auto", "false"]);
+        git(dir, &["config", "user.name", "A U Thor"]);
+        git(dir, &["config", "user.email", "author@example.invalid"]);
+        fs::write(dir.join("a.txt"), b"base\n").unwrap();
+        git(dir, &["add", "a.txt"]);
+        git(dir, &["commit", "--quiet", "-m", "initial commit"]);
+        adopt(dir);
+        fs::write(dir.join("a.txt"), b"staged\n").unwrap();
+        git(dir, &["add", "a.txt"]);
+        fs::write(dir.join("a.txt"), b"worktree\n").unwrap();
+    }
+    push_both(&git_dir, &core_dir, false, None);
+    git(&git_dir, &["stash", "apply", "--index"]);
+    stash::apply_with_hook(&repo(&core_dir), None, false, true, |_| Ok(())).unwrap();
+    assert_eq!(status_z(&git_dir), status_z(&core_dir));
+    assert_eq!(ls_files_z(&git_dir), ls_files_z(&core_dir));
+    assert_eq!(
+        fs::read(git_dir.join("a.txt")).unwrap(),
+        fs::read(core_dir.join("a.txt")).unwrap()
+    );
+    fsck(&core_dir);
+}
+
+#[test]
 fn pop_applies_and_drops_like_git() {
     let temp = tempfile::tempdir().unwrap();
     let (git_dir, core_dir) = prepare_pair(temp.path());
@@ -1435,7 +1646,7 @@ fn failpoint_apply_then_undo_restores_staged_add_byte_for_byte() {
             stash_log(&dir),
         );
 
-        let error = stash::apply_with_hook(&repo(&dir), None, false, |fp| {
+        let error = stash::apply_with_hook(&repo(&dir), None, false, false, |fp| {
             if fp == target {
                 Err(Error::Io(std::io::Error::other("injected failpoint")))
             } else {
