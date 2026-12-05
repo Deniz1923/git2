@@ -75,6 +75,8 @@ mod restore_cli;
 #[cfg(unix)]
 mod rm_cli;
 #[cfg(unix)]
+mod rollback_safety_cli;
+#[cfg(unix)]
 mod scan_concurrency_cli;
 #[cfg(unix)]
 mod sha256_cli;

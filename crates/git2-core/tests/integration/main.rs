@@ -39,6 +39,8 @@ mod object_interop;
 #[cfg(unix)]
 mod patch_mode;
 #[cfg(unix)]
+mod patch_stash_review;
+#[cfg(unix)]
 mod patches;
 #[cfg(unix)]
 mod pathspec;

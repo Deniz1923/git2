@@ -25,6 +25,10 @@ fn git_command(directory: &Path, arguments: &[&str]) -> Command {
         .env("GIT_AUTHOR_EMAIL", "git2@example.invalid")
         .env("GIT_COMMITTER_NAME", "git2 test")
         .env("GIT_COMMITTER_EMAIL", "git2@example.invalid")
+        // Pin commit timestamps so twin fixtures get identical commit IDs even when the two
+        // repositories are created on opposite sides of a one-second clock tick.
+        .env("GIT_AUTHOR_DATE", "1700000100 +0200")
+        .env("GIT_COMMITTER_DATE", "1700000200 -0500")
         .env("GIT_TERMINAL_PROMPT", "0");
     command
 }

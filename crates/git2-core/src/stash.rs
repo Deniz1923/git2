@@ -1006,13 +1006,59 @@ pub fn apply_with_hook(
     let has_index =
         restore_index && info.i_tree != info.base_tree && current_tree_oid != info.i_tree;
     let recreated_index = if has_index {
-        Some(restore_stashed_index(
+        let recreated = restore_stashed_index(
             &mut reader,
             &info,
             &current_map,
             &current_gitlinks,
             repo.object_format(),
-        )?)
+        )?;
+        // Git only restores the stashed index diff when the live index it starts from is
+        // exactly the working state it just refreshed. Any other staged change would be
+        // overwritten by that reset, so refuse before touching the index.
+        let head_tree_oid = repo
+            .inner
+            .head_tree_id()
+            .ok()
+            .map(|id| GitOid::from_raw(id.as_bytes(), repo.object_format()))
+            .transpose()?;
+        if head_tree_oid != Some(current_tree_oid) {
+            let mut head_map = BTreeMap::new();
+            let mut head_gitlinks = BTreeMap::new();
+            if let Some(head_tree) = head_tree_oid {
+                flatten_tree(
+                    &mut reader,
+                    head_tree,
+                    b"",
+                    &mut head_map,
+                    &mut head_gitlinks,
+                )?;
+            }
+            let paths: BTreeSet<&BString> = current_map
+                .keys()
+                .chain(current_gitlinks.keys())
+                .chain(head_map.keys())
+                .chain(head_gitlinks.keys())
+                .collect();
+            let staged: Vec<String> = paths
+                .into_iter()
+                .filter(|path| {
+                    current_map.get(*path) != head_map.get(*path)
+                        || current_gitlinks.get(*path) != head_gitlinks.get(*path)
+                })
+                .map(|path| {
+                    format!(
+                        "  {}",
+                        crate::transaction::escape_path_bytes(path.as_slice())
+                    )
+                })
+                .collect();
+            return Err(Error::UnsupportedRepository(format!(
+                "Your local changes to the following files would be overwritten by merge:\n{}\nIndex was not unstashed.",
+                staged.join("\n")
+            )));
+        }
+        Some(recreated)
     } else {
         None
     };
@@ -1352,15 +1398,22 @@ fn restore_stashed_index(
     paths.extend(index_gitlinks.keys());
     for path in paths {
         if base_gitlinks.get(path) != index_gitlinks.get(path) {
-            if current_gitlinks.get(path) != base_gitlinks.get(path) {
+            // The path changes representation: a regular file and a gitlink cannot coexist in
+            // the same index, so move the entry between the two maps.
+            if current_gitlinks.get(path) != base_gitlinks.get(path)
+                || map.get(path) != base_map.get(path)
+            {
                 return Err(conflict());
             }
-            match index_gitlinks.get(path) {
-                Some(oid) => {
-                    gitlinks.insert(path.clone(), *oid);
-                }
-                None => {
-                    gitlinks.remove(path);
+            if let Some(oid) = index_gitlinks.get(path) {
+                map.remove(path);
+                gitlinks.insert(path.clone(), *oid);
+            } else {
+                gitlinks.remove(path);
+                if let Some(entry) = index_map.get(path) {
+                    map.insert(path.clone(), *entry);
+                } else {
+                    map.remove(path);
                 }
             }
             continue;
@@ -1415,8 +1468,9 @@ fn restore_stashed_index(
     Ok((map, gitlinks))
 }
 
+/// Git's `buffer_is_binary` only sniffs the first 8000 bytes for a NUL.
 fn is_binary(bytes: &[u8]) -> bool {
-    bytes.contains(&0)
+    bytes[..bytes.len().min(8000)].contains(&0)
 }
 
 /// Drop a stash entry, rewriting the reflog and updating or deleting `refs/stash`.

@@ -115,7 +115,21 @@ pub(crate) fn plan_prepared(
 
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
-    refuse_gitlink_file_transition(live_index.as_ref(), target_index, "restore")?;
+    let target_worktree_paths: BTreeSet<BString> = target_view
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    let worktree = CheckedRoot::open(repo.workdir())?;
+    let live_gitlinks = gitlink_set(live_index.as_ref());
+    let materialized = materialized_gitlinks(&worktree, &live_gitlinks)?;
+    refuse_gitlink_file_transition(
+        live_index.as_ref(),
+        target_index,
+        Some(&target_worktree_paths),
+        Some(&materialized),
+        "restore",
+    )?;
 
     let excludes_file = repo.global_excludes_file()?;
     let case = if repo.ignore_case() {
@@ -139,7 +153,6 @@ pub(crate) fn plan_prepared(
     let target_map = file_map(target_view);
     verify_target_files_eligible(&target_map, &target_profile)?;
 
-    let worktree = CheckedRoot::open(repo.workdir())?;
     let current_profile = IgnoreProfile::for_live(
         repo.common_dir(),
         repo.workdir(),
@@ -163,6 +176,7 @@ pub(crate) fn plan_prepared(
         live_map: &live_map,
         target_map: &target_map,
         target_profile: &target_profile,
+        target_gitlinks: gitlink_set(target_index),
         scan,
     };
     let mut actions = collect_rehydrate_actions(repo.git_dir(), target_view)?;
@@ -390,6 +404,29 @@ pub(crate) fn at_or_under(path: &[u8], directory: &[u8]) -> bool {
             .is_some_and(|rest| rest.first() == Some(&b'/'))
 }
 
+/// Gitlink paths whose worktree directory currently holds entries and therefore must not be
+/// replaced by a regular file. An absent or empty directory carries no local work.
+pub(crate) fn materialized_gitlinks(
+    worktree: &CheckedRoot,
+    gitlinks: &BTreeSet<BString>,
+) -> Result<BTreeSet<BString>> {
+    let mut materialized = BTreeSet::new();
+    for path in gitlinks {
+        match worktree.entry_kind(path.as_slice())? {
+            None => {}
+            Some(PathEntryKind::Directory) => {
+                if !worktree.list_dir_entries(path.as_slice())?.is_empty() {
+                    materialized.insert(path.clone());
+                }
+            }
+            Some(_) => {
+                materialized.insert(path.clone());
+            }
+        }
+    }
+    Ok(materialized)
+}
+
 /// Refuse a gitlink ↔ regular-file transition before any worktree action is planned.
 ///
 /// A populated submodule directory is opaque: git2 never captures, descends into, replaces,
@@ -404,6 +441,8 @@ pub(crate) fn at_or_under(path: &[u8], directory: &[u8]) -> bool {
 pub(crate) fn refuse_gitlink_file_transition(
     live_index: Option<&gix::index::State>,
     target_index: Option<&gix::index::State>,
+    target_worktree_files: Option<&BTreeSet<BString>>,
+    materialized_live_gitlinks: Option<&BTreeSet<BString>>,
     operation: &str,
 ) -> Result<()> {
     let live_gitlinks = gitlink_set(live_index);
@@ -418,11 +457,17 @@ pub(crate) fn refuse_gitlink_file_transition(
             .iter()
             .find(|gitlink| at_or_under(path.as_slice(), gitlink.as_slice()))
         {
-            return Err(Error::UnsupportedRepository(format!(
-                "file/directory conflict at {} blocks {operation}: submodule worktree {} must stay opaque",
-                escape_path_bytes(path.as_slice()),
-                escape_path_bytes(gitlink.as_slice())
-            )));
+            // An uninitialized or empty gitlink directory holds no local work and may be
+            // replaced by a regular file; a populated submodule worktree must stay opaque.
+            let materialized =
+                materialized_live_gitlinks.is_none_or(|gitlinks| gitlinks.contains(gitlink));
+            if materialized {
+                return Err(Error::UnsupportedRepository(format!(
+                    "file/directory conflict at {} blocks {operation}: submodule worktree {} must stay opaque",
+                    escape_path_bytes(path.as_slice()),
+                    escape_path_bytes(gitlink.as_slice())
+                )));
+            }
         }
     }
     for path in &live_files {
@@ -430,11 +475,20 @@ pub(crate) fn refuse_gitlink_file_transition(
             .iter()
             .find(|gitlink| at_or_under(path.as_slice(), gitlink.as_slice()))
         {
-            return Err(Error::UnsupportedRepository(format!(
-                "file/directory conflict at {} blocks {operation}: submodule worktree {} must stay opaque",
-                escape_path_bytes(path.as_slice()),
-                escape_path_bytes(gitlink.as_slice())
-            )));
+            // When the target worktree drops the old file, the gitlink only replaces it in
+            // the index (for example a stashed file→gitlink change), which is safe.
+            let retained = target_worktree_files.is_none_or(|files| {
+                files
+                    .iter()
+                    .any(|file| at_or_under(file.as_slice(), path.as_slice()))
+            });
+            if retained {
+                return Err(Error::UnsupportedRepository(format!(
+                    "file/directory conflict at {} blocks {operation}: submodule worktree {} must stay opaque",
+                    escape_path_bytes(path.as_slice()),
+                    escape_path_bytes(gitlink.as_slice())
+                )));
+            }
         }
     }
     Ok(())
@@ -650,7 +704,12 @@ fn inspect_worktree(
             let under_target_file = has_ancestor_in(rel.as_slice(), &target_file_set);
             match kind {
                 PathEntryKind::Directory => {
-                    if current_profile.is_opaque(rel.as_slice())
+                    // A gitlink directory that the target replaces with a regular file is not
+                    // opaque: the transition planner verified above that it contains no local
+                    // work, so it is scanned as an ordinary directory that must disappear.
+                    let replaces_gitlink =
+                        target_map.contains_key(rel.as_slice()) || under_target_file;
+                    if (current_profile.is_opaque(rel.as_slice()) && !replaces_gitlink)
                         || target_profile.is_opaque(rel.as_slice())
                     {
                         // Submodule worktrees are opaque and never part of a recovery view.
@@ -778,6 +837,7 @@ struct WorktreePlanContext<'a> {
     live_map: &'a BTreeMap<BString, EntryState>,
     target_map: &'a BTreeMap<BString, EntryState>,
     target_profile: &'a IgnoreProfile,
+    target_gitlinks: BTreeSet<BString>,
     scan: WorktreeScan,
 }
 
@@ -793,7 +853,15 @@ fn append_worktree_actions(actions: &mut Vec<Action>, ctx: &WorktreePlanContext<
         if ctx.target_map.contains_key(path) {
             continue;
         }
-        let keep_reclassified = ctx.target_profile.is_ignored(path.as_slice(), false)
+        // A path that becomes a gitlink is opaque in the target profile, but a live regular
+        // file there is not a submodule worktree: when the target worktree has nothing at
+        // that path, removing the file is exactly the safe file→gitlink transition.
+        let becomes_gitlink = ctx
+            .target_gitlinks
+            .iter()
+            .any(|gitlink| at_or_under(path.as_slice(), gitlink.as_slice()));
+        let keep_reclassified = !becomes_gitlink
+            && ctx.target_profile.is_ignored(path.as_slice(), false)
             && !target_dirs.contains(path)
             && !has_ancestor_in(path.as_slice(), &target_file_set);
         if keep_reclassified {
