@@ -159,6 +159,47 @@ fn stash_revisions_and_refusals() {
 }
 
 #[test]
+fn stash_apply_and_pop_index_restore_staged_state_and_undo() {
+    for (command, pop) in [("apply", false), ("pop", true)] {
+        let dir = init_adopted();
+        fs::write(dir.path().join("a.txt"), b"staged\n").unwrap();
+        fs::write(dir.path().join("new.txt"), b"new staged\n").unwrap();
+        git(dir.path(), &["add", "a.txt", "new.txt"]);
+        fs::write(dir.path().join("a.txt"), b"worktree\n").unwrap();
+        let staged_status = git_bytes_status(dir.path());
+        let staged_index = git(dir.path(), &["ls-files", "--stage", "-z"]);
+
+        ok(&git2(dir.path(), &["stash", "push"], None));
+        let before = git_bytes_status(dir.path());
+        ok(&git2(dir.path(), &["stash", command, "--index"], None));
+        assert_eq!(git_bytes_status(dir.path()), staged_status, "{command}");
+        assert_eq!(
+            git(dir.path(), &["ls-files", "--stage", "-z"]),
+            staged_index,
+            "{command}"
+        );
+        assert_eq!(fs::read(dir.path().join("a.txt")).unwrap(), b"worktree\n");
+        assert_eq!(
+            fs::read(dir.path().join("new.txt")).unwrap(),
+            b"new staged\n"
+        );
+        if pop {
+            assert_eq!(ok(&git2(dir.path(), &["stash", "list"], None)), "");
+        } else {
+            ok(&git2(dir.path(), &["undo"], None));
+            assert_eq!(git_bytes_status(dir.path()), before, "{command} undo");
+            assert_eq!(
+                ok(&git2(dir.path(), &["stash", "list"], None))
+                    .lines()
+                    .count(),
+                1
+            );
+        }
+        git(dir.path(), &["fsck", "--full", "--strict"]);
+    }
+}
+
+#[test]
 fn push_keeps_staged_add_deleted_from_worktree_and_undo_restores_it() {
     let dir = init_adopted();
     let staged_oid = {
