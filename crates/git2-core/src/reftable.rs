@@ -24,6 +24,9 @@ const HEADER_V2: usize = 28;
 const FOOTER_V1: usize = 68;
 const FOOTER_V2: usize = 72;
 const DEFAULT_BLOCK_SIZE: usize = 4096;
+/// Git prepares log blocks with a buffer like `2 * block_size`; log blocks are variable size
+/// and a single record larger than the buffer still gets its own block.
+const LOG_BLOCK_SIZE: usize = DEFAULT_BLOCK_SIZE * 2;
 const RESTART_INTERVAL: usize = 16;
 
 type BlockMeta = (Vec<u8>, u64);
@@ -412,6 +415,11 @@ pub fn synthesize_log(stack: &RefStack, refname: &[u8]) -> Option<BString> {
         else {
             continue;
         };
+        // Git encodes a rename as a zero-new-oid deletion plus a zero-old-oid creation. Only the
+        // creation is a reflog line; `git reflog show` hides the deletion record.
+        if new_oid.is_zero() {
+            continue;
+        }
         out.extend_from_slice(old_oid.to_hex().as_bytes());
         out.push(b' ');
         out.extend_from_slice(new_oid.to_hex().as_bytes());
@@ -422,10 +430,10 @@ pub fn synthesize_log(stack: &RefStack, refname: &[u8]) -> Option<BString> {
         out.extend_from_slice(b"> ");
         out.extend_from_slice(time.to_string().as_bytes());
         out.push(b' ');
+        // Git stores the signed HHMM integer (`+0230` is 230), not a minute count.
         let sign = if *tz_offset < 0 { b'-' } else { b'+' };
-        let minutes = tz_offset.unsigned_abs();
         out.extend_from_slice(
-            format!("{}{:02}{:02}", char::from(sign), minutes / 60, minutes % 60).as_bytes(),
+            format!("{}{:04}", char::from(sign), tz_offset.unsigned_abs()).as_bytes(),
         );
         out.push(b'\t');
         out.extend_from_slice(message.as_slice());
@@ -476,7 +484,8 @@ pub fn parse_reflog_line(line: &[u8]) -> Result<LogValue> {
     }
     let hours = u64::from(tz[1] - b'0') * 10 + u64::from(tz[2] - b'0');
     let minutes = u64::from(tz[3] - b'0') * 10 + u64::from(tz[4] - b'0');
-    let total = i16::try_from(hours * 60 + minutes)
+    // Git stores the signed HHMM integer, so `+0230` becomes 230 (not 150 minutes).
+    let total = i16::try_from(hours * 100 + minutes)
         .map_err(|_| corrupt("reflog timezone is out of range".to_owned()))?;
     let tz_offset = if tz[0] == b'-' { -total } else { total };
     let (name, email) = if ident.ends_with(b">") {
@@ -540,7 +549,7 @@ pub fn append_updates(
     updates: &[RefUpdate],
     logs: &[LogRecord],
 ) -> Result<u64> {
-    append_updates_checked(common_dir, format, &[], updates, logs)
+    append_updates_impl(common_dir, format, &[], updates, logs, false)
 }
 
 /// Append one table after verifying the logical bytes the caller based its update on.
@@ -559,6 +568,17 @@ pub fn append_updates_checked(
     expected: &[(BString, Option<BString>)],
     updates: &[RefUpdate],
     logs: &[LogRecord],
+) -> Result<u64> {
+    append_updates_impl(common_dir, format, expected, updates, logs, true)
+}
+
+fn append_updates_impl(
+    common_dir: &Path,
+    format: ObjectFormat,
+    expected: &[(BString, Option<BString>)],
+    updates: &[RefUpdate],
+    logs: &[LogRecord],
+    compact: bool,
 ) -> Result<u64> {
     if updates.is_empty() && logs.is_empty() {
         return Err(Error::UnsupportedRepository(
@@ -581,7 +601,9 @@ pub fn append_updates_checked(
             }
         })?;
 
-    let result = append_locked(&dir, &lock_path, lock, format, expected, updates, logs);
+    let result = append_locked(
+        &dir, &lock_path, lock, format, expected, updates, logs, compact,
+    );
     if result.is_err() {
         let _ = fs::remove_file(&lock_path);
     }
@@ -651,6 +673,7 @@ fn append_locked(
     expected: &[(BString, Option<BString>)],
     updates: &[RefUpdate],
     logs: &[LogRecord],
+    compact: bool,
 ) -> Result<u64> {
     let names = read_table_list(dir)?;
     if !expected.is_empty() {
@@ -764,8 +787,11 @@ fn append_locked(
     fs::rename(lock_path, dir.join("tables.list"))?;
     sync_dir(dir)?;
     // Auto-compaction is best effort: it changes no logical value, so a lock conflict or an
-    // I/O error must never fail the command that just appended a table.
-    let _ = compact_dir_with_hook(dir, &mut |_| Ok(()));
+    // I/O error must never fail the command that just appended a table. The plain
+    // `append_updates` helper writes exactly one table so callers can inspect it.
+    if compact {
+        let _ = compact_dir_with_hook(dir, &mut |_| Ok(()));
+    }
     Ok(update_index)
 }
 
@@ -1080,6 +1106,16 @@ fn sync_dir(dir: &Path) -> Result<()> {
 }
 
 fn read_table_list(dir: &Path) -> Result<Vec<BString>> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(Error::UnsupportedRepository(
+                "reftable path must be a real directory".to_owned(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(Error::Io(error)),
+    }
     let path = dir.join("tables.list");
     let bytes = match fs::symlink_metadata(&path) {
         Ok(metadata) => {
@@ -1335,6 +1371,11 @@ fn decode_log_section(
             return Err(corrupt("reftable log block header is truncated".to_owned()));
         }
         if bytes[position + header_off] != BLOCK_LOG {
+            // The footer may point at a multi-level log index root, which sits after the first
+            // index level. Stop at the first index block instead of inflating it.
+            if bytes[position + header_off] == BLOCK_INDEX && !logs.is_empty() {
+                break;
+            }
             return Err(corrupt(
                 "reftable log section contains a non-log block".to_owned(),
             ));
@@ -1600,13 +1641,16 @@ fn decode_key(
     let suffix = usize::try_from(suffix_and_type >> 3)
         .map_err(|_| corrupt("reftable key suffix length overflow".to_owned()))?;
     let value_type = (suffix_and_type & 0x7) as u8;
-    if prefix > last_key.len() || *position + suffix > end {
+    let key_end = position
+        .checked_add(suffix)
+        .ok_or_else(|| corrupt("reftable key length overflow".to_owned()))?;
+    if prefix > last_key.len() || key_end > end {
         return Err(corrupt("reftable key is truncated".to_owned()));
     }
     let mut key = Vec::with_capacity(prefix + suffix);
     key.extend_from_slice(&last_key[..prefix]);
-    key.extend_from_slice(&block[*position..*position + suffix]);
-    *position += suffix;
+    key.extend_from_slice(&block[*position..key_end]);
+    *position = key_end;
     *last_key = key.clone();
     Ok((value_type, key))
 }
@@ -1618,11 +1662,14 @@ fn read_oid(
     format: ObjectFormat,
 ) -> Result<GitOid> {
     let length = format.raw_len();
-    if *position + length > end {
+    let end_position = position
+        .checked_add(length)
+        .ok_or_else(|| corrupt("reftable object id length overflow".to_owned()))?;
+    if end_position > end {
         return Err(corrupt("reftable object id is truncated".to_owned()));
     }
-    let oid = GitOid::from_raw(&block[*position..*position + length], format)?;
-    *position += length;
+    let oid = GitOid::from_raw(&block[*position..end_position], format)?;
+    *position = end_position;
     Ok(oid)
 }
 
@@ -1630,11 +1677,14 @@ fn read_string(block: &[u8], position: &mut usize, end: usize) -> Result<BString
     let length = get_varint(block, position, end)?;
     let length = usize::try_from(length)
         .map_err(|_| corrupt("reftable string length overflow".to_owned()))?;
-    if *position + length > end {
+    let end_position = position
+        .checked_add(length)
+        .ok_or_else(|| corrupt("reftable string length overflow".to_owned()))?;
+    if end_position > end {
         return Err(corrupt("reftable string is truncated".to_owned()));
     }
-    let value = BString::from(&block[*position..*position + length]);
-    *position += length;
+    let value = BString::from(&block[*position..end_position]);
+    *position = end_position;
     Ok(value)
 }
 
@@ -1718,7 +1768,13 @@ fn encode_ref_section(
 ) -> Result<Vec<BlockMeta>> {
     let mut blocks = Vec::new();
     let mut block_start = out.len();
-    let mut writer = BlockWriter::new(BLOCK_REF, header.len(), Some(header));
+    let mut writer = BlockWriter::new(
+        BLOCK_REF,
+        header.len(),
+        Some(header),
+        DEFAULT_BLOCK_SIZE,
+        false,
+    );
     for entry in refs {
         validate_ref_value(entry.value.as_ref(), table.format)?;
         let delta = entry
@@ -1766,7 +1822,7 @@ fn encode_ref_section(
             blocks.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
             out.extend_from_slice(&block);
             block_start = out.len();
-            writer = BlockWriter::new(BLOCK_REF, 0, None);
+            writer = BlockWriter::new(BLOCK_REF, 0, None, DEFAULT_BLOCK_SIZE, false);
             if !writer.add(entry.name.as_slice(), value_type, &value) {
                 return Err(Error::UnsupportedRepository(
                     "reftable ref record is too large for a block".to_owned(),
@@ -1788,13 +1844,15 @@ fn encode_log_section(
     logs: &[LogRecord],
 ) -> Result<(u64, Vec<BlockMeta>)> {
     let first = u64::try_from(out.len()).unwrap_or(u64::MAX);
-    let header_off = if out.is_empty() { header.len() } else { 0 };
+    let mut header_off = if out.is_empty() { header.len() } else { 0 };
     let mut blocks = Vec::new();
     let mut block_start = out.len();
     let mut writer = BlockWriter::new(
         BLOCK_LOG,
         header_off,
         if header_off == 0 { None } else { Some(header) },
+        LOG_BLOCK_SIZE,
+        true,
     );
     for log in logs {
         let (value_type, key, value) = encode_log(log);
@@ -1807,8 +1865,9 @@ fn encode_log_section(
             let (block, last_key) = writer.finish();
             blocks.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
             append_log_block(out, &block, header_off)?;
+            header_off = 0;
             block_start = out.len();
-            writer = BlockWriter::new(BLOCK_LOG, 0, None);
+            writer = BlockWriter::new(BLOCK_LOG, 0, None, LOG_BLOCK_SIZE, true);
             if !writer.add(&key, value_type, &value) {
                 return Err(Error::UnsupportedRepository(
                     "reftable log record is too large for a block".to_owned(),
@@ -1893,7 +1952,7 @@ fn encode_index_section(out: &mut Vec<u8>, mut records: Vec<BlockMeta>) -> Resul
         let level_start = u64::try_from(out.len()).unwrap_or(u64::MAX);
         let mut produced = Vec::new();
         let mut block_start = out.len();
-        let mut writer = BlockWriter::new(BLOCK_INDEX, 0, None);
+        let mut writer = BlockWriter::new(BLOCK_INDEX, 0, None, DEFAULT_BLOCK_SIZE, false);
         for (key, offset) in records {
             let mut value = Vec::new();
             put_varint(&mut value, offset);
@@ -1907,7 +1966,7 @@ fn encode_index_section(out: &mut Vec<u8>, mut records: Vec<BlockMeta>) -> Resul
                 produced.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
                 out.extend_from_slice(&block);
                 block_start = out.len();
-                writer = BlockWriter::new(BLOCK_INDEX, 0, None);
+                writer = BlockWriter::new(BLOCK_INDEX, 0, None, DEFAULT_BLOCK_SIZE, false);
                 if !writer.add(&key, 0, &value) {
                     return Err(Error::UnsupportedRepository(
                         "reftable index record is too large for a block".to_owned(),
@@ -1933,11 +1992,19 @@ struct BlockWriter {
     restarts: Vec<usize>,
     last_key: Vec<u8>,
     entries: usize,
+    limit: usize,
+    allow_oversize_record: bool,
 }
 
 impl BlockWriter {
-    fn new(block_type: u8, header_off: usize, header: Option<&[u8]>) -> Self {
-        let mut buffer = Vec::with_capacity(DEFAULT_BLOCK_SIZE);
+    fn new(
+        block_type: u8,
+        header_off: usize,
+        header: Option<&[u8]>,
+        limit: usize,
+        allow_oversize_record: bool,
+    ) -> Self {
+        let mut buffer = Vec::with_capacity(limit.min(DEFAULT_BLOCK_SIZE));
         if header_off > 0 {
             if let Some(header) = header {
                 buffer.extend_from_slice(header);
@@ -1953,6 +2020,8 @@ impl BlockWriter {
             restarts: Vec::new(),
             last_key: Vec::new(),
             entries: 0,
+            limit,
+            allow_oversize_record,
         }
     }
 
@@ -1971,7 +2040,9 @@ impl BlockWriter {
         record.extend_from_slice(suffix);
         record.extend_from_slice(value);
         let needed = 2 + 3 * (self.restarts.len() + usize::from(is_restart)) + record.len();
-        if needed > DEFAULT_BLOCK_SIZE.saturating_sub(self.buffer.len()) {
+        if needed > self.limit.saturating_sub(self.buffer.len())
+            && !(self.allow_oversize_record && self.entries == 0)
+        {
             return false;
         }
         let start = self.buffer.len();

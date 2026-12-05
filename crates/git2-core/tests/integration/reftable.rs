@@ -8,8 +8,8 @@ use std::process::{Command, Output, Stdio};
 use git2_core::object::{GitOid, ObjectFormat};
 use git2_core::reftable_support::{
     CompactionFailpoint, LogRecord, LogValue, RefEntry, RefStack, RefUpdate, RefValue, TableData,
-    append_updates, compact_stack, compact_stack_with_hook, decode_table, encode_table,
-    next_update_index, read_stack,
+    append_updates, append_updates_checked, compact_stack, compact_stack_with_hook, decode_table,
+    encode_table, next_update_index, read_stack,
 };
 
 const AUTHOR_NAME: &str = "Reftable Test";
@@ -879,9 +879,10 @@ fn auto_compaction_case(format: ObjectFormat) {
             value: Some(RefValue::Oid { oid, peeled: None }),
         });
     }
-    append_updates(
+    append_updates_checked(
         &common,
         format,
+        &[],
         &updates,
         &[main_log(oid, 1_700_000_000, "bulk create")],
     )
@@ -889,9 +890,10 @@ fn auto_compaction_case(format: ObjectFormat) {
 
     // 300 further ref updates: one deletion (tombstone) and one no-op main update each.
     for index in 0..150 {
-        append_updates(
+        append_updates_checked(
             &common,
             format,
+            &[],
             &[RefUpdate {
                 name: bstr::BString::from(format!("refs/heads/compact/{index:03}")),
                 value: None,
@@ -899,9 +901,10 @@ fn auto_compaction_case(format: ObjectFormat) {
             &[main_log(oid, 1_700_000_001 + index * 2, "delete compact")],
         )
         .unwrap();
-        append_updates(
+        append_updates_checked(
             &common,
             format,
+            &[],
             &[RefUpdate {
                 name: bstr::BString::from("refs/heads/main"),
                 value: Some(RefValue::Oid { oid, peeled: None }),
@@ -1040,9 +1043,10 @@ fn compaction_keeps_a_log_deletion_while_an_older_table_holds_the_key() {
         read_stack(&common).unwrap().logs[bstr::BStr::new(b"refs/heads/main")][0].update_index;
 
     // Two small tables after the large one; the second carries the deletion for `key`.
-    append_updates(
+    append_updates_checked(
         &common,
         ObjectFormat::Sha1,
+        &[],
         &[RefUpdate {
             name: bstr::BString::from("refs/heads/other"),
             value: Some(RefValue::Oid { oid, peeled: None }),
@@ -1050,9 +1054,10 @@ fn compaction_keeps_a_log_deletion_while_an_older_table_holds_the_key() {
         &[],
     )
     .unwrap();
-    append_updates(
+    append_updates_checked(
         &common,
         ObjectFormat::Sha1,
+        &[],
         &[RefUpdate {
             name: bstr::BString::from("refs/heads/other-two"),
             value: Some(RefValue::Oid { oid, peeled: None }),

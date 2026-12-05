@@ -739,34 +739,12 @@ fn prepare_reftable_anchor(repo: &LocalRepository, rev: &str) -> Result<Option<S
         .strip_prefix("@{")
         .and_then(|tail| tail.strip_suffix('}'))
     {
-        let Some(index) = selector.parse::<usize>().ok() else {
+        // `@{upstream}`/`@{push}` are config lookups, not reflog selectors; leave them to gix.
+        if matches!(selector, "u" | "upstream" | "push") {
             return Ok(None);
-        };
+        }
         let base = if anchor.is_empty() { "HEAD" } else { anchor };
-        let Some((refname, _)) = reftable_named_ref(repo, base)? else {
-            return Err(Error::UnsupportedRepository(format!(
-                "reflog for {base:?} does not exist"
-            )));
-        };
-        let stack = crate::reftable::read_stack(repo.common_dir())?;
-        let Some(entries) = stack.logs.get(refname.as_slice()) else {
-            return Err(Error::UnsupportedRepository(format!(
-                "reflog for {base:?} does not exist"
-            )));
-        };
-        let Some(entry) = entries.get(index) else {
-            return Err(Error::UnsupportedRepository(format!(
-                "{base}@{{{index}}} is not a valid reflog entry"
-            )));
-        };
-        let oid = match &entry.value {
-            crate::reftable::LogValue::Update { new_oid, .. } => *new_oid,
-            crate::reftable::LogValue::Deletion => {
-                return Err(Error::UnsupportedRepository(format!(
-                    "{base}@{{{index}}} is a deleted reflog entry"
-                )));
-            }
-        };
+        let oid = reftable_reflog_selector(repo, base, selector)?;
         return Ok(Some(format!(
             "{prefix}{oid}{}",
             &rest[anchor.len() + suffix.len()..]
@@ -783,6 +761,130 @@ fn prepare_reftable_anchor(repo: &LocalRepository, rev: &str) -> Result<Option<S
     };
     let tail = &rest[anchor.len()..];
     Ok(Some(format!("{prefix}{oid}{tail}")))
+}
+
+/// Resolve one reftable `@{...}` selector. `base` is `HEAD`, `@`, or a named ref.
+fn reftable_reflog_selector(repo: &LocalRepository, base: &str, selector: &str) -> Result<GitOid> {
+    if let Some(previous) = selector.strip_prefix('-') {
+        let previous = previous.parse::<usize>().map_err(|_| {
+            Error::UnsupportedRepository(format!("{base}@{{{selector}}} is not a reflog entry"))
+        })?;
+        return reftable_previous_branch(repo, previous);
+    }
+
+    let log_refname = if base == "HEAD" || base == "@" {
+        BString::from("HEAD")
+    } else {
+        let Some((refname, _)) = reftable_named_ref(repo, base)? else {
+            return Err(Error::UnsupportedRepository(format!(
+                "reflog for {base:?} does not exist"
+            )));
+        };
+        refname
+    };
+    let stack = crate::reftable::read_stack(repo.common_dir())?;
+    let Some(entries) = stack.logs.get(log_refname.as_slice()) else {
+        return Err(Error::UnsupportedRepository(format!(
+            "reflog for {base:?} does not exist"
+        )));
+    };
+
+    if let Ok(index) = selector.parse::<usize>() {
+        let Some(entry) = entries.get(index) else {
+            return Err(Error::UnsupportedRepository(format!(
+                "{base}@{{{index}}} is not a valid reflog entry"
+            )));
+        };
+        return reflog_entry_oid(entry).ok_or_else(|| {
+            Error::UnsupportedRepository(format!("{base}@{{{index}}} is a deleted reflog entry"))
+        });
+    }
+
+    let timestamp = reftable_selector_timestamp(selector).ok_or_else(|| {
+        Error::UnsupportedRepository(format!("{base}@{{{selector}}} is not a valid reflog date"))
+    })?;
+    let entry = entries.iter().find(|entry| {
+        matches!(
+            &entry.value,
+            crate::reftable::LogValue::Update { time, .. } if i64::try_from(*time).is_ok_and(|time| time <= timestamp)
+        ) && reflog_entry_oid(entry).is_some()
+    });
+    entry.and_then(reflog_entry_oid).ok_or_else(|| {
+        Error::UnsupportedRepository(format!("{base}@{{{selector}}} is not a valid reflog entry"))
+    })
+}
+
+/// Git's `@{-N}` resolves the branch checked out before the N-th most recent checkout.
+fn reftable_previous_branch(repo: &LocalRepository, previous: usize) -> Result<GitOid> {
+    if previous == 0 {
+        return Err(Error::UnsupportedRepository(
+            "@{-0} is not a valid reflog entry".to_owned(),
+        ));
+    }
+    let stack = crate::reftable::read_stack(repo.common_dir())?;
+    let Some(entries) = stack.logs.get(b"HEAD".as_slice()) else {
+        return Err(Error::UnsupportedRepository(
+            "reflog for \"HEAD\" does not exist".to_owned(),
+        ));
+    };
+    let mut seen = 0_usize;
+    for entry in entries {
+        let crate::reftable::LogValue::Update {
+            old_oid, message, ..
+        } = &entry.value
+        else {
+            continue;
+        };
+        let Some(rest) = message.strip_prefix(b"checkout: moving from ".as_slice()) else {
+            continue;
+        };
+        let Some(position) = rest.find(b" to ") else {
+            continue;
+        };
+        seen += 1;
+        if seen != previous {
+            continue;
+        }
+        let old_name = &rest[..position];
+        if let Ok(old_name) = std::str::from_utf8(old_name)
+            && let Some((_, oid)) = reftable_named_ref(repo, old_name)?
+        {
+            return Ok(oid);
+        }
+        if !old_oid.is_zero() {
+            return Ok(*old_oid);
+        }
+    }
+    Err(Error::UnsupportedRepository(format!(
+        "@{{-{previous}}} is not a valid reflog entry"
+    )))
+}
+
+fn reftable_selector_timestamp(selector: &str) -> Option<i64> {
+    let now = crate::repository::current_timestamp_seconds();
+    match selector {
+        "now" | "today" => Some(now),
+        "yesterday" => Some(now.saturating_sub(86_400)),
+        _ => crate::oplog::parse_since(selector.as_bytes()).ok(),
+    }
+}
+
+/// Return the object a reflog entry resolves to. A zero new-oid rename deletion resolves to the
+/// old value, matching `git rev-parse` and `git reflog` warning behaviour.
+fn reflog_entry_oid(entry: &crate::reftable::LogRecord) -> Option<GitOid> {
+    match &entry.value {
+        crate::reftable::LogValue::Update {
+            old_oid, new_oid, ..
+        } => {
+            let oid = if new_oid.is_zero() {
+                *old_oid
+            } else {
+                *new_oid
+            };
+            (!oid.is_zero()).then_some(oid)
+        }
+        crate::reftable::LogValue::Deletion => None,
+    }
 }
 
 /// Split `name` from a trailing `@{...}` selector.

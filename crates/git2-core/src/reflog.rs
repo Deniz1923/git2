@@ -352,7 +352,7 @@ pub fn rename_actions(
     }
     let mut message = BString::from(b"Branch: renamed ".to_vec());
     message.extend_from_slice(old_ref);
-    message.push(b' ');
+    message.extend_from_slice(b" to ");
     message.extend_from_slice(new_ref);
     Ok(vec![Action::AppendReflog {
         path: new_path,

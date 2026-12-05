@@ -60,6 +60,8 @@ mod recovery_ux_cli;
 mod reflog_cli;
 #[cfg(all(unix, debug_assertions))]
 mod reftable_cli;
+#[cfg(all(unix, debug_assertions))]
+mod reftable_review_cli;
 #[cfg(unix)]
 mod release_readiness;
 #[cfg(all(unix, debug_assertions))]

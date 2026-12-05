@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use bstr::{BString, ByteSlice};
 
@@ -597,7 +598,9 @@ impl LocalRepository {
                 patterns,
                 &mut worktree,
                 gix::status::plumbing::index_as_worktree::traits::FastEq,
-                NoSubmodules,
+                ReftableSubmodules {
+                    workdir: self.workdir().to_owned(),
+                },
                 &mut progress,
                 &should_interrupt,
                 gix::status::index_worktree::Options {
@@ -634,6 +637,16 @@ impl LocalRepository {
                     Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
                 })
                 .map_err(|error| Error::Gix(error.to_string()))?;
+        } else {
+            // An unborn branch has the empty tree as HEAD, so every stage-0 index entry is a
+            // staged addition. gix cannot diff against a tree object that was never written.
+            for entry in index.entries() {
+                if entry.stage_raw() != 0 {
+                    continue;
+                }
+                let path = entry.path(&index).to_vec();
+                entry_for(&mut entries, path).staged = Some(StatusCode::Added);
+            }
         }
         self.finalize_status_entries(entries)
     }
@@ -722,21 +735,28 @@ impl<'a> gix::status::plumbing::index_as_worktree_with_renames::VisitEntry<'a> f
     }
 }
 
-/// A resolver that never reports submodule state; reftable worktrees cannot contain submodules
-/// that gix could resolve without reading reftable refs.
+/// Resolve submodule state without gix's ref store, which cannot read a reftable superproject's
+/// or submodule's HEAD. The only state needed for Git's default ` M sub` is whether the
+/// submodule's checked-out commit differs from the gitlink.
 #[derive(Clone)]
-struct NoSubmodules;
+struct ReftableSubmodules {
+    workdir: PathBuf,
+}
 
-impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for NoSubmodules {
+impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for ReftableSubmodules {
     type Output = ();
     type Error = std::io::Error;
 
     fn status(
         &mut self,
-        _entry: &gix::index::Entry,
-        _rela_path: &bstr::BStr,
+        entry: &gix::index::Entry,
+        rela_path: &bstr::BStr,
     ) -> std::result::Result<Option<Self::Output>, Self::Error> {
-        Ok(None)
+        let Some(head) = submodule_head_oid(&self.workdir, rela_path.as_ref())? else {
+            return Ok(None);
+        };
+        let expected = entry.id.to_hex().to_string();
+        Ok((!head.to_hex().eq_ignore_ascii_case(&expected)).then_some(()))
     }
 }
 
@@ -863,6 +883,112 @@ fn prepare_status_index(
         }
     }
     (index, skipped)
+}
+
+fn submodule_head_oid(workdir: &Path, rela_path: &[u8]) -> std::io::Result<Option<GitOid>> {
+    let submodule = workdir.join(std::ffi::OsStr::from_bytes(rela_path));
+    let dot_git = submodule.join(".git");
+    let metadata = match std::fs::symlink_metadata(&dot_git) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let git_dir = if metadata.file_type().is_dir() {
+        dot_git
+    } else if metadata.file_type().is_file() {
+        let contents = std::fs::read(&dot_git)?;
+        let Some(path) = contents
+            .trim_ascii()
+            .strip_prefix(b"gitdir: ".as_slice())
+            .map(<[u8]>::trim_ascii)
+        else {
+            return Ok(None);
+        };
+        let path = Path::new(std::ffi::OsStr::from_bytes(path));
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            submodule.join(path)
+        }
+    } else {
+        return Ok(None);
+    };
+    let common_dir = match std::fs::read(git_dir.join("commondir")) {
+        Ok(bytes) => {
+            let path = Path::new(std::ffi::OsStr::from_bytes(bytes.trim_ascii()));
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                git_dir.join(path)
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+        Err(error) => return Err(error),
+    };
+    let storage = crate::repository::ref_storage_from_config(&common_dir)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    match storage {
+        crate::recovery::RefStorage::Files => files_head_oid(&git_dir, &common_dir),
+        crate::recovery::RefStorage::Reftable => reftable_head_oid(&common_dir),
+    }
+}
+
+fn files_head_oid(git_dir: &Path, common_dir: &Path) -> std::io::Result<Option<GitOid>> {
+    let head = match std::fs::read(git_dir.join("HEAD")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let trimmed = head.trim_ascii();
+    if let Some(target) = trimmed.strip_prefix(b"ref: ".as_slice()) {
+        for dir in [git_dir, common_dir] {
+            let path = dir.join(std::ffi::OsStr::from_bytes(target));
+            match std::fs::read(&path) {
+                Ok(bytes) => return Ok(GitOid::from_hex(bytes.trim_ascii()).ok()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let packed = match std::fs::read(common_dir.join("packed-refs")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        for line in packed.split(|byte| *byte == b'\n') {
+            if line.is_empty() || line[0] == b'#' || line[0] == b'^' {
+                continue;
+            }
+            let Some(space) = line.iter().position(|byte| *byte == b' ') else {
+                continue;
+            };
+            if line[space + 1..].trim_ascii() == target {
+                return Ok(GitOid::from_hex(&line[..space]).ok());
+            }
+        }
+        return Ok(None);
+    }
+    Ok(GitOid::from_hex(trimmed).ok())
+}
+
+fn reftable_head_oid(common_dir: &Path) -> std::io::Result<Option<GitOid>> {
+    let stack = crate::reftable::read_stack(common_dir)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let Some(head) = crate::reftable::synthesize_head(&stack) else {
+        return Ok(None);
+    };
+    let trimmed = head.as_slice().trim_ascii();
+    if let Some(target) = trimmed.strip_prefix(b"ref: ".as_slice()) {
+        let mut current = BString::from(target);
+        for _ in 0..32 {
+            match stack.refs.get(current.as_slice()) {
+                Some(crate::reftable::RefValue::Symref(next)) => current = next.clone(),
+                Some(crate::reftable::RefValue::Oid { oid, .. }) => return Ok(Some(*oid)),
+                None => return Ok(None),
+            }
+        }
+        return Ok(None);
+    }
+    Ok(GitOid::from_hex(trimmed).ok())
 }
 
 fn apply_index_worktree_change(
