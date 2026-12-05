@@ -73,3 +73,10 @@ path = "fuzz_targets/fuzz_json_codec.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_reftable"
+path = "fuzz_targets/fuzz_reftable.rs"
+test = false
+doc = false
+bench = false

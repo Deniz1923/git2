@@ -111,3 +111,17 @@ pub fn fuzz_json_codec(data: &[u8]) {
     let wrapped = JsonValue::bytes_field(data).to_json_string();
     assert!(json::parse(wrapped.as_bytes()).is_ok());
 }
+
+/// Fuzz target 10: decode and round-trip a reftable file.
+pub fn fuzz_reftable(data: &[u8]) {
+    #[cfg(unix)]
+    if let Ok(table) = crate::reftable::decode_table(data) {
+        let encoded =
+            crate::reftable::encode_table(&table).expect("decoded reftable must encode cleanly");
+        let reparsed = crate::reftable::decode_table(&encoded)
+            .expect("re-encoded reftable must decode cleanly");
+        assert_eq!(reparsed, table);
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+}
