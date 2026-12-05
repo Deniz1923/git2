@@ -167,7 +167,7 @@ impl RecoveryRepository {
                 .map(BString::from)
                 .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned())),
             crate::recovery::RefStorage::Reftable => {
-                let stack = crate::reftable::read_stack(&self.common_dir)?;
+                let stack = crate::reftable::read_stack_scoped(&self.git_dir, &self.common_dir)?;
                 crate::reftable::synthesize_head(&stack)
                     .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))
             }
@@ -463,7 +463,12 @@ pub(crate) fn run_locked_with_hook(
     let mut known_cas = known_cas_for_view(&before_view);
     known_cas.extend(known_cas_for_view(&target_view));
     validate_plan_inputs(store, &plan.actions)?;
-    ensure_no_other_worktree_branch(&repo.layout(), repo.object_format(), &plan.actions)?;
+    ensure_no_other_worktree_branch(
+        &repo.layout(),
+        repo.object_format(),
+        repo.ref_storage(),
+        &plan.actions,
+    )?;
     let plan_bytes = encode_plan(&plan.actions, repo.object_format())?;
     let plan_id = ContentId::for_bytes(&plan_bytes);
 
@@ -915,6 +920,7 @@ pub(super) fn publish_external_if_needed(
 pub(crate) fn ensure_no_other_worktree_branch(
     layout: &GitLayout,
     format: ObjectFormat,
+    ref_storage: crate::recovery::RefStorage,
     actions: &[Action],
 ) -> Result<()> {
     let mut targets: Vec<BString> = Vec::new();
@@ -950,7 +956,7 @@ pub(crate) fn ensure_no_other_worktree_branch(
     }
     if !targets.is_empty()
         && let Some(name) = layout
-            .other_worktree_heads()?
+            .other_worktree_heads(ref_storage)?
             .iter()
             .find(|head| targets.contains(head))
     {
@@ -1220,7 +1226,7 @@ fn is_reftable_metadata(ctx: &TxContext<'_>, spec: &MetadataActionSpec) -> bool 
 }
 
 fn reftable_logical_value(ctx: &TxContext<'_>, path: &[u8]) -> Result<Option<Vec<u8>>> {
-    let stack = crate::reftable::read_stack(&ctx.common_dir)?;
+    let stack = crate::reftable::read_stack_scoped(&ctx.git_dir, &ctx.common_dir)?;
     if path == b"HEAD" {
         return Ok(crate::reftable::synthesize_head(&stack).map(|bytes| bytes.to_vec()));
     }
@@ -1271,7 +1277,7 @@ fn apply_reftable_values(
             None => Vec::new(),
             Some(bytes) => parse_reftable_log(bytes)?,
         };
-        let stack = crate::reftable::read_stack(&ctx.common_dir)?;
+        let stack = crate::reftable::read_stack_scoped(&ctx.git_dir, &ctx.common_dir)?;
         let mut logs = Vec::new();
         if let Some(entries) = stack.logs.get(refname) {
             for entry in entries {
@@ -1293,14 +1299,22 @@ fn apply_reftable_values(
             return Ok(());
         }
         let expected = [(BString::from(path), expected_before.map(BString::from))];
-        crate::reftable::append_updates_checked(&ctx.common_dir, format, &expected, &[], &logs)?;
+        crate::reftable::append_updates_scoped(
+            &ctx.git_dir,
+            &ctx.common_dir,
+            format,
+            &expected,
+            &[],
+            &logs,
+        )?;
         return Ok(());
     }
     let value = target
         .map(|bytes| parse_reftable_ref_value(bytes, format))
         .transpose()?;
     let expected = [(BString::from(path), expected_before.map(BString::from))];
-    crate::reftable::append_updates_checked(
+    crate::reftable::append_updates_scoped(
+        &ctx.git_dir,
         &ctx.common_dir,
         format,
         &expected,
@@ -1546,7 +1560,7 @@ fn reftable_newest_log_matches(
     refname: &[u8],
     value: &crate::reftable::LogValue,
 ) -> Result<bool> {
-    let stack = crate::reftable::read_stack(&ctx.common_dir)?;
+    let stack = crate::reftable::read_stack_scoped(&ctx.git_dir, &ctx.common_dir)?;
     Ok(stack
         .logs
         .get(refname)
@@ -1576,7 +1590,7 @@ fn apply_reftable_append_reflog(
             target = source;
         } else {
             rename = true;
-            let stack = crate::reftable::read_stack(&ctx.common_dir)?;
+            let stack = crate::reftable::read_stack_scoped(&ctx.git_dir, &ctx.common_dir)?;
             if let Some(entries) = stack.logs.get(source) {
                 for entry in entries {
                     if !matches!(entry.value, crate::reftable::LogValue::Update { .. }) {
@@ -1640,7 +1654,8 @@ fn apply_reftable_append_reflog(
             reftable_logical_value(ctx, source)?.map(BString::from),
         ));
     }
-    crate::reftable::append_updates_checked(
+    crate::reftable::append_updates_scoped(
+        &ctx.git_dir,
         &ctx.common_dir,
         ctx.object_format,
         &expected,
@@ -1697,7 +1712,7 @@ fn rename_log_values(
 
 fn apply_reftable_remove_reflog(ctx: &TxContext<'_>, path: &[u8]) -> Result<()> {
     let refname = reftable_refname_from_log(path)?;
-    let stack = crate::reftable::read_stack(&ctx.common_dir)?;
+    let stack = crate::reftable::read_stack_scoped(&ctx.git_dir, &ctx.common_dir)?;
     let mut logs = Vec::new();
     if let Some(entries) = stack.logs.get(refname) {
         for entry in entries {
@@ -1713,7 +1728,8 @@ fn apply_reftable_remove_reflog(ctx: &TxContext<'_>, path: &[u8]) -> Result<()> 
             BString::from(path),
             reftable_logical_value(ctx, path)?.map(BString::from),
         )];
-        crate::reftable::append_updates_checked(
+        crate::reftable::append_updates_scoped(
+            &ctx.git_dir,
             &ctx.common_dir,
             ctx.object_format,
             &expected,

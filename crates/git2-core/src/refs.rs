@@ -782,7 +782,7 @@ fn reftable_reflog_selector(repo: &LocalRepository, base: &str, selector: &str) 
         };
         refname
     };
-    let stack = crate::reftable::read_stack(repo.common_dir())?;
+    let stack = crate::reftable::read_stack_scoped(repo.git_dir(), repo.common_dir())?;
     let Some(entries) = stack.logs.get(log_refname.as_slice()) else {
         return Err(Error::UnsupportedRepository(format!(
             "reflog for {base:?} does not exist"
@@ -821,7 +821,7 @@ fn reftable_previous_branch(repo: &LocalRepository, previous: usize) -> Result<G
             "@{-0} is not a valid reflog entry".to_owned(),
         ));
     }
-    let stack = crate::reftable::read_stack(repo.common_dir())?;
+    let stack = crate::reftable::read_stack_scoped(repo.git_dir(), repo.common_dir())?;
     let Some(entries) = stack.logs.get(b"HEAD".as_slice()) else {
         return Err(Error::UnsupportedRepository(
             "reflog for \"HEAD\" does not exist".to_owned(),

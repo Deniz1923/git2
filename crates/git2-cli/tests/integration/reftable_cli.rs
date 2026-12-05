@@ -514,7 +514,7 @@ fn reftable_byte_unsafe_worktree_paths() {
 }
 
 #[test]
-fn reftable_linked_worktree_is_refused() {
+fn reftable_linked_worktree_status_and_adopt_succeed() {
     let outer = tempfile::tempdir().unwrap();
     let repo = outer.path().join("main");
     git_ok(
@@ -537,11 +537,231 @@ fn reftable_linked_worktree_is_refused() {
         &repo,
         &["worktree", "add", "--quiet", linked.to_str().unwrap()],
     );
-    let output = git2(&linked, &["status"]);
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("linked worktrees"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_eq!(git2_ok(&linked, &["status", "--porcelain=v1"]), b"");
+    git2_ok(&linked, &["adopt"]);
+    assert_consistent(&linked);
+}
+
+struct LinkedFixture {
+    _outer: tempfile::TempDir,
+    main: std::path::PathBuf,
+    linked: std::path::PathBuf,
+}
+
+fn linked_fixture(format: &str) -> LinkedFixture {
+    let outer = tempfile::tempdir().unwrap();
+    let main = outer.path().join("main");
+    git_ok(
+        outer.path(),
+        &[
+            "init",
+            "--quiet",
+            "-b",
+            "main",
+            "--ref-format=reftable",
+            &format!("--object-format={format}"),
+            main.to_str().unwrap(),
+        ],
     );
+    git_ok(&main, &["config", "user.name", "Reftable Test"]);
+    git_ok(&main, &["config", "user.email", "reftable@example.invalid"]);
+    fs::write(main.join("file.txt"), b"base\n").unwrap();
+    git_ok(&main, &["add", "file.txt"]);
+    git_ok(&main, &["commit", "--quiet", "-m", "initial"]);
+    git2_ok(&main, &["adopt"]);
+    let linked = outer.path().join("linked");
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "linked-branch",
+            linked.to_str().unwrap(),
+        ],
+    );
+    LinkedFixture {
+        _outer: outer,
+        main,
+        linked,
+    }
+}
+
+#[test]
+fn reftable_linked_worktree_workflow_matches_git_from_both_worktrees() {
+    for format in formats() {
+        let fix = linked_fixture(format);
+        let main = &fix.main;
+        let linked = &fix.linked;
+        let base = git_text(linked, &["rev-parse", "HEAD"]).trim().to_owned();
+        assert_eq!(git2_ok(linked, &["status", "--porcelain=v1"]), b"");
+        git2_ok(linked, &["adopt"]);
+
+        // commit in the linked worktree is visible from both stacks.
+        fs::write(linked.join("new.txt"), b"linked\n").unwrap();
+        git2_ok(linked, &["add", "new.txt"]);
+        git2_ok(linked, &["commit", "-m", "linked commit"]);
+        let tip = git_text(linked, &["rev-parse", "HEAD"]).trim().to_owned();
+        assert_ne!(tip, base);
+        assert_eq!(git_text(main, &["rev-parse", "linked-branch"]).trim(), tip);
+        assert!(git_text(linked, &["reflog", "show", "HEAD"]).contains("commit: linked commit"));
+        assert_eq!(refs(main), refs(linked));
+
+        // branch/switch/reset/undo/redo in the linked worktree.
+        git2_ok(linked, &["branch", "topic"]);
+        git2_ok(linked, &["switch", "topic"]);
+        assert_eq!(
+            git_text(linked, &["symbolic-ref", "HEAD"]).trim(),
+            "refs/heads/topic"
+        );
+        git2_ok(linked, &["reset", "--hard", "HEAD~1"]);
+        assert_eq!(git_text(linked, &["rev-parse", "topic"]).trim(), base);
+        git2_ok(linked, &["undo"]);
+        assert_eq!(git_text(linked, &["rev-parse", "topic"]).trim(), tip);
+        git2_ok(linked, &["redo"]);
+        assert_eq!(git_text(linked, &["rev-parse", "topic"]).trim(), base);
+
+        // stash/undo in the linked worktree.
+        git2_ok(linked, &["switch", "linked-branch"]);
+        fs::write(linked.join("file.txt"), b"stashed\n").unwrap();
+        git2_ok(linked, &["stash", "push", "-m", "linked stash"]);
+        assert!(git_text(linked, &["stash", "list"]).contains("linked stash"));
+        git2_ok(linked, &["undo"]);
+        assert_eq!(git_text(linked, &["stash", "list"]), "");
+
+        // A branch checked out in the other worktree is refused before mutation.
+        let switch = git2(linked, &["switch", "main"]);
+        assert!(!switch.status.success());
+        assert!(
+            String::from_utf8_lossy(&switch.stderr).contains("checked out in another worktree"),
+            "{}",
+            String::from_utf8_lossy(&switch.stderr)
+        );
+        let delete = git2(linked, &["branch", "-D", "main"]);
+        assert!(!delete.status.success());
+        assert!(
+            String::from_utf8_lossy(&delete.stderr).contains("checked out in another worktree"),
+            "{}",
+            String::from_utf8_lossy(&delete.stderr)
+        );
+
+        assert_consistent(main);
+        assert_consistent(linked);
+        assert_eq!(refs(main), refs(linked));
+    }
+}
+
+#[test]
+fn reftable_worktree_add_and_remove_archive_the_linked_sidecar() {
+    for format in formats() {
+        let outer = tempfile::tempdir().unwrap();
+        let main = outer.path().join("main");
+        git_ok(
+            outer.path(),
+            &[
+                "init",
+                "--quiet",
+                "-b",
+                "main",
+                "--ref-format=reftable",
+                &format!("--object-format={format}"),
+                main.to_str().unwrap(),
+            ],
+        );
+        git_ok(&main, &["config", "user.name", "Reftable Test"]);
+        git_ok(&main, &["config", "user.email", "reftable@example.invalid"]);
+        fs::write(main.join("file.txt"), b"base\n").unwrap();
+        git_ok(&main, &["add", "file.txt"]);
+        git_ok(&main, &["commit", "--quiet", "-m", "initial"]);
+        git2_ok(&main, &["adopt"]);
+
+        let linked = outer.path().join("linked");
+        let added = git2_ok(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "linked-branch",
+                linked.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            String::from_utf8_lossy(&added).contains("adopted worktree"),
+            "{}",
+            String::from_utf8_lossy(&added)
+        );
+        assert_eq!(git2_ok(&linked, &["status", "--porcelain=v1"]), b"");
+        assert_consistent(&linked);
+
+        let removed = git2_ok(&main, &["worktree", "remove", linked.to_str().unwrap()]);
+        assert!(
+            String::from_utf8_lossy(&removed).contains("archived recovery sidecar to"),
+            "{}",
+            String::from_utf8_lossy(&removed)
+        );
+        assert!(!linked.exists());
+        let archives: Vec<_> = fs::read_dir(main.join(".git/git2-archives"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "git2a"))
+            .collect();
+        assert_eq!(archives.len(), 1, "{archives:?}");
+        assert_consistent(&main);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn reftable_worktree_add_crash_rollback_removes_the_created_worktree() {
+    for format in formats() {
+        let outer = tempfile::tempdir().unwrap();
+        let main = outer.path().join("main");
+        git_ok(
+            outer.path(),
+            &[
+                "init",
+                "--quiet",
+                "-b",
+                "main",
+                "--ref-format=reftable",
+                &format!("--object-format={format}"),
+                main.to_str().unwrap(),
+            ],
+        );
+        git_ok(&main, &["config", "user.name", "Reftable Test"]);
+        git_ok(&main, &["config", "user.email", "reftable@example.invalid"]);
+        fs::write(main.join("file.txt"), b"base\n").unwrap();
+        git_ok(&main, &["add", "file.txt"]);
+        git_ok(&main, &["commit", "--quiet", "-m", "initial"]);
+        git2_ok(&main, &["adopt"]);
+
+        let linked = outer.path().join("crashed");
+        let crash = Command::new(env!("CARGO_BIN_EXE_git2"))
+            .args(["worktree", "add", "-b", "crash-branch"])
+            .arg(&linked)
+            .current_dir(&main)
+            .env("GIT2_TEST_FAILPOINT", "abort:after_operation_write")
+            .output()
+            .unwrap();
+        assert!(!crash.status.success());
+        assert!(main.join(".git/git2/pending/delegated").is_file());
+        assert!(linked.exists());
+        assert!(
+            git(&main, &["rev-parse", "refs/heads/crash-branch"])
+                .status
+                .success()
+        );
+
+        git2_ok(&main, &["recover", "--rollback"]);
+        assert!(!linked.exists(), "created worktree survived rollback");
+        assert!(!main.join(".git/git2/pending/delegated").exists());
+        assert!(
+            !git(&main, &["rev-parse", "refs/heads/crash-branch"])
+                .status
+                .success()
+        );
+        assert_consistent(&main);
+    }
 }
