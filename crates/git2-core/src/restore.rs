@@ -1294,6 +1294,28 @@ pub(crate) fn check_nested_git_dir(
     Ok(())
 }
 
+/// Drop worktree removals for paths that an abort or undo must preserve.
+///
+/// These are files created during a stopped operation that were never tracked, mirroring Git's
+/// own `merge --abort`, which leaves untracked resolution artifacts in place.
+pub(crate) fn preserve_untracked_actions(
+    actions: Vec<Action>,
+    kept: &BTreeSet<BString>,
+) -> Vec<Action> {
+    actions
+        .into_iter()
+        .filter(|action| match action {
+            Action::RemoveWorktreeEntry { path, .. } => !kept.contains(path),
+            Action::RemoveEmptyDir { path, .. } => !kept.iter().any(|kept| {
+                kept.len() > path.len()
+                    && kept.as_slice().starts_with(path.as_slice())
+                    && kept.get(path.len()) == Some(&b'/')
+            }),
+            _ => true,
+        })
+        .collect()
+}
+
 pub(crate) fn push_dir_lifecycle_actions(
     actions: &mut Vec<Action>,
     existing_dirs: &BTreeSet<BString>,

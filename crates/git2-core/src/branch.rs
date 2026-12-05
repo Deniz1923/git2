@@ -6,6 +6,7 @@ use bstr::BString;
 
 use crate::commit;
 use crate::object::GitOid;
+use crate::paths::CheckedRoot;
 use crate::recovery::{ContentId, RecoveryStore, View};
 use crate::reflog;
 use crate::refs;
@@ -26,10 +27,20 @@ pub struct BranchEntry {
     pub subject: BString,
 }
 
+/// A detached `HEAD` that belongs to an in-progress rebase or bisect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InProgressHead {
+    /// `rebase-merge/` or `rebase-apply/` is active; the named branch is being rebased.
+    Rebase { branch: Option<BString> },
+    /// `BISECT_LOG` is active; the named branch started the bisect.
+    Bisect { branch: Option<BString> },
+}
+
 /// Summary of local branches and optional detached `HEAD` state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchList {
     pub detached_head: Option<(GitOid, BString)>,
+    pub in_progress_head: Option<InProgressHead>,
     pub branches: Vec<BranchEntry>,
 }
 
@@ -84,10 +95,51 @@ pub fn list(repo: &LocalRepository) -> Result<BranchList> {
         });
     }
 
+    let in_progress_head = if detached_head.is_some() {
+        detect_in_progress_head(&meta)?
+    } else {
+        None
+    };
     Ok(BranchList {
         detached_head,
+        in_progress_head,
         branches,
     })
+}
+
+/// Report Git's `(no branch, rebasing ...)` / `(no branch, bisect started on ...)` state.
+fn detect_in_progress_head(meta: &CheckedRoot) -> Result<Option<InProgressHead>> {
+    for dir in [b"rebase-merge".as_slice(), b"rebase-apply".as_slice()] {
+        if meta.entry_kind(dir)?.is_some() {
+            let mut head_name = dir.to_vec();
+            head_name.extend_from_slice(b"/head-name");
+            return Ok(Some(InProgressHead::Rebase {
+                branch: read_in_progress_branch(meta, &head_name)?,
+            }));
+        }
+    }
+    if meta.entry_kind(b"BISECT_LOG")?.is_some() {
+        return Ok(Some(InProgressHead::Bisect {
+            branch: read_in_progress_branch(meta, b"BISECT_START")?,
+        }));
+    }
+    Ok(None)
+}
+
+fn read_in_progress_branch(meta: &CheckedRoot, name: &[u8]) -> Result<Option<BString>> {
+    let Some(bytes) = meta.read_file_raw(name, crate::recovery::MAX_FIELD_BYTES as u64)? else {
+        return Ok(None);
+    };
+    let trimmed = trim_newline(&bytes);
+    if trimmed.is_empty() || trimmed == b"detached HEAD" {
+        return Ok(None);
+    }
+    let branch = trimmed.strip_prefix(b"refs/heads/").unwrap_or(trimmed);
+    // Git abbreviates a bisect start recorded as a raw object name.
+    if matches!(branch.len(), 40 | 64) && branch.iter().all(u8::is_ascii_hexdigit) {
+        return Ok(Some(BString::from(&branch[..7])));
+    }
+    Ok(Some(BString::from(branch)))
 }
 
 /// Create a new local branch `<name>` at `start_point` (or `HEAD`) without switching to it.

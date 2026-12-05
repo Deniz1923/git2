@@ -7,13 +7,15 @@
 //! whereas any staged entry path, stage, mode, OID, flag, worktree, ref, or
 //! HEAD divergence is refused.
 
+use std::collections::BTreeSet;
+
 use bstr::BString;
 use gix::index::entry::Flags;
 
 use crate::recovery::{
     ContentId, MAX_CAS_BYTES, Operation, OperationKind, RecoveryStore, SHORT_PREFIX_HEX_LEN, View,
 };
-use crate::repository::{LocalRepository, decode_index, validate_index};
+use crate::repository::{LocalRepository, decode_index, decode_index_in, validate_index};
 use crate::restore;
 use crate::transaction::{self, Failpoint, MutationPlan, PseudoState};
 use crate::{DivergedDetails, Error, HorizonDetails, PendingDetails, Result};
@@ -63,7 +65,12 @@ fn plan_with_store(
     store: &RecoveryStore,
     reapply: bool,
     before_plan: impl FnOnce() -> Result<()>,
-) -> Result<(MutationPlan, ContentId, Option<PseudoState>)> {
+) -> Result<(
+    MutationPlan,
+    ContentId,
+    Option<PseudoState>,
+    BTreeSet<BString>,
+)> {
     let head = store.head()?;
     let (live_view_id, live_view) = repo.capture_live_view_readonly(store.policy()?)?;
     let live_index_bytes = repo
@@ -94,7 +101,18 @@ fn plan_with_store(
         .read_pseudo_snapshot(cursor)?
         .map(|bytes| PseudoState::decode(&bytes))
         .transpose()?;
-    let plan = restore::plan_with_store(
+    // A stopped operation may have created untracked files while conflicts were resolved. Undo
+    // keeps them, exactly like `--abort`, instead of deleting data that no view ever tracked.
+    // Redo targets the after-view that already contains them, so it needs no preservation.
+    let mut kept = if reapply || !preserves_conflict_untracked(&operation.kind) {
+        BTreeSet::new()
+    } else {
+        untracked_created_paths(store, &operation)?
+    };
+    if !kept.is_empty() {
+        drop_ignored_in_target(repo, store, operation.before, &mut kept)?;
+    }
+    let mut plan = restore::plan_with_store(
         repo,
         store,
         operation.before,
@@ -102,7 +120,11 @@ fn plan_with_store(
         Some(message.as_bytes()),
     )?
     .require_source(head, live_view_id)?;
-    Ok((plan, cursor, pseudo))
+    if !kept.is_empty() {
+        plan.actions = restore::preserve_untracked_actions(plan.actions, &kept);
+        plan.changes = MutationPlan::changes_for_actions(&plan.actions);
+    }
+    Ok((plan, cursor, pseudo, kept))
 }
 
 /// Undo the latest eligible completed `git2` operation cleanly without failure injection.
@@ -137,8 +159,16 @@ pub(crate) fn apply_for(
     let lock = store.try_lock()?;
     reject_pending(&store)?;
     repo.import_external_changes_locked(&store, &lock)?;
-    let (plan, _cursor, target_pseudo) =
+    let (mut plan, cursor, target_pseudo, kept) =
         plan_with_store(repo, &store, reapply, || hook(Failpoint::BeforeRestorePlan))?;
+    if !kept.is_empty() {
+        // The filtered plan leaves the preserved files on disk, so the post-mutation view is the
+        // original target plus exactly those files. Persist that honest view; otherwise the
+        // transaction runner would reject its own successful result as a target mismatch.
+        let operation = store.read_operation(cursor)?;
+        plan.target_view =
+            target_view_with_preserved(&store, plan.target_view, operation.after, &kept)?;
+    }
     restore::ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
     // Undoing a `submodule add` must also remove the nested worktree that the delegated Git
     // command created. Nested contents are outside recovery views but a leftover populated
@@ -179,6 +209,122 @@ pub(crate) fn apply_for(
         transaction::write_pseudo_state(&repo.meta_root()?, &state, operation)?;
     }
     Ok((operation, plan.target_view, kept_submodule_modules))
+}
+
+/// Only history commands can stop for conflict resolution, where users create scratch files.
+///
+/// Other operations (hooks, restore, switch, reset, clean, stash, ...) own their worktree result:
+/// undo must remove a file they created, so they never take this preservation path.
+fn preserves_conflict_untracked(kind: &OperationKind) -> bool {
+    let OperationKind::Git2(command) = kind else {
+        return false;
+    };
+    let word = command
+        .split(|byte| *byte == b' ')
+        .next()
+        .unwrap_or(command);
+    matches!(
+        word,
+        b"merge" | b"rebase" | b"cherry-pick" | b"revert" | b"pull"
+    )
+}
+
+/// Worktree paths the operation created that were never tracked in either view.
+///
+/// These are resolution artifacts such as a note written while resolving a merge. They are not
+/// part of either index, so undo must leave them in place instead of treating them as removed
+/// tracked state.
+fn untracked_created_paths(
+    store: &RecoveryStore,
+    operation: &Operation,
+) -> Result<BTreeSet<BString>> {
+    let before = store.read_view(operation.before)?;
+    let after = store.read_view(operation.after)?;
+    let before_paths: BTreeSet<&[u8]> = before
+        .files
+        .iter()
+        .map(|file| file.path.as_slice())
+        .collect();
+    let before_tracked = view_tracked_paths(store, &before)?;
+    let after_tracked = view_tracked_paths(store, &after)?;
+    Ok(after
+        .files
+        .iter()
+        .filter(|file| {
+            !before_paths.contains(file.path.as_slice())
+                && !before_tracked.contains(&file.path)
+                && !after_tracked.contains(&file.path)
+        })
+        .map(|file| file.path.clone())
+        .collect())
+}
+
+/// Return a view equal to `target` plus the preserved files copied from `source`.
+fn target_view_with_preserved(
+    store: &RecoveryStore,
+    target: ContentId,
+    source: ContentId,
+    kept: &BTreeSet<BString>,
+) -> Result<ContentId> {
+    let mut view = store.read_view(target)?;
+    let source = store.read_view(source)?;
+    let by_path: std::collections::BTreeMap<&[u8], &crate::recovery::FileRecord> = source
+        .files
+        .iter()
+        .map(|file| (file.path.as_slice(), file))
+        .collect();
+    for path in kept {
+        if let Some(file) = by_path.get(path.as_slice()) {
+            view.files.push((*file).clone());
+        }
+    }
+    view.files.sort_by(|left, right| left.path.cmp(&right.path));
+    store.put_view(&view)
+}
+
+fn view_tracked_paths(store: &RecoveryStore, view: &View) -> Result<BTreeSet<BString>> {
+    Ok(restore::tracked_set(view_index(store, view)?.as_ref()))
+}
+
+fn view_index(store: &RecoveryStore, view: &View) -> Result<Option<gix::index::State>> {
+    let Some(index_id) = view.index else {
+        return Ok(None);
+    };
+    let bytes = store.read_content_bounded(index_id, MAX_CAS_BYTES)?;
+    let index = decode_index_in(&bytes, view.object_format)?;
+    Ok(Some(crate::repository::expand_index_from_view(
+        store, view, &index,
+    )?))
+}
+
+/// Drop preserved files that the target state ignores, because a view of that state would omit
+/// them anyway; the restore planner already keeps such files on disk.
+fn drop_ignored_in_target(
+    repo: &LocalRepository,
+    store: &RecoveryStore,
+    target: ContentId,
+    kept: &mut BTreeSet<BString>,
+) -> Result<()> {
+    let target_view = store.read_view(target)?;
+    let target_index = view_index(store, &target_view)?;
+    let case = if repo.ignore_case() {
+        gix::ignore::glob::pattern::Case::Fold
+    } else {
+        gix::ignore::glob::pattern::Case::Sensitive
+    };
+    let profile = restore::IgnoreProfile::for_target(
+        repo.common_dir(),
+        repo.workdir(),
+        repo.global_excludes_file()?,
+        case,
+        target_index.as_ref(),
+        &target_view,
+        store,
+        store.policy()?,
+        None,
+    )?;
+    kept.retain(|path| !profile.is_ignored(path.as_slice(), false));
+    Ok(())
 }
 
 /// Gitlink paths created by the selected `submodule add` operation, if it is one.

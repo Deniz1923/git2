@@ -290,6 +290,17 @@ pub fn step_pending_with_hook(
     } else {
         &NON_INTERACTIVE_ENV
     };
+    // `git commit` completes the operation, so its after-view is captured immediately afterwards.
+    // Prove the live worktree is capturable first; otherwise Git would create the commit and only
+    // then fail, leaving a committed operation git2 cannot record (for example a nested repository
+    // created while resolving).
+    if git_args
+        .first()
+        .is_some_and(|arg| arg.as_os_str() == OsStr::new("commit"))
+    {
+        let live_repo = crate::repository::LocalRepository::discover_read_only(recovery.workdir())?;
+        live_repo.ensure_worktree_capturable(recovery.store().policy()?)?;
+    }
     let label = format!("git {kind}");
     let outcome =
         transaction::run_delegated_step_with_hook(recovery, kind.as_bytes(), hook, || {

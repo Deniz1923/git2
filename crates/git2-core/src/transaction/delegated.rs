@@ -13,9 +13,9 @@ use super::codec::{
     DelegatedRecord, Failpoint, PseudoFile, PseudoState, RecoveryOutcome, command_matches_kind,
 };
 use super::{
-    ACTIVE_RECORD, Action, CreatedKind, CreatedPath, DELEGATED_RECORD, RecoveryRepository,
-    TxContext, apply_unlocked_action, cleanup_orphan_pending, cleanup_worktree_temps,
-    foreign_lock_error, metadata_spec, rollback_locked_metadata, worktree_temp_name,
+    ACTIVE_RECORD, CreatedKind, CreatedPath, DELEGATED_RECORD, RecoveryRepository, TxContext,
+    apply_unlocked_action, cleanup_orphan_pending, cleanup_worktree_temps, foreign_lock_error,
+    metadata_spec, rollback_locked_metadata, worktree_temp_name,
 };
 use crate::object::ObjectFormat;
 use crate::paths::{CheckedRoot, PathEntryKind};
@@ -583,6 +583,19 @@ pub(super) fn rollback_delegated(
     ensure_no_git_lock_files(&repo.layout())?;
 
     let git_meta = repo.meta_root()?;
+    // Capture every fallible piece of live state before the first mutation below. An explicit
+    // `--abort` must refuse an uncapturable worktree, such as a nested repository created while
+    // resolving, without first removing MERGE_HEAD or restoring the index.
+    let live_tracked = if preserve_untracked {
+        live_index_paths(&git_meta, record.object_format)?
+    } else {
+        BTreeSet::new()
+    };
+    let kept_untracked = if preserve_untracked {
+        untracked_created_files(repo, store, &before_view, &live_tracked)?
+    } else {
+        Vec::new()
+    };
     // The record proves these paths did not exist before the child ran. Validate every one
     // before removing any, so a refusal leaves the whole live state intact.
     let mut worktree_removals = Vec::new();
@@ -641,14 +654,6 @@ pub(super) fn rollback_delegated(
         &metadata_actions,
     )?;
 
-    // Capture the live index before restoring it: this is the only proof of which extra worktree
-    // files were untracked user files rather than files staged by the interrupted command.
-    let live_tracked = if preserve_untracked {
-        live_index_paths(&git_meta, record.object_format)?
-    } else {
-        BTreeSet::new()
-    };
-
     // Restore an uncapturable index before clearing conflict state so normal discovery can plan
     // the rest of the rollback.
     if index_needs_restore(&git_meta, record.object_format)? {
@@ -656,15 +661,6 @@ pub(super) fn rollback_delegated(
     }
     clean_git_in_progress_state(&git_meta)?;
     restore_pseudo_state(&git_meta, &record)?;
-
-    // An explicit `--abort` keeps files the user created while resolving conflicts, matching
-    // Git. Only paths that were untracked in the live index and absent from the before view are
-    // preserved; tracked conflict bytes are still restored exactly.
-    let kept_untracked = if preserve_untracked {
-        untracked_created_files(repo, store, &before_view, &live_tracked)?
-    } else {
-        Vec::new()
-    };
 
     // The planner verifies the live index by its CAS content id. An index written by an
     // interrupted or just-finished delegated child (a bisect checkout, `am` before finalization)
@@ -701,7 +697,13 @@ pub(super) fn rollback_delegated(
     )?;
     crate::restore::ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
 
-    let actions = preserve_kept_actions(plan.actions, &kept_untracked);
+    let actions = crate::restore::preserve_untracked_actions(
+        plan.actions,
+        &kept_untracked
+            .iter()
+            .map(|file| file.path.clone())
+            .collect(),
+    );
     let mut context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, record.tx_id)?;
     for (idx, action) in actions.iter().enumerate() {
         match metadata_spec(store, action)? {
@@ -735,15 +737,16 @@ fn untracked_created_files(
     before_view: &crate::recovery::View,
     tracked: &BTreeSet<BString>,
 ) -> Result<Vec<FileRecord>> {
-    let live_repo = LocalRepository::discover(repo.workdir())?;
-    let (_, live_view) = live_repo.capture_live_view_readonly(store.policy()?)?;
+    // Stay read-only: the operation markers are still present, and the index may still carry
+    // resolve-undo records from a staged conflict resolution.
+    let live_repo = LocalRepository::discover_read_only(repo.workdir())?;
+    let live_files = live_repo.capture_live_files_readonly(store.policy()?)?;
     let before_paths: BTreeSet<&[u8]> = before_view
         .files
         .iter()
         .map(|file| file.path.as_slice())
         .collect();
-    Ok(live_view
-        .files
+    Ok(live_files
         .into_iter()
         .filter(|file| {
             !before_paths.contains(file.path.as_slice()) && !tracked.contains(file.path.as_slice())
@@ -764,22 +767,6 @@ fn live_index_paths(git_meta: &CheckedRoot, format: ObjectFormat) -> Result<BTre
         .iter()
         .map(|entry| BString::from(entry.path(&index).to_vec()))
         .collect())
-}
-
-fn preserve_kept_actions(actions: Vec<Action>, kept: &[FileRecord]) -> Vec<Action> {
-    let kept_paths: BTreeSet<&[u8]> = kept.iter().map(|file| file.path.as_slice()).collect();
-    actions
-        .into_iter()
-        .filter(|action| match action {
-            Action::RemoveWorktreeEntry { path, .. } => !kept_paths.contains(path.as_slice()),
-            Action::RemoveEmptyDir { path, .. } => !kept_paths.iter().any(|kept| {
-                kept.len() > path.len()
-                    && kept.starts_with(path.as_slice())
-                    && kept.get(path.len()) == Some(&b'/')
-            }),
-            _ => true,
-        })
-        .collect()
 }
 
 fn verify_preserved_untracked(

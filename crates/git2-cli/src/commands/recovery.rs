@@ -868,6 +868,7 @@ pub(crate) fn run_sidecar(args: &SidecarArgs) -> anyhow::Result<()> {
             );
         }
         SidecarCommand::Import { archive } => {
+            ensure_no_pending()?;
             let repository = LocalRepository::discover(".")
                 .context("could not open this supported Git repository")?;
             let outcome = sidecar::import(&repository, archive)
