@@ -431,7 +431,7 @@ Implement `rebase -i` as delegated Git with the user's normal sequence/editor pr
 
 **Decision:** Keep views files-shaped and translate only at the live boundaries. Capture synthesizes loose-ref records, HEAD, and the `logs/refs/stash` record from the reftable stack; journal metadata actions read and write the same logical bytes through the stack, so crash resume keeps its rule (logical value equals target: done; equals `expected_before`: apply; otherwise divergence). Each action appends one table under `tables.list.lock`; after a successful append git2 compacts the stack geometrically, skipping silently when Git holds the lock. A reftable view uses view record v4, which records the backend, and restoring across backends is refused. For sparse indexes, capture stores the raw index bytes; one shared helper expands `sdir` entries into skip-worktree file entries for commands, and writes collapse directories outside the cone back into `sdir` entries when `index.sparse = true` (mirroring Git's `ensure_full_index` / `convert_to_sparse`). Trees named by `sdir` entries are retained with the view.
 
-**Consequences:** The rest of git2 is unchanged and both features share the existing proofs. Linked worktrees of reftable repositories, non-cone sparse indexes, and submodule dirty-state in reftable `status` stay unsupported. Git's cache-tree extension is not written, so Git rebuilds it.
+**Consequences:** The rest of git2 is unchanged and both features share the existing proofs. Linked worktrees of reftable repositories and non-cone sparse indexes stay unsupported; in reftable repositories `status` reports a submodule whose `HEAD` moved but not uncommitted changes inside it. Git's cache-tree extension is not written, so Git rebuilds it.
 
 ## Open decisions
 
