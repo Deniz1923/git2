@@ -19,7 +19,7 @@ use rustix::fs::{Mode, OFlags, fsync, openat, renameat};
 
 use crate::commit;
 use crate::object::{Commit, GitOid, ObjectFormat};
-use crate::paths::{CheckedRoot, PathEntryKind};
+use crate::paths::CheckedRoot;
 use crate::refs;
 use crate::repository::LocalRepository;
 use crate::reset::trim_newline;
@@ -215,35 +215,8 @@ pub fn format_line(
     Ok(line)
 }
 
-fn log_exists(root: &CheckedRoot, path: &[u8]) -> Result<bool> {
-    let kind = match root.entry_kind(path) {
-        Ok(kind) => kind,
-        Err(Error::Io(error))
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    };
-    if matches!(kind, None | Some(PathEntryKind::Directory)) {
-        return Ok(false);
-    }
-    match root.read_file_raw(path, MAX_REFLOG_BYTES) {
-        Ok(bytes) => Ok(bytes.is_some()),
-        // A file occupying a parent component means there is no log at this path.
-        Err(Error::Io(error))
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(error) => Err(error),
-    }
+fn log_exists(repo: &LocalRepository, path: &[u8]) -> Result<bool> {
+    Ok(repo.logical_metadata(path)?.is_some())
 }
 
 /// Build the append action for a single reflog, honoring `core.logAllRefUpdates`.
@@ -263,9 +236,11 @@ pub fn append_action_for_ref(
     message: &[u8],
     committer: &crate::object::Signature,
 ) -> Result<Option<Action>> {
+    if refs::is_pseudo_ref(ref_name) {
+        return Ok(None);
+    }
     let path = log_path_for_ref(ref_name)?;
-    let root = repo.meta_root()?;
-    let exists = log_exists(&root, path.as_slice())?;
+    let exists = log_exists(repo, path.as_slice())?;
     if !ReflogPolicy::from_repo(repo)?.allows(ref_name, exists) {
         return Ok(None);
     }
@@ -370,9 +345,8 @@ pub fn rename_actions(
 ) -> Result<Vec<Action>> {
     let old_path = log_path_for_ref(old_ref)?;
     let new_path = log_path_for_ref(new_ref)?;
-    let root = repo.meta_root()?;
-    let source_exists = log_exists(&root, old_path.as_slice())?;
-    let destination_exists = log_exists(&root, new_path.as_slice())?;
+    let source_exists = log_exists(repo, old_path.as_slice())?;
+    let destination_exists = log_exists(repo, new_path.as_slice())?;
     if !ReflogPolicy::from_repo(repo)?.allows(new_ref, source_exists || destination_exists) {
         return Ok(Vec::new());
     }
@@ -393,9 +367,11 @@ pub fn rename_actions(
 ///
 /// Returns an error if the ref name is unsupported.
 pub fn remove_action_for_ref(repo: &LocalRepository, ref_name: &[u8]) -> Result<Option<Action>> {
+    if refs::is_pseudo_ref(ref_name) {
+        return Ok(None);
+    }
     let path = log_path_for_ref(ref_name)?;
-    let root = repo.meta_root()?;
-    if !log_exists(&root, path.as_slice())? {
+    if !log_exists(repo, path.as_slice())? {
         return Ok(None);
     }
     Ok(Some(Action::RemoveReflog { path }))

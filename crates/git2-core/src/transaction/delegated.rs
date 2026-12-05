@@ -20,8 +20,8 @@ use super::{
 use crate::object::ObjectFormat;
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::recovery::{
-    ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_FIELD_BYTES, MAX_OPERATION_BYTES,
-    Operation, OperationKind, RecoveryStore,
+    ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_OPERATION_BYTES, Operation, OperationKind,
+    RecoveryStore,
 };
 use crate::repository::{
     GitLayout, LocalRepository, current_timestamp_seconds, decode_index_in, known_cas_for_view,
@@ -67,9 +67,17 @@ const PSEUDO_STATE_FILES: [&[u8]; 12] = [
 ///
 /// Every file is optional; a present-but-unsafe entry is refused before the pending record
 /// exists, so no Git state has been touched when this fails.
-pub(crate) fn capture_pseudo_state(git_meta: &CheckedRoot) -> Result<PseudoState> {
+pub(crate) fn capture_pseudo_state(
+    git_meta: &CheckedRoot,
+    ref_storage: crate::recovery::RefStorage,
+) -> Result<PseudoState> {
     let mut files = Vec::with_capacity(PSEUDO_STATE_FILES.len());
     for name in PSEUDO_STATE_FILES {
+        // ORIG_HEAD is a reftable record in a reftable repository; the captured view restores it
+        // through the stack, so a duplicate raw file must never be created.
+        if ref_storage == crate::recovery::RefStorage::Reftable && name == b"ORIG_HEAD" {
+            continue;
+        }
         files.push(PseudoFile {
             name: BString::from(name),
             bytes: git_meta
@@ -103,7 +111,7 @@ pub(crate) fn run_delegated_with_hook(
     let before_view = store.current_view()?;
     let before = store.read_view(before_view)?;
     let known_cas = known_cas_for_view(&before);
-    let pseudo_state = capture_pseudo_state(&repo.meta_root()?)?;
+    let pseudo_state = capture_pseudo_state(&repo.meta_root()?, repo.ref_storage())?;
     let timestamp_seconds = current_timestamp_seconds();
 
     let mut tx_input = Vec::new();
@@ -528,6 +536,7 @@ fn finish_delegated(
     normalize_delegated_index(&git_meta, record.tx_id, record.object_format)?;
     let live_repo = LocalRepository::discover(repo.workdir())?;
     let before = store.read_view(record.before_view)?;
+    live_repo.ensure_view_ref_storage(&before)?;
     let known = known_cas_for_view(&before);
     let after_view = live_repo.capture_and_persist_view_with_known(store, &known)?;
     if after_view == record.before_view {
@@ -578,6 +587,14 @@ pub(super) fn rollback_delegated(
     }
     let policy = store.policy()?;
     let before_view = store.read_view(record.before_view)?;
+    if before_view.ref_storage != repo.ref_storage() {
+        return Err(Error::UnsupportedRepository(format!(
+            "cannot restore a {:?} reference view into a {:?} repository; \
+             `git refs migrate` changed the reference backend",
+            before_view.ref_storage,
+            repo.ref_storage()
+        )));
+    }
     crate::restore::verify_target_view(store, &before_view, policy)?;
 
     ensure_no_git_lock_files(&repo.layout())?;
@@ -619,11 +636,9 @@ pub(super) fn rollback_delegated(
     // Conflict state can prevent discovery, but ref checks must precede any rollback writes.
     let live_metadata = crate::recovery::View {
         object_format: record.object_format,
-        head: git_meta
-            .read_file_raw(b"HEAD", MAX_FIELD_BYTES as u64)?
-            .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?
-            .into(),
-        refs: crate::repository::capture_refs(&repo.layout())?,
+        ref_storage: repo.ref_storage(),
+        head: repo.logical_head_bytes()?,
+        refs: crate::repository::capture_refs(&repo.layout(), repo.ref_storage())?,
         index: None,
         files: Vec::new(),
         retained_objects: Vec::new(),
@@ -655,7 +670,7 @@ pub(super) fn rollback_delegated(
         restore_index_from_view(&git_meta, store, &before_view, record.tx_id)?;
     }
     clean_git_in_progress_state(&git_meta)?;
-    restore_pseudo_state(&git_meta, &record)?;
+    restore_pseudo_state(&git_meta, &record, repo.ref_storage())?;
 
     // An explicit `--abort` keeps files the user created while resolving conflicts, matching
     // Git. Only paths that were untracked in the live index and absent from the before view are
@@ -702,7 +717,15 @@ pub(super) fn rollback_delegated(
     crate::restore::ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
 
     let actions = preserve_kept_actions(plan.actions, &kept_untracked);
-    let mut context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, record.tx_id)?;
+    let mut context = TxContext::new(
+        &repo.layout(),
+        repo.workdir(),
+        store,
+        policy,
+        record.tx_id,
+        record.object_format,
+        repo.ref_storage(),
+    )?;
     for (idx, action) in actions.iter().enumerate() {
         match metadata_spec(store, action)? {
             Some(spec) => rollback_locked_metadata(&context, idx, &spec)?,
@@ -862,6 +885,11 @@ pub(super) fn ensure_no_git_lock_files(layout: &GitLayout) -> Result<()> {
             return Err(foreign_lock_error(name));
         }
     }
+    if git_meta.entry_kind(b"reftable")?.is_some()
+        && git_meta.entry_kind(b"reftable/tables.list.lock")?.is_some()
+    {
+        return Err(foreign_lock_error(b"reftable/tables.list.lock"));
+    }
     ensure_no_git_lock_files_in(&git_meta, b"refs")?;
     if layout.is_linked() {
         let common = CheckedRoot::open(layout.common_dir())?;
@@ -960,17 +988,25 @@ pub(super) fn restore_index_from_view(
 /// Restore the pseudo-state files that Git may have overwritten or created during delegation.
 ///
 /// Captured bytes are written back atomically; a file absent before the command is removed.
-fn restore_pseudo_state(git_meta: &CheckedRoot, record: &DelegatedRecord) -> Result<()> {
-    write_pseudo_state(git_meta, &record.pseudo_state, record.tx_id)
+fn restore_pseudo_state(
+    git_meta: &CheckedRoot,
+    record: &DelegatedRecord,
+    ref_storage: crate::recovery::RefStorage,
+) -> Result<()> {
+    write_pseudo_state(git_meta, &record.pseudo_state, record.tx_id, ref_storage)
 }
 
 pub(crate) fn write_pseudo_state(
     git_meta: &CheckedRoot,
     state: &PseudoState,
     tx_id: ContentId,
+    ref_storage: crate::recovery::RefStorage,
 ) -> Result<()> {
     for (idx, file) in state.files.iter().enumerate() {
         let path = file.name.as_slice();
+        if ref_storage == crate::recovery::RefStorage::Reftable && path == b"ORIG_HEAD" {
+            continue;
+        }
         match &file.bytes {
             Some(bytes) => {
                 if git_meta

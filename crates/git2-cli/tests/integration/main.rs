@@ -56,6 +56,8 @@ mod rebase_interactive_cli;
 mod recovery_ux_cli;
 #[cfg(unix)]
 mod reflog_cli;
+#[cfg(all(unix, debug_assertions))]
+mod reftable_cli;
 #[cfg(unix)]
 mod release_readiness;
 #[cfg(all(unix, debug_assertions))]

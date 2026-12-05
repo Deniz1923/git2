@@ -25,7 +25,7 @@ use crate::pathspec::{Pathspec, looks_like_pathspec, resolve_literal_args};
 use crate::recovery::{FileKind, MAX_CAS_BYTES};
 use crate::refs;
 use crate::repository::{LocalRepository, decode_index_in};
-use crate::reset::{resolve_ref_chain, trim_newline};
+use crate::reset::trim_newline;
 use crate::retention::MAX_OBJECT_BYTES;
 use crate::stage::{RepoFilter, worktree_mode};
 use crate::store::{BoundedReader, ObjectStore};
@@ -2202,9 +2202,9 @@ fn collect_sides(
         }
     } else if options.staged {
         if ids_only {
-            head_tree_ids(meta, reader, specs, &mut attributes)?
+            head_tree_ids(repo, reader, specs, &mut attributes)?
         } else {
-            head_tree(meta, reader, specs, &mut attributes)?
+            head_tree(repo, reader, specs, &mut attributes)?
         }
     } else if ids_only {
         index_side_ids(reader, &index, specs, &mut attributes)?
@@ -2483,36 +2483,34 @@ fn read_worktree_entry(
 }
 
 pub(crate) fn head_tree(
-    meta: &CheckedRoot,
+    repo: &LocalRepository,
     reader: &mut BoundedReader,
     specs: &Pathspec,
     attributes: &mut AttrResolver<'_>,
 ) -> Result<Side> {
-    head_tree_inner(meta, reader, specs, attributes, true)
+    head_tree_inner(repo, reader, specs, attributes, true)
 }
 
 pub(crate) fn head_tree_ids(
-    meta: &CheckedRoot,
+    repo: &LocalRepository,
     reader: &mut BoundedReader,
     specs: &Pathspec,
     attributes: &mut AttrResolver<'_>,
 ) -> Result<Side> {
-    head_tree_inner(meta, reader, specs, attributes, false)
+    head_tree_inner(repo, reader, specs, attributes, false)
 }
 
 fn head_tree_inner(
-    meta: &CheckedRoot,
+    repo: &LocalRepository,
     reader: &mut BoundedReader,
     specs: &Pathspec,
     attributes: &mut AttrResolver<'_>,
     load: bool,
 ) -> Result<Side> {
-    let raw = meta
-        .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
-        .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
-    let trimmed = trim_newline(&raw);
+    let view = repo.live_ref_view()?;
+    let trimmed = trim_newline(view.head.as_slice());
     let oid = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
-        let (_, resolved) = resolve_ref_chain(meta, target, reader.format())?;
+        let (_, resolved) = refs::resolve_view_ref(&view, target)?;
         match resolved {
             Some(oid) => oid,
             None => return Ok(Side::new()),

@@ -1051,6 +1051,7 @@ pub(crate) fn capture_newly_unignored_files(
         files: target_files.values().cloned().collect(),
         retained_objects: live_view.retained_objects.clone(),
         object_format: live_view.object_format,
+        ref_storage: live_view.ref_storage,
     };
     let target_profile = IgnoreProfile::for_target(
         repo.common_dir(),

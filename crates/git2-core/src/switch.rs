@@ -152,7 +152,6 @@ pub fn apply_with_options_with_hook(
     let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
 
-    let meta = repo.meta_root()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let old_commit = refs::resolve_revision_oid_with_reader(repo, &mut reader, "HEAD", true)
@@ -173,7 +172,7 @@ pub fn apply_with_options_with_hook(
         return finish_switch(outcome, repo, options, old_commit);
     }
 
-    let source_tree = read_current_head_tree(&meta, &mut reader, &live_view)?;
+    let source_tree = read_current_head_tree(&mut reader, &live_view)?;
     let (target_head_tree, target_tree) = read_commit_tree(&mut reader, resolved.target_commit)?;
     let known_cas = known_cas_for_view(&live_view);
 
@@ -327,6 +326,7 @@ fn build_switch_plan(
         prepared.target_index_bytes.as_deref(),
         prepared.target_files,
         prepared.cas_writes,
+        live_view.ref_storage,
     )?;
     Ok((actions, view_id))
 }
@@ -495,13 +495,12 @@ fn resolve_switch_target(
 }
 
 fn read_current_head_tree(
-    meta: &CheckedRoot,
     reader: &mut BoundedReader,
     live_view: &View,
 ) -> Result<BTreeMap<BString, (SwitchEntryKind, GitOid)>> {
     let trimmed = trim_newline(live_view.head.as_slice());
     let head_commit = if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = crate::reset::resolve_ref_chain(meta, target_ref, live_view.object_format)?;
+        let (_, oid) = refs::resolve_view_ref(live_view, target_ref)?;
         match oid {
             Some(oid) => refs::peel_to_commit(reader, oid)?,
             None => return Ok(BTreeMap::new()),

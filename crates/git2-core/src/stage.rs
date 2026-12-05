@@ -1184,6 +1184,7 @@ pub(crate) fn persist_view_with_blobs(
         files: files.to_vec(),
         retained_objects,
         object_format: objects.object_format(),
+        ref_storage: live_view.ref_storage,
     };
     store.put_view(&view)
 }

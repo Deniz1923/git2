@@ -75,6 +75,7 @@ fn view_for(content: ContentId, retained: Option<(GitOid, ContentId)>) -> View {
             content,
         }],
         object_format: ObjectFormat::Sha1,
+        ref_storage: git2_core::recovery::RefStorage::Files,
         retained_objects: retained
             .map(|(oid, content)| vec![RetainedObject { oid, content }])
             .unwrap_or_default(),

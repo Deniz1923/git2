@@ -13,8 +13,7 @@ use crate::repository::LocalRepository;
 ///
 /// Returns an error if the repository metadata cannot be read.
 pub fn local_branch_exists(repo: &LocalRepository, name: &str) -> Result<bool> {
-    let meta = repo.meta_root()?;
-    let branches = refs::read_refs_with_prefix(&meta, b"refs/heads/", repo.object_format())?;
+    let branches = refs::read_refs_with_prefix(repo, b"refs/heads/")?;
     Ok(branches
         .keys()
         .any(|branch| branch.as_slice() == name.as_bytes()))
@@ -29,8 +28,7 @@ pub fn local_branch_exists(repo: &LocalRepository, name: &str) -> Result<bool> {
 ///
 /// Returns an error if the repository metadata cannot be read or a ref is malformed.
 pub fn remote_tracking_matches(repo: &LocalRepository, name: &str) -> Result<Vec<String>> {
-    let meta = repo.meta_root()?;
-    let remotes = refs::read_refs_with_prefix(&meta, b"refs/remotes/", repo.object_format())?;
+    let remotes = refs::read_refs_with_prefix(repo, b"refs/remotes/")?;
     let suffix = format!("/{name}");
     let mut matches = Vec::new();
     for remote in remotes.keys() {
@@ -51,7 +49,7 @@ pub fn remote_tracking_matches(repo: &LocalRepository, name: &str) -> Result<Vec
 ///
 /// Returns an error if `HEAD` exists but cannot be read.
 pub fn current_branch_name(repo: &LocalRepository) -> Result<Option<String>> {
-    let bytes = std::fs::read(repo.git_dir().join("HEAD"))?;
+    let bytes = repo.logical_head_bytes()?;
     let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     let Some(target) = trimmed.strip_prefix(b"ref: refs/heads/") else {
         return Ok(None);
@@ -66,11 +64,8 @@ pub fn current_branch_name(repo: &LocalRepository) -> Result<Option<String>> {
 ///
 /// Returns an error if the HEAD reflog exists but cannot be read.
 pub fn previous_branch_name(repo: &LocalRepository) -> Result<Option<String>> {
-    let path = repo.git_dir().join("logs").join("HEAD");
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(bytes) = repo.logical_metadata(b"logs/HEAD")? else {
+        return Ok(None);
     };
     for line in bytes.split(|&byte| byte == b'\n').rev() {
         let Some(tab) = line.iter().position(|&byte| byte == b'\t') else {

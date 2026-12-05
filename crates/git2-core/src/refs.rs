@@ -6,7 +6,7 @@ use std::io;
 use bstr::{BString, ByteSlice};
 
 use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tag};
-use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
+use crate::paths::{PathEntryKind, checked_split};
 use crate::recovery::{MAX_CAS_BYTES, View};
 use crate::repository::LocalRepository;
 use crate::reset::{resolve_ref_chain, trim_newline};
@@ -25,6 +25,15 @@ pub(crate) struct ViewRefLookup {
     pub(crate) loose_bytes: Option<BString>,
     pub(crate) packed_oid: Option<GitOid>,
     pub(crate) resolved_oid: Option<GitOid>,
+}
+
+/// Return true for Git's uppercase pseudo-refs (`ORIG_HEAD`, `FETCH_HEAD`, `MERGE_HEAD`, ...).
+pub(crate) fn is_pseudo_ref(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name != b"HEAD"
+        && name
+            .iter()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_')
 }
 
 /// Validate a short branch or tag name and return its canonical `refs/<kind>/<name>` path.
@@ -105,6 +114,29 @@ pub(crate) fn lookup_ref_in_view(view: &View, full_ref: &[u8]) -> Result<ViewRef
     })
 }
 
+/// Follow symbolic refs in `view` from `target_ref` and return the final ref name and object.
+pub(crate) fn resolve_view_ref(
+    view: &View,
+    target_ref: &[u8],
+) -> Result<(BString, Option<GitOid>)> {
+    let (_, loose) = split_refs(&view.refs);
+    let mut current = BString::from(target_ref);
+    for _ in 0..MAX_SYMREF_HOPS {
+        let lookup = lookup_ref_in_view(view, current.as_slice())?;
+        if let Some(raw) = loose.get(current.as_bstr()) {
+            let trimmed = trim_newline(raw.as_slice());
+            if let Some(next) = trimmed.strip_prefix(b"ref: ") {
+                current = BString::from(next);
+                continue;
+            }
+        }
+        return Ok((current, lookup.resolved_oid));
+    }
+    Err(Error::UnsupportedRepository(
+        "symbolic reference exceeds maximum indirection depth".to_owned(),
+    ))
+}
+
 /// Return the resolved symbolic ref path (`refs/...`) of `view.head`, or `None` when detached.
 pub(crate) fn view_head_target_ref(view: &View) -> Result<Option<BString>> {
     let trimmed = trim_newline(view.head.as_slice());
@@ -150,13 +182,29 @@ pub(crate) fn find_loose_symrefs_targeting(view: &View, target_ref: &[u8]) -> Ve
     callers
 }
 
-/// Read all refs under `prefix` (e.g. `b"refs/heads/"`) from `packed-refs` and loose files.
+/// Read all refs under `prefix` (e.g. `b"refs/heads/"`) from the repository's ref backend.
 pub(crate) fn read_refs_with_prefix(
-    meta: &CheckedRoot,
+    repo: &LocalRepository,
     prefix: &[u8],
-    format: ObjectFormat,
 ) -> Result<BTreeMap<BString, GitOid>> {
+    let format = repo.object_format();
+    let meta = repo.meta_root()?;
     let mut out = BTreeMap::new();
+    if repo.ref_storage() == crate::recovery::RefStorage::Reftable {
+        let view = repo.live_ref_view()?;
+        for (name, _) in &view.refs {
+            if name.as_slice() == b"logs/refs/stash" || name.as_slice() == b"packed-refs" {
+                continue;
+            }
+            let Some(short) = name.as_slice().strip_prefix(prefix) else {
+                continue;
+            };
+            if let Some(oid) = lookup_ref_in_view(&view, name.as_slice())?.resolved_oid {
+                out.insert(BString::from(short), oid);
+            }
+        }
+        return Ok(out);
+    }
     if let Some(packed) = meta.read_file_raw(b"packed-refs", MAX_CAS_BYTES as u64)? {
         for entry in gix::refs::packed::Iter::new(&packed, format.to_gix()).map_err(|error| {
             Error::UnsupportedRepository(format!("invalid packed-refs: {error}"))
@@ -190,7 +238,7 @@ pub(crate) fn read_refs_with_prefix(
                     if name.ends_with(b".lock") {
                         continue;
                     }
-                    let (_, oid) = resolve_ref_chain(meta, rel.as_slice(), format)?;
+                    let (_, oid) = resolve_ref_chain(&meta, rel.as_slice(), format)?;
                     if let (Some(short), Some(oid)) = (rel.strip_prefix(prefix), oid) {
                         out.insert(BString::from(short), oid);
                     }
@@ -548,15 +596,32 @@ fn gix_kind_name(kind: gix::object::Kind) -> &'static str {
 }
 
 fn revision_error(repo: &LocalRepository, rev: &str, error: impl std::fmt::Display) -> Error {
-    if looks_like_head(rev)
-        && let Ok(head) = repo.inner.head()
-        && head.is_unborn()
-        && let Some(name) = head.referent_name()
-    {
-        return Error::UnsupportedRepository(format!(
-            "current branch {} does not have any commits yet",
-            String::from_utf8_lossy(name.as_bstr().as_ref())
-        ));
+    if looks_like_head(rev) {
+        let unborn = if repo.ref_storage() == crate::recovery::RefStorage::Reftable {
+            repo.live_ref_view().ok().and_then(|view| {
+                let trimmed = trim_newline(view.head.as_slice());
+                let target = trimmed.strip_prefix(b"ref: ")?;
+                match resolve_view_ref(&view, target) {
+                    Ok((_, None)) => Some(BString::from(target)),
+                    _ => None,
+                }
+            })
+        } else {
+            repo.inner.head().ok().and_then(|head| {
+                if head.is_unborn() {
+                    head.referent_name()
+                        .map(|name| BString::from(name.as_bstr().as_bytes().to_vec()))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(name) = unborn {
+            return Error::UnsupportedRepository(format!(
+                "current branch {} does not have any commits yet",
+                String::from_utf8_lossy(name.as_slice())
+            ));
+        }
     }
     Error::UnsupportedRepository(format!("unknown revision {rev:?}: {error}"))
 }
@@ -579,18 +644,8 @@ fn refuse_ambiguous_short_name(repo: &LocalRepository, rev: &str) -> Result<()> 
     }
     let branch = format!("refs/heads/{anchor}");
     let tag = format!("refs/tags/{anchor}");
-    let branch_exists = repo
-        .inner
-        .try_find_reference(branch.as_str())
-        .ok()
-        .flatten()
-        .is_some();
-    let tag_exists = repo
-        .inner
-        .try_find_reference(tag.as_str())
-        .ok()
-        .flatten()
-        .is_some();
+    let branch_exists = repo_ref_exists(repo, &branch)?;
+    let tag_exists = repo_ref_exists(repo, &tag)?;
     if branch_exists && tag_exists {
         return Err(Error::UnsupportedRepository(format!(
             "ambiguous revision {anchor:?} matches both a branch and a tag"
@@ -651,11 +706,133 @@ fn prepare_revision_expression(repo: &LocalRepository, rev: &str) -> Result<Stri
 }
 
 fn prepare_revision_anchor(repo: &LocalRepository, rev: &str) -> Result<String> {
+    if repo.ref_storage() == crate::recovery::RefStorage::Reftable
+        && let Some(rewritten) = prepare_reftable_anchor(repo, rev)?
+    {
+        return Ok(rewritten);
+    }
     let expanded = expand_abbreviated_anchor(repo, rev)?;
     if expanded.is_none() {
         refuse_ambiguous_short_name(repo, rev)?;
     }
     Ok(expanded.unwrap_or_else(|| rev.to_owned()))
+}
+
+/// Resolve a ref or reflog selector in a reftable repository before gix sees it, because gix
+/// cannot read the reftable stack. Object syntax and suffix navigation stay with gix.
+fn prepare_reftable_anchor(repo: &LocalRepository, rev: &str) -> Result<Option<String>> {
+    let (prefix, rest) = match rev.strip_prefix('^') {
+        Some(rest) => ("^", rest),
+        None => ("", rev),
+    };
+    if rest.starts_with(':') {
+        return Ok(None);
+    }
+    let (anchor, suffix) = split_reflog_selector(rest);
+    if anchor.is_empty() && !suffix.starts_with("@{") {
+        return Ok(None);
+    }
+    if is_full_oid(anchor, repo.object_format()) {
+        return Ok(None);
+    }
+    if let Some(selector) = suffix
+        .strip_prefix("@{")
+        .and_then(|tail| tail.strip_suffix('}'))
+    {
+        let Some(index) = selector.parse::<usize>().ok() else {
+            return Ok(None);
+        };
+        let base = if anchor.is_empty() { "HEAD" } else { anchor };
+        let Some((refname, _)) = reftable_named_ref(repo, base)? else {
+            return Err(Error::UnsupportedRepository(format!(
+                "reflog for {base:?} does not exist"
+            )));
+        };
+        let stack = crate::reftable::read_stack(repo.common_dir())?;
+        let Some(entries) = stack.logs.get(refname.as_slice()) else {
+            return Err(Error::UnsupportedRepository(format!(
+                "reflog for {base:?} does not exist"
+            )));
+        };
+        let Some(entry) = entries.get(index) else {
+            return Err(Error::UnsupportedRepository(format!(
+                "{base}@{{{index}}} is not a valid reflog entry"
+            )));
+        };
+        let oid = match &entry.value {
+            crate::reftable::LogValue::Update { new_oid, .. } => *new_oid,
+            crate::reftable::LogValue::Deletion => {
+                return Err(Error::UnsupportedRepository(format!(
+                    "{base}@{{{index}}} is a deleted reflog entry"
+                )));
+            }
+        };
+        return Ok(Some(format!(
+            "{prefix}{oid}{}",
+            &rest[anchor.len() + suffix.len()..]
+        )));
+    }
+    if !suffix.is_empty() {
+        // Preserve `//` navigation suffixes; only plain ref names are rewritten.
+        if !suffix.starts_with('~') && !suffix.starts_with('^') && !suffix.starts_with(':') {
+            return Ok(None);
+        }
+    }
+    let Some((_, oid)) = reftable_named_ref(repo, anchor)? else {
+        return Ok(None);
+    };
+    let tail = &rest[anchor.len()..];
+    Ok(Some(format!("{prefix}{oid}{tail}")))
+}
+
+/// Split `name` from a trailing `@{...}` selector.
+fn split_reflog_selector(text: &str) -> (&str, &str) {
+    if let Some(open) = text.find("@{")
+        && text.ends_with('}')
+    {
+        return (&text[..open], &text[open..]);
+    }
+    if let Some(position) = text.find(['~', '^', ':']) {
+        return (&text[..position], &text[position..]);
+    }
+    (text, "")
+}
+
+fn reftable_named_ref(repo: &LocalRepository, anchor: &str) -> Result<Option<(BString, GitOid)>> {
+    let view = repo.live_ref_view()?;
+    if anchor == "HEAD" || anchor == "@" {
+        let trimmed = trim_newline(view.head.as_slice());
+        if let Some(target) = trimmed.strip_prefix(b"ref: ") {
+            let (name, oid) = resolve_view_ref(&view, target)?;
+            return Ok(oid.map(|oid| (name, oid)));
+        }
+        return Ok(Some((BString::from("HEAD"), GitOid::from_hex(trimmed)?)));
+    }
+    let candidates: Vec<String> = vec![
+        anchor.to_owned(),
+        format!("refs/{anchor}"),
+        format!("refs/tags/{anchor}"),
+        format!("refs/heads/{anchor}"),
+        format!("refs/remotes/{anchor}"),
+        format!("refs/remotes/{anchor}/HEAD"),
+    ];
+    for candidate in candidates {
+        let (name, oid) = resolve_view_ref(&view, candidate.as_bytes())?;
+        if let Some(oid) = oid {
+            return Ok(Some((name, oid)));
+        }
+    }
+    Ok(None)
+}
+
+fn repo_ref_exists(repo: &LocalRepository, name: &str) -> Result<bool> {
+    if repo.ref_storage() == crate::recovery::RefStorage::Reftable {
+        let view = repo.live_ref_view()?;
+        return Ok(lookup_ref_in_view(&view, name.as_bytes())?
+            .resolved_oid
+            .is_some());
+    }
+    Ok(repo.inner.try_find_reference(name).ok().flatten().is_some())
 }
 
 /// Find a top-level `..`/`...` range separator. Dots inside `@{...}`/`^{...}` (including
@@ -694,13 +871,9 @@ fn anchor_names_ref(repo: &LocalRepository, anchor: &str) -> bool {
         format!("refs/remotes/{anchor}"),
         format!("refs/remotes/{anchor}/HEAD"),
     ];
-    candidates.iter().any(|name| {
-        repo.inner
-            .try_find_reference(name.as_str())
-            .ok()
-            .flatten()
-            .is_some()
-    })
+    candidates
+        .iter()
+        .any(|name| repo_ref_exists(repo, name).unwrap_or(false))
 }
 
 /// gix infers an abbreviated OID's hash kind from its length, which cannot represent a SHA-256

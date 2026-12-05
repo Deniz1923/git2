@@ -152,6 +152,7 @@ pub fn apply_with_hook(
         prepared.target_index_bytes.as_deref(),
         prepared.target_files,
         prepared.cas_writes,
+        live_view.ref_storage,
     )?;
 
     let changes = MutationPlan::changes_for_actions(&actions);
@@ -1272,6 +1273,7 @@ pub(crate) fn persist_target_view(
     index_bytes: Option<&[u8]>,
     mut files: Vec<FileRecord>,
     cas_writes: Vec<Vec<u8>>,
+    ref_storage: crate::recovery::RefStorage,
 ) -> Result<ContentId> {
     files.sort_by(|left, right| left.path.cmp(&right.path));
     for payload in cas_writes {
@@ -1309,6 +1311,7 @@ pub(crate) fn persist_target_view(
         files,
         retained_objects,
         object_format: objects.object_format(),
+        ref_storage,
     };
     store.put_view(&view)
 }

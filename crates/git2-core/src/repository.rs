@@ -16,7 +16,8 @@ use crate::object::{GitOid, ObjectFormat, ObjectKind, Tree, TreeMode};
 use crate::paths::{CheckedRoot, EntryCapture, PathEntryKind};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_FIELD_BYTES, Operation,
-    OperationKind, RecoveryLock, RecoveryStore, View, check_view_size, validate_operation_message,
+    OperationKind, RecoveryLock, RecoveryStore, RefStorage, View, check_view_size,
+    validate_operation_message,
 };
 use crate::retention::{self, Root};
 use crate::statcache::StatCache;
@@ -307,6 +308,7 @@ pub struct LocalRepository {
     common_dir: PathBuf,
     workdir: PathBuf,
     format: ObjectFormat,
+    ref_storage: RefStorage,
 }
 
 /// A repository handle restricted to read-only commands.
@@ -446,11 +448,6 @@ impl LocalRepository {
                 )));
             }
         }
-        if common_dir.join("reftable").exists() {
-            return Err(Error::UnsupportedRepository(
-                "only file-backed references are supported".to_owned(),
-            ));
-        }
         if common_dir
             .join("objects")
             .join("info")
@@ -467,6 +464,35 @@ impl LocalRepository {
             ));
         }
         let config = inner.config_snapshot();
+        let ref_storage = match config.string("extensions.refstorage") {
+            None => RefStorage::Files,
+            Some(value) if value.eq_ignore_ascii_case(b"files") => RefStorage::Files,
+            Some(value) if value.eq_ignore_ascii_case(b"reftable") => RefStorage::Reftable,
+            Some(value) => {
+                return Err(Error::UnsupportedRepository(format!(
+                    "extensions.refStorage = {:?} is not supported (expected files or reftable)",
+                    String::from_utf8_lossy(value.as_ref())
+                )));
+            }
+        };
+        if ref_storage == RefStorage::Reftable {
+            if common_dir != git_dir {
+                return Err(Error::UnsupportedRepository(
+                    "linked worktrees of a reftable repository are not supported".to_owned(),
+                ));
+            }
+            let stack = crate::reftable::read_stack(&common_dir)?;
+            if !stack.tables.is_empty() && stack.format != format {
+                return Err(Error::UnsupportedRepository(format!(
+                    "the reftable stack uses the {} object format but the repository uses {format}",
+                    stack.format
+                )));
+            }
+        } else if common_dir.join("reftable").exists() {
+            return Err(Error::UnsupportedRepository(
+                "a reftable directory exists but extensions.refStorage is not reftable".to_owned(),
+            ));
+        }
         if has_promisor_pack(&common_dir)?
             || has_promisor_remote(&config, &inner)
             || config.string("extensions.partialClone").is_some()
@@ -529,6 +555,7 @@ impl LocalRepository {
                 common_dir,
                 workdir,
                 format,
+                ref_storage,
             },
             unmerged,
         ))
@@ -538,6 +565,134 @@ impl LocalRepository {
     #[must_use]
     pub fn object_format(&self) -> ObjectFormat {
         self.format
+    }
+
+    /// Return the reference backend this repository uses.
+    #[must_use]
+    pub fn ref_storage(&self) -> RefStorage {
+        self.ref_storage
+    }
+
+    /// Read the current `HEAD` bytes as a files-backend repository would store them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the reftable stack cannot be read or `HEAD` is missing.
+    pub(crate) fn logical_head_bytes(&self) -> Result<BString> {
+        match self.ref_storage {
+            RefStorage::Files => read_metadata(&self.meta_root()?, b"HEAD", MAX_FIELD_BYTES)?
+                .map(BString::from)
+                .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned())),
+            RefStorage::Reftable => {
+                let stack = crate::reftable::read_stack(&self.common_dir)?;
+                crate::reftable::synthesize_head(&stack)
+                    .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))
+            }
+        }
+    }
+
+    /// Read a logical metadata file (`HEAD`, `refs/...`, `logs/...`, or `packed-refs`) through the
+    /// repository's reference backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the metadata cannot be read or the reftable stack is corrupt.
+    pub(crate) fn logical_metadata(&self, path: &[u8]) -> Result<Option<Vec<u8>>> {
+        if self.ref_storage == RefStorage::Files {
+            let root = self.meta_root()?;
+            let kind = match root.entry_kind(path) {
+                Ok(kind) => kind,
+                Err(Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            // Directories and missing parents mean this logical ref/log path does not exist.
+            if !matches!(
+                kind,
+                Some(PathEntryKind::Regular | PathEntryKind::Executable)
+            ) {
+                return Ok(None);
+            }
+            return read_metadata(&root, path, MAX_CAS_BYTES);
+        }
+        let stack = crate::reftable::read_stack(&self.common_dir)?;
+        if path == b"HEAD" {
+            return Ok(crate::reftable::synthesize_head(&stack).map(|bytes| bytes.to_vec()));
+        }
+        if path == b"packed-refs" {
+            return Ok(None);
+        }
+        if let Some(refname) = path.strip_prefix(b"logs/") {
+            return Ok(crate::reftable::synthesize_log(&stack, refname).map(|bytes| bytes.to_vec()));
+        }
+        if path.starts_with(b"refs/") {
+            return Ok(stack
+                .refs
+                .get(path)
+                .map(|value| crate::reftable::synthesize_ref_value(value).to_vec()));
+        }
+        read_metadata(&self.meta_root()?, path, MAX_CAS_BYTES)
+    }
+
+    /// Build a refs-only [`View`] for read-only callers that previously read `.git` directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `HEAD` or refs cannot be read.
+    pub(crate) fn live_ref_view(&self) -> Result<View> {
+        let (head, refs) = match self.ref_storage {
+            RefStorage::Files => {
+                let head = read_metadata(&self.meta_root()?, b"HEAD", MAX_FIELD_BYTES)?
+                    .ok_or_else(|| {
+                        Error::UnsupportedRepository("Git HEAD is missing".to_owned())
+                    })?;
+                (
+                    BString::from(head),
+                    capture_refs(&self.layout(), RefStorage::Files)?,
+                )
+            }
+            RefStorage::Reftable => {
+                let stack = crate::reftable::read_stack(&self.common_dir)?;
+                (
+                    crate::reftable::synthesize_head(&stack).ok_or_else(|| {
+                        Error::UnsupportedRepository("Git HEAD is missing".to_owned())
+                    })?,
+                    crate::reftable::synthesize_refs(&stack),
+                )
+            }
+        };
+        Ok(View {
+            head,
+            refs,
+            index: None,
+            files: Vec::new(),
+            retained_objects: Vec::new(),
+            object_format: self.format,
+            ref_storage: self.ref_storage,
+        })
+    }
+
+    /// Refuse to restore a view captured under a different reference backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsupportedRepository`] when the view's backend differs from this
+    /// repository's backend.
+    pub(crate) fn ensure_view_ref_storage(&self, view: &View) -> Result<()> {
+        if view.ref_storage != self.ref_storage {
+            return Err(Error::UnsupportedRepository(format!(
+                "cannot restore a {:?} reference view into a {:?} repository; \
+                 `git refs migrate` changed the reference backend",
+                view.ref_storage, self.ref_storage
+            )));
+        }
+        Ok(())
     }
     /// Return the Git metadata directory.
     #[must_use]
@@ -1085,9 +1240,8 @@ impl LocalRepository {
         after_capture: impl FnOnce(),
     ) -> Result<Option<ViewDraft>> {
         let metadata = self.meta_root()?;
-        let head = read_metadata(&metadata, b"HEAD", MAX_FIELD_BYTES)?
-            .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
-        let refs = capture_refs(&self.layout())?;
+        let head = self.logical_head_bytes()?.to_vec();
+        let refs = capture_refs(&self.layout(), self.ref_storage)?;
         let index_bytes = read_metadata(&metadata, b"index", MAX_CAS_BYTES)?;
         let index = index_bytes
             .as_deref()
@@ -1147,6 +1301,7 @@ impl LocalRepository {
             roots,
             stat_cache,
             format: self.format,
+            ref_storage: self.ref_storage,
         }))
     }
 
@@ -1185,7 +1340,9 @@ impl LocalRepository {
                 {
                     None
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(error);
+                }
             };
             let Some(capture) = capture else {
                 entry_fingerprints.push((draft_path, EntryFingerprint::Missing));
@@ -1588,6 +1745,8 @@ struct ViewDraft {
     stat_cache: Option<StatCache>,
     /// Git object format of the captured repository.
     format: ObjectFormat,
+    /// Reference backend of the captured repository.
+    ref_storage: RefStorage,
 }
 
 /// How regular-file content is handled while building a view draft.
@@ -1680,6 +1839,7 @@ fn build_candidate_view(
         files,
         retained_objects,
         object_format: draft.format,
+        ref_storage: draft.ref_storage,
     };
     (view, file_count, content_bytes)
 }
@@ -1715,8 +1875,56 @@ fn draft_to_view(
         files,
         retained_objects,
         object_format: draft.format,
+        ref_storage: draft.ref_storage,
     };
     Ok((view, file_count, content_bytes))
+}
+
+/// Read `extensions.refStorage` from a Git config file without a full repository open.
+///
+/// # Errors
+///
+/// Returns an error for an unsupported value or when the config cannot be read.
+pub(crate) fn ref_storage_from_config(common_dir: &Path) -> Result<RefStorage> {
+    let path = common_dir.join("config");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RefStorage::Files);
+        }
+        Err(error) => return Err(Error::Io(error)),
+    };
+    let mut section = Vec::new();
+    for raw in bytes.split(|&byte| byte == b'\n') {
+        let line = raw.trim_ascii();
+        if line.is_empty() || line.starts_with(b"#") || line.starts_with(b";") {
+            continue;
+        }
+        if line.starts_with(b"[") && line.ends_with(b"]") {
+            section = line[1..line.len() - 1].trim_ascii().to_ascii_lowercase();
+            continue;
+        }
+        if section != b"extensions" {
+            continue;
+        }
+        let Some(equal) = line.iter().position(|&byte| byte == b'=') else {
+            continue;
+        };
+        let key = line[..equal].trim_ascii();
+        if !key.eq_ignore_ascii_case(b"refstorage") {
+            continue;
+        }
+        let value = line[equal + 1..].trim_ascii();
+        return match value {
+            value if value.eq_ignore_ascii_case(b"files") => Ok(RefStorage::Files),
+            value if value.eq_ignore_ascii_case(b"reftable") => Ok(RefStorage::Reftable),
+            other => Err(Error::UnsupportedRepository(format!(
+                "extensions.refStorage = {:?} is not supported (expected files or reftable)",
+                String::from_utf8_lossy(other)
+            ))),
+        };
+    }
+    Ok(RefStorage::Files)
 }
 
 pub(crate) fn current_timestamp_seconds() -> i64 {
@@ -1759,7 +1967,21 @@ fn read_metadata(root: &CheckedRoot, path: &[u8], limit: usize) -> Result<Option
     Ok(Some(entry.bytes))
 }
 
-pub(crate) fn capture_refs(layout: &GitLayout) -> Result<Vec<(BString, BString)>> {
+pub(crate) fn capture_refs(
+    layout: &GitLayout,
+    ref_storage: RefStorage,
+) -> Result<Vec<(BString, BString)>> {
+    if ref_storage == RefStorage::Reftable {
+        let stack = crate::reftable::read_stack(layout.common_dir())?;
+        let mut collected: BTreeMap<BString, BString> = crate::reftable::synthesize_refs(&stack)
+            .into_iter()
+            .collect();
+        if let Some(log) = crate::reftable::synthesize_log(&stack, b"refs/stash") {
+            crate::reflog::parse_stash_log_auto(&log)?;
+            collected.insert(BString::from(b"logs/refs/stash".to_vec()), log);
+        }
+        return Ok(collected.into_iter().collect());
+    }
     // Shared refs live below the common dir; per-worktree refs live below the worktree git dir.
     // Both sets use the same view names (`refs/...`), exactly as Git's prefix rule expects.
     let common = CheckedRoot::open(layout.common_dir())?;

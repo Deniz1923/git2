@@ -21,8 +21,8 @@ use crate::consistency;
 use crate::object::{GitOid, ObjectFormat, ObjectHasher};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{
-    CapturePolicy, ContentId, FileKind, MAX_CAS_BYTES, MAX_OPERATION_BYTES, MAX_VIEW_BYTES,
-    Operation, OperationKind, RecoveryLock, RecoveryStore,
+    CapturePolicy, ContentId, FileKind, MAX_CAS_BYTES, MAX_FIELD_BYTES, MAX_OPERATION_BYTES,
+    MAX_VIEW_BYTES, Operation, OperationKind, RecoveryLock, RecoveryStore,
 };
 use crate::repository::{
     GitLayout, LocalRepository, common_dir_from_git_dir, current_timestamp_seconds,
@@ -61,6 +61,7 @@ pub struct RecoveryRepository {
     common_dir: PathBuf,
     workdir: PathBuf,
     store: RecoveryStore,
+    ref_storage: crate::recovery::RefStorage,
 }
 
 impl RecoveryRepository {
@@ -91,11 +92,13 @@ impl RecoveryRepository {
                 continue;
             };
             let store = RecoveryStore::open(layout.git_dir())?;
+            let ref_storage = crate::repository::ref_storage_from_config(layout.common_dir())?;
             return Ok(Self {
                 git_dir: layout.git_dir().to_path_buf(),
                 common_dir: layout.common_dir().to_path_buf(),
                 workdir: candidate_workdir.to_path_buf(),
                 store,
+                ref_storage,
             });
         }
         Err(Error::UnsupportedRepository(
@@ -123,11 +126,13 @@ impl RecoveryRepository {
         let common_dir = common_dir_from_git_dir(&git_dir)?;
         let store = RecoveryStore::open(&git_dir)?;
         let workdir = worktree_path_from_git_dir(&git_dir);
+        let ref_storage = crate::repository::ref_storage_from_config(&common_dir)?;
         Ok(Self {
             git_dir,
             common_dir,
             workdir,
             store,
+            ref_storage,
         })
     }
 
@@ -145,6 +150,28 @@ impl RecoveryRepository {
     pub fn object_format(&self) -> Result<ObjectFormat> {
         let operation = self.store.read_operation(self.store.head()?)?;
         Ok(self.store.read_view(operation.after)?.object_format)
+    }
+
+    /// Return the reference backend this repository uses.
+    #[must_use]
+    pub fn ref_storage(&self) -> crate::recovery::RefStorage {
+        self.ref_storage
+    }
+
+    /// Read the live `HEAD` bytes through this repository's reference backend.
+    fn logical_head_bytes(&self) -> Result<BString> {
+        match self.ref_storage {
+            crate::recovery::RefStorage::Files => self
+                .meta_root()?
+                .read_file_raw(b"HEAD", MAX_FIELD_BYTES as u64)?
+                .map(BString::from)
+                .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned())),
+            crate::recovery::RefStorage::Reftable => {
+                let stack = crate::reftable::read_stack(&self.common_dir)?;
+                crate::reftable::synthesize_head(&stack)
+                    .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))
+            }
+        }
     }
 
     /// Return the shared Git common directory (`$GIT_COMMON_DIR`).
@@ -397,6 +424,7 @@ pub fn run_with_hook(
     run_locked_with_hook(repo, &store, &lock, plan, hook)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn run_locked_with_hook(
     repo: &LocalRepository,
     store: &RecoveryStore,
@@ -420,6 +448,18 @@ pub(crate) fn run_locked_with_hook(
     let policy = store.policy()?;
     let target_view = store.read_view(plan.target_view)?;
     let before_view = store.read_view(plan.before_view)?;
+    repo.ensure_view_ref_storage(&before_view)?;
+    repo.ensure_view_ref_storage(&target_view)?;
+    if repo.ref_storage() == crate::recovery::RefStorage::Reftable
+        && plan
+            .actions
+            .iter()
+            .any(|action| matches!(action, Action::WritePackedRefs { .. }))
+    {
+        return Err(Error::CorruptRecovery(
+            "a reftable repository cannot execute a packed-refs plan".to_owned(),
+        ));
+    }
     let mut known_cas = known_cas_for_view(&before_view);
     known_cas.extend(known_cas_for_view(&target_view));
     validate_plan_inputs(store, &plan.actions)?;
@@ -495,7 +535,15 @@ pub(crate) fn run_locked_with_hook(
         return Err(consistency::retry_error());
     }
 
-    let mut context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, tx_id)?;
+    let mut context = TxContext::new(
+        &repo.layout(),
+        repo.workdir(),
+        store,
+        policy,
+        tx_id,
+        repo.object_format(),
+        repo.ref_storage(),
+    )?;
     apply_actions(&mut context, &mut record, &plan.actions, &mut hook, false)?;
     finalize_locked_transaction(
         repo,
@@ -561,6 +609,7 @@ pub fn recover(repo: &RecoveryRepository) -> Result<RecoveryOutcome> {
 }
 
 #[doc(hidden)]
+#[allow(clippy::too_many_lines)]
 pub fn recover_with_hook(
     repo: &RecoveryRepository,
     mut hook: impl FnMut(Failpoint) -> Result<()>,
@@ -578,7 +627,15 @@ pub fn recover_with_hook(
 
     let (mut record, actions) = load_verified_pending(store)?;
     let policy = store.policy()?;
-    let mut context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, record.tx_id)?;
+    let mut context = TxContext::new(
+        &repo.layout(),
+        repo.workdir(),
+        store,
+        policy,
+        record.tx_id,
+        record.object_format,
+        repo.ref_storage(),
+    )?;
     let expected_op_id = record.operation_id()?;
     let current_head = store.head()?;
 
@@ -702,7 +759,15 @@ fn rollback_with(repo: &RecoveryRepository, preserve_untracked: bool) -> Result<
 
     let (record, actions) = load_verified_pending(store)?;
     let policy = store.policy()?;
-    let context = TxContext::new(&repo.layout(), repo.workdir(), store, policy, record.tx_id)?;
+    let context = TxContext::new(
+        &repo.layout(),
+        repo.workdir(),
+        store,
+        policy,
+        record.tx_id,
+        record.object_format,
+        repo.ref_storage(),
+    )?;
     let expected_op_id = record.operation_id()?;
     let current_head = store.head()?;
     if current_head == expected_op_id {
@@ -772,6 +837,9 @@ fn rollback_with(repo: &RecoveryRepository, preserve_untracked: bool) -> Result<
 
 struct TxContext<'a> {
     git_dir: PathBuf,
+    common_dir: PathBuf,
+    object_format: ObjectFormat,
+    ref_storage: crate::recovery::RefStorage,
     store: &'a RecoveryStore,
     policy: CapturePolicy,
     tx_id: ContentId,
@@ -782,15 +850,21 @@ struct TxContext<'a> {
 }
 
 impl<'a> TxContext<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         layout: &GitLayout,
         workdir: &Path,
         store: &'a RecoveryStore,
         policy: CapturePolicy,
         tx_id: ContentId,
+        object_format: ObjectFormat,
+        ref_storage: crate::recovery::RefStorage,
     ) -> Result<Self> {
         Ok(Self {
             git_dir: layout.git_dir().to_path_buf(),
+            common_dir: layout.common_dir().to_path_buf(),
+            object_format,
+            ref_storage,
             store,
             policy,
             tx_id,
@@ -961,7 +1035,7 @@ fn validate_ref_name(name: &[u8]) -> Result<()> {
     checked_split(name)?;
     // The stash reflog is captured verbatim in views under this one reserved name and is
     // written to `.git/logs/refs/stash` with the same staged-lock discipline as a ref.
-    if name == b"logs/refs/stash" {
+    if name == b"logs/refs/stash" || crate::refs::is_pseudo_ref(name) {
         return Ok(());
     }
     if !name.starts_with(b"refs/") {
@@ -1137,6 +1211,166 @@ fn metadata_spec(store: &RecoveryStore, action: &Action) -> Result<Option<Metada
     Ok(Some(spec))
 }
 
+fn is_reftable_metadata(ctx: &TxContext<'_>, spec: &MetadataActionSpec) -> bool {
+    ctx.ref_storage == crate::recovery::RefStorage::Reftable
+        && (spec.rel_path == b"HEAD"
+            || spec.rel_path.starts_with(b"refs/")
+            || spec.rel_path.starts_with(b"logs/")
+            || crate::refs::is_pseudo_ref(spec.rel_path.as_slice()))
+}
+
+fn reftable_logical_value(ctx: &TxContext<'_>, path: &[u8]) -> Result<Option<Vec<u8>>> {
+    let stack = crate::reftable::read_stack(&ctx.common_dir)?;
+    if path == b"HEAD" {
+        return Ok(crate::reftable::synthesize_head(&stack).map(|bytes| bytes.to_vec()));
+    }
+    if let Some(refname) = path.strip_prefix(b"logs/") {
+        return Ok(crate::reftable::synthesize_log(&stack, refname).map(|bytes| bytes.to_vec()));
+    }
+    Ok(stack
+        .refs
+        .get(path)
+        .map(|value| crate::reftable::synthesize_ref_value(value).to_vec()))
+}
+
+fn parse_reftable_ref_value(
+    bytes: &[u8],
+    format: ObjectFormat,
+) -> Result<crate::reftable::RefValue> {
+    let trimmed = crate::reset::trim_newline(bytes);
+    if let Some(target) = trimmed.strip_prefix(b"ref: ") {
+        return Ok(crate::reftable::RefValue::Symref(BString::from(target)));
+    }
+    Ok(crate::reftable::RefValue::Oid {
+        oid: GitOid::from_hex_for(trimmed, format)?,
+        peeled: None,
+    })
+}
+
+fn apply_reftable_values(
+    ctx: &TxContext<'_>,
+    path: &[u8],
+    expected_before: Option<&[u8]>,
+    target: Option<&[u8]>,
+) -> Result<()> {
+    let actual = reftable_logical_value(ctx, path)?;
+    if actual.as_deref() == target {
+        return Ok(());
+    }
+    if actual.as_deref() != expected_before {
+        return Err(divergence_error(path));
+    }
+    if path == b"packed-refs" {
+        return Err(Error::CorruptRecovery(
+            "a reftable repository cannot write packed-refs".to_owned(),
+        ));
+    }
+    let format = ctx.object_format;
+    if let Some(refname) = path.strip_prefix(b"logs/") {
+        let desired = match target {
+            None => Vec::new(),
+            Some(bytes) => parse_reftable_log(bytes)?,
+        };
+        let stack = crate::reftable::read_stack(&ctx.common_dir)?;
+        let mut logs = Vec::new();
+        if let Some(entries) = stack.logs.get(refname) {
+            for entry in entries {
+                logs.push(crate::reftable::LogRecord {
+                    refname: BString::from(refname),
+                    update_index: entry.update_index,
+                    value: crate::reftable::LogValue::Deletion,
+                });
+            }
+        }
+        for value in desired {
+            logs.push(crate::reftable::LogRecord {
+                refname: BString::from(refname),
+                update_index: 0,
+                value,
+            });
+        }
+        if logs.is_empty() {
+            return Ok(());
+        }
+        let expected = [(BString::from(path), expected_before.map(BString::from))];
+        crate::reftable::append_updates_checked(&ctx.common_dir, format, &expected, &[], &logs)?;
+        return Ok(());
+    }
+    let value = target
+        .map(|bytes| parse_reftable_ref_value(bytes, format))
+        .transpose()?;
+    let expected = [(BString::from(path), expected_before.map(BString::from))];
+    crate::reftable::append_updates_checked(
+        &ctx.common_dir,
+        format,
+        &expected,
+        &[crate::reftable::RefUpdate {
+            name: BString::from(path),
+            value,
+        }],
+        &[],
+    )?;
+    Ok(())
+}
+
+fn parse_reftable_log(bytes: &[u8]) -> Result<Vec<crate::reftable::LogValue>> {
+    let mut values = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let relative_end = bytes[offset..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .ok_or_else(|| {
+                Error::CorruptRecovery(
+                    "reflog bytes restored from a view end with an incomplete line".to_owned(),
+                )
+            })?;
+        let end = offset + relative_end;
+        values.push(crate::reftable::parse_reflog_line(&bytes[offset..=end])?);
+        offset = end + 1;
+    }
+    Ok(values)
+}
+
+fn apply_reftable_metadata(
+    ctx: &TxContext<'_>,
+    record: &mut PendingRecord,
+    idx: usize,
+    spec: &MetadataActionSpec,
+    hook: &mut impl FnMut(Failpoint) -> Result<()>,
+) -> Result<()> {
+    let actual = reftable_logical_value(ctx, spec.rel_path.as_slice())?;
+    if actual.as_deref() == spec.target.as_deref() {
+        if let Some(owner) = record.lock_owner.clone()
+            && owner.action_index == idx
+        {
+            record.lock_owner = None;
+            ctx.store
+                .pending_dir()?
+                .remove_if_exists(stage_name_str(&owner.stage_name)?)?;
+        }
+        return Ok(());
+    }
+    if actual.as_deref() != spec.expected_before.as_deref() {
+        return Err(divergence_error(spec.rel_path.as_slice()));
+    }
+    record.phase = PendingPhase::Applying;
+    record.next_action = idx;
+    record.lock_owner = None;
+    ctx.store
+        .pending_dir()?
+        .write_pointer(ACTIVE_RECORD, &record.encode()?)?;
+    hook(Failpoint::BeforeLockPublish(idx))?;
+    apply_reftable_values(
+        ctx,
+        spec.rel_path.as_slice(),
+        spec.expected_before.as_deref(),
+        spec.target.as_deref(),
+    )?;
+    hook(Failpoint::AfterLockPublish(idx))?;
+    Ok(())
+}
+
 fn apply_locked_metadata(
     ctx: &TxContext<'_>,
     record: &mut PendingRecord,
@@ -1145,6 +1379,14 @@ fn apply_locked_metadata(
     spec: &MetadataActionSpec,
     hook: &mut impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<()> {
+    if spec.rel_path == b"packed-refs" && ctx.ref_storage == crate::recovery::RefStorage::Reftable {
+        return Err(Error::CorruptRecovery(
+            "a reftable repository cannot write packed-refs".to_owned(),
+        ));
+    }
+    if is_reftable_metadata(ctx, spec) {
+        return apply_reftable_metadata(ctx, record, idx, spec, hook);
+    }
     let git_meta = &ctx.git_meta;
     let actual = git_meta.read_file_raw(spec.rel_path.as_slice(), MAX_CAS_BYTES as u64)?;
     let resumed_owner = record
@@ -1293,6 +1535,130 @@ fn prune_empty_ref_ancestors(git_meta: &CheckedRoot, ref_path: &[u8]) -> Result<
     Ok(())
 }
 
+fn reftable_refname_from_log(path: &[u8]) -> Result<&[u8]> {
+    path.strip_prefix(b"logs/").ok_or_else(|| {
+        Error::CorruptRecovery(format!("invalid reflog path {:?}", BString::from(path)))
+    })
+}
+
+fn reftable_newest_log_matches(
+    ctx: &TxContext<'_>,
+    refname: &[u8],
+    value: &crate::reftable::LogValue,
+) -> Result<bool> {
+    let stack = crate::reftable::read_stack(&ctx.common_dir)?;
+    Ok(stack
+        .logs
+        .get(refname)
+        .and_then(|entries| entries.first())
+        .is_some_and(|entry| entry.value == *value))
+}
+
+fn apply_reftable_append_reflog(
+    ctx: &TxContext<'_>,
+    path: &[u8],
+    line: &[u8],
+    move_from: Option<&[u8]>,
+    replay: bool,
+) -> Result<()> {
+    let destination = reftable_refname_from_log(path)?;
+    let value = crate::reftable::parse_reflog_line(line)?;
+    let mut logs = Vec::new();
+    let mut target = destination;
+    if let Some(source) = move_from {
+        let source = reftable_refname_from_log(source)?;
+        // Mirror the files backend: a D/F rename leaves the old log in place and appends there.
+        if destination.len() > source.len()
+            && destination.starts_with(source)
+            && destination[source.len()] == b'/'
+        {
+            target = source;
+        } else {
+            let stack = crate::reftable::read_stack(&ctx.common_dir)?;
+            if let Some(entries) = stack.logs.get(source) {
+                for entry in entries {
+                    if !matches!(entry.value, crate::reftable::LogValue::Update { .. }) {
+                        continue;
+                    }
+                    logs.push(crate::reftable::LogRecord {
+                        refname: BString::from(source),
+                        update_index: entry.update_index,
+                        value: crate::reftable::LogValue::Deletion,
+                    });
+                    logs.push(crate::reftable::LogRecord {
+                        refname: BString::from(destination),
+                        update_index: entry.update_index,
+                        value: entry.value.clone(),
+                    });
+                }
+            }
+        }
+    }
+    if replay && reftable_newest_log_matches(ctx, target, &value)? {
+        return Ok(());
+    }
+    logs.push(crate::reftable::LogRecord {
+        refname: BString::from(target),
+        update_index: 0,
+        value,
+    });
+    let target_path = if target == destination {
+        path
+    } else {
+        move_from.unwrap_or(path)
+    };
+    let mut expected = vec![(
+        BString::from(target_path),
+        reftable_logical_value(ctx, target_path)?.map(BString::from),
+    )];
+    if let Some(source) = move_from
+        && source != target_path
+    {
+        expected.push((
+            BString::from(source),
+            reftable_logical_value(ctx, source)?.map(BString::from),
+        ));
+    }
+    crate::reftable::append_updates_checked(
+        &ctx.common_dir,
+        ctx.object_format,
+        &expected,
+        &[],
+        &logs,
+    )?;
+    Ok(())
+}
+
+fn apply_reftable_remove_reflog(ctx: &TxContext<'_>, path: &[u8]) -> Result<()> {
+    let refname = reftable_refname_from_log(path)?;
+    let stack = crate::reftable::read_stack(&ctx.common_dir)?;
+    let mut logs = Vec::new();
+    if let Some(entries) = stack.logs.get(refname) {
+        for entry in entries {
+            logs.push(crate::reftable::LogRecord {
+                refname: BString::from(refname),
+                update_index: entry.update_index,
+                value: crate::reftable::LogValue::Deletion,
+            });
+        }
+    }
+    if !logs.is_empty() {
+        let expected = [(
+            BString::from(path),
+            reftable_logical_value(ctx, path)?.map(BString::from),
+        )];
+        crate::reftable::append_updates_checked(
+            &ctx.common_dir,
+            ctx.object_format,
+            &expected,
+            &[],
+            &logs,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 fn apply_unlocked_action(
     ctx: &mut TxContext<'_>,
     idx: usize,
@@ -1374,15 +1740,31 @@ fn apply_unlocked_action(
             path,
             line,
             move_from,
-        } => crate::reflog::apply_append(
-            &ctx.git_meta,
-            path.as_slice(),
-            line.as_slice(),
-            move_from.as_ref().map(|from| from.as_slice()),
-            replay,
-        ),
+        } => {
+            if ctx.ref_storage == crate::recovery::RefStorage::Reftable {
+                apply_reftable_append_reflog(
+                    ctx,
+                    path.as_slice(),
+                    line.as_slice(),
+                    move_from.as_ref().map(|from| from.as_slice()),
+                    replay,
+                )
+            } else {
+                crate::reflog::apply_append(
+                    &ctx.git_meta,
+                    path.as_slice(),
+                    line.as_slice(),
+                    move_from.as_ref().map(|from| from.as_slice()),
+                    replay,
+                )
+            }
+        }
         Action::RemoveReflog { path } => {
-            crate::reflog::apply_remove(&ctx.git_meta, path.as_slice())
+            if ctx.ref_storage == crate::recovery::RefStorage::Reftable {
+                apply_reftable_remove_reflog(ctx, path.as_slice())
+            } else {
+                crate::reflog::apply_remove(&ctx.git_meta, path.as_slice())
+            }
         }
         Action::WriteIndex { .. }
         | Action::RemoveIndex { .. }
@@ -1438,6 +1820,12 @@ fn action_completed(
         | Action::RemoveReflog { .. } => Ok(false),
         _ => {
             let spec = metadata_spec(ctx.store, action)?.expect("metadata variant");
+            if is_reftable_metadata(ctx, &spec) {
+                return Ok(
+                    reftable_logical_value(ctx, spec.rel_path.as_slice())?.as_deref()
+                        == spec.target.as_deref(),
+                );
+            }
             if record
                 .lock_owner
                 .as_ref()
@@ -1567,6 +1955,14 @@ fn rollback_locked_metadata(
     idx: usize,
     spec: &MetadataActionSpec,
 ) -> Result<()> {
+    if is_reftable_metadata(ctx, spec) {
+        return apply_reftable_values(
+            ctx,
+            spec.rel_path.as_slice(),
+            spec.expected_before.as_deref(),
+            spec.target.as_deref(),
+        );
+    }
     let git_meta = &ctx.git_meta;
     let actual = git_meta.read_file_raw(spec.rel_path.as_slice(), MAX_CAS_BYTES as u64)?;
     if actual == spec.target {
