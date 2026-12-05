@@ -363,6 +363,11 @@ fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, RefStorage, &[u8])> {
     if magic == VIEW_MAGIC_V4 {
         let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
         let storage = RefStorage::from_code(take_byte(&mut input)?)?;
+        if storage != RefStorage::Reftable {
+            return Err(Error::CorruptRecovery(
+                "non-canonical view header: files-backed views use versions 2 and 3".to_owned(),
+            ));
+        }
         return Ok((format, storage, input));
     }
     if magic != VIEW_MAGIC_V3 {
