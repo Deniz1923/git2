@@ -1,7 +1,7 @@
 //! Delegated Git-subprocess transaction wrapper, conflict detection, and rollback.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
@@ -13,10 +13,12 @@ use super::codec::{
     DelegatedRecord, Failpoint, PseudoFile, PseudoState, RecoveryOutcome, command_matches_kind,
 };
 use super::{
-    ACTIVE_RECORD, CreatedKind, CreatedPath, DELEGATED_RECORD, RecoveryRepository, TxContext,
-    apply_unlocked_action, cleanup_orphan_pending, cleanup_worktree_temps, foreign_lock_error,
-    metadata_spec, rollback_locked_metadata, worktree_temp_name,
+    ACTIVE_RECORD, Action, CreatedKind, CreatedPath, DELEGATED_RECORD, EntryState,
+    RecoveryRepository, TxContext, apply_unlocked_action, cleanup_orphan_pending,
+    cleanup_worktree_temps, foreign_lock_error, metadata_spec, rollback_locked_metadata,
+    worktree_temp_name,
 };
+use crate::network::{format_git_failure, run_git_command_with_env};
 use crate::object::ObjectFormat;
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::recovery::{
@@ -95,6 +97,31 @@ pub(crate) fn run_delegated_with_hook(
     command: BString,
     allow_conflict_rollback: bool,
     created_paths: Vec<CreatedPath>,
+    hook: impl FnMut(Failpoint) -> Result<()>,
+    op: impl FnOnce() -> Result<DelegatedExit>,
+) -> Result<DelegatedOutcome> {
+    run_delegated_with_hook_and_admins(
+        repo,
+        command,
+        allow_conflict_rollback,
+        created_paths,
+        Vec::new(),
+        hook,
+        op,
+    )
+}
+
+/// Like [`run_delegated_with_hook`], also recording the admin ids that already exist.
+///
+/// `worktree add` uses this so crash rollback can prove a new admin directory was created by
+/// this command rather than by the user after an interruption.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_delegated_with_hook_and_admins(
+    repo: &LocalRepository,
+    command: BString,
+    allow_conflict_rollback: bool,
+    created_paths: Vec<CreatedPath>,
+    existing_worktree_admins: Vec<BString>,
     mut hook: impl FnMut(Failpoint) -> Result<()>,
     op: impl FnOnce() -> Result<DelegatedExit>,
 ) -> Result<DelegatedOutcome> {
@@ -132,6 +159,7 @@ pub(crate) fn run_delegated_with_hook(
         allow_conflict_rollback,
         pseudo_state,
         created_paths,
+        existing_worktree_admins,
         object_format: repo.object_format(),
     };
     hook(Failpoint::BeforePendingWrite)?;
@@ -621,10 +649,20 @@ pub(super) fn rollback_delegated(
         match created.kind {
             CreatedKind::Worktree => {
                 let target = PathBuf::from(OsStr::from_bytes(created.path.as_slice()));
+                let preexisting: BTreeSet<OsString> = record
+                    .existing_worktree_admins
+                    .iter()
+                    .map(|id| OsString::from(OsStr::from_bytes(id.as_slice())))
+                    .collect();
                 match crate::worktree::validate_created_worktree(
                     repo.workdir(),
                     repo.common_dir(),
                     &target,
+                    &preexisting,
+                    created
+                        .expected_head
+                        .as_deref()
+                        .map(std::vec::Vec::as_slice),
                 )? {
                     crate::worktree::WorktreeRollback::Missing => {}
                     crate::worktree::WorktreeRollback::Empty => {
@@ -719,7 +757,21 @@ pub(super) fn rollback_delegated(
     )?;
     crate::restore::ensure_no_foreign_locks(&repo.meta_root()?, &plan.actions)?;
 
-    let actions = crate::restore::preserve_untracked_actions(plan.actions, &kept_untracked.paths);
+    let mut preserved_paths = kept_untracked.paths.clone();
+    for file in &kept_untracked.removed {
+        preserved_paths.insert(file.path.clone());
+    }
+    let mut actions = crate::restore::preserve_untracked_actions(plan.actions, &preserved_paths);
+    for file in &kept_untracked.removed {
+        actions.push(Action::RemoveWorktreeEntry {
+            path: file.path.clone(),
+            expected_before: EntryState {
+                kind: file.kind,
+                content: file.content,
+                mode: None,
+            },
+        });
+    }
     let mut context = TxContext::new(
         &repo.layout(),
         repo.workdir(),
@@ -740,7 +792,7 @@ pub(super) fn rollback_delegated(
     let actual_before = live_repo.capture_and_persist_view(store)?;
     if preserve_untracked {
         let actual_view = store.read_view(actual_before)?;
-        verify_preserved_untracked(&actual_view, &before_view, &kept_untracked.paths)?;
+        verify_preserved_untracked(&actual_view, &before_view, &preserved_paths)?;
     } else if actual_before != record.before_view {
         return Err(Error::CorruptRecovery(format!(
             "rolled-back state hashes to view {actual_before}, expected {}",
@@ -755,11 +807,13 @@ pub(super) fn rollback_delegated(
     })
 }
 
-/// Untracked worktree paths an explicit `--abort` must leave untouched.
+/// Untracked worktree paths an explicit `--abort` must leave untouched or remove.
 #[derive(Default)]
 struct PreservedUntracked {
     /// Paths abort must not rewrite or remove, whether or not they exist live.
     paths: BTreeSet<BString>,
+    /// Pre-existing untracked files the user staged unchanged; `reset --merge` deletes these.
+    removed: Vec<FileRecord>,
 }
 
 fn untracked_created_files(
@@ -772,6 +826,10 @@ fn untracked_created_files(
     // resolve-undo records from a staged conflict resolution.
     let live_repo = LocalRepository::discover_read_only(repo.workdir())?;
     let live_files = live_repo.capture_live_files_readonly(store.policy()?)?;
+    let live_by_path: BTreeMap<&[u8], &FileRecord> = live_files
+        .iter()
+        .map(|file| (file.path.as_slice(), file))
+        .collect();
     let before_tracked = view_tracked_paths(store, before_view)?;
     let before_map: BTreeMap<&[u8], &FileRecord> = before_view
         .files
@@ -779,6 +837,50 @@ fn untracked_created_files(
         .map(|file| (file.path.as_slice(), file))
         .collect();
     let mut preserved = PreservedUntracked::default();
+    let staged_untracked: BTreeSet<BString> = live_tracked
+        .iter()
+        .filter(|path| !before_tracked.contains(*path))
+        .cloned()
+        .collect();
+    if !staged_untracked.is_empty() {
+        let statuses = staged_untracked_statuses(repo.workdir(), &staged_untracked)?;
+        for path in &staged_untracked {
+            match statuses.get(path) {
+                // Staged and unchanged: `reset --merge` drops the added entry and deletes the file.
+                Some([b'A', b' ']) => {
+                    let Some(file) = live_by_path.get(path.as_slice()) else {
+                        return Err(Error::UnsupportedRepository(format!(
+                            "refusing to abort: cannot capture staged untracked file {} to remove it safely; save what you need and retry",
+                            crate::transaction::escape_path_bytes(path.as_slice())
+                        )));
+                    };
+                    preserved.removed.push((*file).clone());
+                }
+                // Staged then deleted: Git keeps the deletion.
+                Some([b'A', b'D']) => {
+                    preserved.paths.insert(path.clone());
+                }
+                // Staged and edited afterwards: Git refuses this abort rather than overwrite it.
+                Some([b'A', _]) => {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "refusing to abort: staged untracked file {} has unstaged edits that the abort would overwrite; commit, stash, or restore the file, then retry",
+                        crate::transaction::escape_path_bytes(path.as_slice())
+                    )));
+                }
+                _ => {
+                    // An unexpected index/worktree state cannot be proven safe. Keeping a deletion
+                    // is harmless; anything still on disk stops the abort before any mutation.
+                    if live_by_path.contains_key(path.as_slice()) {
+                        return Err(Error::UnsupportedRepository(format!(
+                            "refusing to abort: cannot determine whether staged untracked file {} has local edits; save what you need and retry",
+                            crate::transaction::escape_path_bytes(path.as_slice())
+                        )));
+                    }
+                    preserved.paths.insert(path.clone());
+                }
+            }
+        }
+    }
     for file in &live_files {
         // A path the live index tracks belongs to the stopped operation, not to a user edit.
         if live_tracked.contains(&file.path) {
@@ -803,6 +905,44 @@ fn untracked_created_files(
         }
     }
     Ok(preserved)
+}
+
+/// Read the two-column porcelain state for staged-untracked paths without touching the index.
+fn staged_untracked_statuses(
+    workdir: &Path,
+    candidates: &BTreeSet<BString>,
+) -> Result<BTreeMap<BString, [u8; 2]>> {
+    let args = [
+        OsString::from("status"),
+        OsString::from("--porcelain=v1"),
+        OsString::from("-z"),
+        OsString::from("--no-renames"),
+        OsString::from("--ignore-submodules=none"),
+    ];
+    let output =
+        run_git_command_with_env(Some(workdir), &args, true, &[("GIT_OPTIONAL_LOCKS", "0")])?;
+    if !output.status.success() {
+        return Err(Error::UnsupportedRepository(format_git_failure(
+            "git status",
+            output.status,
+            &output.stderr,
+        )));
+    }
+    let mut statuses = BTreeMap::new();
+    for record in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        if record.len() < 4 || record[2] != b' ' {
+            continue;
+        }
+        let path = BString::from(record[3..].to_vec());
+        if candidates.contains(&path) {
+            statuses.insert(path, [record[0], record[1]]);
+        }
+    }
+    Ok(statuses)
 }
 
 fn view_tracked_paths(

@@ -778,3 +778,99 @@ fn killed_add_rollback_removes_a_provable_partial_checkout_without_a_marker() {
     assert_eq!(status_z(&superproject), before_status);
     fsck(&superproject);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn killed_add_rollback_refuses_a_worktree_pointing_at_another_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_repo(dir.path());
+    let superproject = dir.path().join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+    ok(&superproject, &["adopt"]);
+
+    let source_url = source.to_string_lossy();
+    let crashed = git2_os(
+        &superproject,
+        &[
+            OsString::from("-c"),
+            OsString::from("protocol.file.allow=always"),
+            OsString::from("submodule"),
+            OsString::from("add"),
+            OsString::from(source_url.as_ref()),
+            OsString::from("sub"),
+        ],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_prepare")],
+    );
+    assert!(!crashed.status.success(), "failpoint should abort");
+    assert!(superproject.join(".git/git2/pending/delegated").exists());
+
+    // The user creates a clean absorbed worktree at the recorded path whose `.git` file points at
+    // a different module. Its bytes survive in that module, but it is not the artifact this command
+    // was creating, so rollback must leave it alone.
+    git(
+        &superproject,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            source_url.as_ref(),
+            ".git/modules/sub",
+        ],
+    );
+    git(
+        &superproject,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            source_url.as_ref(),
+            ".git/modules/other",
+        ],
+    );
+    fs::create_dir(superproject.join("sub")).unwrap();
+    fs::write(
+        superproject.join("sub/.git"),
+        b"gitdir: ../.git/modules/other\n",
+    )
+    .unwrap();
+    git(
+        &superproject,
+        &[
+            "--git-dir",
+            ".git/modules/other",
+            "--work-tree",
+            "sub",
+            "read-tree",
+            "HEAD",
+        ],
+    );
+    fs::write(superproject.join("sub/inside.txt"), b"first\n").unwrap();
+
+    let refused = git2_os(
+        &superproject,
+        &[OsString::from("recover"), OsString::from("--rollback")],
+        &[],
+    );
+    assert!(
+        !refused.status.success(),
+        "rollback accepted a foreign module"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("must point at"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(
+        superproject.join("sub").is_dir(),
+        "rollback removed the worktree"
+    );
+    assert_eq!(
+        fs::read(superproject.join("sub/inside.txt")).unwrap(),
+        b"first\n"
+    );
+    assert!(superproject.join(".git/git2/pending/delegated").exists());
+}
