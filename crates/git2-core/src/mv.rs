@@ -435,6 +435,7 @@ fn build_plan(
             Some(&new_index_bytes),
             target_files.into_values().collect(),
             cas_writes,
+            live_view.ref_storage,
         )?
     } else {
         let view = View {
@@ -444,6 +445,7 @@ fn build_plan(
             files: target_files.into_values().collect(),
             retained_objects: live_view.retained_objects.clone(),
             object_format: live_view.object_format,
+            ref_storage: live_view.ref_storage,
         };
         ContentId::for_bytes(&view.encode()?)
     };

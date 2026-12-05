@@ -41,8 +41,7 @@ pub struct TagOutcome {
 ///
 /// Returns an error if tag refs or `packed-refs` cannot be read or decoded.
 pub fn list(repo: &LocalRepository) -> Result<Vec<TagEntry>> {
-    let meta = repo.meta_root()?;
-    let map = refs::read_refs_with_prefix(&meta, b"refs/tags/", repo.object_format())?;
+    let map = refs::read_refs_with_prefix(repo, b"refs/tags/")?;
     Ok(map
         .into_iter()
         .map(|(name, oid)| TagEntry { name, oid })

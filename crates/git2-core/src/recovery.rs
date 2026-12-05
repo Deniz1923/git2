@@ -33,8 +33,8 @@ use self::cas::{
 pub(crate) use self::codec::validate_operation_message;
 pub use self::codec::{
     CapturePolicy, ContentId, FileKind, FileRecord, IdPrefix, MAX_OPERATION_MESSAGE_BYTES,
-    MIN_PREFIX_HEX_LEN, Operation, OperationKind, RecordKind, RetainedObject, SHORT_PREFIX_HEX_LEN,
-    View, resolve_from_candidates,
+    MIN_PREFIX_HEX_LEN, Operation, OperationKind, RecordKind, RefStorage, RetainedObject,
+    SHORT_PREFIX_HEX_LEN, View, resolve_from_candidates,
 };
 use self::codec::{DIGEST_HEX_LEN, POLICY_MAGIC, parse_policy, policy_record, verify_id};
 pub(crate) use self::codec::{
@@ -918,6 +918,7 @@ mod tests {
             }],
             retained_objects: Vec::new(),
             object_format: ObjectFormat::Sha1,
+            ref_storage: crate::recovery::RefStorage::Files,
         }
     }
 

@@ -126,8 +126,7 @@ pub fn show(repo: &LocalRepository, stash: Option<&str>, patch: bool) -> Result<
 fn read_stash_log(repo: &LocalRepository) -> Result<Vec<StashLogEntry>> {
     // `refs/stash` and its reflog are shared state: in a linked worktree they live in the
     // common dir, not in this worktree's private git dir.
-    let meta = repo.meta_root()?;
-    let bytes = meta.read_file_raw(STASH_LOG, MAX_OBJECT_BYTES as u64)?;
+    let bytes = repo.logical_metadata(STASH_LOG)?;
     match bytes {
         Some(bytes) => reflog::parse_stash_log_in(&bytes, repo.object_format()),
         None => Ok(Vec::new()),
@@ -602,6 +601,7 @@ pub fn push_with_hook(
         Some(&target_index_bytes),
         Some(&target_index),
         target_files,
+        live_view.ref_storage,
     )?;
     let target_view = store.read_view(target_view_id)?;
     verify_target_view(&store, &target_view, policy)?;
@@ -897,6 +897,7 @@ fn build_target_view(
     index_bytes: Option<&[u8]>,
     index: Option<&gix::index::State>,
     files: Vec<FileRecord>,
+    ref_storage: crate::recovery::RefStorage,
 ) -> Result<ContentId> {
     let roots = retention::roots(head.as_slice(), &refs, index, objects.object_format())?;
     let retained =
@@ -918,6 +919,7 @@ fn build_target_view(
         files,
         retained_objects: retained,
         object_format: objects.object_format(),
+        ref_storage,
     };
     store.put_view(&view)
 }
@@ -1247,6 +1249,7 @@ pub fn apply_with_hook(
         Some(&target_index_bytes),
         Some(&target_index),
         target_files,
+        live_view.ref_storage,
     )?;
     let target_view = store.read_view(target_view_id)?;
     verify_target_view(&store, &target_view, policy)?;
@@ -1334,6 +1337,7 @@ pub fn drop_with_hook(
             .as_deref(),
         target_index.as_ref(),
         live_view.files.clone(),
+        live_view.ref_storage,
     )?;
     let target_view = store.read_view(target_view_id)?;
     verify_target_view(&store, &target_view, policy)?;

@@ -48,30 +48,26 @@ pub struct BranchOutcome {
 ///
 /// Returns an error if `HEAD` or ref files are missing/corrupt or commit objects cannot be read.
 pub fn list(repo: &LocalRepository) -> Result<BranchList> {
-    let meta = repo.meta_root()?;
+    let view = repo.live_ref_view()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
 
-    let raw_head = meta
-        .read_file_raw(b"HEAD", crate::recovery::MAX_CAS_BYTES as u64)?
-        .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))?;
-    let trimmed_head = trim_newline(&raw_head);
-    let (current_branch, detached_head) = if let Some(target_ref) =
-        trimmed_head.strip_prefix(b"ref: ")
-    {
-        let (leaf, _) = crate::reset::resolve_ref_chain(&meta, target_ref, repo.object_format())?;
-        let branch = leaf
-            .as_slice()
-            .strip_prefix(b"refs/heads/")
-            .map(BString::from);
-        (branch, None)
-    } else {
-        let oid = GitOid::from_hex(trimmed_head)?;
-        let subject = refs::commit_subject(&mut reader, oid)?;
-        (None, Some((oid, subject)))
-    };
+    let trimmed_head = trim_newline(view.head.as_slice());
+    let (current_branch, detached_head) =
+        if let Some(target_ref) = trimmed_head.strip_prefix(b"ref: ") {
+            let (leaf, _) = refs::resolve_view_ref(&view, target_ref)?;
+            let branch = leaf
+                .as_slice()
+                .strip_prefix(b"refs/heads/")
+                .map(BString::from);
+            (branch, None)
+        } else {
+            let oid = GitOid::from_hex(trimmed_head)?;
+            let subject = refs::commit_subject(&mut reader, oid)?;
+            (None, Some((oid, subject)))
+        };
 
-    let raw_branches = refs::read_refs_with_prefix(&meta, b"refs/heads/", repo.object_format())?;
+    let raw_branches = refs::read_refs_with_prefix(repo, b"refs/heads/")?;
     let mut branches = Vec::with_capacity(raw_branches.len());
     for (name, oid) in raw_branches {
         let is_current = current_branch.as_ref() == Some(&name);

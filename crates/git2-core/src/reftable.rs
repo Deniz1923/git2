@@ -353,6 +353,152 @@ pub fn read_stack(common_dir: &Path) -> Result<RefStack> {
     })
 }
 
+/// Render one merged reference value as the bytes a files-backend ref file would contain.
+#[must_use]
+pub fn synthesize_ref_value(value: &RefValue) -> BString {
+    match value {
+        RefValue::Oid { oid, .. } => BString::from(format!("{oid}\n").into_bytes()),
+        RefValue::Symref(target) => {
+            let mut out = BString::from(b"ref: ".to_vec());
+            out.extend_from_slice(target.as_slice());
+            out.push(b'\n');
+            out
+        }
+    }
+}
+
+/// Render the merged stack's refs as files-backend ref records, excluding `HEAD`, which views
+/// capture separately.
+#[must_use]
+pub fn synthesize_refs(stack: &RefStack) -> Vec<(BString, BString)> {
+    stack
+        .refs
+        .iter()
+        .filter(|(name, _)| name.as_slice() != b"HEAD")
+        .map(|(name, value)| (name.clone(), synthesize_ref_value(value)))
+        .collect()
+}
+
+/// Render the reftable `HEAD` record as the raw bytes `.git/HEAD` would contain.
+#[must_use]
+pub fn synthesize_head(stack: &RefStack) -> Option<BString> {
+    stack.refs.get(b"HEAD".as_slice()).map(synthesize_ref_value)
+}
+
+/// Render one ref's reflog as files-format lines, oldest first.
+#[must_use]
+pub fn synthesize_log(stack: &RefStack, refname: &[u8]) -> Option<BString> {
+    let entries = stack.logs.get(refname)?;
+    let mut out = BString::new(Vec::new());
+    for entry in entries.iter().rev() {
+        let LogValue::Update {
+            old_oid,
+            new_oid,
+            name,
+            email,
+            time,
+            tz_offset,
+            message,
+        } = &entry.value
+        else {
+            continue;
+        };
+        out.extend_from_slice(old_oid.to_hex().as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(new_oid.to_hex().as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(name.as_slice());
+        out.extend_from_slice(b" <");
+        out.extend_from_slice(email.as_slice());
+        out.extend_from_slice(b"> ");
+        out.extend_from_slice(time.to_string().as_bytes());
+        out.push(b' ');
+        let sign = if *tz_offset < 0 { b'-' } else { b'+' };
+        let minutes = tz_offset.unsigned_abs();
+        out.extend_from_slice(
+            format!("{}{:02}{:02}", char::from(sign), minutes / 60, minutes % 60).as_bytes(),
+        );
+        out.push(b'\t');
+        out.extend_from_slice(message.as_slice());
+        if !message.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    Some(out)
+}
+
+/// Parse one files-format reflog line into a reftable log value. The trailing newline becomes
+/// part of the reftable message, matching Git.
+///
+/// # Errors
+///
+/// Returns an error for a malformed line, non-lowercase object id, or invalid timezone.
+pub fn parse_reflog_line(line: &[u8]) -> Result<LogValue> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let tab = line
+        .iter()
+        .position(|&byte| byte == b'\t')
+        .ok_or_else(|| corrupt("reflog line is missing its message tab".to_owned()))?;
+    let left = &line[..tab];
+    let mut message = line[tab + 1..].to_vec();
+    message.push(b'\n');
+    let mut fields = left.splitn(3, |&byte| byte == b' ');
+    let old = parse_reflog_oid(fields.next())?;
+    let new = parse_reflog_oid(fields.next())?;
+    let ident_time = fields
+        .next()
+        .ok_or_else(|| corrupt("reflog line is missing identity and time".to_owned()))?;
+    let tz_start = ident_time
+        .iter()
+        .rposition(|&byte| byte == b' ')
+        .ok_or_else(|| corrupt("reflog line is missing its timezone".to_owned()))?;
+    let time_start = ident_time[..tz_start]
+        .iter()
+        .rposition(|&byte| byte == b' ')
+        .ok_or_else(|| corrupt("reflog line is missing its timestamp".to_owned()))?;
+    let ident = &ident_time[..time_start];
+    let time = std::str::from_utf8(&ident_time[time_start + 1..tz_start])
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| corrupt("reflog timestamp is malformed".to_owned()))?;
+    let tz = &ident_time[tz_start + 1..];
+    if tz.len() != 5 || !matches!(tz[0], b'+' | b'-') || !tz[1..].iter().all(u8::is_ascii_digit) {
+        return Err(corrupt("reflog timezone is malformed".to_owned()));
+    }
+    let hours = u64::from(tz[1] - b'0') * 10 + u64::from(tz[2] - b'0');
+    let minutes = u64::from(tz[3] - b'0') * 10 + u64::from(tz[4] - b'0');
+    let total = i16::try_from(hours * 60 + minutes)
+        .map_err(|_| corrupt("reflog timezone is out of range".to_owned()))?;
+    let tz_offset = if tz[0] == b'-' { -total } else { total };
+    let (name, email) = if ident.ends_with(b">") {
+        ident[..ident.len() - 1]
+            .iter()
+            .rposition(|&byte| byte == b'<')
+            .map(|open| {
+                let name = ident[..open].strip_suffix(b" ").unwrap_or(&ident[..open]);
+                let email = &ident[open + 1..ident.len() - 1];
+                (BString::from(name), BString::from(email))
+            })
+            .ok_or_else(|| corrupt("reflog identity is malformed".to_owned()))?
+    } else {
+        return Err(corrupt("reflog identity is malformed".to_owned()));
+    };
+    Ok(LogValue::Update {
+        old_oid: old,
+        new_oid: new,
+        name,
+        email,
+        time,
+        tz_offset,
+        message: BString::from(message),
+    })
+}
+
+fn parse_reflog_oid(field: Option<&[u8]>) -> Result<GitOid> {
+    let field = field.ok_or_else(|| corrupt("reflog line is missing an object id".to_owned()))?;
+    GitOid::from_hex(field).map_err(|_| corrupt("reflog object id is malformed".to_owned()))
+}
+
 /// Return the `update_index` the next appended table must use.
 ///
 /// # Errors
@@ -385,6 +531,26 @@ pub fn append_updates(
     updates: &[RefUpdate],
     logs: &[LogRecord],
 ) -> Result<u64> {
+    append_updates_checked(common_dir, format, &[], updates, logs)
+}
+
+/// Append one table after verifying the logical bytes the caller based its update on.
+///
+/// `expected` maps a files-backend-shaped path (`HEAD`, `refs/...`, `logs/...`) to the exact
+/// bytes the caller read. The check happens after acquiring `tables.list.lock`, so an update
+/// cannot silently overwrite a concurrent writer's change.
+///
+/// # Errors
+///
+/// Returns an error for the same reasons as [`append_updates`], or when a logical value differs
+/// from `expected`.
+pub fn append_updates_checked(
+    common_dir: &Path,
+    format: ObjectFormat,
+    expected: &[(BString, Option<BString>)],
+    updates: &[RefUpdate],
+    logs: &[LogRecord],
+) -> Result<u64> {
     if updates.is_empty() && logs.is_empty() {
         return Err(Error::UnsupportedRepository(
             "refusing to append an empty reftable".to_owned(),
@@ -406,11 +572,21 @@ pub fn append_updates(
             }
         })?;
 
-    let result = append_locked(&dir, &lock_path, lock, format, updates, logs);
+    let result = append_locked(&dir, &lock_path, lock, format, expected, updates, logs);
     if result.is_err() {
         let _ = fs::remove_file(&lock_path);
     }
     result
+}
+
+fn logical_path_bytes(stack: &RefStack, path: &[u8]) -> Option<BString> {
+    if path == b"HEAD" {
+        return synthesize_head(stack);
+    }
+    if let Some(refname) = path.strip_prefix(b"logs/") {
+        return synthesize_log(stack, refname);
+    }
+    stack.refs.get(path).map(synthesize_ref_value)
 }
 
 fn validate_append_input(
@@ -438,21 +614,12 @@ fn validate_append_input(
     for update in updates {
         validate_ref_value(update.value.as_ref(), format)?;
     }
-    let mut log_names: Vec<&[u8]> = logs.iter().map(|log| log.refname.as_slice()).collect();
-    log_names.sort_unstable();
-    for name in &log_names {
-        if name.is_empty() || name.contains(&0) {
+    for log in logs {
+        if log.refname.is_empty() || log.refname.contains(&0) {
             return Err(Error::UnsupportedRepository(
                 "invalid reftable reflog name".to_owned(),
             ));
         }
-    }
-    if log_names.windows(2).any(|pair| pair[0] == pair[1]) {
-        return Err(Error::UnsupportedRepository(
-            "duplicate reflog name in one reftable transaction".to_owned(),
-        ));
-    }
-    for log in logs {
         if let LogValue::Update {
             old_oid, new_oid, ..
         } = &log.value
@@ -466,15 +633,32 @@ fn validate_append_input(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn append_locked(
     dir: &Path,
     lock_path: &Path,
     mut lock: File,
     format: ObjectFormat,
+    expected: &[(BString, Option<BString>)],
     updates: &[RefUpdate],
     logs: &[LogRecord],
 ) -> Result<u64> {
     let names = read_table_list(dir)?;
+    if !expected.is_empty() {
+        let common_dir = dir
+            .parent()
+            .ok_or_else(|| corrupt("reftable directory has no parent".to_owned()))?;
+        let stack = read_stack(common_dir)?;
+        for (path, expected_bytes) in expected {
+            let actual = logical_path_bytes(&stack, path.as_slice());
+            if actual.as_ref() != expected_bytes.as_ref() {
+                return Err(Error::UnsupportedRepository(format!(
+                    "reftable {} changed concurrently; retry the operation",
+                    BString::from(path.as_slice())
+                )));
+            }
+        }
+    }
     let update_index = match names.last() {
         Some(last) => {
             let bytes = read_table_file(dir, last)?;
@@ -499,20 +683,44 @@ fn append_locked(
         })
         .collect();
     refs.sort_by(|left, right| left.name.cmp(&right.name));
+    // A zero log index means "this transaction". Explicit indexes are preserved: reftable
+    // deletions and renames must keep the key of the record they remove or copy.
+    let mut assigned = 0_u64;
     let mut log_records: Vec<LogRecord> = logs
         .iter()
-        .map(|log| LogRecord {
-            refname: log.refname.clone(),
-            update_index,
-            value: log.value.clone(),
+        .map(|log| {
+            let index = if log.update_index == 0 {
+                let index = update_index
+                    .checked_add(assigned)
+                    .ok_or_else(|| corrupt("reftable update index overflow".to_owned()))?;
+                assigned = assigned.saturating_add(1);
+                index
+            } else {
+                log.update_index
+            };
+            Ok(LogRecord {
+                refname: log.refname.clone(),
+                update_index: index,
+                value: log.value.clone(),
+            })
         })
-        .collect();
-    log_records.sort_by(|left, right| left.refname.cmp(&right.refname));
+        .collect::<Result<Vec<_>>>()?;
+    log_records.sort_by(|left, right| {
+        left.refname
+            .cmp(&right.refname)
+            .then_with(|| right.update_index.cmp(&left.update_index))
+    });
+    let max_update_index = log_records
+        .iter()
+        .map(|log| log.update_index)
+        .max()
+        .unwrap_or(update_index)
+        .max(update_index);
 
     let table = TableData {
         format,
         min_update_index: update_index,
-        max_update_index: update_index,
+        max_update_index,
         refs,
         logs: log_records,
     };
@@ -521,7 +729,7 @@ fn append_locked(
     let temp_name = temp_name();
     let temp_path = dir.join(&temp_name);
     write_new_file(&temp_path, &bytes)?;
-    let final_name = match publish_table(dir, &temp_path, update_index, update_index) {
+    let final_name = match publish_table(dir, &temp_path, update_index, max_update_index) {
         Ok(name) => name,
         Err(error) => {
             let _ = fs::remove_file(&temp_path);

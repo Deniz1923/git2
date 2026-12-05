@@ -229,6 +229,7 @@ fn prepare(
         files.iter().map(|file| file.path.len()),
         live_view.retained_objects.len(),
         repo.object_format(),
+        live_view.ref_storage,
     )?;
 
     let view = View {
@@ -238,6 +239,7 @@ fn prepare(
         files,
         retained_objects: live_view.retained_objects,
         object_format: repo.object_format(),
+        ref_storage: live_view.ref_storage,
     };
     Ok(PreparedViewPath {
         live_view_id,

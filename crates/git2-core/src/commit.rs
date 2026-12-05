@@ -12,11 +12,11 @@ use crate::hooks::{self, HookOptions};
 use crate::object::{
     Commit, GitOid, ObjectFormat, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode,
 };
-use crate::paths::{CheckedRoot, checked_split};
+use crate::paths::checked_split;
 use crate::recovery::{ContentId, MAX_CAS_BYTES, RecoveryStore, View, check_view_size};
 use crate::reflog;
 use crate::repository::{LocalRepository, decode_index_in, known_cas_for_view, validate_index};
-use crate::reset::{resolve_ref_chain, trim_newline};
+use crate::reset::trim_newline;
 use crate::restore::{decode_view_index_readonly, ensure_no_foreign_locks};
 use crate::retention::{self, MAX_OBJECT_BYTES};
 use crate::signing::{self, SignRequest};
@@ -193,8 +193,7 @@ fn apply_normalized_with_hook(
 
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let meta = repo.meta_root()?;
-    let parent = resolve_parent_commit(&meta, &mut reader, live_view.head.as_slice())?;
+    let parent = resolve_parent_commit(repo, &mut reader, live_view.head.as_slice())?;
 
     let mut generated = build_trees_from_index(live_index.as_ref(), repo.object_format())?;
     let root_tree_oid = generated.last().expect("root tree is always produced").0;
@@ -666,13 +665,11 @@ fn build_commit_template(
     prefix: &[u8],
     cleanup: CleanupMode,
 ) -> Result<Vec<u8>> {
-    let meta = repo.meta_root()?;
-    let head_raw = meta
-        .read_file_raw(b"HEAD", MAX_CAS_BYTES as u64)?
-        .ok_or_else(|| Error::CorruptObject("HEAD is missing".to_owned()))?;
+    let view = repo.live_ref_view()?;
+    let head_raw = view.head.clone();
     let trimmed = trim_newline(&head_raw);
     let (branch, head_oid) = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
-        let (name, oid) = resolve_ref_chain(&meta, target, repo.object_format())?;
+        let (name, oid) = crate::refs::resolve_view_ref(&view, target)?;
         let short = name
             .as_slice()
             .strip_prefix(b"refs/heads/")
@@ -1111,13 +1108,14 @@ fn offset_seconds_to_minutes(offset_seconds: i32) -> Result<i16> {
 }
 
 fn resolve_parent_commit(
-    meta: &CheckedRoot,
+    repo: &LocalRepository,
     reader: &mut BoundedReader,
     raw_head: &[u8],
 ) -> Result<Option<(GitOid, GitOid)>> {
     let trimmed = trim_newline(raw_head);
     let parent_oid = if let Some(target_ref) = trimmed.strip_prefix(b"ref: ") {
-        let (_, oid) = resolve_ref_chain(meta, target_ref, reader.format())?;
+        let view = repo.live_ref_view()?;
+        let (_, oid) = crate::refs::resolve_view_ref(&view, target_ref)?;
         let Some(oid) = oid else {
             return Ok(None);
         };
@@ -1307,6 +1305,7 @@ pub(crate) fn persist_commit_view(
         files: live_view.files.clone(),
         retained_objects,
         object_format: objects.object_format(),
+        ref_storage: live_view.ref_storage,
     };
     store.put_view(&view)
 }
