@@ -39,6 +39,8 @@ run_tlc() {
   run_tlc DelegatedHistory.tla DelegatedHistory.cfg
   run_tlc GcHorizon.tla GcHorizon.cfg
   run_tlc LockConcurrency.tla LockConcurrency.cfg
+  run_tlc ReftableStack.tla ReftableStack.cfg
+  run_tlc SparseTreeRetention.tla SparseTreeRetention.cfg
 )
 
 TRACE_TMP="$(mktemp -d)"

@@ -117,6 +117,14 @@ fn formats() -> [&'static str; 2] {
     ["sha1", "sha256"]
 }
 
+fn table_count(repo: &Path) -> usize {
+    fs::read_dir(repo.join(".git/reftable"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().as_bytes().ends_with(b".ref"))
+        .count()
+}
+
 fn undo_redo(repo: &Path) {
     let before = refs(repo);
     git2_ok(repo, &["undo"]);
@@ -218,6 +226,44 @@ fn reftable_branch_tag_and_switch_round_trip() {
         assert!(!listed.contains("refs/heads/renamed"));
         assert_consistent(repo);
         undo_redo(repo);
+    }
+}
+
+#[test]
+fn reftable_auto_compaction_bounds_the_stack_after_300_ref_updates() {
+    for format in formats() {
+        let directory = init_reftable(format);
+        let repo = directory.path();
+
+        for index in 0..300 {
+            git2_ok(repo, &["branch", &format!("auto/{index:03}")]);
+        }
+        let listed = git_text(repo, &["for-each-ref", "--format=%(refname)"]);
+        for index in 0..300 {
+            assert!(
+                listed
+                    .lines()
+                    .any(|line| line == format!("refs/heads/auto/{index:03}")),
+                "missing refs/heads/auto/{index:03} for {format}"
+            );
+        }
+        let count = table_count(repo);
+        assert!(count <= 64, "{format} reftable stack kept {count} tables");
+        assert!(
+            git_text(repo, &["reflog", "show", "refs/heads/auto/299"]).contains("branch: Created")
+        );
+        assert_consistent(repo);
+
+        // Compaction is not a journal action: undo/redo still round-trip normally afterwards.
+        let before_undo = refs(repo);
+        git2_ok(repo, &["undo"]);
+        assert_ne!(refs(repo), before_undo);
+        assert!(table_count(repo) <= 64);
+        assert_consistent(repo);
+        git2_ok(repo, &["redo"]);
+        assert_eq!(refs(repo), before_undo);
+        assert!(table_count(repo) <= 64);
+        assert_consistent(repo);
     }
 }
 
