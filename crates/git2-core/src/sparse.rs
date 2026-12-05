@@ -60,45 +60,91 @@ pub(crate) fn effective_skip_paths(
     if repo.inner.config_snapshot().boolean("core.sparseCheckout") != Some(true) {
         return Ok(skipped);
     }
-    let Some((patterns, sparse_file)) = read_patterns(repo.git_dir())? else {
+    let Some(patterns) = SparsePatterns::load(repo.git_dir(), repo.ignore_case())? else {
         return Ok(skipped);
     };
-    let case = if repo.ignore_case() {
-        Case::Fold
-    } else {
-        Case::Sensitive
-    };
-    let mut search = gix::ignore::Search::default();
-    search.add_patterns_buffer(&patterns, &sparse_file, None, Ignore::default());
+    // A target file at the path of an excluded directory (for example a commit replacing
+    // `pruned/` with a file `pruned`) inherits that directory's exclusion. Only paths that
+    // were directories in the live index may use the directory-only cone patterns.
+    let live_dirs: BTreeSet<Vec<u8>> = live_index.map_or_else(BTreeSet::new, |index| {
+        let mut dirs = BTreeSet::new();
+        for entry in index.entries() {
+            let path = entry.path(index);
+            let mut current: &[u8] = path.as_ref();
+            if let Some(stripped) = current.strip_suffix(b"/") {
+                dirs.insert(stripped.to_vec());
+                current = stripped;
+            }
+            while let Some(slash) = current.rfind_byte(b'/') {
+                current = &current[..slash];
+                dirs.insert(current.to_vec());
+            }
+        }
+        dirs
+    });
     for candidate in candidates {
-        if outside_cone(&search, candidate.as_bstr(), case) {
+        if patterns.is_outside_path(candidate.as_bstr())
+            || (live_dirs.contains(candidate.as_slice())
+                && patterns.is_outside_dir(candidate.as_bstr()))
+        {
             skipped.insert(candidate);
         }
     }
     Ok(skipped)
 }
 
-/// Return true when `dir` (without a trailing slash) is outside the cone-mode checkout.
+/// Parsed `info/sparse-checkout` patterns, reusable for many cone checks.
 ///
-/// Sparse-directory entries are only valid for excluded directories. The sparse-checkout
-/// file is required for a sparse index, so a missing file reports "not outside" and lets the
-/// caller refuse the entry instead of silently accepting it.
-pub(crate) fn sparse_dir_outside_cone(
-    git_dir: &std::path::Path,
-    ignore_case: bool,
-    dir: &BStr,
-) -> Result<bool> {
-    let Some((patterns, sparse_file)) = read_patterns(git_dir)? else {
-        return Ok(false);
-    };
-    let case = if ignore_case {
-        Case::Fold
-    } else {
-        Case::Sensitive
-    };
-    let mut search = gix::ignore::Search::default();
-    search.add_patterns_buffer(&patterns, &sparse_file, None, Ignore::default());
-    Ok(outside_cone_dir(&search, dir, case))
+/// Discovery and index writes consult every sparse-directory entry and every collapsed
+/// candidate; parsing the pattern file once keeps that work linear in the number of paths
+/// instead of rereading the file for each one.
+pub(crate) struct SparsePatterns {
+    search: gix::ignore::Search,
+    case: Case,
+    empty: bool,
+}
+
+impl SparsePatterns {
+    /// Parse the sparse-checkout file, or return `None` when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exists but cannot be read.
+    pub(crate) fn load(git_dir: &std::path::Path, ignore_case: bool) -> Result<Option<Self>> {
+        let Some((patterns, sparse_file)) = read_patterns(git_dir)? else {
+            return Ok(None);
+        };
+        let empty = patterns.iter().all(u8::is_ascii_whitespace);
+        let mut search = gix::ignore::Search::default();
+        if !empty {
+            search.add_patterns_buffer(&patterns, &sparse_file, None, Ignore::default());
+        }
+        Ok(Some(Self {
+            search,
+            case: if ignore_case {
+                Case::Fold
+            } else {
+                Case::Sensitive
+            },
+            empty,
+        }))
+    }
+
+    /// True when a directory (without a trailing slash) is outside the cone.
+    pub(crate) fn is_outside_dir(&self, dir: &BStr) -> bool {
+        // An empty file includes nothing in cone mode, so every directory is excluded.
+        self.empty || outside_cone_dir(&self.search, dir, self.case)
+    }
+
+    /// True when a file path is outside the cone.
+    ///
+    /// A plain file is matched as a file: a top-level file such as `root.txt` stays in the
+    /// cone even though the directory-only `!/*/` pattern would exclude a directory of the
+    /// same name. Callers that know the path used to be a directory consult
+    /// [`Self::is_outside_dir`] separately.
+    pub(crate) fn is_outside_path(&self, path: &BStr) -> bool {
+        self.empty || outside_cone(&self.search, path, self.case)
+    }
 }
 
 fn read_patterns(git_dir: &std::path::Path) -> Result<Option<(Vec<u8>, std::path::PathBuf)>> {

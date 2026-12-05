@@ -73,6 +73,8 @@ mod signing;
 #[cfg(unix)]
 mod sparse_index;
 #[cfg(unix)]
+mod sparse_index_review;
+#[cfg(unix)]
 mod stage;
 #[cfg(unix)]
 mod stash;

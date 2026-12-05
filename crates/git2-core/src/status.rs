@@ -1,11 +1,11 @@
 //! Git-style comparisons between HEAD, the index, and the working tree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use bstr::BString;
+use bstr::{BString, ByteSlice};
 
 use crate::object::GitOid;
 use crate::pathspec::Pathspec;
@@ -376,6 +376,12 @@ impl LocalRepository {
         } else {
             gix::index::State::new(self.object_format().to_gix())
         };
+        let (index_state, skipped) = prepare_status_index(self, index_state);
+        let tracked_paths: BTreeSet<Vec<u8>> = index_state
+            .entries()
+            .iter()
+            .map(|entry| entry.path(&index_state).to_vec())
+            .collect();
         let index_file = gix::index::File::from_state(index_state, self.inner.index_path());
         let platform = self
             .inner
@@ -428,12 +434,21 @@ impl LocalRepository {
                         }
                     };
                     let path = change.rela_path().to_vec();
+                    // An out-of-cone path that is absent stays skip-worktree in Git; do not
+                    // turn it into a deletion merely because status cleared the flag to scan
+                    // materialized files and untracked entries.
+                    if code == StatusCode::Deleted && skipped.contains(&path) {
+                        continue;
+                    }
                     entry_for(&mut entries, path).worktree = Some(code);
                 }
                 gix::status::Item::TreeIndex(change) => {
                     apply_tree_index_change(&mut entries, &change);
                 }
             }
+        }
+        if !skipped.is_empty() {
+            collapse_sparse_untracked(self, &mut entries, &tracked_paths)?;
         }
         self.finalize_status_entries(entries)
     }
@@ -563,6 +578,12 @@ impl LocalRepository {
             }
             None => gix::index::State::new(self.object_format().to_gix()),
         };
+        let (index, skipped) = prepare_status_index(self, index);
+        let tracked_paths: BTreeSet<Vec<u8>> = index
+            .entries()
+            .iter()
+            .map(|entry| entry.path(&index).to_vec())
+            .collect();
         let dirwalk = self
             .inner
             .dirwalk_options()
@@ -591,7 +612,15 @@ impl LocalRepository {
             )
             .map_err(|error| Error::Gix(error.to_string()))?;
         for (summary, path) in worktree.items {
+            if summary == gix::status::index_worktree::iter::Summary::Removed
+                && skipped.contains(&path)
+            {
+                continue;
+            }
             apply_index_worktree_change(&mut entries, Some(summary), path);
+        }
+        if !skipped.is_empty() {
+            collapse_sparse_untracked(self, &mut entries, &tracked_paths)?;
         }
         if let Some(tree) = self.reftable_head_tree()? {
             let renames = if options.find_renames {
@@ -729,6 +758,131 @@ impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for Refta
         let expected = entry.id.to_hex().to_string();
         Ok((!head.to_hex().eq_ignore_ascii_case(&expected)).then_some(()))
     }
+}
+
+/// Collapse untracked files below an excluded directory into one directory entry.
+///
+/// Git reports `?? pruned/extra/` rather than every file below it when nothing tracked or
+/// otherwise changed lives there. This mirrors that shape for entries outside the cone while
+/// preserving git2's all-files reporting everywhere else.
+fn collapse_sparse_untracked(
+    repo: &LocalRepository,
+    entries: &mut BTreeMap<Vec<u8>, StatusEntry>,
+    tracked: &BTreeSet<Vec<u8>>,
+) -> Result<()> {
+    let Some(patterns) = crate::sparse::SparsePatterns::load(repo.git_dir(), repo.ignore_case())?
+    else {
+        return Ok(());
+    };
+    let untracked: Vec<Vec<u8>> = entries
+        .iter()
+        .filter(|(_, entry)| {
+            entry.staged.is_none()
+                && entry.worktree == Some(StatusCode::Untracked)
+                && entry.source_path.is_none()
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    let mut groups: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+    for path in untracked {
+        let Some(mut current) = parent_dir(&path) else {
+            continue;
+        };
+        let mut candidate = None;
+        loop {
+            if !patterns.is_outside_dir(current.as_bstr())
+                || !directory_is_wholly_untracked(&current, tracked, entries)
+            {
+                break;
+            }
+            candidate = Some(current.clone());
+            let Some(parent) = parent_dir(&current) else {
+                break;
+            };
+            current = parent;
+        }
+        if let Some(dir) = candidate {
+            groups.entry(dir).or_default().push(path);
+        }
+    }
+    for (dir, paths) in groups {
+        let mut prefix = dir.clone();
+        prefix.push(b'/');
+        for path in paths {
+            if path.starts_with(prefix.as_slice()) {
+                entries.remove(&path);
+            }
+        }
+        let mut directory = dir;
+        directory.push(b'/');
+        entries
+            .entry(directory.clone())
+            .or_insert_with(|| StatusEntry {
+                path: BString::from(directory),
+                staged: None,
+                worktree: Some(StatusCode::Untracked),
+                source_path: None,
+                conflict: None,
+            });
+    }
+    Ok(())
+}
+
+fn parent_dir(path: &[u8]) -> Option<Vec<u8>> {
+    path.rfind_byte(b'/')
+        .map(|slash| path[..slash].to_vec())
+        .filter(|dir| !dir.is_empty())
+}
+
+fn directory_is_wholly_untracked(
+    dir: &[u8],
+    tracked: &BTreeSet<Vec<u8>>,
+    entries: &BTreeMap<Vec<u8>, StatusEntry>,
+) -> bool {
+    let mut prefix = dir.to_vec();
+    prefix.push(b'/');
+    if tracked
+        .iter()
+        .any(|path| path.as_slice() == dir || path.starts_with(prefix.as_slice()))
+    {
+        return false;
+    }
+    !entries.iter().any(|(path, entry)| {
+        path.starts_with(prefix.as_slice())
+            && (entry.staged.is_some()
+                || entry.conflict.is_some()
+                || entry.worktree != Some(StatusCode::Untracked))
+    })
+}
+
+/// Drop skip-worktree bits for status scans in a sparse checkout.
+///
+/// Git still reports materialized modifications and untracked entries outside the cone. gix
+/// treats `SKIP_WORKTREE` as authoritative and would both hide those files and prune their
+/// directory from the untracked walk. Clearing the bit while remembering the original paths
+/// reproduces Git's output; the caller suppresses spurious deletions for the absent ones.
+fn prepare_status_index(
+    repo: &LocalRepository,
+    mut index: gix::index::State,
+) -> (gix::index::State, BTreeSet<Vec<u8>>) {
+    let mut skipped = BTreeSet::new();
+    if repo.inner.config_snapshot().boolean("core.sparseCheckout") != Some(true) {
+        return (index, skipped);
+    }
+    for entry in index.entries() {
+        if entry
+            .flags
+            .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+        {
+            skipped.insert(entry.path(&index).to_vec());
+        }
+    }
+    if !skipped.is_empty() {
+        for entry in index.entries_mut() {
+            entry.flags.remove(gix::index::entry::Flags::SKIP_WORKTREE);
+        }
+    }
+    (index, skipped)
 }
 
 fn submodule_head_oid(workdir: &Path, rela_path: &[u8]) -> std::io::Result<Option<GitOid>> {

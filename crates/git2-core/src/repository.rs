@@ -527,6 +527,7 @@ impl LocalRepository {
                     ));
                 }
                 let ignore_case = config.boolean("core.ignoreCase").unwrap_or(false);
+                let patterns = crate::sparse::SparsePatterns::load(&git_dir, ignore_case)?;
                 let objects = ObjectStore::open(&git_dir)?;
                 let mut reader = objects.bounded_reader(retention::MAX_OBJECT_BYTES)?;
                 for entry in index.entries() {
@@ -539,11 +540,9 @@ impl LocalRepository {
                                 BString::from(path.to_vec())
                             )));
                         }
-                        if !crate::sparse::sparse_dir_outside_cone(
-                            &git_dir,
-                            ignore_case,
-                            path[..path.len() - 1].as_bstr(),
-                        )? {
+                        if !patterns.as_ref().is_some_and(|patterns| {
+                            patterns.is_outside_dir(path[..path.len() - 1].as_bstr())
+                        }) {
                             return Err(Error::UnsupportedRepository(format!(
                                 "sparse index entry {} is not outside the sparse-checkout cone",
                                 BString::from(path.to_vec())
@@ -1341,7 +1340,7 @@ impl LocalRepository {
         let (files, stat_cache, entry_fingerprints) =
             self.capture_files(&paths, &tracked_paths, options, sink)?;
         after_capture();
-        if untracked != self.untracked_paths(index.as_ref())?
+        if untracked != self.untracked_paths(expanded_index)?
             || !consistency::fingerprints_match(
                 &self.workdir,
                 &entry_fingerprints,
@@ -1517,7 +1516,29 @@ impl LocalRepository {
     /// repository or a special entry such as a FIFO, socket, or device.
     fn untracked_paths(&self, index: Option<&gix::index::State>) -> Result<Vec<Vec<u8>>> {
         let empty_index = gix::index::State::new(self.inner.object_hash());
-        let index = index.unwrap_or(&empty_index);
+        let expanded;
+        let index = match index {
+            Some(index) if index.is_sparse() => {
+                expanded = expand_index_from_git_dir(&self.git_dir, index)?;
+                &expanded
+            }
+            Some(index) => index,
+            None => &empty_index,
+        };
+        // The skip-worktree bit must not hide untracked siblings: Git's directory walk still
+        // descends into (and cleans) an excluded or skip-worktree directory when it contains
+        // entries the index does not track.
+        let mut walk_index = index.clone();
+        if walk_index.entries().iter().any(|entry| {
+            entry
+                .flags
+                .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+        }) {
+            for entry in walk_index.entries_mut() {
+                entry.flags.remove(gix::index::entry::Flags::SKIP_WORKTREE);
+            }
+        }
+        let index = &walk_index;
         let should_interrupt = AtomicBool::new(false);
         let gitlinks: BTreeSet<Vec<u8>> = index
             .entries()
@@ -2200,7 +2221,96 @@ pub(crate) fn decode_index_in(bytes: &[u8], format: ObjectFormat) -> Result<gix:
         options,
     )
     .map_err(|error| Error::Gix(error.to_string()))?;
+    // Format versions 2-4 require the mandatory `sdir` marker whenever the index contains
+    // sparse-directory entries. gix derives its `is_sparse` flag from the entries themselves,
+    // so a crafted index without the marker still parses and would otherwise be expanded as
+    // if it were a valid sparse index. Refuse it here, before any command can use it.
+    if index.entries().iter().any(|entry| entry.mode.is_sparse())
+        && index_has_sdir_extension(data) == Some(false)
+    {
+        return Err(Error::UnsupportedRepository(
+            "a sparse index with directory entries requires the `sdir` extension".to_owned(),
+        ));
+    }
     Ok(index)
+}
+
+/// Return whether a decoded index body carries the mandatory `sdir` extension.
+///
+/// Returns `None` when the entry block cannot be walked safely, in which case callers must not
+/// infer anything from the missing answer.
+fn index_has_sdir_extension(data: &[u8]) -> Option<bool> {
+    if data.len() < 12 || &data[..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes(data[4..8].try_into().ok()?);
+    let count = u32::from_be_bytes(data[8..12].try_into().ok()?);
+    let mut pos = 12usize;
+    for _ in 0..count {
+        let start = pos;
+        if pos.checked_add(62)? > data.len() {
+            return None;
+        }
+        let flags = u16::from_be_bytes(data[pos + 60..pos + 62].try_into().ok()?);
+        pos += 62;
+        if flags & 0x4000 != 0 {
+            if pos.checked_add(2)? > data.len() {
+                return None;
+            }
+            pos += 2;
+        }
+        match version {
+            4 => {
+                loop {
+                    let byte = *data.get(pos)?;
+                    pos += 1;
+                    if byte & 0x80 == 0 {
+                        break;
+                    }
+                }
+                let nul = data.get(pos..)?.iter().position(|byte| *byte == 0)?;
+                pos = pos.checked_add(nul + 1)?;
+            }
+            2 | 3 => {
+                let name_len = usize::from(flags & 0x0fff);
+                if name_len < 0x0fff {
+                    pos = pos.checked_add(name_len)?;
+                    if *data.get(pos)? != 0 {
+                        return None;
+                    }
+                    pos = pos.checked_add(1)?;
+                } else {
+                    let nul = data.get(pos..)?.iter().position(|byte| *byte == 0)?;
+                    pos = pos.checked_add(nul + 1)?;
+                }
+                if pos > data.len() {
+                    return None;
+                }
+                let entry_len = pos.checked_sub(start)?;
+                let padded = entry_len.checked_add(7)? & !7;
+                pos = start.checked_add(padded)?;
+                if pos > data.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut has_sdir = false;
+    while pos < data.len() {
+        let signature = data.get(pos..pos.checked_add(4)?)?;
+        let size = u32::from_be_bytes(data.get(pos + 4..pos + 8)?.try_into().ok()?);
+        pos = pos.checked_add(8)?;
+        let end = pos.checked_add(size as usize)?;
+        if end > data.len() {
+            return None;
+        }
+        if signature == b"sdir" {
+            has_sdir = true;
+        }
+        pos = end;
+    }
+    Some(has_sdir)
 }
 
 fn hash_object_bytes(data: &[u8], format: ObjectFormat) -> Vec<u8> {
@@ -2460,6 +2570,21 @@ pub(crate) fn validate_index_with(index: &gix::index::State, allow_unmerged: boo
         }
     }
     if !sparse_dirs.is_empty() {
+        // Git never writes nested `sdir` entries. Expanding both would emit duplicate paths,
+        // so treat one sparse directory below another as malformed.
+        for dir in &sparse_dirs {
+            let mut current = dir.as_slice();
+            while let Some(slash) = current.rfind_byte(b'/') {
+                current = &current[..slash];
+                if sparse_dirs.contains(current) {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "sparse index entry {:?} is nested below sparse directory {:?}",
+                        BString::from(dir.clone()),
+                        BString::from(current.to_vec())
+                    )));
+                }
+            }
+        }
         for entry in index.entries() {
             if entry.mode.is_sparse() {
                 continue;
