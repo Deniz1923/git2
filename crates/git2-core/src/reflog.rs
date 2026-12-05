@@ -83,6 +83,163 @@ impl ReflogPolicy {
     }
 }
 
+/// One parsed reflog entry, independent of the reference backend.
+///
+/// Files-backend reflogs and reftable logs are both exposed in Git's textual reflog line
+/// format, so [`read_reflog`] parses the same bytes for either backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflogEntry {
+    /// The ref value before this entry.
+    pub old_oid: GitOid,
+    /// The ref value after this entry.
+    pub new_oid: GitOid,
+    /// Reflog identity name.
+    pub name: BString,
+    /// Reflog identity email.
+    pub email: BString,
+    /// Reflog timestamp in Unix seconds.
+    pub timestamp: i64,
+    /// Timezone offset east of UTC in minutes.
+    pub timezone_offset_minutes: i16,
+    /// Reflog message without its trailing newline.
+    pub message: BString,
+}
+
+/// Read one ref's reflog from the active reference backend, newest entry first.
+///
+/// `refname` must be `HEAD` or a full `refs/...` name. Missing logs return `Ok(None)`.
+///
+/// # Errors
+///
+/// Returns an error for an unsafe ref name, an unreadable log, or a malformed line.
+pub fn read_reflog(repo: &LocalRepository, refname: &[u8]) -> Result<Option<Vec<ReflogEntry>>> {
+    if refname != b"HEAD"
+        && (!refname.starts_with(b"refs/")
+            || refname
+                .split(|&byte| byte == b'/')
+                .any(|part| part.is_empty() || part == b"." || part == b".."))
+    {
+        return Err(Error::UnsupportedRepository(format!(
+            "invalid reflog ref name {:?}",
+            BString::from(refname)
+        )));
+    }
+    let mut path = b"logs/".to_vec();
+    path.extend_from_slice(refname);
+    let Some(bytes) = repo.logical_metadata(&path)? else {
+        return Ok(None);
+    };
+    let mut entries = parse_reflog_entries(&bytes, repo.object_format())?;
+    entries.reverse();
+    Ok(Some(entries))
+}
+
+fn parse_reflog_entries(bytes: &[u8], format: ObjectFormat) -> Result<Vec<ReflogEntry>> {
+    let mut entries = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let relative_end = bytes[offset..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .ok_or_else(|| {
+                Error::CorruptObject("reflog ends with an incomplete line".to_owned())
+            })?;
+        let end = offset + relative_end;
+        entries.push(parse_reflog_entries_line(&bytes[offset..end], format)?);
+        offset = end + 1;
+    }
+    Ok(entries)
+}
+
+fn parse_reflog_entries_line(line: &[u8], format: ObjectFormat) -> Result<ReflogEntry> {
+    if line.contains(&0) {
+        return Err(Error::CorruptObject(
+            "reflog line contains a NUL byte".to_owned(),
+        ));
+    }
+    let tab = line
+        .iter()
+        .position(|&byte| byte == b'\t')
+        .ok_or_else(|| Error::CorruptObject("reflog line is missing its message tab".to_owned()))?;
+    let left = &line[..tab];
+    let message = BString::from(line[tab + 1..].to_vec());
+    let mut fields = left.splitn(3, |&byte| byte == b' ');
+    let old_oid = parse_reflog_entry_oid(fields.next(), format)?;
+    let new_oid = parse_reflog_entry_oid(fields.next(), format)?;
+    let ident_and_time = fields.next().ok_or_else(|| {
+        Error::CorruptObject("reflog line is missing identity and time".to_owned())
+    })?;
+    let tz_start = ident_and_time
+        .iter()
+        .rposition(|&byte| byte == b' ')
+        .ok_or_else(|| Error::CorruptObject("reflog line is missing its timezone".to_owned()))?;
+    let time_start = ident_and_time[..tz_start]
+        .iter()
+        .rposition(|&byte| byte == b' ')
+        .ok_or_else(|| Error::CorruptObject("reflog line is missing its timestamp".to_owned()))?;
+    let ident = &ident_and_time[..time_start];
+    let timestamp = std::str::from_utf8(&ident_and_time[time_start + 1..tz_start])
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(|| Error::CorruptObject("reflog timestamp is malformed".to_owned()))?;
+    let (name, email) = parse_reflog_identity(ident)?;
+    let timezone = &ident_and_time[tz_start + 1..];
+    if timezone.len() != 5
+        || !matches!(timezone[0], b'+' | b'-')
+        || !timezone[1..].iter().all(u8::is_ascii_digit)
+    {
+        return Err(Error::CorruptObject(
+            "reflog timezone is malformed".to_owned(),
+        ));
+    }
+    let hours = i16::from(timezone[1] - b'0') * 10 + i16::from(timezone[2] - b'0');
+    let minutes = i16::from(timezone[3] - b'0') * 10 + i16::from(timezone[4] - b'0');
+    let total = hours * 60 + minutes;
+    let timezone_offset_minutes = if timezone[0] == b'-' { -total } else { total };
+    Ok(ReflogEntry {
+        old_oid,
+        new_oid,
+        name,
+        email,
+        timestamp,
+        timezone_offset_minutes,
+        message,
+    })
+}
+
+fn parse_reflog_identity(ident: &[u8]) -> Result<(BString, BString)> {
+    if !ident.ends_with(b">") {
+        return Err(Error::CorruptObject(
+            "reflog identity is malformed".to_owned(),
+        ));
+    }
+    let open = ident[..ident.len() - 1]
+        .iter()
+        .rposition(|&byte| byte == b'<')
+        .ok_or_else(|| Error::CorruptObject("reflog identity is malformed".to_owned()))?;
+    let name = ident[..open].strip_suffix(b" ").unwrap_or(&ident[..open]);
+    Ok((
+        BString::from(name),
+        BString::from(&ident[open + 1..ident.len() - 1]),
+    ))
+}
+
+fn parse_reflog_entry_oid(field: Option<&[u8]>, format: ObjectFormat) -> Result<GitOid> {
+    let hex = field
+        .ok_or_else(|| Error::CorruptObject("reflog line is missing an object ID".to_owned()))?;
+    if hex.len() != format.hex_len()
+        || !hex
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(Error::CorruptObject(
+            "reflog line object ID is malformed".to_owned(),
+        ));
+    }
+    GitOid::from_hex_for(hex, format)
+        .map_err(|_| Error::CorruptObject("reflog line object ID is malformed".to_owned()))
+}
+
 /// Return the first line of a commit message, as Git does for reflog messages.
 #[must_use]
 pub fn subject(message: &[u8]) -> BString {

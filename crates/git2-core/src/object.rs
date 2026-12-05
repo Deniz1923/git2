@@ -802,7 +802,7 @@ impl TreeMode {
         }
     }
 
-    fn from_bytes(value: &[u8]) -> Result<Self> {
+    pub(crate) fn from_bytes(value: &[u8]) -> Result<Self> {
         match value {
             b"100644" => Ok(Self::File),
             b"100755" => Ok(Self::Executable),

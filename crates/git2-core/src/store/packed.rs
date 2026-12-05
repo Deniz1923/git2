@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use gix_pack::Bundle;
-use gix_pack::cache::Never;
+use gix_pack::cache::lru::MemoryCappedHashmap;
 use gix_pack::data::entry::Header;
 
 use crate::object::{GitOid, ObjectFormat, RawObject};
@@ -23,6 +23,7 @@ const MAX_DELTA_DEPTH: usize = 64;
 /// Indexed packs in one Git object directory.
 pub(super) struct PackedObjects {
     bundles: Vec<Bundle>,
+    cache: MemoryCappedHashmap,
     limit: usize,
     format: ObjectFormat,
 }
@@ -46,6 +47,7 @@ impl PackedObjects {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 return Ok(Self {
                     bundles: Vec::new(),
+                    cache: MemoryCappedHashmap::new(16 * 1024 * 1024),
                     limit,
                     format,
                 });
@@ -99,6 +101,7 @@ impl PackedObjects {
         }
         Ok(Self {
             bundles,
+            cache: MemoryCappedHashmap::new(16 * 1024 * 1024),
             limit,
             format,
         })
@@ -111,7 +114,7 @@ impl PackedObjects {
     /// Returns an error if the object's delta chain is cyclic, unresolved,
     /// deeper than the depth limit, or needs more inflated delta instructions
     /// than the byte limit allows.
-    pub(super) fn read(&self, id: GitOid) -> Result<Option<RawObject>> {
+    pub(super) fn read(&mut self, id: GitOid) -> Result<Option<RawObject>> {
         let oid = gix::hash::ObjectId::from_bytes_or_panic(id.as_slice());
         for bundle in &self.bundles {
             let Some(index) = bundle.index.lookup(oid) else {
@@ -121,10 +124,9 @@ impl PackedObjects {
 
             let mut out = Vec::new();
             let mut inflate = gix::features::zlib::Inflate::default();
-            let mut cache = Never;
             let kind = {
                 let (object, _) = bundle
-                    .get_object_by_index(index, &mut out, &mut inflate, &mut cache)
+                    .get_object_by_index(index, &mut out, &mut inflate, &mut self.cache)
                     .map_err(gix_error)?;
                 super::from_gix_kind(object.kind)
             };
