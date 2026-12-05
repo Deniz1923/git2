@@ -348,7 +348,7 @@ fn verify_offline_stash(repo_dir: &Path, no_path: &[(&str, &str)]) {
         String::from_utf8_lossy(&show.stderr)
     );
 
-    let apply = git2(repo_dir, &["stash", "apply"], no_path);
+    let apply = git2(repo_dir, &["stash", "apply", "--index"], no_path);
     assert!(
         apply.status.success(),
         "stash apply: {}",

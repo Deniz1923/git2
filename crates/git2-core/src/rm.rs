@@ -1,9 +1,10 @@
 //! Native `git2 rm` with Git-compatible safety checks and journaled removal.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use bstr::{BString, ByteSlice};
@@ -302,7 +303,7 @@ fn prepare_rm(
                     escape_path_bytes(path.as_slice())
                 )));
             }
-            match worktree.entry_kind(path.as_slice())? {
+            match selected_kind(&worktree, repo.workdir(), path.as_slice(), false)? {
                 None => {}
                 Some(PathEntryKind::Directory) => {
                     return Err(Error::UnsupportedRepository(format!(
@@ -525,13 +526,20 @@ fn refuse_unsafe_paths(
         if entry.mode != Mode::COMMIT
             && !entry.flags.contains(gix::index::entry::Flags::ASSUME_VALID)
         {
-            match worktree.entry_kind(path)? {
+            match selected_kind(&worktree, repo.workdir(), path, options.cached)? {
                 None | Some(PathEntryKind::Directory) => continue,
                 Some(PathEntryKind::Other) => local_changes = true,
                 Some(
                     PathEntryKind::Regular | PathEntryKind::Executable | PathEntryKind::Symlink,
                 ) => {
-                    let Some(captured) = worktree.read_entry(path, policy.max_file_bytes)? else {
+                    let Some(captured) = read_selected_entry(
+                        &worktree,
+                        repo.workdir(),
+                        path,
+                        options.cached,
+                        policy.max_file_bytes,
+                    )?
+                    else {
                         continue;
                     };
                     let mode =
@@ -655,6 +663,118 @@ fn file_kind_mode(kind: FileKind) -> Mode {
         FileKind::Regular => Mode::FILE,
         FileKind::Executable => Mode::FILE_EXECUTABLE,
         FileKind::Symlink => Mode::SYMLINK,
+    }
+}
+
+/// Inspect a selected path without following a final symlink.
+///
+/// A plain `rm` whose path lies below a symlinked directory cannot safely delete the target, so
+/// an existing leaf is refused before any write; a missing leaf is treated like Git's index-only
+/// removal. `rm --cached` still reads through the parent symlink to compare the worktree exactly
+/// as Git does, but never writes or deletes through it.
+fn selected_kind(
+    worktree: &CheckedRoot,
+    workdir: &Path,
+    path: &[u8],
+    cached: bool,
+) -> Result<Option<PathEntryKind>> {
+    match worktree.entry_kind(path) {
+        Ok(kind) => Ok(kind),
+        Err(Error::UnsupportedRepository(message)) if message.contains("crosses a symlink") => {
+            match std::fs::symlink_metadata(workdir.join(OsStr::from_bytes(path))) {
+                Ok(metadata) if cached => Ok(Some(kind_from_metadata(&metadata))),
+                Ok(_) => Err(Error::UnsupportedRepository(format!(
+                    "fatal: path '{}' is beyond a symbolic link; git2 refuses to remove it through the symlink",
+                    String::from_utf8_lossy(path)
+                ))),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(error) => Err(error.into()),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn kind_from_metadata(metadata: &std::fs::Metadata) -> PathEntryKind {
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        PathEntryKind::Symlink
+    } else if file_type.is_dir() {
+        PathEntryKind::Directory
+    } else if file_type.is_file() {
+        if metadata.permissions().mode() & 0o111 != 0 {
+            PathEntryKind::Executable
+        } else {
+            PathEntryKind::Regular
+        }
+    } else {
+        PathEntryKind::Other
+    }
+}
+
+/// Read a cached selection through a parent symlink; the final component is never followed.
+fn read_selected_entry(
+    worktree: &CheckedRoot,
+    workdir: &Path,
+    path: &[u8],
+    cached: bool,
+    limit: u64,
+) -> Result<Option<crate::paths::CapturedEntry>> {
+    match worktree.read_entry(path, limit) {
+        Ok(entry) => Ok(entry),
+        Err(Error::UnsupportedRepository(message))
+            if cached && message.contains("crosses a symlink") =>
+        {
+            let full = workdir.join(OsStr::from_bytes(path));
+            let metadata = match std::fs::symlink_metadata(&full) {
+                Ok(metadata) => metadata,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let file_type = metadata.file_type();
+            let entry = if file_type.is_symlink() {
+                crate::paths::CapturedEntry {
+                    kind: FileKind::Symlink,
+                    bytes: std::fs::read_link(&full)?.as_os_str().as_bytes().to_vec(),
+                }
+            } else if file_type.is_file() {
+                if metadata.len() > limit {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "eligible file {} exceeds the capture limit",
+                        String::from_utf8_lossy(path)
+                    )));
+                }
+                crate::paths::CapturedEntry {
+                    kind: if metadata.permissions().mode() & 0o111 != 0 {
+                        FileKind::Executable
+                    } else {
+                        FileKind::Regular
+                    },
+                    bytes: std::fs::read(&full)?,
+                }
+            } else {
+                return Err(Error::UnsupportedRepository(format!(
+                    "special file {} cannot be compared without following a symlink",
+                    String::from_utf8_lossy(path)
+                )));
+            };
+            Ok(Some(entry))
+        }
+        Err(error) => Err(error),
     }
 }
 

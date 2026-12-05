@@ -707,3 +707,74 @@ fn killed_add_rollback_removes_partial_nested_worktree() {
     assert_eq!(status_z(&superproject), before_status);
     fsck(&superproject);
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn killed_add_rollback_removes_a_provable_partial_checkout_without_a_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_repo(dir.path());
+    fs::write(source.join("second.txt"), b"second\n").unwrap();
+    git(&source, &["add", "second.txt"]);
+    git(&source, &["commit", "--quiet", "-m", "second"]);
+    let superproject = dir.path().join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+    ok(&superproject, &["adopt"]);
+    let before_status = status_z(&superproject);
+
+    let source_url = source.to_string_lossy();
+    let crashed = git2_os(
+        &superproject,
+        &[
+            OsString::from("-c"),
+            OsString::from("protocol.file.allow=always"),
+            OsString::from("submodule"),
+            OsString::from("add"),
+            OsString::from(source_url.as_ref()),
+            OsString::from("sub"),
+        ],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_prepare")],
+    );
+    assert!(!crashed.status.success(), "failpoint should abort");
+    assert!(
+        superproject.join(".git/git2/pending/delegated").exists(),
+        "pending record missing"
+    );
+
+    // A kill during checkout leaves the module repository and some checked-out files, but no
+    // absorbed `.git` marker. Every file present matches the module's HEAD, so it is provable.
+    let module = ".git/modules/sub";
+    git(
+        &superproject,
+        &["clone", "--quiet", "--bare", source_url.as_ref(), module],
+    );
+    fs::create_dir(superproject.join("sub")).unwrap();
+    git(
+        &superproject,
+        &[
+            "--git-dir",
+            module,
+            "--work-tree",
+            "sub",
+            "read-tree",
+            "HEAD",
+        ],
+    );
+    fs::write(superproject.join("sub/inside.txt"), b"first\n").unwrap();
+
+    ok(&superproject, &["recover", "--rollback"]);
+    assert!(!superproject.join(".git/git2/pending/delegated").exists());
+    assert!(
+        !superproject.join("sub").exists(),
+        "partial checkout survived rollback"
+    );
+    assert!(
+        superproject.join(module).exists(),
+        "module history must be kept"
+    );
+    assert_eq!(status_z(&superproject), before_status);
+    fsck(&superproject);
+}

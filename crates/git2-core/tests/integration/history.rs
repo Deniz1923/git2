@@ -335,6 +335,67 @@ fn merge_conflict_abort_restores_dirty_view_and_continue_undo_round_trips() {
 }
 
 #[test]
+fn abort_keeps_edits_to_preexisting_untracked_files_like_git() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path(), "preserve-edit");
+    let oracle = setup(root.path(), "preserve-edit-git");
+    for directory in [&work, &oracle] {
+        adopt(directory);
+        git(directory, &["checkout", "--quiet", "-b", "topic"]);
+        fs::write(directory.join("base.txt"), b"theirs\n").unwrap();
+        git(directory, &["commit", "--quiet", "-am", "theirs"]);
+        git(directory, &["checkout", "--quiet", "main"]);
+        fs::write(directory.join("base.txt"), b"ours\n").unwrap();
+        git(directory, &["commit", "--quiet", "-am", "ours"]);
+    }
+    let notes = PathBuf::from(OsStr::from_bytes(b"notes -\xff name.txt"));
+    let gone = PathBuf::from("gone.txt");
+    for directory in [&work, &oracle] {
+        fs::write(directory.join(&notes), b"before\n").unwrap();
+        fs::write(directory.join(&gone), b"delete me\n").unwrap();
+    }
+
+    let stopped = history::merge(
+        &repo(&work),
+        &MergeOptions {
+            commit: "topic".to_owned(),
+            ..MergeOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stopped.status, HistoryStatus::Stopped);
+    let oracle_merge = git_raw(&oracle, &["merge", "topic"]);
+    assert!(!oracle_merge.status.success());
+
+    // The user edits one pre-existing untracked file and deletes another while resolving.
+    for directory in [&work, &oracle] {
+        fs::write(directory.join(&notes), b"edited while stopped\n").unwrap();
+        fs::remove_file(directory.join(&gone)).unwrap();
+    }
+
+    history::abort(&recovery(&work), HistoryKind::Merge).unwrap();
+    git(&oracle, &["merge", "--abort"]);
+
+    assert_eq!(
+        fs::read(work.join(&notes)).unwrap(),
+        b"edited while stopped\n",
+        "abort rewrote a pre-existing untracked file"
+    );
+    assert!(
+        !work.join(&gone).exists(),
+        "abort resurrected a deleted file"
+    );
+    assert_eq!(fs::read(work.join("base.txt")).unwrap(), b"ours\n");
+    assert_eq!(
+        git(&work, &["status", "--porcelain=v1", "-z"]).stdout,
+        git(&oracle, &["status", "--porcelain=v1", "-z"]).stdout
+    );
+    assert!(!has_pending(&work));
+    assert_stage_zero_index(&work);
+    git(&work, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
 fn abort_after_staged_conflict_resolution_restores_the_exact_before_view() {
     let root = tempfile::tempdir().unwrap();
     let work = setup(root.path(), "staged-abort");

@@ -589,7 +589,9 @@ fn adopts_reftable_and_synthesizes_files_shaped_state() {
 }
 
 #[test]
-fn refuses_a_linked_worktree_of_a_reftable_repository() {
+fn adopts_a_linked_worktree_of_a_reftable_repository() {
+    use git2_core::recovery::RefStorage;
+
     let directory = tempfile::tempdir().unwrap();
     let worktree = directory.path().join("main");
     git(
@@ -613,12 +615,21 @@ fn refuses_a_linked_worktree_of_a_reftable_repository() {
         &worktree,
         &["worktree", "add", "--quiet", linked.to_str().unwrap()],
     );
-    let Err(error) = LocalRepository::discover(&linked) else {
-        panic!("a linked worktree of a reftable repository must be refused");
-    };
+    let repo = LocalRepository::discover(&linked).unwrap();
+    assert_eq!(repo.ref_storage(), RefStorage::Reftable);
+    let adoption = repo.adopt(AdoptOptions::default()).unwrap();
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+    let view = store.read_view(adoption.view_id).unwrap();
+    assert_eq!(view.head, b"ref: refs/heads/linked\n".as_slice());
     assert!(
-        matches!(&error, Error::UnsupportedRepository(message) if message.contains("linked worktrees")),
-        "{error:?}"
+        view.refs
+            .iter()
+            .any(|(name, _)| name.as_slice() == b"refs/heads/main")
+    );
+    assert!(
+        view.refs
+            .iter()
+            .any(|(name, _)| name.as_slice() == b"refs/heads/linked")
     );
 }
 

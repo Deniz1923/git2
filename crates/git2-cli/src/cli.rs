@@ -1366,11 +1366,17 @@ pub(crate) enum StashCommand {
     },
     /// Apply a stash without dropping it.
     Apply {
+        /// Also restore the index state recorded by the stash.
+        #[arg(long = "index")]
+        index: bool,
         /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
         stash: Option<String>,
     },
     /// Apply a stash and drop it in one journaled transaction.
     Pop {
+        /// Also restore the index state recorded by the stash.
+        #[arg(long = "index")]
+        index: bool,
         /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
         stash: Option<String>,
     },
