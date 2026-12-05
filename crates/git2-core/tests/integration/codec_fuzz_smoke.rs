@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use git2_core::fuzz_targets::{
     fuzz_delegated_record, fuzz_git_objects_and_index, fuzz_json_codec, fuzz_mutation_plan,
-    fuzz_operation_decode, fuzz_pending_record, fuzz_policy_parse, fuzz_sidecar_archive,
-    fuzz_sparse_index, fuzz_view_decode,
+    fuzz_operation_decode, fuzz_pending_record, fuzz_policy_parse, fuzz_reftable,
+    fuzz_sidecar_archive, fuzz_sparse_index, fuzz_view_decode,
 };
 
 struct XorShift64(u64);
@@ -238,6 +238,7 @@ fn fuzz_smoke_all_codec_targets() {
     let mut git_objects = corpus_files("fuzz_git_objects_and_index");
     let json_seeds = corpus_files("fuzz_json_codec");
     let sparse_indexes = corpus_files("fuzz_sparse_index");
+    let reftable_seeds = corpus_files("fuzz_reftable");
 
     git_objects
         .push(b"commit 10\x00tree 0000000000000000000000000000000000000000\n\nmsg\n".to_vec());
@@ -265,4 +266,5 @@ fn fuzz_smoke_all_codec_targets() {
     mutate_and_run(&git_objects, fuzz_git_objects_and_index);
     mutate_and_run(&json_seeds, fuzz_json_codec);
     mutate_and_run(&sparse_indexes, fuzz_sparse_index);
+    mutate_and_run(&reftable_seeds, fuzz_reftable);
 }

@@ -51,6 +51,8 @@ mod recovery_ux;
 #[cfg(unix)]
 mod reflog;
 #[cfg(unix)]
+mod reftable;
+#[cfg(unix)]
 mod reset_undo;
 #[cfg(unix)]
 mod restore;

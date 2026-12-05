@@ -116,6 +116,7 @@ impl ViewDiffOptions<'_> {
             algorithm: self.render.algorithm,
             worktree_new: false,
             palette: self.render.palette.cloned(),
+            quote_path: true,
         }
     }
 }

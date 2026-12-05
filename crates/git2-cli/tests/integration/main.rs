@@ -18,6 +18,8 @@ mod commit_log_cli;
 mod completion_cli;
 #[cfg(unix)]
 mod conflict_cli;
+#[cfg(unix)]
+mod conflict_review_cli;
 #[cfg(all(unix, debug_assertions))]
 mod crash_recovery;
 #[cfg(unix)]
