@@ -798,7 +798,7 @@ fn append_locked(
 /// Compact the reftable stack like Git's auto-compaction.
 ///
 /// Merges the newest suffix whose table sizes do not form a factor-2 geometric sequence, and
-/// always keeps the stack at [`COMPACTION_TARGET_TABLES`] tables or fewer. Returns `Ok(true)`
+/// always keeps the stack at 64 tables or fewer. Returns `Ok(true)`
 /// when a compacted table was published and `Ok(false)` when no compaction was needed or
 /// another writer holds `tables.list.lock` (Git skips compaction in that case too).
 ///
