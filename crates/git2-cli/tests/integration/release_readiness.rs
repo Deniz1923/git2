@@ -519,6 +519,24 @@ fn verify_offline_diff_show(repo_dir: &Path, no_path: &[(&str, &str)]) {
         "show --stat: {}",
         String::from_utf8_lossy(&show_stat.stderr)
     );
+    let show_paths = git2(repo_dir, &["show", "--stat", "HEAD", "--", "."], no_path);
+    assert!(
+        show_paths.status.success(),
+        "show --stat HEAD -- .: {}",
+        String::from_utf8_lossy(&show_paths.stderr)
+    );
+    let submodule_short = git2(repo_dir, &["diff", "--submodule=short"], no_path);
+    assert!(
+        submodule_short.status.success(),
+        "diff --submodule=short: {}",
+        String::from_utf8_lossy(&submodule_short.stderr)
+    );
+    let submodule_log = git2(repo_dir, &["diff", "--submodule=log"], no_path);
+    assert!(
+        submodule_log.status.success(),
+        "diff --submodule=log: {}",
+        String::from_utf8_lossy(&submodule_log.stderr)
+    );
     assert!(
         String::from_utf8(show.stdout)
             .unwrap()
@@ -622,6 +640,12 @@ fn verify_offline_storage_and_gc(repo_dir: &Path, no_path: &[(&str, &str)]) {
 }
 
 fn verify_offline_branch_switch_tag(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let listed = git2(repo_dir, &["branch", "-a", "-vv", "--color=never"], no_path);
+    assert!(
+        listed.status.success(),
+        "branch -a -vv --color=never: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
     assert!(
         git2(repo_dir, &["branch", "topic"], no_path)
             .status

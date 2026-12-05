@@ -1633,6 +1633,11 @@ impl ReadOnlyRepository {
         self.repo.object_format()
     }
 
+    /// Borrow the underlying gix repository for read-only graph traversal.
+    pub(crate) fn gix_repository(&self) -> &gix::Repository {
+        &self.repo.inner
+    }
+
     /// Return the Git metadata directory.
     #[must_use]
     pub fn git_dir(&self) -> &Path {
@@ -1741,6 +1746,21 @@ impl ReadOnlyRepository {
         crate::diff::resolve_diff_args(&self.repo, cwd, args, after_separator, separator)
     }
 
+    /// Resolve `git2 show` positionals, accepting tree and blob objects as revisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::diff::resolve_show_args`].
+    pub fn resolve_show_args(
+        &self,
+        cwd: &Path,
+        args: &[std::ffi::OsString],
+        after_separator: &[std::ffi::OsString],
+        separator: bool,
+    ) -> Result<(Vec<String>, Vec<std::ffi::OsString>)> {
+        crate::diff::resolve_show_args(&self.repo, cwd, args, after_separator, separator)
+    }
+
     /// Return the configured `diff.renames` policy.
     #[must_use]
     pub fn configured_rewrites(&self) -> crate::diff::RewriteMode {
@@ -1787,6 +1807,20 @@ impl ReadOnlyRepository {
         options: &crate::show::ShowOptions<'_>,
     ) -> Result<Vec<u8>> {
         crate::show::show_with(&self.repo, object, options)
+    }
+
+    /// Inspect an object with pathspec filtering relative to `cwd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::show::show_with_paths`].
+    pub fn show_with_paths(
+        &self,
+        cwd: &Path,
+        object: Option<&str>,
+        options: &crate::show::ShowOptions<'_>,
+    ) -> Result<Vec<u8>> {
+        crate::show::show_with_paths(&self.repo, cwd, object, options)
     }
 
     /// List local branches.
