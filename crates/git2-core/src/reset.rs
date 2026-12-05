@@ -356,14 +356,16 @@ fn prepare_reset_state(
     }
     let skip_worktree =
         crate::sparse::effective_skip_paths(repo, live_index, tree_entries.keys().cloned())?;
-    let new_index_bytes = build_index_bytes(
+    let new_index_bytes = build_written_index_bytes(
+        repo,
         &tree_entries,
         &gitlinks,
         &skip_worktree,
-        repo.object_format(),
+        Some(tree_oid),
     )?;
-    let new_index = decode_index(&new_index_bytes)?;
-    validate_index(&new_index)?;
+    let new_index_raw = decode_index(&new_index_bytes)?;
+    validate_index(&new_index_raw)?;
+    let new_index = crate::repository::expand_index_from_git_dir(repo.git_dir(), &new_index_raw)?;
     // A populated submodule directory is opaque; replace it with a file only after this
     // up-front refusal so no pending record or CAS bytes can be written for a failing plan.
     refuse_gitlink_file_transition(live_index, Some(&new_index), "reset")?;
@@ -983,6 +985,28 @@ pub(crate) fn build_index_bytes(
     skip_worktree: &BTreeSet<BString>,
     format: ObjectFormat,
 ) -> Result<Vec<u8>> {
+    let mut state = index_state_from_parts(entries, gitlinks, skip_worktree, format);
+    serialize_index(&mut state, format)
+}
+
+/// Build index bytes for a durable write, collapsing sparse directories against `head_tree`.
+pub(crate) fn build_written_index_bytes(
+    repo: &LocalRepository,
+    entries: &BTreeMap<BString, (FileKind, GitOid)>,
+    gitlinks: &BTreeMap<BString, GitOid>,
+    skip_worktree: &BTreeSet<BString>,
+    head_tree: Option<GitOid>,
+) -> Result<Vec<u8>> {
+    let mut state = index_state_from_parts(entries, gitlinks, skip_worktree, repo.object_format());
+    serialize_index_for(repo, &mut state, head_tree)
+}
+
+fn index_state_from_parts(
+    entries: &BTreeMap<BString, (FileKind, GitOid)>,
+    gitlinks: &BTreeMap<BString, GitOid>,
+    skip_worktree: &BTreeSet<BString>,
+    format: ObjectFormat,
+) -> gix::index::State {
     let mut state = gix::index::State::new(format.to_gix());
     for (path, (kind, oid)) in entries {
         let mode = match kind {
@@ -1015,7 +1039,32 @@ pub(crate) fn build_index_bytes(
             path.as_bstr(),
         );
     }
-    serialize_index(&mut state, format)
+    state
+}
+
+/// Serialize an index for a durable write, collapsing excluded directories when the
+/// repository asks for a sparse index. `head_tree` selects the tree that collapsed
+/// directories must match; `None` uses the repository's current `HEAD`.
+pub(crate) fn serialize_index_for(
+    repo: &LocalRepository,
+    state: &mut gix::index::State,
+    head_tree: Option<GitOid>,
+) -> Result<Vec<u8>> {
+    let format = repo.object_format();
+    if crate::sparse::sparse_index_write_enabled(&repo.inner.config_snapshot()) {
+        let head_tree = match head_tree {
+            Some(tree) => Some(tree),
+            None => repo
+                .inner
+                .head_tree_id()
+                .ok()
+                .and_then(|id| GitOid::from_raw(id.as_bytes(), format).ok()),
+        };
+        if let Some(head_tree) = head_tree {
+            collapse_sparse_directories(repo, state, head_tree)?;
+        }
+    }
+    serialize_index(state, format)
 }
 
 pub(crate) fn serialize_index(
@@ -1032,12 +1081,185 @@ pub(crate) fn serialize_index(
     state
         .write_to(&mut out, options)
         .map_err(|error| Error::Gix(error.to_string()))?;
+    // A state assembled in memory has DIR entries but gix's decoded `is_sparse` marker is
+    // false, so write the required `sdir` extension ourselves.
+    if !state.is_sparse() && state.entries().iter().any(|entry| entry.mode.is_sparse()) {
+        out.extend_from_slice(b"sdir");
+        out.extend_from_slice(&0_u32.to_be_bytes());
+    }
     let digest = match format {
         ObjectFormat::Sha1 => Sha1::digest(&out).to_vec(),
         ObjectFormat::Sha256 => sha2::Sha256::digest(&out).to_vec(),
     };
     out.extend_from_slice(&digest);
     Ok(out)
+}
+
+/// Collapse whole excluded directories into sparse-directory entries when their index
+/// entries are all stage-0 skip-worktree and exactly match `head_tree`'s subtree.
+#[allow(clippy::too_many_lines)]
+fn collapse_sparse_directories(
+    repo: &LocalRepository,
+    state: &mut gix::index::State,
+    head_tree: GitOid,
+) -> Result<()> {
+    let format = repo.object_format();
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let mut head_files = BTreeMap::new();
+    let mut head_gitlinks = BTreeMap::new();
+    flatten_tree(
+        &mut reader,
+        head_tree,
+        b"",
+        &mut head_files,
+        &mut head_gitlinks,
+    )?;
+    let mut head_entries: BTreeMap<BString, (gix::index::entry::Mode, GitOid)> = head_files
+        .into_iter()
+        .map(|(path, (kind, oid))| {
+            let mode = match kind {
+                FileKind::Regular => gix::index::entry::Mode::FILE,
+                FileKind::Executable => gix::index::entry::Mode::FILE_EXECUTABLE,
+                FileKind::Symlink => gix::index::entry::Mode::SYMLINK,
+            };
+            (path, (mode, oid))
+        })
+        .collect();
+    head_entries.extend(
+        head_gitlinks
+            .into_iter()
+            .map(|(path, oid)| (path, (gix::index::entry::Mode::COMMIT, oid))),
+    );
+    let mut head_dirs = BTreeMap::new();
+    collect_tree_dirs(&mut reader, head_tree, b"", &mut head_dirs)?;
+
+    let snapshot: Vec<(
+        BString,
+        gix::index::entry::Stat,
+        gix::index::entry::Flags,
+        gix::index::entry::Mode,
+        gix::hash::ObjectId,
+    )> = state
+        .entries()
+        .iter()
+        .map(|entry| {
+            (
+                BString::from(entry.path(state).to_vec()),
+                entry.stat,
+                entry.flags,
+                entry.mode,
+                entry.id,
+            )
+        })
+        .collect();
+    let paths: BTreeSet<&[u8]> = snapshot.iter().map(|entry| entry.0.as_slice()).collect();
+
+    let mut dirs: Vec<(BString, GitOid)> = head_dirs.into_iter().collect();
+    dirs.sort_by(|left, right| {
+        component_count(left.0.as_slice())
+            .cmp(&component_count(right.0.as_slice()))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    let mut collapsed: Vec<(BString, GitOid)> = Vec::new();
+    for (dir, oid) in dirs {
+        let mut prefix = dir.clone();
+        prefix.push(b'/');
+        if collapsed.iter().any(|(outer, _)| {
+            let mut outer_prefix = outer.clone();
+            outer_prefix.push(b'/');
+            prefix.starts_with(&outer_prefix)
+        }) {
+            continue;
+        }
+        if paths.contains(dir.as_slice()) {
+            continue;
+        }
+        let under: Vec<&(BString, _, _, _, _)> = snapshot
+            .iter()
+            .filter(|entry| entry.0.starts_with(prefix.as_slice()))
+            .collect();
+        if under.is_empty() {
+            continue;
+        }
+        if under.iter().any(|entry| {
+            entry.2.contains(gix::index::entry::Flags::INTENT_TO_ADD)
+                || entry.2.stage() != gix::index::entry::Stage::Unconflicted
+                || !entry.2.contains(gix::index::entry::Flags::SKIP_WORKTREE)
+                || entry.3.is_sparse()
+        }) {
+            continue;
+        }
+        let matches = under.iter().all(|entry| {
+            head_entries
+                .get(entry.0.as_slice())
+                .is_some_and(|(mode, oid)| *mode == entry.3 && oid.as_slice() == entry.4.as_slice())
+        }) && under.len()
+            == head_entries
+                .keys()
+                .filter(|path| path.starts_with(prefix.as_slice()))
+                .count();
+        if matches {
+            collapsed.push((dir, oid));
+        }
+    }
+    if collapsed.is_empty() {
+        return Ok(());
+    }
+
+    let mut next = gix::index::State::new(format.to_gix());
+    for (path, stat, flags, mode, id) in snapshot {
+        if collapsed.iter().any(|(dir, _)| {
+            let mut prefix = dir.clone();
+            prefix.push(b'/');
+            path.starts_with(prefix.as_slice())
+        }) {
+            continue;
+        }
+        next.dangerously_push_entry(stat, id, flags, mode, path.as_bstr());
+    }
+    for (dir, oid) in collapsed {
+        let mut path = dir;
+        path.push(b'/');
+        next.dangerously_push_entry(
+            gix::index::entry::Stat::default(),
+            gix::ObjectId::from_bytes_or_panic(oid.as_slice()),
+            gix::index::entry::Flags::EXTENDED | gix::index::entry::Flags::SKIP_WORKTREE,
+            gix::index::entry::Mode::DIR,
+            path.as_bstr(),
+        );
+    }
+    *state = next;
+    Ok(())
+}
+
+fn collect_tree_dirs(
+    reader: &mut BoundedReader,
+    tree_oid: GitOid,
+    prefix: &[u8],
+    out: &mut BTreeMap<BString, GitOid>,
+) -> Result<()> {
+    let object = reader.read(tree_oid)?;
+    if object.kind != ObjectKind::Tree {
+        return Err(Error::CorruptObject(format!(
+            "object {tree_oid} is a {}, expected tree",
+            object.kind
+        )));
+    }
+    let tree = Tree::parse_in(&object.data, reader.format())?;
+    for entry in tree.entries {
+        let path = join_rel(prefix, entry.name.as_slice());
+        if entry.mode == TreeMode::Directory {
+            if out.insert(path.clone(), entry.oid).is_some() {
+                return Err(Error::CorruptObject(format!(
+                    "duplicate tree path {}",
+                    escape_path_bytes(path.as_slice())
+                )));
+            }
+            collect_tree_dirs(reader, entry.oid, path.as_slice(), out)?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

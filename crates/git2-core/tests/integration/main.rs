@@ -67,6 +67,8 @@ mod sha256;
 #[cfg(unix)]
 mod signing;
 #[cfg(unix)]
+mod sparse_index;
+#[cfg(unix)]
 mod stage;
 #[cfg(unix)]
 mod stash;

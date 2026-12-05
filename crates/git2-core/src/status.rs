@@ -353,10 +353,24 @@ impl LocalRepository {
         options: StatusOptions,
         patterns: Vec<BString>,
     ) -> Result<RepositoryStatus> {
+        // Commands that need per-file entries run on an expanded index. gix reads the
+        // on-disk index by default, so inject the expanded state explicitly.
+        let index_state = if let Some(bytes) = self
+            .meta_root()?
+            .read_file_raw(b"index", MAX_CAS_BYTES as u64)?
+        {
+            let index = decode_index_in(&bytes, self.object_format())?;
+            crate::repository::validate_index_with(&index, true)?;
+            crate::repository::expand_index_from_git_dir(self.git_dir(), &index)?
+        } else {
+            gix::index::State::new(self.object_format().to_gix())
+        };
+        let index_file = gix::index::File::from_state(index_state, self.inner.index_path());
         let platform = self
             .inner
             .status(gix::progress::Discard)
             .map_err(|error| Error::Gix(error.to_string()))?
+            .index(index_file.into())
             .untracked_files(gix::status::UntrackedFiles::Files)
             // Git reports initialized submodules whose checked-out commit, index, or worktree
             // differs from the pinned gitlink (` M sub`). `AsConfigured` honours

@@ -18,9 +18,7 @@ use crate::recovery::{
 use crate::reflog;
 use crate::refs;
 use crate::repository::{LocalRepository, known_cas_for_view};
-use crate::reset::{
-    flatten_tree, persist_target_view, rebuild_refs, serialize_index, trim_newline,
-};
+use crate::reset::{flatten_tree, persist_target_view, rebuild_refs, trim_newline};
 use crate::restore::{
     IgnoreProfile, MAX_SYMLINK_TARGET_BYTES, ancestor_dir_set, check_nested_git_dir,
     component_count, decode_view_index_readonly, ensure_no_foreign_locks, file_map,
@@ -176,7 +174,7 @@ pub fn apply_with_options_with_hook(
     }
 
     let source_tree = read_current_head_tree(&meta, &mut reader, &live_view)?;
-    let target_tree = read_commit_tree(&mut reader, resolved.target_commit)?;
+    let (target_head_tree, target_tree) = read_commit_tree(&mut reader, resolved.target_commit)?;
     let known_cas = known_cas_for_view(&live_view);
 
     let committer = reflog::committer(repo)?;
@@ -188,6 +186,7 @@ pub fn apply_with_options_with_hook(
         &known_cas,
         &source_tree,
         &target_tree,
+        target_head_tree,
         &live_view,
         live_index.as_ref(),
         &resolved,
@@ -260,6 +259,7 @@ fn build_switch_plan(
     known_cas: &BTreeSet<ContentId>,
     source_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
     target_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
+    target_head_tree: GitOid,
     live_view: &View,
     live_index: Option<&gix::index::State>,
     resolved: &TargetPlan,
@@ -300,6 +300,7 @@ fn build_switch_plan(
         reader,
         source_tree,
         target_tree,
+        target_head_tree,
         live_view,
         live_index,
         policy,
@@ -509,13 +510,14 @@ fn read_current_head_tree(
         let oid = GitOid::from_hex(trimmed)?;
         refs::peel_to_commit(reader, oid)?
     };
-    read_commit_tree(reader, head_commit)
+    Ok(read_commit_tree(reader, head_commit)?.1)
 }
 
+#[allow(clippy::type_complexity)]
 fn read_commit_tree(
     reader: &mut BoundedReader,
     commit_oid: GitOid,
-) -> Result<BTreeMap<BString, (SwitchEntryKind, GitOid)>> {
+) -> Result<(GitOid, BTreeMap<BString, (SwitchEntryKind, GitOid)>)> {
     let obj = reader.read(commit_oid)?;
     if obj.kind != ObjectKind::Commit {
         return Err(Error::CorruptObject(format!(
@@ -536,7 +538,7 @@ fn read_commit_tree(
             .into_iter()
             .map(|(path, oid)| (path, (SwitchEntryKind::Gitlink, oid))),
     );
-    Ok(tree_entries)
+    Ok((commit.tree, tree_entries))
 }
 
 struct PreparedSwitch {
@@ -558,6 +560,7 @@ fn prepare_two_tree_checkout(
     reader: &mut BoundedReader,
     source_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
     target_tree: &BTreeMap<BString, (SwitchEntryKind, GitOid)>,
+    target_head_tree: GitOid,
     live_view: &View,
     live_index: Option<&gix::index::State>,
     policy: CapturePolicy,
@@ -582,9 +585,10 @@ fn prepare_two_tree_checkout(
     )?;
 
     let new_index_bytes =
-        serialize_switch_index(&two_tree.new_index_entries, repo.object_format())?;
-    let new_index = crate::repository::decode_index(&new_index_bytes)?;
-    crate::repository::validate_index(&new_index)?;
+        serialize_switch_index(repo, &two_tree.new_index_entries, target_head_tree)?;
+    let new_index_raw = crate::repository::decode_index(&new_index_bytes)?;
+    crate::repository::validate_index(&new_index_raw)?;
+    let new_index = crate::repository::expand_index_from_git_dir(repo.git_dir(), &new_index_raw)?;
     let new_index_id = ContentId::for_bytes(&new_index_bytes);
 
     let mut cas_writes = Vec::new();
@@ -1090,15 +1094,16 @@ fn disk_entry_matches(
 }
 
 fn serialize_switch_index(
+    repo: &LocalRepository,
     entries: &BTreeMap<BString, IndexEntryInfo>,
-    format: ObjectFormat,
+    target_head_tree: GitOid,
 ) -> Result<Vec<u8>> {
-    let mut state = gix::index::State::new(format.to_gix());
+    let mut state = gix::index::State::new(repo.object_format().to_gix());
     for (path, info) in entries {
         let gix_oid = gix::ObjectId::from_bytes_or_panic(info.oid.as_slice());
         state.dangerously_push_entry(info.stat, gix_oid, info.flags, info.mode, path.as_bstr());
     }
-    serialize_index(&mut state, format)
+    crate::reset::serialize_index_for(repo, &mut state, Some(target_head_tree))
 }
 
 #[allow(clippy::type_complexity)]

@@ -73,3 +73,10 @@ path = "fuzz_targets/fuzz_json_codec.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_sparse_index"
+path = "fuzz_targets/fuzz_sparse_index.rs"
+test = false
+doc = false
+bench = false

@@ -12,7 +12,7 @@ use bstr::{BStr, BString, ByteSlice};
 use sha1::{Digest, Sha1};
 
 use crate::consistency::{self, EntryFingerprint};
-use crate::object::ObjectFormat;
+use crate::object::{GitOid, ObjectFormat, ObjectKind, Tree, TreeMode};
 use crate::paths::{CheckedRoot, EntryCapture, PathEntryKind};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_FIELD_BYTES, Operation,
@@ -20,7 +20,7 @@ use crate::recovery::{
 };
 use crate::retention::{self, Root};
 use crate::statcache::StatCache;
-use crate::store::ObjectStore;
+use crate::store::{BoundedReader, ObjectStore};
 use crate::{Error, PendingDetails, Result};
 
 /// Safety limits persisted when adopting an existing repository.
@@ -467,12 +467,6 @@ impl LocalRepository {
             ));
         }
         let config = inner.config_snapshot();
-        if config.boolean("index.sparse") == Some(true) {
-            return Err(Error::UnsupportedRepository(
-                "sparse indexes are not supported; use `git sparse-checkout set --no-sparse-index`"
-                    .to_owned(),
-            ));
-        }
         if has_promisor_pack(&common_dir)?
             || has_promisor_remote(&config, &inner)
             || config.string("extensions.partialClone").is_some()
@@ -489,6 +483,42 @@ impl LocalRepository {
         if let Some(index_bytes) = read_metadata(&metadata, b"index", MAX_CAS_BYTES)? {
             let index = decode_index_in(&index_bytes, format)?;
             validate_index_with(&index, mode == ValidationMode::ReadOnly)?;
+            if index.is_sparse() {
+                // A sparse index is only meaningful with cone mode and its sparse-directory
+                // entries must name trees that are present locally.
+                if !crate::sparse::cone_mode(&config) {
+                    return Err(Error::UnsupportedRepository(
+                        "a sparse index requires cone mode (`core.sparseCheckout` and \
+                         `core.sparseCheckoutCone`)"
+                            .to_owned(),
+                    ));
+                }
+                let ignore_case = config.boolean("core.ignoreCase").unwrap_or(false);
+                let objects = ObjectStore::open(&git_dir)?;
+                let mut reader = objects.bounded_reader(retention::MAX_OBJECT_BYTES)?;
+                for entry in index.entries() {
+                    if entry.mode.is_sparse() {
+                        let path = entry.path(&index);
+                        let tree = reader.read(GitOid::from_raw(entry.id.as_slice(), format)?)?;
+                        if tree.kind != ObjectKind::Tree {
+                            return Err(Error::CorruptObject(format!(
+                                "sparse index entry {} does not name a tree",
+                                BString::from(path.to_vec())
+                            )));
+                        }
+                        if !crate::sparse::sparse_dir_outside_cone(
+                            &git_dir,
+                            ignore_case,
+                            path[..path.len() - 1].as_bstr(),
+                        )? {
+                            return Err(Error::UnsupportedRepository(format!(
+                                "sparse index entry {} is not outside the sparse-checkout cone",
+                                BString::from(path.to_vec())
+                            )));
+                        }
+                    }
+                }
+            }
             unmerged = index.entries().iter().any(|entry| entry.stage_raw() != 0);
         }
 
@@ -1065,16 +1095,27 @@ impl LocalRepository {
             .transpose()?;
         // Validate the same semantics that discovery checked, so the raw bytes about to
         // be persisted can only carry modeled index states even if Git changed them
-        // after discovery.
+        // after discovery. Roots are computed from the raw index so sparse-directory
+        // trees (and their descendants) are retained with the view.
         let roots = retention::roots(&head, &refs, index.as_ref(), self.format)?;
+        let expanded = index
+            .as_ref()
+            .filter(|index| index.is_sparse())
+            .map(|index| {
+                let objects = ObjectStore::open(&self.git_dir)?;
+                let mut reader = objects.bounded_reader(retention::MAX_OBJECT_BYTES)?;
+                expand_sparse_index(&mut reader, index)
+            })
+            .transpose()?;
+        let expanded_index = expanded.as_ref().or(index.as_ref());
 
         let mut tracked_paths = BTreeSet::<Vec<u8>>::new();
-        if let Some(index) = &index {
+        if let Some(index) = expanded_index {
             for entry in index.entries() {
                 tracked_paths.insert(entry.path(index).to_vec());
             }
         }
-        let untracked = self.untracked_paths(index.as_ref())?;
+        let untracked = self.untracked_paths(expanded_index)?;
         let mut paths = tracked_paths.clone();
         paths.extend(untracked.iter().cloned());
 
@@ -1886,6 +1927,208 @@ fn hash_object_bytes(data: &[u8], format: ObjectFormat) -> Vec<u8> {
     }
 }
 
+/// Expand sparse-directory entries using objects from `reader`.
+///
+/// The returned state always contains one entry per tracked file (and gitlink), with
+/// `SKIP_WORKTREE` set for entries that came from a sparse directory. A non-sparse index is
+/// returned unchanged. This is the single expansion helper used by commands that need
+/// per-file entries; raw capture keeps the original sparse bytes.
+///
+/// # Errors
+///
+/// Returns an error if a sparse entry is malformed, a referenced tree is missing or is not a
+/// tree, or the tree graph is malformed or cyclic.
+pub(crate) fn expand_sparse_index(
+    reader: &mut BoundedReader,
+    index: &gix::index::State,
+) -> Result<gix::index::State> {
+    let format = reader.format();
+    expand_sparse_index_with(index, format, |oid| {
+        let object = reader.read(oid)?;
+        if object.kind != ObjectKind::Tree {
+            return Err(Error::CorruptObject(format!(
+                "object {oid} is a {}, expected tree",
+                object.kind
+            )));
+        }
+        Ok(object.data)
+    })
+}
+
+/// Expand sparse-directory entries using the object store below `git_dir`.
+pub(crate) fn expand_index_from_git_dir(
+    git_dir: &Path,
+    index: &gix::index::State,
+) -> Result<gix::index::State> {
+    if !index.is_sparse() {
+        return Ok(index.clone());
+    }
+    let objects = ObjectStore::open(git_dir)?;
+    let mut reader = objects.bounded_reader(retention::MAX_OBJECT_BYTES)?;
+    expand_sparse_index(&mut reader, index)
+}
+
+/// Fuzz entrypoint: expand using empty trees so arbitrary bytes cannot trigger I/O.
+#[doc(hidden)]
+pub fn expand_sparse_index_for_fuzz(
+    index: &gix::index::State,
+    format: ObjectFormat,
+) -> Result<gix::index::State> {
+    expand_sparse_index_with(index, format, |_| Ok(Vec::new()))
+}
+
+/// Expand a sparse index from a view, falling back to the view's retained CAS objects
+/// when a tree has been pruned from the ordinary Git object database.
+pub(crate) fn expand_index_from_view(
+    store: &RecoveryStore,
+    view: &View,
+    index: &gix::index::State,
+) -> Result<gix::index::State> {
+    if !index.is_sparse() {
+        return Ok(index.clone());
+    }
+    let retained: BTreeMap<GitOid, ContentId> = view
+        .retained_objects
+        .iter()
+        .map(|object| (object.oid, object.content))
+        .collect();
+    let objects = ObjectStore::open(store.git_dir())?;
+    let mut reader = objects.bounded_reader(retention::MAX_OBJECT_BYTES)?;
+    expand_sparse_index_with(index, view.object_format, |oid| match reader.read(oid) {
+        Ok(object) => {
+            if object.kind != ObjectKind::Tree {
+                return Err(Error::CorruptObject(format!(
+                    "object {oid} is a {}, expected tree",
+                    object.kind
+                )));
+            }
+            Ok(object.data)
+        }
+        Err(Error::ObjectNotFound(_)) => {
+            let content = retained.get(&oid).ok_or(Error::ObjectNotFound(oid))?;
+            let canonical =
+                store.read_content_bounded(*content, retention::MAX_OBJECT_BYTES + 32)?;
+            let (kind, data) = crate::object::canonical_object_parts(&canonical)?;
+            if kind != ObjectKind::Tree {
+                return Err(Error::CorruptObject(format!(
+                    "retained object {oid} is a {kind}, expected tree"
+                )));
+            }
+            Ok(data.to_vec())
+        }
+        Err(error) => Err(error),
+    })
+}
+
+pub(crate) fn expand_sparse_index_with(
+    index: &gix::index::State,
+    format: ObjectFormat,
+    mut read_tree: impl FnMut(GitOid) -> Result<Vec<u8>>,
+) -> Result<gix::index::State> {
+    if !index.is_sparse() {
+        return Ok(index.clone());
+    }
+    let mut out = gix::index::State::new(format.to_gix());
+    for entry in index.entries() {
+        if !entry.mode.is_sparse() {
+            out.dangerously_push_entry(
+                entry.stat,
+                entry.id,
+                entry.flags,
+                entry.mode,
+                entry.path(index),
+            );
+            continue;
+        }
+        let path = entry.path(index);
+        let valid = entry.stage_raw() == 0
+            && entry
+                .flags
+                .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+            && path.len() > 1
+            && path.ends_with(b"/");
+        if !valid {
+            return Err(Error::CorruptObject(format!(
+                "malformed sparse-directory entry {:?}",
+                BString::from(path.to_vec())
+            )));
+        }
+        crate::paths::checked_split(&path[..path.len() - 1])?;
+        let tree_oid = GitOid::from_raw(entry.id.as_slice(), format)?;
+        let mut expanded = Vec::new();
+        expand_tree_entries(
+            path.as_bytes(),
+            tree_oid,
+            format,
+            &mut read_tree,
+            &mut expanded,
+            0,
+        )?;
+        for (path, mode, oid) in expanded {
+            out.dangerously_push_entry(
+                gix::index::entry::Stat::default(),
+                oid,
+                gix::index::entry::Flags::EXTENDED | gix::index::entry::Flags::SKIP_WORKTREE,
+                mode,
+                path.as_bstr(),
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn expand_tree_entries(
+    prefix: &[u8],
+    tree_oid: GitOid,
+    format: ObjectFormat,
+    read_tree: &mut impl FnMut(GitOid) -> Result<Vec<u8>>,
+    out: &mut Vec<(BString, gix::index::entry::Mode, gix::hash::ObjectId)>,
+    depth: usize,
+) -> Result<()> {
+    if depth > 1024 {
+        return Err(Error::CorruptObject(
+            "tree nesting exceeds the supported depth".to_owned(),
+        ));
+    }
+    let tree = Tree::parse_in(&read_tree(tree_oid)?, format)?;
+    for entry in tree.entries {
+        if entry.name.is_empty()
+            || entry.name.as_slice() == b"."
+            || entry.name.as_slice() == b".."
+            || entry.name.as_slice() == b".git"
+            || entry.name.as_slice().contains(&b'/')
+            || entry.name.as_slice().contains(&0)
+        {
+            return Err(Error::CorruptObject(format!(
+                "tree {tree_oid} contains unsafe component {:?}",
+                entry.name
+            )));
+        }
+        let mut path = prefix.to_vec();
+        path.extend_from_slice(&entry.name);
+        let oid = gix::ObjectId::from_bytes_or_panic(entry.oid.as_slice());
+        match entry.mode {
+            TreeMode::Directory => {
+                path.push(b'/');
+                expand_tree_entries(&path, entry.oid, format, read_tree, out, depth + 1)?;
+            }
+            TreeMode::File => out.push((BString::from(path), gix::index::entry::Mode::FILE, oid)),
+            TreeMode::Executable => out.push((
+                BString::from(path),
+                gix::index::entry::Mode::FILE_EXECUTABLE,
+                oid,
+            )),
+            TreeMode::Symlink => {
+                out.push((BString::from(path), gix::index::entry::Mode::SYMLINK, oid));
+            }
+            TreeMode::Gitlink => {
+                out.push((BString::from(path), gix::index::entry::Mode::COMMIT, oid));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuse index semantics that recovery cannot restore faithfully.
 ///
 /// The same validation runs at discovery and again at capture, so the raw index bytes that
@@ -1894,11 +2137,14 @@ fn hash_object_bytes(data: &[u8], format: ObjectFormat) -> Vec<u8> {
 ///
 /// # Errors
 ///
-/// Returns an error if the index is split or sparse by marker, or has unresolved conflict stages.
+/// Returns an error if the index is split, a sparse-directory entry is malformed, or it has
+/// unresolved conflict stages.
 ///
 /// Skip-worktree entries are allowed: they are intentionally absent from the worktree and their
-/// flags are restored verbatim from the raw index. Gitlink (`160000`) entries are allowed as
-/// opaque pinned commit pointers; no submodule object is retained or touched.
+/// flags are restored verbatim from the raw index. Sparse-directory entries are allowed when
+/// they are well formed; the caller that has repository configuration also verifies cone mode
+/// and object existence. Gitlink (`160000`) entries are allowed as opaque pinned commit
+/// pointers; no submodule object is retained or touched.
 pub(crate) fn validate_index(index: &gix::index::State) -> Result<()> {
     validate_index_with(index, false)
 }
@@ -1910,11 +2156,43 @@ pub(crate) fn validate_index_with(index: &gix::index::State, allow_unmerged: boo
             "split indexes are not supported".to_owned(),
         ));
     }
-    if index.is_sparse() {
-        return Err(Error::UnsupportedRepository(
-            "sparse indexes are not supported; use `git sparse-checkout set --no-sparse-index`"
-                .to_owned(),
-        ));
+    let mut sparse_dirs: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for entry in index.entries() {
+        if entry.mode.is_sparse() {
+            let path = entry.path(index);
+            if path.len() <= 1
+                || !path.ends_with(b"/")
+                || entry.stage_raw() != 0
+                || !entry
+                    .flags
+                    .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+            {
+                return Err(Error::UnsupportedRepository(format!(
+                    "sparse index entry {:?} is malformed",
+                    BString::from(path.to_vec())
+                )));
+            }
+            crate::paths::checked_split(&path[..path.len() - 1])?;
+            sparse_dirs.insert(path[..path.len() - 1].to_vec());
+        }
+    }
+    if !sparse_dirs.is_empty() {
+        for entry in index.entries() {
+            if entry.mode.is_sparse() {
+                continue;
+            }
+            let mut current = entry.path(index);
+            while let Some(slash) = current.rfind_byte(b'/') {
+                current = &current[..slash];
+                if sparse_dirs.contains(current) {
+                    return Err(Error::UnsupportedRepository(format!(
+                        "regular index entry {:?} lies below sparse directory {:?}",
+                        BString::from(entry.path(index).to_vec()),
+                        BString::from(current.to_vec())
+                    )));
+                }
+            }
+        }
     }
     if !allow_unmerged {
         for entry in index.entries() {

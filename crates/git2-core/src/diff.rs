@@ -462,7 +462,7 @@ pub fn diff_trees_with_paths(
     let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let index = read_index(&repo.meta_root()?, repo.object_format())
+    let index = read_index(repo, &repo.meta_root()?)
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let rendering = RenderOptions::from_diff(&options, false);
@@ -504,7 +504,7 @@ fn render_tree_diff(
     let options = &options;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let index = read_index(&repo.meta_root()?, repo.object_format())
+    let index = read_index(repo, &repo.meta_root()?)
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let rendering = RenderOptions::from_diff(options, false);
@@ -568,7 +568,7 @@ pub fn diff(repo: &LocalRepository, cwd: &Path, options: &DiffOptions<'_>) -> Re
     let options = &resolved;
     let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
     let meta = repo.meta_root()?;
-    let index = read_index(&meta, repo.object_format())?;
+    let index = read_index(repo, &meta)?;
     let stages = conflict_stages(&index, &specs, repo.object_format());
     if !stages.is_empty() && conflict_mode(options) {
         return diff_with_conflicts(repo, options, &specs, &index, stages);
@@ -625,7 +625,7 @@ pub fn diff_stat(
     let options = &resolved;
     let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
     let meta = repo.meta_root()?;
-    let index = read_index(&meta, repo.object_format())?;
+    let index = read_index(repo, &meta)?;
     let stages = conflict_stages(&index, &specs, repo.object_format());
     if !stages.is_empty() && conflict_mode(options) {
         let objects = ObjectStore::open(repo.git_dir())?;
@@ -1308,7 +1308,7 @@ pub(crate) fn diff_trees_combined(
 ) -> Result<Vec<u8>> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let index = read_index(&repo.meta_root()?, repo.object_format())
+    let index = read_index(repo, &repo.meta_root()?)
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let mut parents = Vec::with_capacity(parent_trees.len());
@@ -1412,7 +1412,7 @@ pub(crate) fn diff_trees_combined_names(
 ) -> Result<Vec<u8>> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let index = read_index(&repo.meta_root()?, repo.object_format())
+    let index = read_index(repo, &repo.meta_root()?)
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let mut parents = Vec::with_capacity(parent_trees.len());
@@ -2040,7 +2040,7 @@ fn collect_sides(
     specs: &Pathspec,
 ) -> Result<(Side, Side)> {
     if let [old_rev, new_rev] = options.commits {
-        let index = read_index(meta, repo.object_format())?;
+        let index = read_index(repo, meta)?;
         let mut attributes = AttrResolver::new(&repo.inner, &index);
         let old_tree = tree_oid_for_revision(repo, reader, old_rev)?;
         let new_tree = tree_oid_for_revision(repo, reader, new_rev)?;
@@ -2056,7 +2056,7 @@ fn collect_sides(
             patch_options.renames == RewriteMode::CopiesHarder,
         );
     }
-    let index = read_index(meta, repo.object_format())?;
+    let index = read_index(repo, meta)?;
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let ids_only = options.renames == RewriteMode::Off
         && matches!(
@@ -2097,15 +2097,15 @@ fn collect_sides(
     Ok((old, new))
 }
 
-pub(crate) fn read_index(meta: &CheckedRoot, format: ObjectFormat) -> Result<gix::index::State> {
+pub(crate) fn read_index(repo: &LocalRepository, meta: &CheckedRoot) -> Result<gix::index::State> {
     let Some(bytes) = meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
-        return Ok(gix::index::State::new(format.to_gix()));
+        return Ok(gix::index::State::new(repo.object_format().to_gix()));
     };
-    let index = decode_index_in(&bytes, format)?;
+    let index = decode_index_in(&bytes, repo.object_format())?;
     // Read-only diff paths accept conflict stages; the conflict-aware renderer models them
     // separately instead of pretending one stage is the whole index entry.
     crate::repository::validate_index_with(&index, true)?;
-    Ok(index)
+    crate::repository::expand_index_from_git_dir(repo.git_dir(), &index)
 }
 
 pub(crate) fn index_side(

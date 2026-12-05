@@ -16,9 +16,7 @@ use crate::pathspec::Pathspec;
 use crate::recovery::{ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View};
 use crate::refs;
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
-use crate::reset::{
-    flatten_tree, persist_target_view, resolve_ref_chain, serialize_index, trim_newline,
-};
+use crate::reset::{flatten_tree, persist_target_view, resolve_ref_chain, trim_newline};
 use crate::restore::{
     IgnoreProfile, capture_newly_unignored_files, component_count, decode_view_index_readonly,
     ensure_no_foreign_locks, file_map, is_gitignore_path, join_rel,
@@ -335,9 +333,10 @@ fn prepare_rm(
     }
 
     let removed_set: BTreeSet<BString> = selected_paths.clone();
-    let new_index_bytes = rebuild_index(&index, &removed_set, repo.object_format())?;
+    let new_index_bytes = rebuild_index(repo, &index, &removed_set)?;
     let decoded_new = decode_index(&new_index_bytes)?;
     validate_index(&decoded_new)?;
+    let decoded_new = crate::repository::expand_index_from_git_dir(repo.git_dir(), &decoded_new)?;
     let new_index_id = ContentId::for_bytes(&new_index_bytes);
 
     let empty_dirs = if options.cached {
@@ -479,11 +478,11 @@ fn ensure_no_unmerged_selection(
 }
 
 fn rebuild_index(
+    repo: &LocalRepository,
     base: &gix::index::State,
     removed: &BTreeSet<BString>,
-    format: crate::object::ObjectFormat,
 ) -> Result<Vec<u8>> {
-    let mut next = gix::index::State::new(format.to_gix());
+    let mut next = gix::index::State::new(repo.object_format().to_gix());
     for entry in base.entries() {
         let path = BString::from(entry.path(base).to_vec());
         if removed.contains(&path) {
@@ -497,7 +496,7 @@ fn rebuild_index(
             path.as_bstr(),
         );
     }
-    serialize_index(&mut next, format)
+    crate::reset::serialize_index_for(repo, &mut next, None)
 }
 
 fn refuse_unsafe_paths(

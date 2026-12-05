@@ -12,14 +12,13 @@ use gix::attrs::StateRef;
 use gix::ignore::glob::pattern::Case;
 use gix::prelude::Find;
 
-use crate::object::{GitOid, ObjectFormat, ObjectKind, RawObject, hash_object_in};
+use crate::object::{GitOid, ObjectKind, RawObject, hash_object_in};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::pathspec::{Pathspec, looks_like_pathspec, resolve_literal_args};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, RecoveryStore, View, check_view_size,
 };
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
-use crate::reset::serialize_index;
 use crate::restore::{
     IgnoreProfile, MAX_SYMLINK_TARGET_BYTES, ancestor_dir_set, decode_view_index_readonly,
     ensure_no_foreign_locks, has_ancestor_in, join_rel, tracked_set,
@@ -138,12 +137,12 @@ pub fn apply_with_hook(
     }
 
     let new_index_bytes = rebuild_staged_index(
+        repo,
         &base_index,
         &targets.removed,
         &staged_entries,
         &staged_ancestors,
         &staged_set,
-        repo.object_format(),
     )?;
     let decoded_new = decode_index(&new_index_bytes)?;
     validate_index(&decoded_new)?;
@@ -1015,16 +1014,16 @@ fn index_entries_differ(
 }
 
 fn rebuild_staged_index(
+    repo: &LocalRepository,
     base: &gix::index::State,
     removed: &BTreeSet<BString>,
     staged: &BTreeMap<BString, PreparedBlob>,
     staged_ancestors: &BTreeSet<BString>,
     staged_set: &BTreeSet<&[u8]>,
-    format: ObjectFormat,
 ) -> Result<Vec<u8>> {
     let mut preserved: BTreeMap<BString, (gix::index::entry::Stat, gix::index::entry::Flags)> =
         BTreeMap::new();
-    let mut next = gix::index::State::new(format.to_gix());
+    let mut next = gix::index::State::new(repo.object_format().to_gix());
     for entry in base.entries() {
         let path = BString::from(entry.path(base).to_vec());
         if removed.contains(&path)
@@ -1066,7 +1065,7 @@ fn rebuild_staged_index(
         let gix_oid = gix::ObjectId::from_bytes_or_panic(blob.oid.as_slice());
         next.dangerously_push_entry(stat, gix_oid, flags, blob.mode, path.as_bstr());
     }
-    serialize_index(&mut next, format)
+    crate::reset::serialize_index_for(repo, &mut next, None)
 }
 
 pub(crate) type PendingBlobMap = BTreeMap<GitOid, (ContentId, Vec<u8>)>;

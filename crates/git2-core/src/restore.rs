@@ -262,9 +262,17 @@ pub(crate) fn verify_target_view(
         .as_deref()
         .map(|bytes| decode_index_in(bytes, view.object_format))
         .transpose()?;
-    if let Some(index_state) = &decoded {
-        validate_index(index_state)?;
-    }
+    let decoded = match decoded {
+        Some(index_state) => {
+            validate_index(&index_state)?;
+            Some(crate::repository::expand_index_from_view(
+                store,
+                view,
+                &index_state,
+            )?)
+        }
+        None => None,
+    };
 
     let max_bytes = usize::try_from(policy.max_file_bytes)
         .unwrap_or(usize::MAX)
@@ -333,7 +341,9 @@ pub(crate) fn decode_view_index_readonly(
             entry.stat.size = 0;
         }
     }
-    Ok(Some(index))
+    Ok(Some(crate::repository::expand_index_from_git_dir(
+        git_dir, &index,
+    )?))
 }
 
 fn verify_target_files_eligible(
