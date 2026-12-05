@@ -294,10 +294,14 @@ fn cli_linked_worktree_discovery_from_subdirectory_and_status_parity() {
     fs::create_dir_all(linked.join("nested/deep")).unwrap();
     fs::write(linked.join("nested/deep/u.txt"), b"untracked\n").unwrap();
 
-    let direct = git2(linked, &["status", "-z"], &[("PATH", "")]);
+    let direct = git2(
+        linked,
+        &["status", "-z", "--untracked-files=all"],
+        &[("PATH", "")],
+    );
     let nested = git2(
         &linked.join("nested/deep"),
-        &["status", "-z"],
+        &["status", "-z", "--untracked-files=all"],
         &[("PATH", "")],
     );
     assert!(direct.status.success() && nested.status.success());

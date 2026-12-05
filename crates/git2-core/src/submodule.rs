@@ -129,6 +129,7 @@ pub fn add_in_with_hook(
         path: target.path.clone(),
         absolute: false,
         kind: crate::transaction::CreatedKind::SubmoduleWorktree,
+        expected_head: None,
     }];
     let mut child_args = vec![OsString::from("submodule"), OsString::from("add")];
     child_args.extend(args.iter().cloned());
@@ -645,12 +646,11 @@ pub(crate) fn validate_created_submodule(
             // A kill can happen after the module checkout wrote files but before Git created
             // the absorbed `.git` marker. Prove the files are that checkout by comparing them
             // to the module repository's HEAD; user files stop the rollback.
-            for module in module_candidates(workdir, common, path) {
-                if module.is_dir()
-                    && crate::worktree::checkout_is_disposable_with_git_dir(&target, &module)?
-                {
-                    return Ok(true);
-                }
+            if let Some(module) = expected_module_path(workdir, common, path)
+                && module.is_dir()
+                && crate::worktree::checkout_is_disposable_with_git_dir(&target, &module)?
+            {
+                return Ok(true);
             }
             return Err(Error::UnsupportedRepository(format!(
                 "refusing to remove {:?} during rollback: it has no `.git` marker, so nested history cannot be proven safe. Check that the directory contains no files you need, then delete it and run the rollback again",
@@ -692,16 +692,24 @@ pub(crate) fn validate_created_submodule(
             BString::from(path.as_slice())
         ))
     })?;
-    let modules = fs::canonicalize(common.join("modules")).map_err(|_| {
+    let expected_path = expected_module_path(workdir, common, path).ok_or_else(|| {
         Error::UnsupportedRepository(format!(
-            "refusing to remove {:?} during rollback: the common `.git/modules` directory is unavailable",
+            "refusing to remove {:?} during rollback: git2 cannot determine the module directory this submodule path should use",
             BString::from(path.as_slice())
         ))
     })?;
-    if !actual.starts_with(&modules) {
+    let expected = fs::canonicalize(&expected_path).map_err(|_| {
+        Error::UnsupportedRepository(format!(
+            "refusing to remove {:?} during rollback: expected nested history in {:?}, which is unavailable",
+            BString::from(path.as_slice()),
+            BString::from(expected_path.as_os_str().as_bytes())
+        ))
+    })?;
+    if actual != expected {
         return Err(Error::UnsupportedRepository(format!(
-            "refusing to remove {:?} during rollback: its `.git` file must point inside .git/modules so nested history survives",
-            BString::from(path.as_slice())
+            "refusing to remove {:?} during rollback: its `.git` file must point at {:?} so nested history survives",
+            BString::from(path.as_slice()),
+            BString::from(expected_path.as_os_str().as_bytes())
         )));
     }
     if !crate::worktree::checkout_is_disposable(&target)? {
@@ -713,22 +721,34 @@ pub(crate) fn validate_created_submodule(
     Ok(true)
 }
 
-/// Candidate `.git/modules/<name>` directories for a created submodule path.
-fn module_candidates(workdir: &Path, common: &Path, path: &BString) -> Vec<PathBuf> {
-    let mut names = BTreeSet::new();
-    names.insert(path.clone());
-    for (_, name) in module_locations(workdir, std::slice::from_ref(path)) {
-        names.insert(name);
+/// Resolve the Git directory that owns a submodule's objects.
+///
+/// A checked-out submodule's `.git` marker points at `.git/modules/<name>`; a deinitialized
+/// one has no marker, so fall back to the module directory recorded in `.gitmodules`.
+pub(crate) fn module_git_dir(workdir: &Path, common: &Path, path: &[u8]) -> Option<PathBuf> {
+    let submodule = workdir.join(Path::new(OsStr::from_bytes(path)));
+    if let Ok(Some((git_dir, _common))) = crate::status::submodule_git_dirs(&submodule) {
+        return Some(git_dir);
     }
-    names
+    expected_module_path(workdir, common, &BString::from(path)).filter(|dir| dir.is_dir())
+}
+
+/// The exact `.git/modules/<name>` directory a submodule path should absorb.
+///
+/// `--name` lets the module directory differ from the worktree path; the name comes from
+/// `.gitmodules`, falling back to the path only when that file has no matching section.
+fn expected_module_path(workdir: &Path, common: &Path, path: &BString) -> Option<PathBuf> {
+    let (_, name) = module_locations(workdir, std::slice::from_ref(path))
         .into_iter()
-        .filter(|name| checked_split(name.as_slice()).is_ok())
-        .map(|name| {
-            common
-                .join("modules")
-                .join(Path::new(OsStr::from_bytes(name.as_slice())))
-        })
-        .collect()
+        .next()?;
+    if checked_split(name.as_slice()).is_err() {
+        return None;
+    }
+    Some(
+        common
+            .join("modules")
+            .join(Path::new(OsStr::from_bytes(name.as_slice()))),
+    )
 }
 
 /// Remove a validated created submodule worktree; `.git/modules/<name>` is kept.

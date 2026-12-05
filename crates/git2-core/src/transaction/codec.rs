@@ -21,11 +21,13 @@ const PLAN_MAGIC_V2: &[u8] = b"git2-plan\0\x04";
 const PENDING_MAGIC: &[u8] = b"git2-pending\0\x01";
 const PENDING_MAGIC_V2: &[u8] = b"git2-pending\0\x02";
 /// Current delegated record: an object-format byte follows, then body and pseudo-state section.
-pub(super) const DELEGATED_MAGIC_V5: &[u8] = b"git2-delegated\0\x05";
+pub(super) const DELEGATED_MAGIC_V6: &[u8] = b"git2-delegated\0\x06";
 /// Upper bound on named Git-dir files captured in one delegated record.
 pub(super) const MAX_PSEUDO_FILES: usize = 16;
 /// Upper bound on paths a delegated command may create and rollback may remove.
 pub(super) const MAX_CREATED_PATHS: usize = 16;
+/// Upper bound on linked-worktree admin ids recorded before a delegated command.
+pub(crate) const MAX_WORKTREE_ADMINS: usize = 64;
 
 /// Expected or target state of one captured worktree entry.
 ///
@@ -441,6 +443,12 @@ pub(crate) struct CreatedPath {
     pub(crate) path: BString,
     pub(crate) absolute: bool,
     pub(crate) kind: CreatedKind,
+    /// Exact `HEAD` bytes the command's new worktree should hold, when they can be predicted.
+    ///
+    /// This distinguishes a worktree this command created from one the user created at the same
+    /// path after the crash. `None` means the command left no predictable head (for example an
+    /// unborn `--orphan` checkout).
+    pub(crate) expected_head: Option<BString>,
 }
 
 fn validate_created_path(created: &CreatedPath) -> Result<()> {
@@ -580,22 +588,39 @@ fn read_record_header(input: &mut &[u8], v1: &[u8], v2: &[u8], noun: &str) -> Re
 
 /// Read the delegated record header.
 ///
-/// Only `git2-delegated\0\x05` followed by an object-format byte is accepted. Older versions
-/// have no compatible created-path section and are refused rather than reinterpreted.
+/// Only `git2-delegated\0\x06` followed by an object-format byte is accepted. Older versions
+/// have no compatible admin-provenance section and are refused rather than reinterpreted.
 ///
 /// # Errors
 ///
 /// Returns [`Error::CorruptRecovery`] for a truncated or old header or an unknown format code.
 fn read_delegated_header(input: &mut &[u8]) -> Result<ObjectFormat> {
     const NOUN: &str = "delegated pending record";
-    let magic = take_exact(input, DELEGATED_MAGIC_V5.len())
+    let magic = take_exact(input, DELEGATED_MAGIC_V6.len())
         .ok_or_else(|| Error::CorruptRecovery(format!("{NOUN} header is truncated")))?;
-    if magic != DELEGATED_MAGIC_V5 {
+    if magic != DELEGATED_MAGIC_V6 {
         return Err(Error::CorruptRecovery(format!(
-            "unsupported {NOUN} version; only git2-delegated\\0\\x05 is accepted"
+            "unsupported {NOUN} version; only git2-delegated\\0\\x06 is accepted"
         )));
     }
     ObjectFormat::from_code(take_byte(input)?)
+}
+
+/// Refuse a linked-worktree admin id that could escape `<common>/worktrees`.
+fn validate_worktree_admin_id(id: &[u8]) -> Result<()> {
+    if id.is_empty()
+        || id == b"."
+        || id == b".."
+        || id.contains(&b'/')
+        || id.contains(&b'\\')
+        || id.contains(&0)
+    {
+        return Err(Error::CorruptRecovery(format!(
+            "invalid delegated worktree admin id {:?}",
+            BString::from(id)
+        )));
+    }
+    Ok(())
 }
 
 /// Refuse a pseudo-state file name that could escape the Git directory.
@@ -649,6 +674,8 @@ pub(crate) struct DelegatedRecord {
     pub(crate) pseudo_state: PseudoState,
     /// Paths this command was about to create, recorded before Git ran.
     pub(crate) created_paths: Vec<CreatedPath>,
+    /// Linked-worktree admin ids that already existed before `worktree add` ran.
+    pub(crate) existing_worktree_admins: Vec<BString>,
     pub(crate) object_format: ObjectFormat,
 }
 
@@ -668,8 +695,9 @@ impl DelegatedRecord {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn encode(&self) -> Result<Vec<u8>> {
-        let mut total = DELEGATED_MAGIC_V5.len()
+        let mut total = DELEGATED_MAGIC_V6.len()
             + 1
             + DIGEST_LEN * 3
             + size_of::<i64>()
@@ -677,6 +705,7 @@ impl DelegatedRecord {
             + checked_field(self.command.len(), "delegated command")?
             + 1
             + 1
+            + size_of::<u64>()
             + size_of::<u64>()
             + size_of::<u64>();
         if self.pseudo_state.files.len() > MAX_PSEUDO_FILES {
@@ -714,7 +743,28 @@ impl DelegatedRecord {
                 total,
                 checked_field(created.path.len(), "delegated created path")?,
             )?;
-            total = add_sizes(total, 2)?;
+            total = add_sizes(total, 3)?;
+            if let Some(head) = &created.expected_head {
+                total = add_sizes(total, size_of::<u64>())?;
+                total = add_sizes(
+                    total,
+                    checked_field(head.len(), "delegated created-path head")?,
+                )?;
+            }
+        }
+        if self.existing_worktree_admins.len() > MAX_WORKTREE_ADMINS {
+            return Err(Error::CorruptRecovery(format!(
+                "delegated pending record captures {} worktree admin ids, above the {MAX_WORKTREE_ADMINS} id limit",
+                self.existing_worktree_admins.len()
+            )));
+        }
+        for admin in &self.existing_worktree_admins {
+            validate_worktree_admin_id(admin.as_slice())?;
+            total = add_sizes(total, size_of::<u64>())?;
+            total = add_sizes(
+                total,
+                checked_field(admin.len(), "delegated worktree admin id")?,
+            )?;
         }
         if total > MAX_OPERATION_BYTES {
             return Err(Error::CorruptRecovery(format!(
@@ -722,7 +772,7 @@ impl DelegatedRecord {
             )));
         }
         let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(DELEGATED_MAGIC_V5);
+        out.extend_from_slice(DELEGATED_MAGIC_V6);
         out.push(self.object_format.code());
         out.extend_from_slice(self.tx_id.as_bytes());
         out.extend_from_slice(self.parent.as_bytes());
@@ -741,6 +791,11 @@ impl DelegatedRecord {
             write_bytes(&mut out, created.path.as_ref());
             out.push(u8::from(created.absolute));
             out.push(created.kind.code());
+            encode_opt_bytes(&mut out, created.expected_head.as_ref());
+        }
+        write_count(&mut out, self.existing_worktree_admins.len());
+        for admin in &self.existing_worktree_admins {
+            write_bytes(&mut out, admin.as_ref());
         }
         debug_assert_eq!(out.len(), total);
         Ok(out)
@@ -828,13 +883,33 @@ impl DelegatedRecord {
                 }
             };
             let kind = CreatedKind::from_code(take_byte(&mut input)?)?;
+            let expected_head = decode_opt_bytes(&mut input, "delegated created-path head")?;
             let created = CreatedPath {
                 path,
                 absolute,
                 kind,
+                expected_head,
             };
             validate_created_path(&created)?;
             created_paths.push(created);
+        }
+        let admin_count = read_count(&mut input)?;
+        if admin_count > MAX_WORKTREE_ADMINS {
+            return Err(Error::CorruptRecovery(format!(
+                "delegated pending record captures {admin_count} worktree admin ids, above the {MAX_WORKTREE_ADMINS} id limit"
+            )));
+        }
+        check_count(
+            admin_count,
+            size_of::<u64>(),
+            input.len(),
+            "worktree admin id",
+        )?;
+        let mut existing_worktree_admins = Vec::with_capacity(admin_count);
+        for _ in 0..admin_count {
+            let admin = read_bytes(&mut input)?;
+            validate_worktree_admin_id(admin.as_slice())?;
+            existing_worktree_admins.push(admin);
         }
         if !input.is_empty() {
             return Err(Error::CorruptRecovery(
@@ -850,6 +925,7 @@ impl DelegatedRecord {
             allow_conflict_rollback,
             pseudo_state: PseudoState { files },
             created_paths,
+            existing_worktree_admins,
             object_format,
         })
     }

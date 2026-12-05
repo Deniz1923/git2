@@ -73,6 +73,8 @@ mod restore_cli;
 #[cfg(unix)]
 mod rm_cli;
 #[cfg(unix)]
+mod rollback_safety_cli;
+#[cfg(unix)]
 mod scan_concurrency_cli;
 #[cfg(unix)]
 mod sha256_cli;
@@ -90,6 +92,8 @@ mod stash_cli;
 mod status_formats_cli;
 #[cfg(unix)]
 mod status_renames_cli;
+#[cfg(unix)]
+mod status_review_cli;
 #[cfg(unix)]
 mod storage_gc_cli;
 #[cfg(unix)]

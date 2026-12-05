@@ -25,7 +25,9 @@ use git2_core::show::ShowOptions;
 use git2_core::signing::SignRequest;
 use git2_core::stage::{self, AddOutcome};
 use git2_core::stash::{self, StashOptions};
-use git2_core::status::{StatusFormat, StatusOptions, StatusRenderOptions, UntrackedMode};
+use git2_core::status::{
+    IgnoreMode, StatusFormat, StatusOptions, StatusRenderOptions, UntrackedMode,
+};
 use git2_core::switch::{self, SwitchOutcome, SwitchTarget};
 use git2_core::tag::{self, TagOutcome};
 use git2_core::transaction::RecoveryRepository;
@@ -54,6 +56,7 @@ pub(crate) fn run_status(
     color: Option<git2_core::color::ColorWhen>,
     no_color: bool,
     short: bool,
+    long: bool,
     porcelain: Option<&str>,
     branch: bool,
     ignored: Option<&str>,
@@ -67,35 +70,51 @@ pub(crate) fn run_status(
             .import_external_changes_if_safe()
             .context("could not import changes made outside git2")?;
     }
+    let ignored = match ignored {
+        None | Some("no") => IgnoreMode::No,
+        Some("traditional") => IgnoreMode::Traditional,
+        Some("matching") => IgnoreMode::Matching,
+        Some(other) => bail!("invalid ignored mode {other:?}"),
+    };
+    if ignored == IgnoreMode::Matching && untracked_files == Some("no") {
+        eprintln!("fatal: Unsupported combination of ignored and untracked-files arguments");
+        return Err(CliHandledError {
+            code: 128,
+            message: String::new(),
+            already_printed: true,
+        }
+        .into());
+    }
+    let explicit_format = porcelain.is_some() || short || long || nul;
+    let config_short =
+        !explicit_format && repository.config_boolean("status.short").unwrap_or(false);
     let format = if let Some(porcelain) = porcelain {
         if porcelain == "v2" {
             StatusFormat::PorcelainV2
         } else {
             StatusFormat::PorcelainV1
         }
-    } else if short {
+    } else if short || config_short {
         StatusFormat::Short
     } else if nul {
         StatusFormat::PorcelainV1
     } else {
         StatusFormat::Long
     };
-    let default_untracked = if matches!(format, StatusFormat::Long | StatusFormat::PorcelainV2) {
-        UntrackedMode::Normal
-    } else {
-        UntrackedMode::All
-    };
     let untracked = match untracked_files {
         Some("no") => UntrackedMode::No,
         Some("normal") => UntrackedMode::Normal,
         Some("all") => UntrackedMode::All,
         Some(other) => bail!("invalid untracked-files mode {other:?}"),
-        None => default_untracked,
+        None => configured_untracked(&repository)?,
     };
-    let include_ignored = ignored.is_some_and(|mode| mode != "no");
+    // `status.branch` is a default for human and short output; `--porcelain` ignores it.
+    let branch = branch
+        || (porcelain.is_none()
+            && !nul
+            && repository.config_boolean("status.branch").unwrap_or(false));
     let rename_threshold = find_renames.map(|threshold| threshold.0);
-    let find_renames = find_renames.is_some()
-        || (!json && matches!(format, StatusFormat::Long | StatusFormat::PorcelainV2));
+    let find_renames = find_renames.is_some() || (!json && status_renames_enabled(&repository));
     let compute_untracked =
         if !json && format == StatusFormat::Long && untracked == UntrackedMode::No {
             UntrackedMode::Normal
@@ -108,7 +127,7 @@ pub(crate) fn run_status(
         find_renames,
         rename_threshold,
         untracked: compute_untracked,
-        include_ignored: !json && include_ignored,
+        ignored: if json { IgnoreMode::No } else { ignored },
     };
     let status = if paths.is_empty() {
         repository
@@ -151,12 +170,25 @@ pub(crate) fn run_status(
                 b"" | b"0" | b"false" | b"False" | b"FALSE" | b"no" | b"off"
             )
         });
+    let relative_paths =
+        !nul && matches!(
+            format,
+            StatusFormat::Long | StatusFormat::Short | StatusFormat::PorcelainV2
+        ) && repository
+            .config_boolean("status.relativePaths")
+            .unwrap_or(true);
+    let current_dir = if relative_paths {
+        Some(std::env::current_dir().context("could not determine current working directory")?)
+    } else {
+        None
+    };
     let render = StatusRenderOptions {
         format,
         nul,
         branch,
         untracked,
-        include_ignored,
+        ignored,
+        current_dir: current_dir.as_deref(),
         color: colored,
         quote_high_bytes,
     };
@@ -167,6 +199,34 @@ pub(crate) fn run_status(
         .lock()
         .write_all(&output)
         .context("could not write status to standard output")
+}
+
+fn configured_untracked(
+    repository: &git2_core::repository::ReadOnlyRepository,
+) -> anyhow::Result<UntrackedMode> {
+    let Some(value) = repository.config_string("status.showUntrackedFiles") else {
+        return Ok(UntrackedMode::Normal);
+    };
+    match value.as_slice() {
+        b"no" => Ok(UntrackedMode::No),
+        b"normal" => Ok(UntrackedMode::Normal),
+        b"all" => Ok(UntrackedMode::All),
+        other => bail!(
+            "invalid status.showUntrackedFiles value {:?}",
+            String::from_utf8_lossy(other)
+        ),
+    }
+}
+
+/// Resolve `status.renames`, defaulting to `diff.renames` and then to enabled.
+fn status_renames_enabled(repository: &git2_core::repository::ReadOnlyRepository) -> bool {
+    match repository.config_string("status.renames") {
+        Some(value) => !matches!(
+            value.as_slice(),
+            b"" | b"0" | b"false" | b"False" | b"FALSE" | b"no" | b"off"
+        ),
+        None => repository.configured_rewrites() != RewriteMode::Off,
+    }
 }
 
 #[cfg(unix)]
@@ -1333,7 +1393,9 @@ fn parse_date_mode(raw: &str) -> anyhow::Result<DateMode> {
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run_branch(args: &BranchArgs) -> anyhow::Result<()> {
-    if args.args.is_empty() && !args.delete && !args.force_delete && !args.move_branch {
+    if args.list
+        || (args.args.is_empty() && !args.delete && !args.force_delete && !args.move_branch)
+    {
         ensure_no_pending_read_only()?;
         let repository = LocalRepository::discover_read_only(".")
             .context("could not open this supported Git repository")?;
@@ -1349,14 +1411,27 @@ pub(crate) fn run_branch(args: &BranchArgs) -> anyhow::Result<()> {
         );
         let palette = crate::color::palette(Some(&repository), enabled);
         let mut stdout = io::stdout().lock();
-        let rows = branch_rows(&listing, args.all, args.remotes);
+        let mut rows = branch_rows(&listing, args.all, args.remotes);
+        if args.list && !args.args.is_empty() {
+            rows.retain(|row| {
+                args.args
+                    .iter()
+                    .any(|pattern| branch::name_matches(pattern.as_bytes(), &row.name))
+            });
+        }
         let width = if args.verbose > 0 {
             rows.iter().map(|row| row.name.len()).max().unwrap_or(0)
         } else {
             0
         };
         for row in &rows {
-            stdout.write_all(if row.current { b"* " } else { b"  " })?;
+            stdout.write_all(if row.current {
+                b"* "
+            } else if row.checked_out_elsewhere {
+                b"+ "
+            } else {
+                b"  "
+            })?;
             let mut label = row.name.clone();
             while label.len() < width {
                 label.push(b' ');
@@ -1463,6 +1538,7 @@ struct BranchRow {
     oid: Option<git2_core::object::GitOid>,
     subject: Option<Vec<u8>>,
     current: bool,
+    checked_out_elsewhere: bool,
     remote: bool,
     upstream: Option<BranchUpstream>,
     alias: Option<Vec<u8>>,
@@ -1498,6 +1574,7 @@ fn branch_rows(listing: &BranchList, all: bool, remotes: bool) -> Vec<BranchRow>
                     .as_ref()
                     .map(|(_, subject)| subject.to_vec()),
                 current: true,
+                checked_out_elsewhere: false,
                 remote: false,
                 upstream: None,
                 alias: None,
@@ -1508,6 +1585,7 @@ fn branch_rows(listing: &BranchList, all: bool, remotes: bool) -> Vec<BranchRow>
                 oid: Some(*oid),
                 subject: Some(subject.to_vec()),
                 current: true,
+                checked_out_elsewhere: false,
                 remote: false,
                 upstream: None,
                 alias: None,
@@ -1521,6 +1599,7 @@ fn branch_rows(listing: &BranchList, all: bool, remotes: bool) -> Vec<BranchRow>
                 oid: Some(entry.oid),
                 subject: Some(entry.subject.to_vec()),
                 current: entry.is_current,
+                checked_out_elsewhere: entry.checked_out_elsewhere,
                 remote: false,
                 upstream: entry.upstream.clone(),
                 alias: entry.alias.clone().map(|alias| alias.to_vec()),
@@ -1539,6 +1618,7 @@ fn branch_rows(listing: &BranchList, all: bool, remotes: bool) -> Vec<BranchRow>
                 oid: Some(entry.oid),
                 subject: Some(entry.subject.to_vec()),
                 current: false,
+                checked_out_elsewhere: false,
                 remote: true,
                 upstream: None,
                 alias: entry.alias.clone().map(|alias| alias.to_vec()),
