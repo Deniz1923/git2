@@ -369,7 +369,7 @@ fn prepare_reset_state(
     let new_index = crate::repository::expand_index_from_git_dir(repo.git_dir(), &new_index_raw)?;
     // A populated submodule directory is opaque; replace it with a file only after this
     // up-front refusal so no pending record or CAS bytes can be written for a failing plan.
-    refuse_gitlink_file_transition(live_index, Some(&new_index), "reset")?;
+    refuse_gitlink_file_transition(live_index, Some(&new_index), None, None, "reset")?;
     let new_index_id = ContentId::for_bytes(&new_index_bytes);
 
     let mut actions = Vec::new();
