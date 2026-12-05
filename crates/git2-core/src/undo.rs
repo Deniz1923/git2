@@ -393,7 +393,8 @@ fn diverged_scopes(
         (Some(left_id), Some(right_id)) => {
             let left_bytes = load_index_bytes(store, left_id, left_index_override)?;
             let right_bytes = load_index_bytes(store, right_id, right_index_override)?;
-            semantic_index_entries(&left_bytes)? != semantic_index_entries(&right_bytes)?
+            semantic_index_entries(store, left, &left_bytes)?
+                != semantic_index_entries(store, right, &right_bytes)?
         }
         _ => true,
     };
@@ -431,8 +432,8 @@ pub(crate) fn views_semantically_equal(
         (Some(left_idx_id), Some(right_idx_id)) => {
             let left_bytes = load_index_bytes(store, left_idx_id, left_index_override)?;
             let right_bytes = load_index_bytes(store, right_idx_id, right_index_override)?;
-            let left_semantic = semantic_index_entries(&left_bytes)?;
-            let right_semantic = semantic_index_entries(&right_bytes)?;
+            let left_semantic = semantic_index_entries(store, left, &left_bytes)?;
+            let right_semantic = semantic_index_entries(store, right, &right_bytes)?;
             Ok(left_semantic == right_semantic)
         }
     }
@@ -460,9 +461,14 @@ struct SemanticIndexEntry {
     flags: Flags,
 }
 
-fn semantic_index_entries(bytes: &[u8]) -> Result<Vec<SemanticIndexEntry>> {
+fn semantic_index_entries(
+    store: &RecoveryStore,
+    view: &View,
+    bytes: &[u8],
+) -> Result<Vec<SemanticIndexEntry>> {
     let state = decode_index(bytes)?;
     validate_index(&state)?;
+    let state = crate::repository::expand_index_from_view(store, view, &state)?;
     let mask =
         Flags::STAGE_MASK | Flags::ASSUME_VALID | Flags::INTENT_TO_ADD | Flags::SKIP_WORKTREE;
     Ok(state

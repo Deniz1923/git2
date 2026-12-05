@@ -181,6 +181,11 @@ impl RecoveryStore {
         Self::open_validated(git_dir.as_ref().join("git2"), directory)
     }
 
+    /// Return the Git directory that owns this recovery store.
+    pub(crate) fn git_dir(&self) -> &Path {
+        self.root.parent().unwrap_or(&self.root)
+    }
+
     pub(crate) fn open_store_dir(store_dir: &Path) -> Result<Self> {
         let directory = Directory::open_git_dir(store_dir)?;
         Self::open_validated(store_dir.to_path_buf(), directory)

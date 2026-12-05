@@ -18,6 +18,8 @@ mod commit_log_cli;
 mod completion_cli;
 #[cfg(unix)]
 mod conflict_cli;
+#[cfg(unix)]
+mod conflict_review_cli;
 #[cfg(all(unix, debug_assertions))]
 mod crash_recovery;
 #[cfg(unix)]
@@ -70,6 +72,8 @@ mod scan_concurrency_cli;
 mod sha256_cli;
 #[cfg(unix)]
 mod signing_cli;
+#[cfg(unix)]
+mod sparse_index_cli;
 #[cfg(all(unix, debug_assertions))]
 mod stage_cli;
 #[cfg(unix)]

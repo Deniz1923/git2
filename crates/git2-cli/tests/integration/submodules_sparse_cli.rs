@@ -479,7 +479,7 @@ fn cli_switch_and_reset_keep_new_outside_cone_path_absent() {
 }
 
 #[test]
-fn cli_sparse_index_and_partial_clone_refusals_are_explicit() {
+fn cli_sparse_index_is_supported_and_partial_clone_refusal_is_explicit() {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "--quiet", "-b", "main"]);
     fs::create_dir(dir.path().join("kept")).unwrap();
@@ -492,12 +492,17 @@ fn cli_sparse_index_and_partial_clone_refusals_are_explicit() {
         dir.path(),
         &["sparse-checkout", "set", "--cone", "--sparse-index", "kept"],
     );
-    let error = stderr(dir.path(), &["adopt"]);
-    assert!(
-        error.contains("sparse indexes are not supported"),
-        "{error}"
+    ok(dir.path(), &["adopt"]);
+    assert!(dir.path().join(".git/git2").exists());
+    assert_eq!(
+        ok(dir.path(), &["status", "-z"]),
+        git(dir.path(), &["status", "--porcelain=v1", "-z"])
     );
-    assert!(!dir.path().join(".git/git2").exists());
+    assert!(
+        git(dir.path(), &["ls-files", "--sparse", "--stage", "-z"])
+            .windows(7)
+            .any(|window| window == b"pruned/")
+    );
 
     let source = dir.path().join("source");
     fs::create_dir(&source).unwrap();

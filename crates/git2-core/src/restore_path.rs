@@ -17,7 +17,7 @@ use crate::recovery::{
 };
 use crate::refs;
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
-use crate::reset::{flatten_tree, persist_target_view, serialize_index, trim_newline};
+use crate::reset::{flatten_tree, persist_target_view, trim_newline};
 use crate::restore::{
     self, IgnoreProfile, MAX_SYMLINK_TARGET_BYTES, decode_view_index_readonly,
     ensure_no_foreign_locks, file_map, gitlink_set, tracked_set,
@@ -322,12 +322,16 @@ fn prepare(
         sanitize_index_df(&mut new_index, &written_paths);
     }
 
-    let index_bytes = Some(index_bytes_from_map(&new_index, repo.object_format())?);
-    let decoded_index = index_bytes
+    let index_bytes = Some(index_bytes_from_map(repo, &new_index)?);
+    let decoded_raw = index_bytes
         .as_ref()
         .map(|bytes| decode_index(bytes))
         .transpose()?;
-    validate_index(decoded_index.as_ref().unwrap_or(&base_index))?;
+    validate_index(decoded_raw.as_ref().unwrap_or(&base_index))?;
+    let decoded_index = decoded_raw
+        .as_ref()
+        .map(|index| crate::repository::expand_index_from_git_dir(repo.git_dir(), index))
+        .transpose()?;
     let new_index_id = index_bytes.as_deref().map(ContentId::for_bytes);
     let index_changed = live_view.index != new_index_id;
 
@@ -460,7 +464,7 @@ fn prepare(
     let roots = retention::roots(
         live_view.head.as_slice(),
         &live_view.refs,
-        decoded_index.as_ref(),
+        decoded_raw.as_ref(),
         objects.object_format(),
     )?;
     let retained_objects = retention::compute_roots_readonly(&objects, roots)?;
@@ -608,15 +612,15 @@ pub(crate) fn new_index_info(kind: FileKind, oid: GitOid, flags: Flags) -> Index
 }
 
 pub(crate) fn index_bytes_from_map(
+    repo: &LocalRepository,
     entries: &BTreeMap<BString, IndexInfo>,
-    format: ObjectFormat,
 ) -> Result<Vec<u8>> {
-    let mut state = gix::index::State::new(format.to_gix());
+    let mut state = gix::index::State::new(repo.object_format().to_gix());
     for (path, info) in entries {
         let oid = gix::ObjectId::from_bytes_or_panic(info.oid.as_slice());
         state.dangerously_push_entry(info.stat, oid, info.flags, info.mode, path.as_bstr());
     }
-    serialize_index(&mut state, format)
+    crate::reset::serialize_index_for(repo, &mut state, None)
 }
 
 fn index_tree(index: &gix::index::State, format: ObjectFormat) -> Result<TreeContents> {

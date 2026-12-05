@@ -131,6 +131,8 @@ pub struct DiffOptions<'a> {
     pub paths: &'a [OsString],
     /// Terminal color palette, or `None` for uncolored output.
     pub palette: Option<&'a crate::color::Palette>,
+    /// C-quote non-ASCII path bytes (`core.quotePath`, default true).
+    pub quote_path: bool,
 }
 
 impl Default for DiffOptions<'_> {
@@ -154,6 +156,7 @@ impl Default for DiffOptions<'_> {
             commits: &[],
             paths: &[],
             palette: None,
+            quote_path: true,
         }
     }
 }
@@ -177,6 +180,7 @@ pub(crate) struct RenderOptions {
     pub(crate) algorithm: DiffAlgorithm,
     pub(crate) worktree_new: bool,
     pub(crate) palette: Option<crate::color::Palette>,
+    pub(crate) quote_path: bool,
 }
 
 impl RenderOptions {
@@ -198,6 +202,7 @@ impl RenderOptions {
             algorithm: options.algorithm,
             worktree_new,
             palette: options.palette.cloned(),
+            quote_path: options.quote_path,
         }
     }
 
@@ -462,7 +467,7 @@ pub fn diff_trees_with_paths(
     let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let index = read_index(&repo.meta_root()?, repo.object_format())
+    let index = read_index(repo, &repo.meta_root()?)
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let rendering = RenderOptions::from_diff(&options, false);
@@ -485,11 +490,14 @@ fn resolved_diff_options<'a>(repo: &LocalRepository, options: &DiffOptions<'a>) 
     if resolved.renames == RewriteMode::Renames && resolved.rename_threshold.is_none() {
         resolved.renames = configured_rewrites(repo);
     }
+    let config = repo.inner.config_snapshot();
     if resolved.rename_limit.is_none() {
-        let config = repo.inner.config_snapshot();
         resolved.rename_limit = config
             .integer("diff.renameLimit")
             .and_then(|value| usize::try_from(value).ok());
+    }
+    if let Some(value) = config.boolean("core.quotePath") {
+        resolved.quote_path = value;
     }
     resolved
 }
@@ -504,7 +512,7 @@ fn render_tree_diff(
     let options = &options;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let index = read_index(&repo.meta_root()?, repo.object_format())
+    let index = read_index(repo, &repo.meta_root()?)
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let rendering = RenderOptions::from_diff(options, false);
@@ -568,7 +576,7 @@ pub fn diff(repo: &LocalRepository, cwd: &Path, options: &DiffOptions<'_>) -> Re
     let options = &resolved;
     let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
     let meta = repo.meta_root()?;
-    let index = read_index(&meta, repo.object_format())?;
+    let index = read_index(repo, &meta)?;
     let stages = conflict_stages(&index, &specs, repo.object_format());
     if !stages.is_empty() && conflict_mode(options) {
         return diff_with_conflicts(repo, options, &specs, &index, stages);
@@ -595,8 +603,10 @@ fn diff_with_conflicts(
     let patch_options = rendering.patch_options();
     let (mut old, mut new) = collect_sides(repo, options, &meta, &mut reader, specs)?;
     for path in stages.keys() {
-        old.remove(path);
-        new.remove(path);
+        if !index_has_stage_zero(index, path) {
+            old.remove(path);
+            new.remove(path);
+        }
     }
     let prepared = prepare_patches(&old, &new, specs, &patch_options)?;
     let items = conflict_items(
@@ -625,7 +635,7 @@ pub fn diff_stat(
     let options = &resolved;
     let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
     let meta = repo.meta_root()?;
-    let index = read_index(&meta, repo.object_format())?;
+    let index = read_index(repo, &meta)?;
     let stages = conflict_stages(&index, &specs, repo.object_format());
     if !stages.is_empty() && conflict_mode(options) {
         let objects = ObjectStore::open(repo.git_dir())?;
@@ -635,8 +645,10 @@ pub fn diff_stat(
         let patch_options = rendering.patch_options();
         let (mut old, mut new) = collect_sides(repo, options, &meta, &mut reader, &specs)?;
         for path in stages.keys() {
-            old.remove(path);
-            new.remove(path);
+            if !index_has_stage_zero(&index, path) {
+                old.remove(path);
+                new.remove(path);
+            }
         }
         let patches = prepare_patches(&old, &new, &specs, &patch_options)?;
         let items = conflict_items(
@@ -774,6 +786,13 @@ fn conflict_stages(
     out
 }
 
+fn index_has_stage_zero(index: &gix::index::State, path: &[u8]) -> bool {
+    index
+        .entries()
+        .iter()
+        .any(|entry| entry.stage_raw() == 0 && entry.path(index) == path)
+}
+
 fn conflict_items(
     repo: &LocalRepository,
     index: &gix::index::State,
@@ -855,8 +874,21 @@ fn worktree_result(
     attributes: &mut AttrResolver<'_>,
     format: ObjectFormat,
 ) -> Result<Option<SideFile>> {
-    let Some(captured) = read_worktree_entry(worktree, path)? else {
-        return Ok(None);
+    let captured = match read_worktree_entry(worktree, path) {
+        Ok(Some(captured)) => captured,
+        Ok(None) => return Ok(None),
+        // A conflict can leave a directory where Git expects a file. Git treats the
+        // worktree side as absent (or as an empty gitlink for a submodule conflict) instead
+        // of refusing to render the whole diff.
+        Err(Error::UnsupportedRepository(message))
+            if message.contains("special files and directories cannot be captured") =>
+        {
+            if stage2.is_some_and(|file| file.mode == Mode::COMMIT.bits()) {
+                return Ok(Some(gitlink_file(format.zero())));
+            }
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
     };
     let mode = worktree_mode(
         captured.kind,
@@ -937,19 +969,35 @@ fn render_mixed_output(
     options: &RenderOptions,
 ) -> Result<Vec<u8>> {
     match options.format {
-        DiffFormat::NameOnly => Ok(sort_mixed(name_only_lines(patches, items))),
-        DiffFormat::NameStatus => Ok(sort_mixed(name_status_lines(patches, items))),
-        DiffFormat::Numstat => Ok(sort_mixed(numstat_lines(patches, items))),
+        DiffFormat::NameOnly => Ok(sort_mixed(name_only_lines(
+            patches,
+            items,
+            options.quote_path,
+        ))),
+        DiffFormat::NameStatus => Ok(sort_mixed(name_status_lines(
+            patches,
+            items,
+            options.quote_path,
+        ))),
+        DiffFormat::Numstat => Ok(sort_mixed(numstat_lines(
+            patches,
+            items,
+            options.quote_path,
+        ))),
         DiffFormat::Raw => Ok(sort_mixed(raw_lines(patches, items, options))),
         DiffFormat::Patch => render_mixed_patch(patches, items, options),
     }
 }
 
-fn name_only_lines(patches: &[PreparedPatch<'_>], items: &[ConflictItem]) -> Vec<MixedLine> {
+fn name_only_lines(
+    patches: &[PreparedPatch<'_>],
+    items: &[ConflictItem],
+    quote_path: bool,
+) -> Vec<MixedLine> {
     let mut lines = Vec::new();
     for patch in patches {
         let mut bytes = Vec::new();
-        append_name_only(&mut bytes, std::slice::from_ref(patch));
+        append_name_only(&mut bytes, std::slice::from_ref(patch), quote_path);
         lines.push(MixedLine {
             path: patch.path.clone(),
             order: 0,
@@ -957,7 +1005,7 @@ fn name_only_lines(patches: &[PreparedPatch<'_>], items: &[ConflictItem]) -> Vec
         });
     }
     for item in items {
-        let mut bytes = quote_c_style(&item.path);
+        let mut bytes = quote_c_style_with(quote_path, &item.path);
         bytes.push(b'\n');
         lines.push(MixedLine {
             path: item.path.clone(),
@@ -975,11 +1023,15 @@ fn name_only_lines(patches: &[PreparedPatch<'_>], items: &[ConflictItem]) -> Vec
     lines
 }
 
-fn name_status_lines(patches: &[PreparedPatch<'_>], items: &[ConflictItem]) -> Vec<MixedLine> {
+fn name_status_lines(
+    patches: &[PreparedPatch<'_>],
+    items: &[ConflictItem],
+    quote_path: bool,
+) -> Vec<MixedLine> {
     let mut lines = Vec::new();
     for patch in patches {
         let mut bytes = Vec::new();
-        append_name_status(&mut bytes, std::slice::from_ref(patch));
+        append_name_status(&mut bytes, std::slice::from_ref(patch), quote_path);
         lines.push(MixedLine {
             path: patch.path.clone(),
             order: 0,
@@ -988,7 +1040,7 @@ fn name_status_lines(patches: &[PreparedPatch<'_>], items: &[ConflictItem]) -> V
     }
     for item in items {
         let mut bytes = vec![b'U', b'\t'];
-        bytes.extend_from_slice(&quote_c_style(&item.path));
+        bytes.extend_from_slice(&quote_c_style_with(quote_path, &item.path));
         bytes.push(b'\n');
         lines.push(MixedLine {
             path: item.path.clone(),
@@ -997,7 +1049,7 @@ fn name_status_lines(patches: &[PreparedPatch<'_>], items: &[ConflictItem]) -> V
         });
         if let Some(secondary) = &item.secondary {
             let mut bytes = vec![secondary.letter, b'\t'];
-            bytes.extend_from_slice(&quote_c_style(&item.path));
+            bytes.extend_from_slice(&quote_c_style_with(quote_path, &item.path));
             bytes.push(b'\n');
             lines.push(MixedLine {
                 path: item.path.clone(),
@@ -1009,11 +1061,15 @@ fn name_status_lines(patches: &[PreparedPatch<'_>], items: &[ConflictItem]) -> V
     lines
 }
 
-fn numstat_lines(patches: &[PreparedPatch<'_>], items: &[ConflictItem]) -> Vec<MixedLine> {
+fn numstat_lines(
+    patches: &[PreparedPatch<'_>],
+    items: &[ConflictItem],
+    quote_path: bool,
+) -> Vec<MixedLine> {
     let mut lines = Vec::new();
     for patch in patches {
         let mut bytes = Vec::new();
-        append_numstat(&mut bytes, std::slice::from_ref(patch));
+        append_numstat(&mut bytes, std::slice::from_ref(patch), quote_path);
         lines.push(MixedLine {
             path: patch.path.clone(),
             order: 0,
@@ -1022,7 +1078,7 @@ fn numstat_lines(patches: &[PreparedPatch<'_>], items: &[ConflictItem]) -> Vec<M
     }
     for item in items {
         let mut bytes = b"0\t0\t".to_vec();
-        bytes.extend_from_slice(&quote_c_style(&item.path));
+        bytes.extend_from_slice(&quote_c_style_with(quote_path, &item.path));
         bytes.push(b'\n');
         lines.push(MixedLine {
             path: item.path.clone(),
@@ -1035,7 +1091,7 @@ fn numstat_lines(patches: &[PreparedPatch<'_>], items: &[ConflictItem]) -> Vec<M
             } else {
                 format!("{}\t{}\t", secondary.added, secondary.deleted).into_bytes()
             };
-            bytes.extend_from_slice(&quote_c_style(&item.path));
+            bytes.extend_from_slice(&quote_c_style_with(quote_path, &item.path));
             bytes.push(b'\n');
             lines.push(MixedLine {
                 path: item.path.clone(),
@@ -1086,7 +1142,7 @@ fn raw_lines(
             }
             bytes.extend_from_slice(b" 0000000 U\t");
         }
-        bytes.extend_from_slice(&quote_c_style(&item.path));
+        bytes.extend_from_slice(&quote_c_style_with(options.quote_path, &item.path));
         bytes.push(b'\n');
         lines.push(MixedLine {
             path: item.path.clone(),
@@ -1115,7 +1171,7 @@ fn raw_lines(
             bytes.extend_from_slice(b" 0000000 ");
             bytes.push(secondary.letter);
             bytes.push(b'\t');
-            bytes.extend_from_slice(&quote_c_style(&item.path));
+            bytes.extend_from_slice(&quote_c_style_with(options.quote_path, &item.path));
             bytes.push(b'\n');
             lines.push(MixedLine {
                 path: item.path.clone(),
@@ -1130,18 +1186,19 @@ fn raw_lines(
 fn stat_lines<'a>(
     patches: &'a [PreparedPatch<'a>],
     items: &[ConflictItem],
+    quote_path: bool,
 ) -> Vec<(Vec<u8>, StatLine<'a>)> {
     let mut indexed: Vec<(BString, u8, Vec<u8>, StatLine<'_>)> = Vec::new();
     for patch in patches {
         indexed.push((
             patch.path.clone(),
             0,
-            stat_label(patch),
+            stat_label(patch, quote_path),
             StatLine::Patch(patch),
         ));
     }
     for item in items {
-        let name = quote_c_style(&item.path);
+        let name = quote_c_style_with(quote_path, &item.path);
         indexed.push((item.path.clone(), 0, name.clone(), StatLine::Unmerged));
         if let Some(secondary) = &item.secondary {
             indexed.push((
@@ -1170,7 +1227,7 @@ fn render_mixed_patch(
     let mut out = Vec::new();
     if options.stat {
         out.extend_from_slice(&render_stat_lines(
-            &stat_lines(patches, items),
+            &stat_lines(patches, items, options.quote_path),
             options.stat_width,
             options.palette.as_ref(),
         ));
@@ -1179,14 +1236,14 @@ fn render_mixed_patch(
         append_mixed_shortstat(&mut out, patches, items);
     }
     if options.summary {
-        append_summary(&mut out, patches);
+        append_summary(&mut out, patches, options.quote_path);
     }
     let render_patch = options.patch && !options.stat && !options.shortstat && !options.summary;
     if !render_patch {
         return Ok(out);
     }
+    let mut combined = Vec::new();
     let mut chunks = Vec::new();
-    let mut unmerged_only = Vec::new();
     for patch in patches {
         let bytes = if options.word_diff == WordDiffMode::None {
             render_unified(std::slice::from_ref(patch), options)
@@ -1214,15 +1271,17 @@ fn render_mixed_patch(
                 options.unified,
                 true,
                 true,
+                options.palette.as_ref(),
+                options.quote_path,
             );
-            chunks.push(MixedLine {
+            combined.push(MixedLine {
                 path: item.path.clone(),
                 order: 0,
                 bytes,
             });
         } else {
             bytes.extend_from_slice(b"* Unmerged path ");
-            bytes.extend_from_slice(&quote_c_style(&item.path));
+            bytes.extend_from_slice(&item.path);
             bytes.push(b'\n');
             if item.secondary.is_some() {
                 let patch = build_patch(
@@ -1235,22 +1294,17 @@ fn render_mixed_patch(
                 )?;
                 bytes.extend_from_slice(&render_unified(std::slice::from_ref(&patch), options));
             }
-            let line = MixedLine {
+            chunks.push(MixedLine {
                 path: item.path.clone(),
                 order: 0,
                 bytes,
-            };
-            // Git renders combined conflict diffs before the plain `* Unmerged path` lines in a
-            // worktree diff, but interleaves them with ordinary patches in a staged diff.
-            if options.worktree_new {
-                unmerged_only.push(line);
-            } else {
-                chunks.push(line);
-            }
+            });
         }
     }
+    // Git renders every combined conflict entry first, then interleaves ordinary patches with
+    // the plain `* Unmerged path` lines in path order.
+    out.extend_from_slice(&sort_mixed(combined));
     out.extend_from_slice(&sort_mixed(chunks));
-    out.extend_from_slice(&sort_mixed(unmerged_only));
     Ok(out)
 }
 
@@ -1308,7 +1362,7 @@ pub(crate) fn diff_trees_combined(
 ) -> Result<Vec<u8>> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let index = read_index(&repo.meta_root()?, repo.object_format())
+    let index = read_index(repo, &repo.meta_root()?)
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let mut parents = Vec::with_capacity(parent_trees.len());
@@ -1351,7 +1405,7 @@ pub(crate) fn diff_trees_combined(
             || side_is_binary(Some(result_file))
         {
             out.extend_from_slice(b"diff --cc ");
-            out.extend_from_slice(&quote_c_style(path));
+            out.extend_from_slice(&quote_c_style_with(options.quote_path, path));
             out.push(b'\n');
             out.extend_from_slice(b"index ");
             for (position, file) in old_files.iter().enumerate() {
@@ -1394,6 +1448,8 @@ pub(crate) fn diff_trees_combined(
             options.unified,
             false,
             false,
+            None,
+            options.quote_path,
         );
     }
     Ok(out)
@@ -1412,7 +1468,7 @@ pub(crate) fn diff_trees_combined_names(
 ) -> Result<Vec<u8>> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let index = read_index(&repo.meta_root()?, repo.object_format())
+    let index = read_index(repo, &repo.meta_root()?)
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let mut parents = Vec::with_capacity(parent_trees.len());
@@ -1773,7 +1829,7 @@ fn append_combined_bits(out: &mut Vec<u8>, bits: u64, num_parent: usize, marker:
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn append_combined_patch(
     out: &mut Vec<u8>,
     path: &BString,
@@ -1782,6 +1838,8 @@ fn append_combined_patch(
     unified: usize,
     force_header: bool,
     zero_result_oid: bool,
+    palette: Option<&crate::color::Palette>,
+    quote_path: bool,
 ) {
     let empty = SideFile {
         mode: 0,
@@ -1819,7 +1877,7 @@ fn append_combined_patch(
 
     let mut head = Vec::new();
     head.extend_from_slice(b"diff --cc ");
-    head.extend_from_slice(&quote_c_style(path));
+    head.extend_from_slice(&quote_c_style_with(quote_path, path));
     head.push(b'\n');
     head.extend_from_slice(b"index ");
     for (position, file) in parents.iter().enumerate() {
@@ -1863,21 +1921,70 @@ fn append_combined_patch(
         }
         head.push(b'\n');
     }
-    if parents.iter().all(|parent| parent.mode == 0) {
-        head.extend_from_slice(b"--- /dev/null\n");
-    } else {
-        head.extend_from_slice(b"--- a/");
-        head.extend_from_slice(&quote_c_style(path));
-        head.push(b'\n');
+    let binary =
+        parents.iter().any(|parent| side_is_binary(Some(parent))) || side_is_binary(Some(result));
+    if !binary {
+        if parents.iter().all(|parent| parent.mode == 0) {
+            head.extend_from_slice(b"--- /dev/null\n");
+        } else {
+            head.extend_from_slice(b"--- ");
+            head.extend_from_slice(&quoted_file_label_with(quote_path, b"a/", path));
+            head.push(b'\n');
+        }
+        if result.mode == 0 {
+            head.extend_from_slice(b"+++ /dev/null\n");
+        } else {
+            head.extend_from_slice(b"+++ ");
+            head.extend_from_slice(&quoted_file_label_with(quote_path, b"b/", path));
+            head.push(b'\n');
+        }
     }
-    if result.mode == 0 {
-        head.extend_from_slice(b"+++ /dev/null\n");
-    } else {
-        head.extend_from_slice(b"+++ b/");
-        head.extend_from_slice(&quote_c_style(path));
-        head.push(b'\n');
+    match palette {
+        Some(palette) => {
+            for line in head.split(|&byte| byte == b'\n') {
+                if !line.is_empty() {
+                    push_meta_line(out, Some(palette), line);
+                }
+            }
+        }
+        None => out.extend_from_slice(&head),
     }
-    out.extend_from_slice(&head);
+    if binary {
+        out.extend_from_slice(b"Binary files differ\n");
+        return;
+    }
+
+    if count == 0 && !state.lost[1].is_empty() {
+        let mut header = Vec::new();
+        header.extend(std::iter::repeat_n(b'@', num_parent + 1));
+        for parent in parents {
+            header.push(b' ');
+            header.push(b'-');
+            header.extend_from_slice(
+                format!("1,{}", split_combined_lines(&parent.data).len()).as_bytes(),
+            );
+        }
+        header.extend_from_slice(b" +1,0 ");
+        header.extend(std::iter::repeat_n(b'@', num_parent + 1));
+        if let Some(palette) = palette {
+            crate::color::Palette::paint(out, &palette.diff_frag, &header);
+        } else {
+            out.extend_from_slice(&header);
+        }
+        out.push(b'\n');
+        for line in &state.lost[1] {
+            let mut bytes = Vec::new();
+            append_combined_bits(&mut bytes, line.parent_map, num_parent, b'-');
+            bytes.extend_from_slice(&line.text);
+            if let Some(palette) = palette {
+                crate::color::Palette::paint(out, &palette.diff_old, &bytes);
+            } else {
+                out.extend_from_slice(&bytes);
+            }
+            out.push(b'\n');
+        }
+        return;
+    }
 
     let mark = 1_u64 << num_parent;
     let no_pre_delete = 2_u64 << num_parent;
@@ -1902,24 +2009,21 @@ fn append_combined_patch(
             rlines -= 1;
         }
 
-        for _ in 0..=num_parent {
-            out.push(b'@');
-        }
+        let mut header = Vec::new();
+        header.extend(std::iter::repeat_n(b'@', num_parent + 1));
         for parent in 0..num_parent {
             let start = state.p_lno[parent][lno];
             let end = state.p_lno[parent][hunk_end];
-            out.push(b' ');
-            out.push(b'-');
-            out.extend_from_slice(format!("{start},{}", end - start).as_bytes());
+            header.push(b' ');
+            header.push(b'-');
+            header.extend_from_slice(format!("{start},{}", end - start).as_bytes());
         }
-        out.push(b' ');
-        out.push(b'+');
-        out.extend_from_slice(format!("{},{}", lno + 1, rlines).as_bytes());
-        out.push(b' ');
-        for _ in 0..=num_parent {
-            out.push(b'@');
-        }
-        if let Some(comment) = hunk_comment {
+        header.push(b' ');
+        header.push(b'+');
+        header.extend_from_slice(format!("{},{}", lno + 1, rlines).as_bytes());
+        header.push(b' ');
+        header.extend(std::iter::repeat_n(b'@', num_parent + 1));
+        let function = hunk_comment.and_then(|comment| {
             let mut comment_end = 0;
             for (index, &byte) in comment.iter().take(40).enumerate() {
                 if byte == b'\n' || byte == 0 {
@@ -1929,33 +2033,57 @@ fn append_combined_patch(
                     comment_end = index;
                 }
             }
-            if comment_end != 0 {
-                out.push(b' ');
-                out.extend_from_slice(&comment[..comment_end]);
+            (comment_end != 0).then(|| comment[..comment_end].to_vec())
+        });
+        if let Some(palette) = palette {
+            crate::color::Palette::paint(out, &palette.diff_frag, &header);
+            if let Some(function) = &function {
+                crate::color::Palette::paint(out, &palette.diff_context, b" ");
+                crate::color::Palette::paint(out, &palette.diff_func, function);
             }
+            out.push(b'\n');
+        } else {
+            out.extend_from_slice(&header);
+            if let Some(function) = &function {
+                out.push(b' ');
+                out.extend_from_slice(function);
+            }
+            out.push(b'\n');
         }
-        out.push(b'\n');
 
         while lno < hunk_end {
             let slot = lno;
             lno += 1;
             if state.flags[slot] & no_pre_delete == 0 {
                 for line in &state.lost[slot] {
-                    append_combined_bits(out, line.parent_map, num_parent, b'-');
-                    out.extend_from_slice(&line.text);
+                    let mut bytes = Vec::new();
+                    append_combined_bits(&mut bytes, line.parent_map, num_parent, b'-');
+                    bytes.extend_from_slice(&line.text);
+                    if let Some(palette) = palette {
+                        crate::color::Palette::paint(out, &palette.diff_old, &bytes);
+                    } else {
+                        out.extend_from_slice(&bytes);
+                    }
                     out.push(b'\n');
                 }
             }
             if count < lno {
                 break;
             }
-            if state.flags[slot] & ((1_u64 << num_parent) - 1) == 0 {
-                append_combined_bits(out, 0, num_parent, b'+');
+            let bits = state.flags[slot] & ((1_u64 << num_parent) - 1);
+            let mut bytes = Vec::new();
+            append_combined_bits(&mut bytes, bits, num_parent, b'+');
+            bytes.extend_from_slice(&state.lines[slot]);
+            if let Some(palette) = palette {
+                let color = if bits == 0 {
+                    &palette.diff_context
+                } else {
+                    &palette.diff_new
+                };
+                crate::color::Palette::paint(out, color, &bytes);
             } else {
-                let bits = state.flags[slot] & ((1_u64 << num_parent) - 1);
-                append_combined_bits(out, bits, num_parent, b'+');
+                out.extend_from_slice(&bytes);
             }
-            out.extend_from_slice(&state.lines[slot]);
             out.push(b'\n');
         }
     }
@@ -2040,7 +2168,7 @@ fn collect_sides(
     specs: &Pathspec,
 ) -> Result<(Side, Side)> {
     if let [old_rev, new_rev] = options.commits {
-        let index = read_index(meta, repo.object_format())?;
+        let index = read_index(repo, meta)?;
         let mut attributes = AttrResolver::new(&repo.inner, &index);
         let old_tree = tree_oid_for_revision(repo, reader, old_rev)?;
         let new_tree = tree_oid_for_revision(repo, reader, new_rev)?;
@@ -2056,7 +2184,7 @@ fn collect_sides(
             patch_options.renames == RewriteMode::CopiesHarder,
         );
     }
-    let index = read_index(meta, repo.object_format())?;
+    let index = read_index(repo, meta)?;
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let ids_only = options.renames == RewriteMode::Off
         && matches!(
@@ -2097,15 +2225,15 @@ fn collect_sides(
     Ok((old, new))
 }
 
-pub(crate) fn read_index(meta: &CheckedRoot, format: ObjectFormat) -> Result<gix::index::State> {
+pub(crate) fn read_index(repo: &LocalRepository, meta: &CheckedRoot) -> Result<gix::index::State> {
     let Some(bytes) = meta.read_file_raw(b"index", MAX_CAS_BYTES as u64)? else {
-        return Ok(gix::index::State::new(format.to_gix()));
+        return Ok(gix::index::State::new(repo.object_format().to_gix()));
     };
-    let index = decode_index_in(&bytes, format)?;
+    let index = decode_index_in(&bytes, repo.object_format())?;
     // Read-only diff paths accept conflict stages; the conflict-aware renderer models them
     // separately instead of pretending one stage is the whole index entry.
     crate::repository::validate_index_with(&index, true)?;
-    Ok(index)
+    crate::repository::expand_index_from_git_dir(repo.git_dir(), &index)
 }
 
 pub(crate) fn index_side(
@@ -2136,8 +2264,9 @@ fn index_side_inner(
     let mut out = Side::new();
     for entry in index.entries() {
         // Git omits intent-to-add entries from the index side of a diff: the worktree diff
-        // shows them as new files and the staged diff shows nothing.
-        if entry.flags.contains(Flags::INTENT_TO_ADD) {
+        // shows them as new files and the staged diff shows nothing. Unmerged stages are
+        // modelled separately; an ordinary stage-0 entry beside them stays visible.
+        if entry.flags.contains(Flags::INTENT_TO_ADD) || entry.stage_raw() != 0 {
             continue;
         }
         let path = entry.path(index);
@@ -2254,14 +2383,25 @@ fn worktree_side_inner(
             );
             continue;
         }
-        let Some(captured) = read_worktree_entry(&worktree, path)? else {
-            if skipped {
-                out.insert(
-                    path.to_owned(),
-                    indexed_file_at(reader, entry, index, attributes)?,
-                );
+        let captured = match read_worktree_entry(&worktree, path) {
+            Ok(Some(captured)) => captured,
+            Ok(None) => {
+                if skipped {
+                    out.insert(
+                        path.to_owned(),
+                        indexed_file_at(reader, entry, index, attributes)?,
+                    );
+                }
+                continue;
             }
-            continue;
+            // Git compares a tracked file replaced by a directory as deleted rather than
+            // refusing the whole diff.
+            Err(Error::UnsupportedRepository(message))
+                if message.contains("special files and directories cannot be captured") =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         let mode = worktree_mode(captured.kind, Some(entry.mode), trust_filemode).bits();
         let data = if captured.kind == FileKind::Symlink {
@@ -2282,6 +2422,45 @@ fn worktree_side_inner(
         );
     }
     Ok(out)
+}
+
+/// Compare one index path against its worktree bytes, returning the worktree mode and blob ID.
+///
+/// Absent entries and directories/special files that cannot hold a file blob return `Ok(None)`.
+pub(crate) fn worktree_entry_identity(
+    repo: &LocalRepository,
+    path: &[u8],
+    index: &gix::index::State,
+    index_mode: u32,
+    format: ObjectFormat,
+) -> Result<Option<(u32, GitOid)>> {
+    let worktree = CheckedRoot::open(repo.workdir())?;
+    let captured = match read_worktree_entry(&worktree, path) {
+        Ok(Some(captured)) => captured,
+        Ok(None) => return Ok(None),
+        Err(Error::UnsupportedRepository(message))
+            if message.contains("special files and directories cannot be captured") =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut filter = RepoFilter::new_clean(repo, index)?;
+    let mode = worktree_mode(
+        captured.kind,
+        Some(Mode::from_bits_truncate(index_mode)),
+        repo.trust_filemode(),
+    )
+    .bits();
+    let data = if captured.kind == FileKind::Symlink {
+        captured.bytes
+    } else {
+        filter.convert_to_git(path, &captured.bytes, index)?
+    };
+    Ok(Some((
+        mode,
+        hash_object_in(ObjectKind::Blob, &data, format),
+    )))
 }
 
 fn read_worktree_entry(
@@ -3523,9 +3702,9 @@ pub(crate) fn render_output(
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match options.format {
-        DiffFormat::NameOnly => append_name_only(&mut out, patches),
-        DiffFormat::NameStatus => append_name_status(&mut out, patches),
-        DiffFormat::Numstat => append_numstat(&mut out, patches),
+        DiffFormat::NameOnly => append_name_only(&mut out, patches, options.quote_path),
+        DiffFormat::NameStatus => append_name_status(&mut out, patches, options.quote_path),
+        DiffFormat::Numstat => append_numstat(&mut out, patches, options.quote_path),
         DiffFormat::Raw => append_raw(&mut out, patches, options),
         DiffFormat::Patch => {}
     }
@@ -3539,13 +3718,14 @@ pub(crate) fn render_output(
                 patches,
                 options.stat_width,
                 options.palette.as_ref(),
+                options.quote_path,
             ));
         }
         if options.shortstat && !names_win {
             append_shortstat(&mut out, patches);
         }
         if options.summary && !names_win {
-            append_summary(&mut out, patches);
+            append_summary(&mut out, patches, options.quote_path);
         }
         return Ok(out);
     }
@@ -3554,13 +3734,14 @@ pub(crate) fn render_output(
             patches,
             options.stat_width,
             options.palette.as_ref(),
+            options.quote_path,
         ));
     }
     if options.shortstat {
         append_shortstat(&mut out, patches);
     }
     if options.summary {
-        append_summary(&mut out, patches);
+        append_summary(&mut out, patches, options.quote_path);
     }
     let render_patch = options.patch && !options.stat && !options.shortstat && !options.summary;
     if render_patch {
@@ -3589,6 +3770,7 @@ pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], options: &RenderOpti
                 None,
                 None,
                 palette,
+                options.quote_path,
             ) {
                 if side_is_binary(patch.old) {
                     append_binary_files_line(
@@ -3597,6 +3779,7 @@ pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], options: &RenderOpti
                         &patch.new_path,
                         true,
                         false,
+                        options.quote_path,
                     );
                 } else {
                     append_file_labels_sides(
@@ -3606,6 +3789,7 @@ pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], options: &RenderOpti
                         true,
                         false,
                         palette,
+                        options.quote_path,
                     );
                     append_line_hunks(&mut out, deleted, palette);
                 }
@@ -3618,9 +3802,17 @@ pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], options: &RenderOpti
                 patch.new,
                 None,
                 palette,
+                options.quote_path,
             );
             if side_is_binary(patch.new) {
-                append_binary_files_line(&mut out, &patch.old_path, &patch.new_path, false, true);
+                append_binary_files_line(
+                    &mut out,
+                    &patch.old_path,
+                    &patch.new_path,
+                    false,
+                    true,
+                    options.quote_path,
+                );
             } else {
                 append_file_labels_sides(
                     &mut out,
@@ -3629,12 +3821,13 @@ pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], options: &RenderOpti
                     false,
                     true,
                     palette,
+                    options.quote_path,
                 );
                 append_line_hunks(&mut out, added, palette);
             }
             continue;
         }
-        if !append_patch_header(&mut out, patch, palette) {
+        if !append_patch_header(&mut out, patch, palette, options.quote_path) {
             continue;
         }
         let content_changed = match (patch.old, patch.new) {
@@ -3648,13 +3841,14 @@ pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], options: &RenderOpti
                 &patch.new_path,
                 patch.old.is_some(),
                 patch.new.is_some(),
+                options.quote_path,
             );
             continue;
         }
         if patch.hunks.is_empty() {
             continue;
         }
-        append_file_labels(&mut out, patch, palette);
+        append_file_labels(&mut out, patch, palette, options.quote_path);
         append_line_hunks(&mut out, &patch.hunks, palette);
     }
     out
@@ -3674,6 +3868,7 @@ fn append_patch_header(
     out: &mut Vec<u8>,
     patch: &PreparedPatch<'_>,
     palette: Option<&crate::color::Palette>,
+    quote_path: bool,
 ) -> bool {
     append_patch_header_sides(
         out,
@@ -3683,9 +3878,11 @@ fn append_patch_header(
         patch.new,
         patch.rewrite,
         palette,
+        quote_path,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_patch_header_sides(
     out: &mut Vec<u8>,
     old_path: &BString,
@@ -3694,12 +3891,13 @@ fn append_patch_header_sides(
     new_file: Option<&SideFile>,
     rewrite: Option<RewriteInfo>,
     palette: Option<&crate::color::Palette>,
+    quote_path: bool,
 ) -> bool {
     let mut line = Vec::new();
     line.extend_from_slice(b"diff --git ");
-    extend_quoted_two(&mut line, b"a/", old_path);
+    extend_quoted_two(&mut line, quote_path, b"a/", old_path);
     line.push(b' ');
-    extend_quoted_two(&mut line, b"b/", new_path);
+    extend_quoted_two(&mut line, quote_path, b"b/", new_path);
     push_meta_line(out, palette, &line);
 
     if let Some(rewrite) = rewrite {
@@ -3712,20 +3910,20 @@ fn append_patch_header_sides(
         match rewrite.kind {
             RewriteKind::Rename => {
                 line.extend_from_slice(b"rename from ");
-                line.extend_from_slice(&quote_c_style(old_path));
+                line.extend_from_slice(&quote_c_style_with(quote_path, old_path));
                 push_meta_line(out, palette, &line);
                 line.clear();
                 line.extend_from_slice(b"rename to ");
-                line.extend_from_slice(&quote_c_style(new_path));
+                line.extend_from_slice(&quote_c_style_with(quote_path, new_path));
                 push_meta_line(out, palette, &line);
             }
             RewriteKind::Copy => {
                 line.extend_from_slice(b"copy from ");
-                line.extend_from_slice(&quote_c_style(old_path));
+                line.extend_from_slice(&quote_c_style_with(quote_path, old_path));
                 push_meta_line(out, palette, &line);
                 line.clear();
                 line.extend_from_slice(b"copy to ");
-                line.extend_from_slice(&quote_c_style(new_path));
+                line.extend_from_slice(&quote_c_style_with(quote_path, new_path));
                 push_meta_line(out, palette, &line);
             }
         }
@@ -3777,6 +3975,7 @@ fn append_file_labels(
     out: &mut Vec<u8>,
     patch: &PreparedPatch<'_>,
     palette: Option<&crate::color::Palette>,
+    quote_path: bool,
 ) {
     append_file_labels_sides(
         out,
@@ -3785,6 +3984,7 @@ fn append_file_labels(
         patch.old.is_some(),
         patch.new.is_some(),
         palette,
+        quote_path,
     );
 }
 
@@ -3795,14 +3995,15 @@ fn append_file_labels_sides(
     old_present: bool,
     new_present: bool,
     palette: Option<&crate::color::Palette>,
+    quote_path: bool,
 ) {
     let old_label = if old_present {
-        quoted_file_label(b"a/", old_path)
+        quoted_file_label_with(quote_path, b"a/", old_path)
     } else {
         b"/dev/null".to_vec()
     };
     let new_label = if new_present {
-        quoted_file_label(b"b/", new_path)
+        quoted_file_label_with(quote_path, b"b/", new_path)
     } else {
         b"/dev/null".to_vec()
     };
@@ -3822,14 +4023,15 @@ fn append_binary_files_line(
     new_path: &BString,
     old_present: bool,
     new_present: bool,
+    quote_path: bool,
 ) {
     let old_label = if old_present {
-        quoted_two(b"a/", old_path)
+        quoted_two_with(quote_path, b"a/", old_path)
     } else {
         b"/dev/null".to_vec()
     };
     let new_label = if new_present {
-        quoted_two(b"b/", new_path)
+        quoted_two_with(quote_path, b"b/", new_path)
     } else {
         b"/dev/null".to_vec()
     };
@@ -3954,9 +4156,9 @@ fn append_missing_newline(out: &mut Vec<u8>, content: &[u8]) {
     }
 }
 
-fn append_name_only(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>]) {
+fn append_name_only(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>], quote_path: bool) {
     for patch in patches {
-        out.extend_from_slice(&quote_c_style(&patch.path));
+        out.extend_from_slice(&quote_c_style_with(quote_path, &patch.path));
         out.push(b'\n');
     }
 }
@@ -3985,37 +4187,37 @@ fn status_code(patch: &PreparedPatch<'_>) -> Vec<u8> {
     code
 }
 
-fn append_name_status(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>]) {
+fn append_name_status(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>], quote_path: bool) {
     for patch in patches {
         out.extend_from_slice(&status_code(patch));
         out.push(b'\t');
         if patch.rewrite.is_some() {
-            out.extend_from_slice(&quote_c_style(&patch.old_path));
+            out.extend_from_slice(&quote_c_style_with(quote_path, &patch.old_path));
             out.push(b'\t');
-            out.extend_from_slice(&quote_c_style(&patch.new_path));
+            out.extend_from_slice(&quote_c_style_with(quote_path, &patch.new_path));
         } else {
-            out.extend_from_slice(&quote_c_style(&patch.path));
+            out.extend_from_slice(&quote_c_style_with(quote_path, &patch.path));
         }
         out.push(b'\n');
     }
 }
 
-fn numstat_label(patch: &PreparedPatch<'_>) -> Vec<u8> {
+fn numstat_label(patch: &PreparedPatch<'_>, quote_path: bool) -> Vec<u8> {
     if patch.rewrite.is_some() {
-        rename_label(&patch.old_path, &patch.new_path)
+        rename_label(&patch.old_path, &patch.new_path, quote_path)
     } else {
-        quote_c_style(&patch.path)
+        quote_c_style_with(quote_path, &patch.path)
     }
 }
 
-fn append_numstat(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>]) {
+fn append_numstat(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>], quote_path: bool) {
     for patch in patches {
         if patch.binary {
             out.extend_from_slice(b"-\t-\t");
         } else {
             out.extend_from_slice(format!("{}\t{}\t", patch.added, patch.deleted).as_bytes());
         }
-        out.extend_from_slice(&numstat_label(patch));
+        out.extend_from_slice(&numstat_label(patch, quote_path));
         out.push(b'\n');
     }
 }
@@ -4044,11 +4246,11 @@ fn append_raw(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>], options: &Render
         out.extend_from_slice(&status_code(patch));
         out.push(b'\t');
         if patch.rewrite.is_some() {
-            out.extend_from_slice(&quote_c_style(&patch.old_path));
+            out.extend_from_slice(&quote_c_style_with(options.quote_path, &patch.old_path));
             out.push(b'\t');
-            out.extend_from_slice(&quote_c_style(&patch.new_path));
+            out.extend_from_slice(&quote_c_style_with(options.quote_path, &patch.new_path));
         } else {
-            out.extend_from_slice(&quote_c_style(&patch.path));
+            out.extend_from_slice(&quote_c_style_with(options.quote_path, &patch.path));
         }
         out.push(b'\n');
     }
@@ -4061,7 +4263,7 @@ fn extend_mode_or_zero(out: &mut Vec<u8>, mode: Option<u32>) {
     }
 }
 
-fn append_summary(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>]) {
+fn append_summary(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>], quote_path: bool) {
     for patch in patches {
         if let Some(rewrite) = patch.rewrite {
             out.push(b' ');
@@ -4069,9 +4271,9 @@ fn append_summary(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>]) {
                 RewriteKind::Rename => b"rename ",
                 RewriteKind::Copy => b"copy ",
             });
-            out.extend_from_slice(&quote_c_style(&patch.old_path));
+            out.extend_from_slice(&quote_c_style_with(quote_path, &patch.old_path));
             out.extend_from_slice(b" => ");
-            out.extend_from_slice(&quote_c_style(&patch.new_path));
+            out.extend_from_slice(&quote_c_style_with(quote_path, &patch.new_path));
             out.extend_from_slice(format!(" ({}%)\n", rewrite.similarity).as_bytes());
         } else {
             match (patch.old, patch.new) {
@@ -4079,14 +4281,14 @@ fn append_summary(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>]) {
                     out.extend_from_slice(b" create mode ");
                     extend_mode(out, new.mode);
                     out.push(b' ');
-                    out.extend_from_slice(&quote_c_style(&patch.path));
+                    out.extend_from_slice(&quote_c_style_with(quote_path, &patch.path));
                     out.push(b'\n');
                 }
                 (Some(old), None) => {
                     out.extend_from_slice(b" delete mode ");
                     extend_mode(out, old.mode);
                     out.push(b' ');
-                    out.extend_from_slice(&quote_c_style(&patch.path));
+                    out.extend_from_slice(&quote_c_style_with(quote_path, &patch.path));
                     out.push(b'\n');
                 }
                 (Some(old), Some(new)) if old.mode != new.mode => {
@@ -4095,7 +4297,7 @@ fn append_summary(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>]) {
                     out.extend_from_slice(b" => ");
                     extend_mode(out, new.mode);
                     out.push(b' ');
-                    out.extend_from_slice(&quote_c_style(&patch.path));
+                    out.extend_from_slice(&quote_c_style_with(quote_path, &patch.path));
                     out.push(b'\n');
                 }
                 _ => {}
@@ -4145,6 +4347,7 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
                 None,
                 None,
                 palette,
+                options.quote_path,
             ) {
                 if side_is_binary(patch.old) {
                     append_binary_files_line(
@@ -4153,6 +4356,7 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
                         &patch.new_path,
                         true,
                         false,
+                        options.quote_path,
                     );
                 } else {
                     append_file_labels_sides(
@@ -4162,6 +4366,7 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
                         true,
                         false,
                         palette,
+                        options.quote_path,
                     );
                     append_word_hunks(&mut out, deleted, regex.as_ref(), options);
                 }
@@ -4174,9 +4379,17 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
                 patch.new,
                 None,
                 palette,
+                options.quote_path,
             );
             if side_is_binary(patch.new) {
-                append_binary_files_line(&mut out, &patch.old_path, &patch.new_path, false, true);
+                append_binary_files_line(
+                    &mut out,
+                    &patch.old_path,
+                    &patch.new_path,
+                    false,
+                    true,
+                    options.quote_path,
+                );
             } else {
                 append_file_labels_sides(
                     &mut out,
@@ -4185,12 +4398,13 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
                     false,
                     true,
                     palette,
+                    options.quote_path,
                 );
                 append_word_hunks(&mut out, added, regex.as_ref(), options);
             }
             continue;
         }
-        if !append_patch_header(&mut out, patch, palette) {
+        if !append_patch_header(&mut out, patch, palette, options.quote_path) {
             continue;
         }
         let content_changed = match (patch.old, patch.new) {
@@ -4204,13 +4418,14 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
                 &patch.new_path,
                 patch.old.is_some(),
                 patch.new.is_some(),
+                options.quote_path,
             );
             continue;
         }
         if patch.hunks.is_empty() {
             continue;
         }
-        append_file_labels(&mut out, patch, palette);
+        append_file_labels(&mut out, patch, palette, options.quote_path);
         append_word_hunks(&mut out, &patch.hunks, regex.as_ref(), options);
     }
     Ok(out)
@@ -4566,32 +4781,44 @@ fn extend_mode(out: &mut Vec<u8>, mode: u32) {
 }
 
 pub(crate) fn quoted_two(prefix: &[u8], path: &[u8]) -> Vec<u8> {
+    quoted_two_with(true, prefix, path)
+}
+
+fn quoted_two_with(quote_path: bool, prefix: &[u8], path: &[u8]) -> Vec<u8> {
     let mut combined = Vec::with_capacity(prefix.len() + path.len());
     combined.extend_from_slice(prefix);
     combined.extend_from_slice(path);
-    quote_c_style(&combined)
+    quote_c_style_with(quote_path, &combined)
 }
 
-fn extend_quoted_two(out: &mut Vec<u8>, prefix: &[u8], path: &[u8]) {
-    out.extend_from_slice(&quoted_two(prefix, path));
+fn extend_quoted_two(out: &mut Vec<u8>, quote_path: bool, prefix: &[u8], path: &[u8]) {
+    out.extend_from_slice(&quoted_two_with(quote_path, prefix, path));
 }
 
 pub(crate) fn quoted_file_label(prefix: &[u8], path: &[u8]) -> Vec<u8> {
-    let mut out = quoted_two(prefix, path);
+    quoted_file_label_with(true, prefix, path)
+}
+
+fn quoted_file_label_with(quote_path: bool, prefix: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut out = quoted_two_with(quote_path, prefix, path);
     if out.contains(&b' ') {
         out.push(b'\t');
     }
     out
 }
 
-fn needs_quote(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .any(|&byte| !(0x20..0x7f).contains(&byte) || byte == b'"' || byte == b'\\')
+fn needs_quote_with(quote_path: bool, bytes: &[u8]) -> bool {
+    bytes.iter().any(|&byte| {
+        byte < 0x20 || byte == 0x7f || byte == b'"' || byte == b'\\' || (quote_path && byte >= 0x80)
+    })
 }
 
 fn quote_c_style(bytes: &[u8]) -> Vec<u8> {
-    if !needs_quote(bytes) {
+    quote_c_style_with(true, bytes)
+}
+
+fn quote_c_style_with(quote_path: bool, bytes: &[u8]) -> Vec<u8> {
+    if !needs_quote_with(quote_path, bytes) {
         return bytes.to_vec();
     }
     let mut out = Vec::with_capacity(bytes.len() + 2);
@@ -4608,6 +4835,7 @@ fn quote_c_style(bytes: &[u8]) -> Vec<u8> {
             b'"' => out.extend_from_slice(b"\\\""),
             b'\\' => out.extend_from_slice(b"\\\\"),
             0x20..=0x7e => out.push(byte),
+            0x80..=0xff if !quote_path => out.push(byte),
             _ => out.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
         }
     }
@@ -4638,21 +4866,21 @@ struct StatLayout {
     names: Vec<Vec<u8>>,
 }
 
-fn stat_label(patch: &PreparedPatch<'_>) -> Vec<u8> {
+fn stat_label(patch: &PreparedPatch<'_>, quote_path: bool) -> Vec<u8> {
     if patch.rewrite.is_some() {
-        rename_label(&patch.old_path, &patch.new_path)
+        rename_label(&patch.old_path, &patch.new_path, quote_path)
     } else {
-        quote_c_style(patch.path.as_slice())
+        quote_c_style_with(quote_path, patch.path.as_slice())
     }
 }
 
 /// Git's `pprint_rename`: share the common directory prefix and file suffix.
 #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
-fn rename_label(old: &[u8], new: &[u8]) -> Vec<u8> {
-    if needs_quote(old) || needs_quote(new) {
-        let mut out = quote_c_style(old);
+fn rename_label(old: &[u8], new: &[u8], quote_path: bool) -> Vec<u8> {
+    if needs_quote_with(quote_path, old) || needs_quote_with(quote_path, new) {
+        let mut out = quote_c_style_with(quote_path, old);
         out.extend_from_slice(b" => ");
-        out.extend_from_slice(&quote_c_style(new));
+        out.extend_from_slice(&quote_c_style_with(quote_path, new));
         return out;
     }
     let len_a = old.len();
@@ -4867,10 +5095,11 @@ pub(crate) fn render_stat(
     patches: &[PreparedPatch<'_>],
     width: usize,
     palette: Option<&crate::color::Palette>,
+    quote_path: bool,
 ) -> Vec<u8> {
     let lines: Vec<(Vec<u8>, StatLine<'_>)> = patches
         .iter()
-        .map(|patch| (stat_label(patch), StatLine::Patch(patch)))
+        .map(|patch| (stat_label(patch, quote_path), StatLine::Patch(patch)))
         .collect();
     render_stat_lines(&lines, width, palette)
 }

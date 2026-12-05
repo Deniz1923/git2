@@ -1364,15 +1364,16 @@ pub fn add_with_hook_colored(
         });
     }
 
-    let index_bytes = restore_path::index_bytes_from_map(&index_map, repo.object_format())?;
-    let decoded = decode_index(&index_bytes)?;
-    validate_index(&decoded)?;
+    let index_bytes = restore_path::index_bytes_from_map(repo, &index_map)?;
+    let decoded_raw = decode_index(&index_bytes)?;
+    validate_index(&decoded_raw)?;
+    let decoded = crate::repository::expand_index_from_git_dir(repo.git_dir(), &decoded_raw)?;
     let target = stage::persist_view_with_blobs(
         &store,
         &objects,
         &live_view,
         Some(&index_bytes),
-        Some(&decoded),
+        Some(&decoded_raw),
         &new_blobs,
         &live_view.files,
         &[],
@@ -1575,9 +1576,10 @@ pub fn restore_with_hook_colored(
         }
     }
 
-    let index_bytes = restore_path::index_bytes_from_map(&index_map, repo.object_format())?;
-    let decoded = decode_index(&index_bytes)?;
-    validate_index(&decoded)?;
+    let index_bytes = restore_path::index_bytes_from_map(repo, &index_map)?;
+    let decoded_raw = decode_index(&index_bytes)?;
+    validate_index(&decoded_raw)?;
+    let decoded = crate::repository::expand_index_from_git_dir(repo.git_dir(), &decoded_raw)?;
     let filter_index = if staged { &decoded } else { &base_index };
 
     let mut target_files: BTreeMap<BString, FileRecord> = live_view
@@ -1697,7 +1699,7 @@ pub fn restore_with_hook_colored(
         &objects,
         &live_view,
         Some(&index_bytes),
-        Some(&decoded),
+        Some(&decoded_raw),
         &new_blobs,
         &files,
         &cas_writes,

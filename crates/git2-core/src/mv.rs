@@ -14,12 +14,11 @@ use std::path::Path;
 use bstr::{BString, ByteSlice};
 use gix::ignore::glob::pattern::Case;
 
-use crate::object::ObjectFormat;
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::pathspec::resolve_literal_args;
 use crate::recovery::{CapturePolicy, ContentId, FileRecord, RecoveryStore, View};
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
-use crate::reset::{persist_target_view, serialize_index};
+use crate::reset::persist_target_view;
 use crate::restore::{
     IgnoreProfile, capture_newly_unignored_files, decode_view_index_readonly,
     ensure_no_foreign_locks, file_map, is_gitignore_path, join_rel, mark_ancestors,
@@ -354,14 +353,10 @@ fn build_plan(
         }
         removed_index_paths.extend(unit.remove_index.iter().cloned());
     }
-    let new_index_bytes = rebuild_index(
-        &base_index,
-        &all_index_moves,
-        &removed_index_paths,
-        repo.object_format(),
-    )?;
+    let new_index_bytes = rebuild_index(repo, &base_index, &all_index_moves, &removed_index_paths)?;
     let new_index = decode_index(&new_index_bytes)?;
     validate_index(&new_index)?;
+    let new_index = crate::repository::expand_index_from_git_dir(repo.git_dir(), &new_index)?;
     let new_index_id = ContentId::for_bytes(&new_index_bytes);
 
     let mut target_files: BTreeMap<BString, FileRecord> = live_view
@@ -1014,16 +1009,16 @@ fn component_count(path: &[u8]) -> usize {
 }
 
 fn rebuild_index(
+    repo: &LocalRepository,
     base: &gix::index::State,
     moves: &[(BString, BString)],
     removed: &BTreeSet<BString>,
-    format: ObjectFormat,
 ) -> Result<Vec<u8>> {
     let map: BTreeMap<&[u8], &BString> = moves
         .iter()
         .map(|(source, target)| (source.as_slice(), target))
         .collect();
-    let mut state = gix::index::State::new(format.to_gix());
+    let mut state = gix::index::State::new(repo.object_format().to_gix());
     for entry in base.entries() {
         let path = entry.path(base).to_vec();
         if let Some(target) = map.get(path.as_slice()) {
@@ -1047,7 +1042,7 @@ fn rebuild_index(
             path.as_bstr(),
         );
     }
-    serialize_index(&mut state, format)
+    crate::reset::serialize_index_for(repo, &mut state, None)
 }
 
 struct DirectoryScan {

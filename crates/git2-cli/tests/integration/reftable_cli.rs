@@ -365,6 +365,66 @@ fn reftable_refusals_happen_before_mutation() {
 }
 
 #[test]
+fn reftable_sparse_index_status_add_commit_undo() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = directory.path();
+    git_ok(
+        repo,
+        &["init", "--quiet", "-b", "main", "--ref-format=reftable"],
+    );
+    git_ok(repo, &["config", "user.name", "Reftable Test"]);
+    git_ok(repo, &["config", "user.email", "reftable@example.invalid"]);
+    fs::create_dir_all(repo.join("dir/sub")).unwrap();
+    fs::create_dir_all(repo.join("outside")).unwrap();
+    fs::write(repo.join("dir/inside.txt"), b"inside\n").unwrap();
+    fs::write(repo.join("dir/sub/deep.txt"), b"deep\n").unwrap();
+    fs::write(repo.join("outside/out.txt"), b"outside\n").unwrap();
+    fs::write(repo.join("root.txt"), b"root\n").unwrap();
+    git_ok(repo, &["add", "."]);
+    git_ok(repo, &["commit", "--quiet", "-m", "initial"]);
+    git_ok(
+        repo,
+        &["sparse-checkout", "init", "--cone", "--sparse-index"],
+    );
+    git_ok(repo, &["sparse-checkout", "set", "dir"]);
+    assert!(!repo.join("outside/out.txt").exists());
+    let sparse_list = git_ok(repo, &["ls-files", "--sparse", "--stage", "-z"]);
+    assert!(
+        sparse_list
+            .windows(b"outside/".len())
+            .any(|window| window == b"outside/"),
+        "the index must still contain the sparse directory entry"
+    );
+
+    git2_ok(repo, &["adopt"]);
+    assert_eq!(git2_ok(repo, &["status", "--porcelain=v1", "-z"]), b"");
+
+    fs::write(repo.join("dir/inside.txt"), b"changed\n").unwrap();
+    assert_eq!(
+        git2_ok(repo, &["status", "--porcelain=v1", "-z"]),
+        git_ok(repo, &["status", "--porcelain=v1", "-z"])
+    );
+    git2_ok(repo, &["add", "dir/inside.txt"]);
+    assert_eq!(
+        git2_ok(repo, &["status", "--porcelain=v1", "-z"]),
+        git_ok(repo, &["status", "--porcelain=v1", "-z"])
+    );
+    let before = refs(repo);
+    git2_ok(repo, &["commit", "-m", "sparse change"]);
+    assert!(reflog_messages(repo).contains("commit: sparse change"));
+    assert!(git2_ok(repo, &["status", "--porcelain=v1", "-z"]).is_empty());
+    assert_consistent(repo);
+
+    git2_ok(repo, &["undo"]);
+    assert_eq!(refs(repo), before);
+    assert_eq!(
+        git2_ok(repo, &["status", "--porcelain=v1", "-z"]),
+        git_ok(repo, &["status", "--porcelain=v1", "-z"])
+    );
+    assert_consistent(repo);
+}
+
+#[test]
 fn reftable_byte_unsafe_worktree_paths() {
     for format in formats() {
         let directory = init_reftable(format);

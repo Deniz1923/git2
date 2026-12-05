@@ -540,13 +540,16 @@ pub fn push_with_hook(
 
     // After a push Git resets only the index to HEAD (including its gitlinks and sparse
     // flags); the submodule and skipped worktree paths stay exactly as they were.
-    let target_index_bytes = reset::build_index_bytes(
+    let target_index_bytes = reset::build_written_index_bytes(
+        repo,
         &head_tree_map,
         &head_gitlinks,
         &skip_worktree,
-        repo.object_format(),
+        None,
     )?;
-    let target_index = decode_index(&target_index_bytes)?;
+    let target_index_raw = decode_index(&target_index_bytes)?;
+    let target_index =
+        crate::repository::expand_index_from_git_dir(repo.git_dir(), &target_index_raw)?;
     // Paths whose W entry equals the HEAD entry are clean. Git's post-push reset
     // leaves their bytes alone, so keep the captured bytes verbatim instead of
     // re-smudging the HEAD blob (which would rewrite untouched CRLF/LF files
@@ -599,7 +602,7 @@ pub fn push_with_hook(
         live_view.head.clone(),
         target_refs,
         Some(&target_index_bytes),
-        Some(&target_index),
+        Some(&target_index_raw),
         target_files,
         live_view.ref_storage,
     )?;
@@ -1126,13 +1129,11 @@ pub fn apply_with_hook(
     for (path, oid) in &merged_gitlinks {
         index_gitlinks.entry(path.clone()).or_insert(*oid);
     }
-    let target_index_bytes = reset::build_index_bytes(
-        &index_map,
-        &index_gitlinks,
-        &skip_worktree,
-        repo.object_format(),
-    )?;
-    let target_index = decode_index(&target_index_bytes)?;
+    let target_index_bytes =
+        reset::build_written_index_bytes(repo, &index_map, &index_gitlinks, &skip_worktree, None)?;
+    let target_index_raw = decode_index(&target_index_bytes)?;
+    let target_index =
+        crate::repository::expand_index_from_git_dir(repo.git_dir(), &target_index_raw)?;
 
     let mut pending_worktree_files: Vec<FileRecord> = Vec::new();
     let u_paths: BTreeSet<BString> = if let Some(u_tree) = info.u_tree {
@@ -1247,7 +1248,7 @@ pub fn apply_with_hook(
         live_view.head.clone(),
         target_refs,
         Some(&target_index_bytes),
-        Some(&target_index),
+        Some(&target_index_raw),
         target_files,
         live_view.ref_storage,
     )?;

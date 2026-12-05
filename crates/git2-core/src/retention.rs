@@ -264,6 +264,14 @@ fn index_roots(index: &gix::index::State, roots: &mut Graph, format: ObjectForma
                     Some(ObjectKind::Blob),
                 ))?;
             }
+            // A sparse-directory entry names a tree whose complete subtree belongs to the
+            // view, so retain the tree and let the object walker visit its descendants.
+            gix::index::entry::Mode::DIR => {
+                roots.require(Root(
+                    raw_oid(entry.id.as_slice(), format)?,
+                    Some(ObjectKind::Tree),
+                ))?;
+            }
             // A gitlink pins a commit in the submodule's object store, which is outside this
             // repository and deliberately out of recovery scope. Record nothing for it.
             gix::index::entry::Mode::COMMIT => {}
