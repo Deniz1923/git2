@@ -7,8 +7,9 @@ use std::process::{Command, Output, Stdio};
 
 use git2_core::object::{GitOid, ObjectFormat};
 use git2_core::reftable_support::{
-    LogRecord, LogValue, RefStack, RefUpdate, RefValue, TableData, append_updates, decode_table,
-    encode_table, next_update_index, read_stack,
+    CompactionFailpoint, LogRecord, LogValue, RefEntry, RefStack, RefUpdate, RefValue, TableData,
+    append_updates, compact_stack, compact_stack_with_hook, decode_table, encode_table,
+    next_update_index, read_stack,
 };
 
 const AUTHOR_NAME: &str = "Reftable Test";
@@ -838,4 +839,330 @@ fn decoded_tables_round_trip_through_the_encoder() {
     let encoded = encode_table(&decoded).unwrap();
     let reparsed = decode_table(&encoded).unwrap();
     assert_eq!(reparsed, decoded);
+}
+
+fn main_log(oid: GitOid, time: u64, message: &str) -> LogRecord {
+    LogRecord {
+        refname: bstr::BString::from("refs/heads/main"),
+        update_index: 0,
+        value: LogValue::Update {
+            old_oid: oid,
+            new_oid: oid,
+            name: bstr::BString::from("Compaction Test"),
+            email: bstr::BString::from("compaction@example.invalid"),
+            time,
+            tz_offset: 0,
+            message: bstr::BString::from(format!("{message}\n")),
+        },
+    }
+}
+
+fn auto_compaction_case(format: ObjectFormat) {
+    let directory = init_repo(format);
+    let repo = directory.path();
+    let oid_hex = head_oid(repo);
+    let oid = format.parse_hex(oid_hex.as_bytes()).unwrap();
+    let common = common_dir(repo);
+    let baseline = read_stack(&common).unwrap();
+    let baseline_refs = baseline.refs.clone();
+    let baseline_main_logs = baseline
+        .logs
+        .get(bstr::BStr::new(b"refs/heads/main"))
+        .map_or(0, Vec::len);
+
+    // One large table makes the later single-record tables form a compactor suffix rather
+    // than always merging back into the initial table.
+    let mut updates = Vec::new();
+    for index in 0..100 {
+        updates.push(RefUpdate {
+            name: bstr::BString::from(format!("refs/heads/compact/{index:03}")),
+            value: Some(RefValue::Oid { oid, peeled: None }),
+        });
+    }
+    append_updates(
+        &common,
+        format,
+        &updates,
+        &[main_log(oid, 1_700_000_000, "bulk create")],
+    )
+    .unwrap();
+
+    // 300 further ref updates: one deletion (tombstone) and one no-op main update each.
+    for index in 0..150 {
+        append_updates(
+            &common,
+            format,
+            &[RefUpdate {
+                name: bstr::BString::from(format!("refs/heads/compact/{index:03}")),
+                value: None,
+            }],
+            &[main_log(oid, 1_700_000_001 + index * 2, "delete compact")],
+        )
+        .unwrap();
+        append_updates(
+            &common,
+            format,
+            &[RefUpdate {
+                name: bstr::BString::from("refs/heads/main"),
+                value: Some(RefValue::Oid { oid, peeled: None }),
+            }],
+            &[main_log(oid, 1_700_000_002 + index * 2, "refresh main")],
+        )
+        .unwrap();
+    }
+
+    let stack = read_stack(&common).unwrap();
+    assert!(
+        stack.tables.len() <= 64,
+        "auto-compaction left {} tables",
+        stack.tables.len()
+    );
+    assert_eq!(stack.refs, baseline_refs);
+    assert_eq!(
+        stack
+            .logs
+            .get(bstr::BStr::new(b"refs/heads/main"))
+            .map_or(0, Vec::len),
+        baseline_main_logs + 301
+    );
+    assert_eq!(our_ref_lines(&stack), git_ref_lines(repo));
+    compare_reflogs(repo, &stack);
+    git(repo, &["refs", "verify"]);
+    git(repo, &["fsck", "--full", "--strict"]);
+
+    // Git appending after git2 compacted must still merge into the same stack.
+    git(repo, &["update-ref", "refs/heads/git-after", &oid_hex]);
+    let after_git = read_stack(&common).unwrap();
+    assert!(
+        after_git
+            .refs
+            .contains_key(bstr::BStr::new(b"refs/heads/git-after"))
+    );
+    assert_eq!(our_ref_lines(&after_git), git_ref_lines(repo));
+
+    // And git2 appending (and compacting) after Git keeps reading the combined stack.
+    append_updates(
+        &common,
+        format,
+        &[RefUpdate {
+            name: bstr::BString::from("refs/heads/git2-after"),
+            value: Some(RefValue::Oid { oid, peeled: None }),
+        }],
+        &[],
+    )
+    .unwrap();
+    let combined = read_stack(&common).unwrap();
+    assert!(
+        combined
+            .refs
+            .contains_key(bstr::BStr::new(b"refs/heads/git2-after"))
+    );
+    assert_eq!(our_ref_lines(&combined), git_ref_lines(repo));
+    git(repo, &["refs", "verify"]);
+    git(repo, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn sha1_auto_compaction_bounds_stack_and_preserves_history() {
+    auto_compaction_case(ObjectFormat::Sha1);
+}
+
+#[test]
+fn sha256_auto_compaction_bounds_stack_and_preserves_history() {
+    auto_compaction_case(ObjectFormat::Sha256);
+}
+
+fn write_manual_table(
+    dir: &Path,
+    name: &str,
+    format: ObjectFormat,
+    update_index: u64,
+    refname: &str,
+    oid: GitOid,
+) {
+    let bytes = encode_table(&TableData {
+        format,
+        min_update_index: update_index,
+        max_update_index: update_index,
+        refs: vec![RefEntry {
+            name: bstr::BString::from(refname),
+            value: Some(RefValue::Oid { oid, peeled: None }),
+            update_index,
+        }],
+        logs: vec![LogRecord {
+            refname: bstr::BString::from(refname),
+            update_index,
+            value: LogValue::Update {
+                old_oid: format.zero(),
+                new_oid: oid,
+                name: bstr::BString::from("Compaction Test"),
+                email: bstr::BString::from("compaction@example.invalid"),
+                time: update_index,
+                tz_offset: 0,
+                message: bstr::BString::from(format!("manual {update_index}\n")),
+            },
+        }],
+    })
+    .unwrap();
+    fs::write(dir.join(name), bytes).unwrap();
+}
+
+#[test]
+fn compaction_keeps_a_log_deletion_while_an_older_table_holds_the_key() {
+    let directory = init_repo(ObjectFormat::Sha1);
+    let repo = directory.path();
+    let oid_hex = head_oid(repo);
+    let oid = ObjectFormat::Sha1.parse_hex(oid_hex.as_bytes()).unwrap();
+    let common = common_dir(repo);
+    let refname = "refs/heads/log-deleted";
+
+    // A large table holds the log entry, so later single-record tables form a compactable
+    // suffix that does not include this table.
+    let mut updates = Vec::new();
+    for index in 0..100 {
+        updates.push(RefUpdate {
+            name: bstr::BString::from(format!("refs/heads/bulk/{index:03}")),
+            value: Some(RefValue::Oid { oid, peeled: None }),
+        });
+    }
+    updates.push(RefUpdate {
+        name: bstr::BString::from(refname),
+        value: Some(RefValue::Oid { oid, peeled: None }),
+    });
+    append_updates(
+        &common,
+        ObjectFormat::Sha1,
+        &updates,
+        &[main_log(oid, 1_700_100_000, "log delete base")],
+    )
+    .unwrap();
+    let key =
+        read_stack(&common).unwrap().logs[bstr::BStr::new(b"refs/heads/main")][0].update_index;
+
+    // Two small tables after the large one; the second carries the deletion for `key`.
+    append_updates(
+        &common,
+        ObjectFormat::Sha1,
+        &[RefUpdate {
+            name: bstr::BString::from("refs/heads/other"),
+            value: Some(RefValue::Oid { oid, peeled: None }),
+        }],
+        &[],
+    )
+    .unwrap();
+    append_updates(
+        &common,
+        ObjectFormat::Sha1,
+        &[RefUpdate {
+            name: bstr::BString::from("refs/heads/other-two"),
+            value: Some(RefValue::Oid { oid, peeled: None }),
+        }],
+        &[LogRecord {
+            refname: bstr::BString::from("refs/heads/main"),
+            update_index: key,
+            value: LogValue::Deletion,
+        }],
+    )
+    .unwrap();
+
+    let stack = read_stack(&common).unwrap();
+    assert!(
+        !stack
+            .logs
+            .get(bstr::BStr::new(b"refs/heads/main"))
+            .is_some_and(|entries| entries.iter().any(|entry| entry.update_index == key))
+    );
+    // The compacted suffix kept the deletion because the older large table still holds `key`.
+    let list_bytes = fs::read_to_string(common.join("reftable/tables.list")).unwrap();
+    let last_table = list_bytes.lines().last().unwrap();
+    let table = decode_table(&fs::read(common.join("reftable").join(last_table)).unwrap()).unwrap();
+    assert!(table.logs.iter().any(|log| {
+        log.refname.as_slice() == b"refs/heads/main"
+            && log.update_index == key
+            && matches!(log.value, LogValue::Deletion)
+    }));
+    git(repo, &["refs", "verify"]);
+    git(repo, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn compaction_skips_a_foreign_lock_and_survives_a_publish_failpoint() {
+    for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
+        compaction_failpoint_case(format);
+    }
+}
+
+fn compaction_failpoint_case(format: ObjectFormat) {
+    let directory = init_repo(format);
+    let repo = directory.path();
+    let oid = format.parse_hex(head_oid(repo).as_bytes()).unwrap();
+    let common = common_dir(repo);
+    let dir = common.join("reftable");
+    let next = next_update_index(&common).unwrap();
+    let names = ["fp-a", "fp-b", "fp-c"];
+    let mut table_names = Vec::new();
+    for (offset, name) in names.iter().enumerate() {
+        let update_index = next + u64::try_from(offset).unwrap();
+        let table_name = format!("0x{update_index:012x}-0x{update_index:012x}-{offset:08x}.ref");
+        write_manual_table(
+            &dir,
+            &table_name,
+            format,
+            update_index,
+            &format!("refs/heads/{name}"),
+            oid,
+        );
+        table_names.push(table_name);
+    }
+    let mut list = fs::read(dir.join("tables.list")).unwrap();
+    for table_name in &table_names {
+        list.extend_from_slice(table_name.as_bytes());
+        list.push(b'\n');
+    }
+    fs::write(dir.join("tables.list"), &list).unwrap();
+
+    let before = read_stack(&common).unwrap();
+    let before_list = fs::read(dir.join("tables.list")).unwrap();
+    let before_files = table_files(&dir);
+
+    // A foreign lock makes compaction skip without changing any durable state, and without
+    // running the publication hook.
+    fs::write(dir.join("tables.list.lock"), b"foreign\n").unwrap();
+    assert!(
+        !compact_stack_with_hook(&common, |_| panic!(
+            "compaction must not start under a lock"
+        ))
+        .unwrap()
+    );
+    assert_eq!(fs::read(dir.join("tables.list")).unwrap(), before_list);
+    assert_eq!(table_files(&dir), before_files);
+    fs::remove_file(dir.join("tables.list.lock")).unwrap();
+
+    // A failure after publishing the compacted table but before renaming tables.list leaves the
+    // old list and a readable stack; the unlisted table is simply ignored.
+    let error = compact_stack_with_hook(&common, |point| {
+        assert_eq!(point, CompactionFailpoint::AfterTablePublish);
+        Err(git2_core::Error::Io(std::io::Error::other(
+            "injected compaction failpoint",
+        )))
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("injected compaction failpoint"));
+    assert_eq!(fs::read(dir.join("tables.list")).unwrap(), before_list);
+    assert_eq!(read_stack(&common).unwrap(), before);
+    assert!(table_files(&dir).len() > before_files.len());
+    assert_eq!(our_ref_lines(&before), git_ref_lines(repo));
+    git(repo, &["refs", "verify"]);
+    git(repo, &["fsck", "--full", "--strict"]);
+
+    // Retrying after the simulated crash succeeds and preserves every logical value.
+    assert!(compact_stack(&common).unwrap());
+    let after = read_stack(&common).unwrap();
+    assert_eq!(after.refs, before.refs);
+    assert_eq!(after.logs, before.logs);
+    assert!(after.tables.len() < before.tables.len());
+    assert_eq!(our_ref_lines(&after), git_ref_lines(repo));
+    compare_reflogs(repo, &after);
+    git(repo, &["refs", "verify"]);
+    git(repo, &["fsck", "--full", "--strict"]);
 }

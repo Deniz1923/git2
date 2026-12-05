@@ -71,10 +71,10 @@ pub(crate) mod reftable;
 #[doc(hidden)]
 pub mod reftable_support {
     pub use crate::reftable::{
-        LogRecord, LogValue, RefEntry, RefStack, RefUpdate, RefValue, TableData, TableInfo,
-        append_updates, append_updates_checked, decode_table, encode_table, next_update_index,
-        parse_reflog_line, read_stack, synthesize_head, synthesize_log, synthesize_ref_value,
-        synthesize_refs,
+        CompactionFailpoint, LogRecord, LogValue, RefEntry, RefStack, RefUpdate, RefValue,
+        TableData, TableInfo, append_updates, append_updates_checked, compact_stack,
+        compact_stack_with_hook, decode_table, encode_table, next_update_index, parse_reflog_line,
+        read_stack, synthesize_head, synthesize_log, synthesize_ref_value, synthesize_refs,
     };
 }
 #[cfg(unix)]

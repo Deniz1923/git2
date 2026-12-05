@@ -30,6 +30,8 @@ type BlockMeta = (Vec<u8>, u64);
 const MAX_TABLE_BYTES: usize = crate::recovery::MAX_CAS_BYTES;
 const MAX_LIST_BYTES: usize = crate::recovery::MAX_FIELD_BYTES;
 const MAX_TABLES: usize = 4096;
+/// Git's auto-compaction target. Above this many tables the newest suffix is always merged.
+const COMPACTION_TARGET_TABLES: usize = 64;
 const BLOCK_REF: u8 = b'r';
 const BLOCK_LOG: u8 = b'g';
 const BLOCK_INDEX: u8 = b'i';
@@ -110,6 +112,13 @@ pub struct RefStack {
 pub struct RefUpdate {
     pub name: BString,
     pub value: Option<RefValue>,
+}
+
+/// Deterministic failure-injection points used by compaction crash-recovery tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionFailpoint {
+    /// The compacted table was published, but `tables.list` still names the old stack.
+    AfterTablePublish,
 }
 
 /// Decode one complete reftable file, verifying its header, footer, CRC-32 and restart
@@ -754,7 +763,247 @@ fn append_locked(
 
     fs::rename(lock_path, dir.join("tables.list"))?;
     sync_dir(dir)?;
+    // Auto-compaction is best effort: it changes no logical value, so a lock conflict or an
+    // I/O error must never fail the command that just appended a table.
+    let _ = compact_dir_with_hook(dir, &mut |_| Ok(()));
     Ok(update_index)
+}
+
+/// Compact the reftable stack like Git's auto-compaction.
+///
+/// Merges the newest suffix whose table sizes do not form a factor-2 geometric sequence, and
+/// always keeps the stack at [`COMPACTION_TARGET_TABLES`] tables or fewer. Returns `Ok(true)`
+/// when a compacted table was published and `Ok(false)` when no compaction was needed or
+/// another writer holds `tables.list.lock` (Git skips compaction in that case too).
+///
+/// # Errors
+///
+/// Returns an error when the stack cannot be read, merged, encoded, or published. Callers that
+/// run this after an append deliberately ignore the error.
+pub fn compact_stack(common_dir: &Path) -> Result<bool> {
+    compact_stack_with_hook(common_dir, |_| Ok(()))
+}
+
+/// [`compact_stack`] with a failure-injection hook for crash-recovery tests.
+///
+/// # Errors
+///
+/// Returns an error for the same reasons as [`compact_stack`], or when `hook` fails.
+#[doc(hidden)]
+pub fn compact_stack_with_hook(
+    common_dir: &Path,
+    mut hook: impl FnMut(CompactionFailpoint) -> Result<()>,
+) -> Result<bool> {
+    compact_dir_with_hook(&common_dir.join("reftable"), &mut hook)
+}
+
+fn compact_dir_with_hook(
+    dir: &Path,
+    hook: &mut impl FnMut(CompactionFailpoint) -> Result<()>,
+) -> Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(Error::UnsupportedRepository(
+                "reftable path must be a real directory".to_owned(),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Error::Io(error)),
+    }
+    let lock_path = dir.join("tables.list.lock");
+    let lock = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    let result = compact_locked(dir, &lock_path, lock, hook);
+    match &result {
+        // A published compaction renamed the lock to `tables.list`.
+        Ok(true) => {}
+        _ => {
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+    result
+}
+
+/// Return the oldest table index of the suffix that should be merged, if any.
+///
+/// Git keeps older tables at least twice the size of the following table. Scanning backwards
+/// from the newest table therefore finds the first boundary that already satisfies that rule;
+/// everything newer is merged into one table. A stack taller than the target count is forced
+/// down even when the sizes are otherwise geometric.
+fn compaction_start(sizes: &[u64]) -> Option<usize> {
+    if sizes.len() < 2 {
+        return None;
+    }
+    let last = sizes.len() - 1;
+    let mut total = sizes[last];
+    let mut start = last;
+    for index in (0..last).rev() {
+        if sizes[index] >= total.saturating_mul(2) {
+            break;
+        }
+        total = total.saturating_add(sizes[index]);
+        start = index;
+    }
+    if start == last && sizes.len() <= COMPACTION_TARGET_TABLES {
+        return None;
+    }
+    if start + 1 > COMPACTION_TARGET_TABLES {
+        start = COMPACTION_TARGET_TABLES - 1;
+    }
+    Some(start)
+}
+
+fn compact_locked(
+    dir: &Path,
+    lock_path: &Path,
+    mut lock: File,
+    hook: &mut impl FnMut(CompactionFailpoint) -> Result<()>,
+) -> Result<bool> {
+    let names = read_table_list(dir)?;
+    if names.len() < 2 {
+        return Ok(false);
+    }
+    let mut sizes = Vec::with_capacity(names.len());
+    for name in &names {
+        let metadata =
+            fs::symlink_metadata(dir.join(std::ffi::OsStr::from_bytes(name.as_slice())))?;
+        if !metadata.file_type().is_file() {
+            return Err(Error::UnsupportedRepository(
+                "reftable table must be a regular file".to_owned(),
+            ));
+        }
+        sizes.push(metadata.len());
+    }
+    let Some(start) = compaction_start(&sizes) else {
+        return Ok(false);
+    };
+
+    // Decode the whole stack: the prefix decides which tombstones are still observable, and
+    // the suffix is merged into one table.
+    let mut tables = Vec::with_capacity(names.len());
+    for name in &names {
+        let bytes = read_table_file(dir, name)?;
+        tables.push(decode_table(&bytes)?);
+    }
+    let table = merge_tables(&tables, start)?;
+    let min_update_index = table.min_update_index;
+    let max_update_index = table.max_update_index;
+    let bytes = encode_table(&table)?;
+    let temp_path = dir.join(temp_name());
+    write_new_file(&temp_path, &bytes)?;
+    let final_name = match publish_table(dir, &temp_path, min_update_index, max_update_index) {
+        Ok(name) => name,
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+    };
+    hook(CompactionFailpoint::AfterTablePublish)?;
+
+    let mut list = Vec::new();
+    for name in &names[..start] {
+        list.extend_from_slice(name.as_slice());
+        list.push(b'\n');
+    }
+    list.extend_from_slice(final_name.as_slice());
+    list.push(b'\n');
+    if let Err(error) = lock.write_all(&list).and_then(|()| lock.sync_all()) {
+        let _ = fs::remove_file(dir.join(std::ffi::OsStr::from_bytes(final_name.as_slice())));
+        return Err(Error::Io(error));
+    }
+    drop(lock);
+
+    fs::rename(lock_path, dir.join("tables.list"))?;
+    sync_dir(dir)?;
+    // The replaced files are no longer listed. Deleting them is best effort and may race a
+    // reader that opened the old list; such readers retry from `tables.list`.
+    for name in &names[start..] {
+        let _ = fs::remove_file(dir.join(std::ffi::OsStr::from_bytes(name.as_slice())));
+    }
+    Ok(true)
+}
+
+/// Merge `tables[start..]` into one table covering the same update-index range.
+///
+/// The newest record wins. A tombstone is kept only when an older, still-listed table could
+/// hold the same reference or log key; otherwise it would be unobservable.
+fn merge_tables(tables: &[TableData], start: usize) -> Result<TableData> {
+    let format = tables[start].format;
+    if tables.iter().any(|table| table.format != format) {
+        return Err(corrupt(
+            "reftable stack mixes mismatched hash formats".to_owned(),
+        ));
+    }
+
+    let older_refs: HashSet<&[u8]> = tables[..start]
+        .iter()
+        .flat_map(|table| table.refs.iter().map(|entry| entry.name.as_slice()))
+        .collect();
+    let older_logs: HashSet<(&[u8], u64)> = tables[..start]
+        .iter()
+        .flat_map(|table| {
+            table
+                .logs
+                .iter()
+                .map(|log| (log.refname.as_slice(), log.update_index))
+        })
+        .collect();
+
+    let mut merged_refs: BTreeMap<BString, RefEntry> = BTreeMap::new();
+    for table in &tables[start..] {
+        for entry in &table.refs {
+            merged_refs.insert(entry.name.clone(), entry.clone());
+        }
+    }
+    let refs = merged_refs
+        .into_values()
+        .filter(|entry| entry.value.is_some() || older_refs.contains(entry.name.as_slice()))
+        .collect();
+
+    let mut merged_logs: BTreeMap<(BString, u64), LogValue> = BTreeMap::new();
+    for table in &tables[start..] {
+        for log in &table.logs {
+            merged_logs.insert((log.refname.clone(), log.update_index), log.value.clone());
+        }
+    }
+    let logs = merged_logs
+        .into_iter()
+        .filter(|((refname, update_index), value)| {
+            !matches!(value, LogValue::Deletion)
+                || older_logs.contains(&(refname.as_slice(), *update_index))
+        })
+        .map(|((refname, update_index), value)| LogRecord {
+            refname,
+            update_index,
+            value,
+        })
+        .collect();
+
+    let min_update_index = tables[start..]
+        .iter()
+        .map(|table| table.min_update_index)
+        .min()
+        .unwrap_or(0);
+    let max_update_index = tables[start..]
+        .iter()
+        .map(|table| table.max_update_index)
+        .max()
+        .unwrap_or(min_update_index);
+    Ok(TableData {
+        format,
+        min_update_index,
+        max_update_index,
+        refs,
+        logs,
+    })
 }
 
 fn ensure_reftable_dir(dir: &Path) -> Result<()> {
