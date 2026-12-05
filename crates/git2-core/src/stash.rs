@@ -164,6 +164,7 @@ fn resolve_stash_spec(entries: &[StashLogEntry], spec: Option<&str>) -> Result<u
 struct StashInfo {
     w_oid: GitOid,
     w_tree: GitOid,
+    i_tree: GitOid,
     base_tree: GitOid,
     u_tree: Option<GitOid>,
 }
@@ -204,6 +205,7 @@ fn load_stash_info(repo: &LocalRepository, w_oid: GitOid) -> Result<StashInfo> {
     Ok(StashInfo {
         w_oid,
         w_tree: commit.tree,
+        i_tree: index_commit.tree,
         base_tree: read_commit(&mut reader, commit.parents[0])?.tree,
         u_tree,
     })
@@ -939,7 +941,7 @@ fn build_target_view(
 /// the three-way merge conflicts, an untracked file collides with a restored entry, or the
 /// journaled transaction fails. Nothing is mutated when a refusal happens.
 pub fn apply(repo: &LocalRepository, stash: Option<&str>, pop: bool) -> Result<StashOutcome> {
-    apply_with_hook(repo, stash, pop, |_| Ok(()))
+    apply_with_hook(repo, stash, pop, false, |_| Ok(()))
 }
 
 #[doc(hidden)]
@@ -948,6 +950,7 @@ pub fn apply_with_hook(
     repo: &LocalRepository,
     stash: Option<&str>,
     pop: bool,
+    restore_index: bool,
     hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<StashOutcome> {
     let store = RecoveryStore::open(repo.git_dir())?.with_format(repo.object_format());
@@ -988,6 +991,31 @@ pub fn apply_with_hook(
         .unwrap_or_default();
     let current_tree_oid =
         tree_oid_from_map(&current_map, &current_gitlinks, repo.object_format())?;
+
+    let merge_repo = repo.inner.clone().with_object_memory();
+    // `git add` writes blobs but not the tree that the staged index denotes. The merge engine
+    // reads its "ours" tree from the object database, so make the index trees visible in the
+    // in-memory object store without writing them to `.git/objects`.
+    for (_, raw) in commit::build_trees_from_index(live_index.as_ref(), repo.object_format())? {
+        if raw.kind == ObjectKind::Tree {
+            merge_repo
+                .write_buf(gix::objs::Kind::Tree, &raw.data)
+                .map_err(|error| Error::Gix(error.to_string()))?;
+        }
+    }
+    let has_index =
+        restore_index && info.i_tree != info.base_tree && current_tree_oid != info.i_tree;
+    let recreated_index = if has_index {
+        Some(restore_stashed_index(
+            &mut reader,
+            &info,
+            &current_map,
+            &current_gitlinks,
+            repo.object_format(),
+        )?)
+    } else {
+        None
+    };
 
     let changed_paths: BTreeSet<BString> = {
         let mut base_map = BTreeMap::new();
@@ -1053,17 +1081,6 @@ pub fn apply_with_hook(
         }
     }
 
-    let merge_repo = repo.inner.clone().with_object_memory();
-    // `git add` writes blobs but not the tree that the staged index denotes. The merge engine
-    // reads its "ours" tree from the object database, so make the index trees visible in the
-    // in-memory object store without writing them to `.git/objects`.
-    for (_, raw) in commit::build_trees_from_index(live_index.as_ref(), repo.object_format())? {
-        if raw.kind == ObjectKind::Tree {
-            merge_repo
-                .write_buf(gix::objs::Kind::Tree, &raw.data)
-                .map_err(|error| Error::Gix(error.to_string()))?;
-        }
-    }
     let options = merge_repo
         .tree_merge_options()
         .map_err(|error| Error::Gix(error.to_string()))?;
@@ -1117,18 +1134,25 @@ pub fn apply_with_hook(
         &mut pending_objects,
     )?;
 
-    // Git's `unstage_changes_unless_new`: merge results for paths that already existed in the
-    // index are unstaged, while newly added paths remain staged.
-    let mut index_map = merged_map.clone();
-    for (path, entry) in &current_map {
-        index_map.insert(path.clone(), *entry);
-    }
-    // A gitlink already in the index is unstaged like any other existing path; a newly
-    // added gitlink stays staged. Skip-worktree flags survive the apply verbatim.
-    let mut index_gitlinks = current_gitlinks.clone();
-    for (path, oid) in &merged_gitlinks {
-        index_gitlinks.entry(path.clone()).or_insert(*oid);
-    }
+    let (index_map, index_gitlinks) = if let Some((map, gitlinks)) = recreated_index {
+        // `--index` restores the stashed index (or the current index with the staged stash
+        // diff applied), independently of the three-way worktree merge.
+        (map, gitlinks)
+    } else {
+        // Git's `unstage_changes_unless_new`: merge results for paths that already existed in
+        // the index are unstaged, while newly added paths remain staged.
+        let mut index_map = merged_map.clone();
+        for (path, entry) in &current_map {
+            index_map.insert(path.clone(), *entry);
+        }
+        // A gitlink already in the index is unstaged like any other existing path; a newly
+        // added gitlink stays staged. Skip-worktree flags survive the apply verbatim.
+        let mut index_gitlinks = current_gitlinks.clone();
+        for (path, oid) in &merged_gitlinks {
+            index_gitlinks.entry(path.clone()).or_insert(*oid);
+        }
+        (index_map, index_gitlinks)
+    };
     let target_index_bytes =
         reset::build_written_index_bytes(repo, &index_map, &index_gitlinks, &skip_worktree, None)?;
     let target_index_raw = decode_index(&target_index_bytes)?;
@@ -1232,12 +1256,15 @@ pub fn apply_with_hook(
         &known_cas,
     )?;
 
-    let (mut target_refs, command) = if pop {
+    let (mut target_refs, mut command) = if pop {
         let (refs, _) = drop_refs(&live_view, position)?;
         (refs, BString::from("stash pop"))
     } else {
         (live_view.refs.clone(), BString::from("stash apply"))
     };
+    if restore_index {
+        command.extend_from_slice(b" --index");
+    }
     target_refs.sort_by(|left, right| left.0.cmp(&right.0));
 
     let target_view_id = build_target_view(
@@ -1282,6 +1309,114 @@ pub fn apply_with_hook(
         commit: info.w_oid,
         message,
     })
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn restore_stashed_index(
+    reader: &mut BoundedReader,
+    info: &StashInfo,
+    current_map: &BTreeMap<BString, (FileKind, GitOid)>,
+    current_gitlinks: &BTreeMap<BString, GitOid>,
+    format: ObjectFormat,
+) -> Result<(
+    BTreeMap<BString, (FileKind, GitOid)>,
+    BTreeMap<BString, GitOid>,
+)> {
+    let mut base_map = BTreeMap::new();
+    let mut base_gitlinks = BTreeMap::new();
+    flatten_tree(
+        reader,
+        info.base_tree,
+        b"",
+        &mut base_map,
+        &mut base_gitlinks,
+    )?;
+    let mut index_map = BTreeMap::new();
+    let mut index_gitlinks = BTreeMap::new();
+    flatten_tree(
+        reader,
+        info.i_tree,
+        b"",
+        &mut index_map,
+        &mut index_gitlinks,
+    )?;
+
+    let conflict =
+        || Error::UnsupportedRepository("Conflicts in index. Try without --index.".to_owned());
+    let mut map = current_map.clone();
+    let mut gitlinks = current_gitlinks.clone();
+
+    let mut paths: BTreeSet<&BString> = base_map.keys().collect();
+    paths.extend(index_map.keys());
+    paths.extend(base_gitlinks.keys());
+    paths.extend(index_gitlinks.keys());
+    for path in paths {
+        if base_gitlinks.get(path) != index_gitlinks.get(path) {
+            if current_gitlinks.get(path) != base_gitlinks.get(path) {
+                return Err(conflict());
+            }
+            match index_gitlinks.get(path) {
+                Some(oid) => {
+                    gitlinks.insert(path.clone(), *oid);
+                }
+                None => {
+                    gitlinks.remove(path);
+                }
+            }
+            continue;
+        }
+        let base = base_map.get(path);
+        let target = index_map.get(path);
+        if base == target {
+            continue;
+        }
+        match (base, target) {
+            (None, Some((kind, oid))) => {
+                if map.contains_key(path) || gitlinks.contains_key(path) {
+                    return Err(conflict());
+                }
+                map.insert(path.clone(), (*kind, *oid));
+            }
+            (Some((_, base_oid)), None) => {
+                let current = map.get(path).ok_or_else(conflict)?;
+                let base = reader.read(*base_oid)?.data;
+                let current_bytes = reader.read(current.1)?.data;
+                if is_binary(&base) || is_binary(&current_bytes) {
+                    if base != current_bytes {
+                        return Err(conflict());
+                    }
+                } else if crate::patch::apply_text_patch(&base, &[], &current_bytes)?.is_none() {
+                    return Err(conflict());
+                }
+                map.remove(path);
+            }
+            (Some((_, base_oid)), Some((target_kind, target_oid))) => {
+                let current = map.get(path).ok_or_else(conflict)?;
+                let base = reader.read(*base_oid)?.data;
+                let target = reader.read(*target_oid)?.data;
+                let current_bytes = reader.read(current.1)?.data;
+                let patched = if is_binary(&base) || is_binary(&target) || is_binary(&current_bytes)
+                {
+                    if base == current_bytes {
+                        target
+                    } else {
+                        return Err(conflict());
+                    }
+                } else {
+                    crate::patch::apply_text_patch(&base, &target, &current_bytes)?
+                        .ok_or_else(conflict)?
+                };
+                let oid = hash_object_in(ObjectKind::Blob, &patched, format);
+                map.insert(path.clone(), (*target_kind, oid));
+            }
+            (None, None) => {}
+        }
+    }
+    Ok((map, gitlinks))
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.contains(&0)
 }
 
 /// Drop a stash entry, rewriting the reflog and updating or deleting `refs/stash`.
