@@ -1,5 +1,6 @@
 //! Git-style comparisons between HEAD, the index, and the working tree.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -161,6 +162,32 @@ pub enum UntrackedMode {
     All,
 }
 
+/// How ignored files are reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IgnoreMode {
+    /// Do not report ignored files (`--ignored=no`).
+    #[default]
+    No,
+    /// Collapse wholly ignored directories (`--ignored=traditional`).
+    Traditional,
+    /// Report every ignored file (`--ignored=matching`).
+    Matching,
+}
+
+impl IgnoreMode {
+    /// Return true when ignored paths should be collected and shown.
+    #[must_use]
+    pub const fn includes(self) -> bool {
+        !matches!(self, Self::No)
+    }
+
+    /// Return true when wholly ignored directories should be collapsed.
+    #[must_use]
+    pub const fn collapses(self) -> bool {
+        matches!(self, Self::Traditional)
+    }
+}
+
 /// Status output format selected by the CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StatusFormat {
@@ -187,8 +214,12 @@ pub struct StatusRenderOptions<'a> {
     pub branch: bool,
     /// How untracked files are shown.
     pub untracked: UntrackedMode,
-    /// Whether ignored entries were collected and should be shown.
-    pub include_ignored: bool,
+    /// How ignored files are shown.
+    pub ignored: IgnoreMode,
+    /// Directory to display repository-relative paths from (`status.relativePaths`).
+    ///
+    /// `None` keeps paths repository-relative.
+    pub current_dir: Option<&'a Path>,
     /// Resolved status color palette, when color is enabled.
     pub color: Option<&'a crate::color::Palette>,
     /// Whether `core.quotePath` asks for non-ASCII bytes to be C-quoted.
@@ -211,8 +242,8 @@ pub struct StatusOptions {
     pub rename_threshold: Option<f32>,
     /// How untracked files are reported.
     pub untracked: UntrackedMode,
-    /// Also collect ignored files (`--ignored`).
-    pub include_ignored: bool,
+    /// How ignored files are reported.
+    pub ignored: IgnoreMode,
 }
 
 /// A deterministic, path-sorted repository status.
@@ -250,6 +281,15 @@ impl RepositoryStatus {
         nul_terminated: bool,
         palette: Option<&crate::color::Palette>,
     ) -> Vec<u8> {
+        self.porcelain_v1_display(nul_terminated, palette, None)
+    }
+
+    fn porcelain_v1_display(
+        &self,
+        nul_terminated: bool,
+        palette: Option<&crate::color::Palette>,
+        relative: Option<&[u8]>,
+    ) -> Vec<u8> {
         let mut output = Vec::new();
         let terminator = if nul_terminated { 0 } else { b'\n' };
         for entry in &self.entries {
@@ -264,7 +304,8 @@ impl RepositoryStatus {
                 if nul_terminated {
                     output.extend_from_slice(entry.path.as_ref());
                 } else {
-                    quote_c_style(entry.path.as_ref(), &mut output);
+                    let path = display_path(relative, entry.path.as_ref());
+                    quote_c_style(path.as_ref(), &mut output);
                 }
                 output.push(terminator);
                 continue;
@@ -325,18 +366,49 @@ impl RepositoryStatus {
                     output.push(0);
                     continue;
                 }
-                quote_c_style(source.as_ref(), &mut output);
+                quote_c_style(
+                    display_path(relative, source.as_ref()).as_ref(),
+                    &mut output,
+                );
                 output.extend_from_slice(b" -> ");
-                quote_c_style(entry.path.as_ref(), &mut output);
+                quote_c_style(
+                    display_path(relative, entry.path.as_ref()).as_ref(),
+                    &mut output,
+                );
             } else if nul_terminated {
                 output.extend_from_slice(entry.path.as_ref());
             } else {
-                quote_c_style(entry.path.as_ref(), &mut output);
+                quote_c_style(
+                    display_path(relative, entry.path.as_ref()).as_ref(),
+                    &mut output,
+                );
             }
             output.push(terminator);
         }
         output
     }
+}
+
+/// Render a repository-relative path relative to `relative` (a CWD inside the worktree).
+///
+/// Git prefixes `../` for each component above the caller's directory and strips a matching
+/// directory prefix otherwise. `None` and the top-level directory keep repository paths.
+fn display_path<'a>(relative: Option<&[u8]>, path: &'a [u8]) -> Cow<'a, [u8]> {
+    let Some(relative) = relative.filter(|relative| !relative.is_empty()) else {
+        return Cow::Borrowed(path);
+    };
+    let mut prefix = relative.to_vec();
+    prefix.push(b'/');
+    if let Some(stripped) = path.strip_prefix(prefix.as_slice()) {
+        return Cow::Borrowed(stripped);
+    }
+    let depth = relative.split(|byte| *byte == b'/').count();
+    let mut out = Vec::with_capacity(depth * 3 + path.len());
+    for _ in 0..depth {
+        out.extend_from_slice(b"../");
+    }
+    out.extend_from_slice(path);
+    Cow::Owned(out)
 }
 
 /// Append a Git-style C-quoted path, leaving paths that need no quoting untouched.
@@ -426,7 +498,7 @@ impl LocalRepository {
         // Rename detection runs before Git applies a pathspec, so a detected rename whose
         // source and destination are both selected stays one entry while selecting only one
         // side splits it into a deletion or addition. Compute the full status and filter it.
-        let status = self.status_with_options(options)?;
+        let status = self.status_lines_with(options, Vec::new(), false)?;
         let mut entries = Vec::with_capacity(status.entries.len());
         for mut entry in status.entries {
             let path_match = pathspec.matches(entry.path.as_slice(), false);
@@ -456,6 +528,11 @@ impl LocalRepository {
                 }
             }
         }
+        if options.ignored.collapses() {
+            let tracked = self.index_info()?.into_keys().collect();
+            collapse_ignored_entries(&mut entries, &tracked, Some(&pathspec));
+        }
+        sort_status_entries(&mut entries);
         Ok(RepositoryStatus { entries })
     }
 
@@ -465,8 +542,18 @@ impl LocalRepository {
         options: StatusOptions,
         patterns: Vec<BString>,
     ) -> Result<RepositoryStatus> {
+        self.status_lines_with(options, patterns, true)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn status_lines_with(
+        &self,
+        options: StatusOptions,
+        patterns: Vec<BString>,
+        collapse_ignored: bool,
+    ) -> Result<RepositoryStatus> {
         if self.ref_storage() == crate::recovery::RefStorage::Reftable {
-            return self.reftable_status_lines(options, patterns);
+            return self.reftable_status_lines(options, patterns, collapse_ignored);
         }
         // Commands that need per-file entries run on an expanded index. gix reads the
         // on-disk index by default, so inject the expanded state explicitly.
@@ -507,8 +594,9 @@ impl LocalRepository {
             .dirwalk_options(|opts| {
                 opts.emit_ignored(
                     options
-                        .include_ignored
-                        .then_some(gix::dir::walk::EmissionMode::CollapseDirectory),
+                        .ignored
+                        .includes()
+                        .then_some(gix::dir::walk::EmissionMode::Matching),
                 )
             })
             // Git reports initialized submodules whose checked-out commit, index, or worktree
@@ -539,7 +627,7 @@ impl LocalRepository {
                         &change
                         && matches!(entry.status, gix::dir::entry::Status::Ignored(_))
                     {
-                        if options.include_ignored {
+                        if options.ignored.includes() {
                             entry_for(&mut entries, path).worktree = Some(StatusCode::Ignored);
                         }
                         continue;
@@ -581,12 +669,18 @@ impl LocalRepository {
         if !skipped.is_empty() {
             collapse_sparse_untracked(self, &mut entries, &tracked_paths)?;
         }
-        self.finalize_status_entries(entries)
+        self.finalize_status_entries(
+            entries,
+            &tracked_paths,
+            collapse_ignored && options.ignored.collapses(),
+        )
     }
 
     fn finalize_status_entries(
         &self,
         entries: BTreeMap<Vec<u8>, StatusEntry>,
+        tracked: &BTreeSet<Vec<u8>>,
+        collapse_ignored: bool,
     ) -> Result<RepositoryStatus> {
         let mut entries: Vec<StatusEntry> = entries.into_values().collect();
         let conflicts = self.conflict_info()?;
@@ -672,20 +766,10 @@ impl LocalRepository {
                 entry.path.push(b'/');
             }
         }
-        entries.sort_by(|left, right| {
-            let rank = |entry: &StatusEntry| {
-                if entry.staged.is_none() && entry.worktree == Some(StatusCode::Untracked) {
-                    1
-                } else if entry.staged.is_none() && entry.worktree == Some(StatusCode::Ignored) {
-                    2
-                } else {
-                    0
-                }
-            };
-            rank(left)
-                .cmp(&rank(right))
-                .then_with(|| left.path.cmp(&right.path))
-        });
+        if collapse_ignored {
+            collapse_ignored_entries(&mut entries, tracked, None);
+        }
+        sort_status_entries(&mut entries);
         Ok(RepositoryStatus { entries })
     }
 
@@ -712,10 +796,12 @@ impl LocalRepository {
     /// Status for a reftable repository. gix's status platform reads `HEAD` and submodule state
     /// through the ref store, which it cannot do for reftable, so both sides are driven with an
     /// explicitly resolved tree and a no-op submodule resolver.
+    #[allow(clippy::too_many_lines)]
     fn reftable_status_lines(
         &self,
         options: StatusOptions,
         patterns: Vec<BString>,
+        collapse_ignored: bool,
     ) -> Result<RepositoryStatus> {
         let mut entries = BTreeMap::<Vec<u8>, StatusEntry>::new();
         let index = match self
@@ -745,8 +831,9 @@ impl LocalRepository {
             })
             .emit_ignored(
                 options
-                    .include_ignored
-                    .then_some(gix::dir::walk::EmissionMode::CollapseDirectory),
+                    .ignored
+                    .includes()
+                    .then_some(gix::dir::walk::EmissionMode::Matching),
             );
         let mut worktree = WorktreeEntries::default();
         let mut progress = gix::progress::Discard;
@@ -773,7 +860,7 @@ impl LocalRepository {
             .map_err(|error| Error::Gix(error.to_string()))?;
         for (summary, path, ignored) in worktree.items {
             if ignored {
-                if options.include_ignored {
+                if options.ignored.includes() {
                     entry_for(&mut entries, path).worktree = Some(StatusCode::Ignored);
                 }
                 continue;
@@ -814,7 +901,11 @@ impl LocalRepository {
                 entry_for(&mut entries, path).staged = Some(StatusCode::Added);
             }
         }
-        self.finalize_status_entries(entries)
+        self.finalize_status_entries(
+            entries,
+            &tracked_paths,
+            collapse_ignored && options.ignored.collapses(),
+        )
     }
 
     /// Render a computed status in the requested Git-compatible format.
@@ -831,15 +922,33 @@ impl LocalRepository {
             StatusFormat::Long => self.long_status(status, options),
             StatusFormat::Short | StatusFormat::PorcelainV1 => {
                 let mut output = Vec::new();
-                if options.branch && options.format == StatusFormat::Short {
+                if options.branch {
                     let head = self.head_state()?;
-                    write_short_branch_header(&head, &mut output);
+                    write_short_branch_header(
+                        &head,
+                        &mut output,
+                        if options.nul { 0 } else { b'\n' },
+                    );
                 }
-                output.extend_from_slice(&status.porcelain_v1_with(options.nul, options.color));
+                let relative = self.relative_directory(options.current_dir);
+                output.extend_from_slice(&status.porcelain_v1_display(
+                    options.nul,
+                    options.color,
+                    relative.as_deref(),
+                ));
                 Ok(output)
             }
             StatusFormat::PorcelainV2 => self.porcelain_v2(status, options),
         }
+    }
+
+    /// Return the caller's directory relative to the worktree for path display.
+    fn relative_directory(&self, cwd: Option<&Path>) -> Option<Vec<u8>> {
+        let cwd = cwd?.canonicalize().ok()?;
+        let workdir = self.workdir().canonicalize().ok()?;
+        let relative = cwd.strip_prefix(&workdir).ok()?;
+        let bytes = relative.as_os_str().as_bytes();
+        (!bytes.is_empty()).then(|| bytes.to_vec())
     }
 
     /// Read stage-0 gitlink entries for submodule status augmentation.
@@ -1020,6 +1129,7 @@ impl LocalRepository {
     ) -> Result<Vec<u8>> {
         let metadata = self.status_metadata(status)?;
         let mut output = Vec::new();
+        let relative = self.relative_directory(options.current_dir);
         let terminator = if options.nul { 0 } else { b'\n' };
         if options.branch {
             write_v2_branch_headers(self, &mut output, options.nul)?;
@@ -1042,7 +1152,7 @@ impl LocalRepository {
         }
         for entry in ordered {
             if entry.staged.is_none() && entry.worktree == Some(StatusCode::Ignored) {
-                if !options.include_ignored {
+                if !options.ignored.includes() {
                     continue;
                 }
                 output.extend_from_slice(b"! ");
@@ -1053,6 +1163,7 @@ impl LocalRepository {
                     options.nul,
                     options.quote_high_bytes,
                     true,
+                    relative.as_deref(),
                 );
                 output.push(terminator);
                 continue;
@@ -1069,6 +1180,7 @@ impl LocalRepository {
                     options.nul,
                     options.quote_high_bytes,
                     true,
+                    relative.as_deref(),
                 );
                 output.push(terminator);
                 continue;
@@ -1114,6 +1226,7 @@ impl LocalRepository {
                     options.nul,
                     options.quote_high_bytes,
                     false,
+                    relative.as_deref(),
                 );
                 output.push(terminator);
                 continue;
@@ -1147,6 +1260,7 @@ impl LocalRepository {
                     options.nul,
                     options.quote_high_bytes,
                     false,
+                    relative.as_deref(),
                 );
                 output.push(terminator);
                 output.extend_from_slice(b"? ");
@@ -1157,6 +1271,7 @@ impl LocalRepository {
                     options.nul,
                     options.quote_high_bytes,
                     true,
+                    relative.as_deref(),
                 );
                 output.push(terminator);
                 continue;
@@ -1196,9 +1311,17 @@ impl LocalRepository {
                     output.push(0);
                     continue;
                 }
-                quote_path_long(entry.path.as_slice(), &mut output, options.quote_high_bytes);
+                quote_path_long(
+                    display_path(relative.as_deref(), entry.path.as_slice()).as_ref(),
+                    &mut output,
+                    options.quote_high_bytes,
+                );
                 output.push(b'\t');
-                quote_path_long(source.as_slice(), &mut output, options.quote_high_bytes);
+                quote_path_long(
+                    display_path(relative.as_deref(), source.as_slice()).as_ref(),
+                    &mut output,
+                    options.quote_high_bytes,
+                );
                 output.push(terminator);
                 continue;
             }
@@ -1233,6 +1356,7 @@ impl LocalRepository {
                 options.nul,
                 options.quote_high_bytes,
                 false,
+                relative.as_deref(),
             );
             output.push(terminator);
         }
@@ -1267,6 +1391,7 @@ impl LocalRepository {
             .boolean("advice.statusHints")
             .unwrap_or(true);
         let mut out = Vec::new();
+        let relative = self.relative_directory(options.current_dir);
         let header = options
             .color
             .map_or(&[][..], |palette| palette.status_header.as_slice());
@@ -1373,7 +1498,10 @@ impl LocalRepository {
                 if code == StatusCode::Deleted {
                     worktree_deleted = true;
                 }
-                if entry.submodule.is_some_and(SubmoduleState::is_dirty) {
+                if entry
+                    .submodule
+                    .is_some_and(|state| state.modified || state.untracked)
+                {
                     dirty_submodules = true;
                 }
             }
@@ -1431,7 +1559,11 @@ impl LocalRepository {
                     .map_or(&[][..], |palette| palette.status_unmerged.as_slice());
                 let mut body = Vec::from(label.as_bytes());
                 pad_label(&mut body, label.len(), 17);
-                quote_path_long(entry.path.as_slice(), &mut body, options.quote_high_bytes);
+                quote_path_long(
+                    display_path(relative.as_deref(), entry.path.as_slice()).as_ref(),
+                    &mut body,
+                    options.quote_high_bytes,
+                );
                 write_colored(&mut out, color, &body);
                 out.push(b'\n');
             }
@@ -1478,6 +1610,7 @@ impl LocalRepository {
                     entry.source_path.as_ref().map(|source| source.as_slice()),
                     entry.path.as_slice(),
                     options.quote_high_bytes,
+                    relative.as_deref(),
                 );
                 write_entry_prefix(&mut out, header);
                 write_colored(&mut out, color, &body);
@@ -1534,6 +1667,7 @@ impl LocalRepository {
                     code,
                     entry.path.as_slice(),
                     options.quote_high_bytes,
+                    relative.as_deref(),
                 );
                 if let Some(submodule) = entry.submodule
                     && submodule.is_dirty()
@@ -1573,7 +1707,7 @@ impl LocalRepository {
                     }
                 }
                 Some(StatusCode::Ignored)
-                    if options.include_ignored && options.untracked != UntrackedMode::No =>
+                    if options.ignored.includes() && options.untracked != UntrackedMode::No =>
                 {
                     ignored.push(entry.path.to_vec());
                 }
@@ -1600,6 +1734,7 @@ impl LocalRepository {
                     path,
                     &mut body,
                     options.quote_high_bytes,
+                    relative.as_deref(),
                 );
                 write_colored(&mut out, color, &body);
                 out.push(b'\n');
@@ -1626,6 +1761,7 @@ impl LocalRepository {
                     path,
                     &mut body,
                     options.quote_high_bytes,
+                    relative.as_deref(),
                 );
                 write_colored(&mut out, color, &body);
                 out.push(b'\n');
@@ -1668,6 +1804,7 @@ impl LocalRepository {
 struct Tracking {
     ahead: u64,
     behind: u64,
+    gone: bool,
 }
 
 #[derive(Debug)]
@@ -1792,7 +1929,14 @@ fn detached_head(
             let target = resolve_short_ref(view, to);
             at = new_oid.is_none_or(|new_oid| new_oid == oid);
             display = Some(match (target, new_oid) {
-                (Some(target), Some(new_oid)) if target == new_oid => BString::from(to),
+                (Some(target), Some(new_oid)) if target == new_oid => {
+                    if GitOid::from_hex(to).is_ok() {
+                        let hex = new_oid.to_hex();
+                        BString::from(&hex[..7.min(hex.len())])
+                    } else {
+                        BString::from(to)
+                    }
+                }
                 (_, Some(new_oid)) => {
                     let hex = new_oid.to_hex();
                     BString::from(&hex[..7.min(hex.len())])
@@ -1894,12 +2038,22 @@ fn branch_upstream(
         .find(|(name, _)| name.as_slice() == reference.as_slice())
         .and_then(|(_, value)| GitOid::from_hex(crate::reset::trim_newline(value.as_slice())).ok());
     let Some(upstream_oid) = upstream_oid else {
-        return Some((display, None));
+        return Some((
+            display,
+            Some(Tracking {
+                gone: true,
+                ..Tracking::default()
+            }),
+        ));
     };
     let tracking = repo
         .ahead_behind(upstream_oid)
         .ok()
-        .map(|(ahead, behind)| Tracking { ahead, behind });
+        .map(|(ahead, behind)| Tracking {
+            ahead,
+            behind,
+            gone: false,
+        });
     Some((display, tracking))
 }
 
@@ -1953,7 +2107,20 @@ fn write_tracking_info(
     hints: bool,
 ) {
     let up = String::from_utf8_lossy(upstream);
-    if tracking.ahead == 0 && tracking.behind == 0 {
+    if tracking.gone {
+        write_colored_line(
+            out,
+            header,
+            format!("Your branch is based on '{up}', but the upstream is gone.").as_bytes(),
+        );
+        if hints {
+            write_colored_line(
+                out,
+                header,
+                b"  (use \"git branch --unset-upstream\" to fixup)",
+            );
+        }
+    } else if tracking.ahead == 0 && tracking.behind == 0 {
         write_colored_line(
             out,
             header,
@@ -2025,7 +2192,7 @@ const fn plural(value: u64, one: &'static str, many: &'static str) -> &'static s
     if value == 1 { one } else { many }
 }
 
-fn write_short_branch_header(head: &HeadState, out: &mut Vec<u8>) {
+fn write_short_branch_header(head: &HeadState, out: &mut Vec<u8>, terminator: u8) {
     out.extend_from_slice(b"## ");
     if let Some(name) = &head.branch {
         if head.unborn {
@@ -2035,7 +2202,9 @@ fn write_short_branch_header(head: &HeadState, out: &mut Vec<u8>) {
             if let (Some(upstream), Some(tracking)) = (&head.upstream, &head.tracking) {
                 out.extend_from_slice(b"...");
                 out.extend_from_slice(upstream);
-                if tracking.ahead != 0 || tracking.behind != 0 {
+                if tracking.gone {
+                    out.extend_from_slice(b" [gone]");
+                } else if tracking.ahead != 0 || tracking.behind != 0 {
                     out.extend_from_slice(b" [");
                     if tracking.ahead != 0 {
                         out.extend_from_slice(format!("ahead {}", tracking.ahead).as_bytes());
@@ -2056,7 +2225,7 @@ fn write_short_branch_header(head: &HeadState, out: &mut Vec<u8>) {
     } else {
         out.extend_from_slice(b"No commits yet");
     }
-    out.push(b'\n');
+    out.push(terminator);
 }
 
 fn write_v2_branch_headers(repo: &LocalRepository, out: &mut Vec<u8>, nul: bool) -> Result<()> {
@@ -2078,7 +2247,9 @@ fn write_v2_branch_headers(repo: &LocalRepository, out: &mut Vec<u8>, nul: bool)
         out.extend_from_slice(b"# branch.upstream ");
         out.extend_from_slice(upstream);
         out.push(terminator);
-        if let Some(tracking) = &head.tracking {
+        if let Some(tracking) = &head.tracking
+            && !tracking.gone
+        {
             out.extend_from_slice(
                 format!("# branch.ab +{} -{}", tracking.ahead, tracking.behind).as_bytes(),
             );
@@ -2573,6 +2744,7 @@ fn append_change_label(
     source: Option<&[u8]>,
     path: &[u8],
     quote_high: bool,
+    relative: Option<&[u8]>,
 ) {
     let label = match code {
         StatusCode::Added => "new file:",
@@ -2587,13 +2759,19 @@ fn append_change_label(
     body.extend_from_slice(label.as_bytes());
     pad_label(body, label.len(), 12);
     if let Some(source) = source {
-        quote_path_long(source, body, quote_high);
+        quote_path_long(display_path(relative, source).as_ref(), body, quote_high);
         body.extend_from_slice(b" -> ");
     }
-    quote_path_long(path, body, quote_high);
+    quote_path_long(display_path(relative, path).as_ref(), body, quote_high);
 }
 
-fn append_worktree_label(body: &mut Vec<u8>, code: StatusCode, path: &[u8], quote_high: bool) {
+fn append_worktree_label(
+    body: &mut Vec<u8>,
+    code: StatusCode,
+    path: &[u8],
+    quote_high: bool,
+    relative: Option<&[u8]>,
+) {
     let label = match code {
         StatusCode::Added => "new file:",
         StatusCode::Copied => "copied:",
@@ -2606,7 +2784,7 @@ fn append_worktree_label(body: &mut Vec<u8>, code: StatusCode, path: &[u8], quot
     };
     body.extend_from_slice(label.as_bytes());
     pad_label(body, label.len(), 12);
-    quote_path_long(path, body, quote_high);
+    quote_path_long(display_path(relative, path).as_ref(), body, quote_high);
 }
 
 fn write_v2_path(
@@ -2616,6 +2794,7 @@ fn write_v2_path(
     nul: bool,
     quote_high_bytes: bool,
     dir_slash: bool,
+    relative: Option<&[u8]>,
 ) {
     if nul {
         out.extend_from_slice(path);
@@ -2623,9 +2802,9 @@ fn write_v2_path(
             out.push(b'/');
         }
     } else if dir_slash {
-        write_path_with_dir_slash(workdir, path, out, quote_high_bytes);
+        write_path_with_dir_slash(workdir, path, out, quote_high_bytes, relative);
     } else {
-        quote_path_long(path, out, quote_high_bytes);
+        quote_path_long(display_path(relative, path).as_ref(), out, quote_high_bytes);
     }
 }
 
@@ -2634,9 +2813,11 @@ fn write_path_with_dir_slash(
     path: &[u8],
     out: &mut Vec<u8>,
     quote_high_bytes: bool,
+    relative: Option<&[u8]>,
 ) {
-    quote_path_long(path, out, quote_high_bytes);
-    if path_is_directory(workdir, path) && !path.ends_with(b"/") {
+    let displayed = display_path(relative, path);
+    quote_path_long(displayed.as_ref(), out, quote_high_bytes);
+    if path_is_directory(workdir, path) && !displayed.ends_with(b"/") {
         out.push(b'/');
     }
 }
@@ -2982,6 +3163,100 @@ fn collapse_sparse_untracked(
     Ok(())
 }
 
+fn sort_status_entries(entries: &mut [StatusEntry]) {
+    entries.sort_by(|left, right| {
+        let rank = |entry: &StatusEntry| {
+            if entry.staged.is_none() && entry.worktree == Some(StatusCode::Untracked) {
+                1
+            } else if entry.staged.is_none() && entry.worktree == Some(StatusCode::Ignored) {
+                2
+            } else {
+                0
+            }
+        };
+        rank(left)
+            .cmp(&rank(right))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+}
+
+/// Collapse ignored files into wholly ignored directories for `--ignored=traditional`.
+///
+/// With a pathspec, a directory collapses only when the pathspec selects that directory
+/// itself (as `git status --ignored=traditional -- <dir>` does); a pathspec that names a
+/// file inside keeps the file visible.
+fn collapse_ignored_entries(
+    entries: &mut Vec<StatusEntry>,
+    tracked: &BTreeSet<Vec<u8>>,
+    pathspec: Option<&Pathspec>,
+) {
+    let ignored: Vec<Vec<u8>> = entries
+        .iter()
+        .filter(|entry| {
+            entry.staged.is_none()
+                && entry.worktree == Some(StatusCode::Ignored)
+                && !entry.path.ends_with(b"/")
+        })
+        .map(|entry| entry.path.to_vec())
+        .collect();
+    let mut groups = BTreeMap::<Vec<u8>, Vec<Vec<u8>>>::new();
+    for path in ignored {
+        let Some(mut current) = parent_dir(&path) else {
+            continue;
+        };
+        let mut candidate = None;
+        loop {
+            if !directory_is_wholly_ignored(&current, tracked, entries) {
+                break;
+            }
+            if pathspec.is_none_or(|pathspec| pathspec.matches(&current, true)) {
+                candidate = Some(current.clone());
+            }
+            let Some(parent) = parent_dir(&current) else {
+                break;
+            };
+            current = parent;
+        }
+        if let Some(dir) = candidate {
+            groups.entry(dir).or_default().push(path);
+        }
+    }
+    for (dir, paths) in groups {
+        for path in &paths {
+            entries.retain(|entry| entry.path.as_slice() != path.as_slice());
+        }
+        let mut directory = dir;
+        directory.push(b'/');
+        entries.push(StatusEntry {
+            path: BString::from(directory),
+            staged: None,
+            worktree: Some(StatusCode::Ignored),
+            source_path: None,
+            conflict: None,
+            submodule: None,
+        });
+    }
+}
+
+fn directory_is_wholly_ignored(
+    dir: &[u8],
+    tracked: &BTreeSet<Vec<u8>>,
+    entries: &[StatusEntry],
+) -> bool {
+    let mut prefix = dir.to_vec();
+    prefix.push(b'/');
+    if tracked
+        .iter()
+        .any(|path| path.as_slice() == dir || path.starts_with(prefix.as_slice()))
+    {
+        return false;
+    }
+    !entries.iter().any(|entry| {
+        entry.path.starts_with(prefix.as_slice())
+            && !(entry.staged.is_none() && entry.worktree == Some(StatusCode::Ignored))
+    })
+}
+
 fn parent_dir(path: &[u8]) -> Option<Vec<u8>> {
     path.rfind_byte(b'/')
         .map(|slash| path[..slash].to_vec())
@@ -3055,7 +3330,7 @@ pub(crate) fn submodule_head_oid(
     }
 }
 
-fn submodule_git_dirs(submodule: &Path) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
+pub(crate) fn submodule_git_dirs(submodule: &Path) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
     let dot_git = submodule.join(".git");
     let metadata = match std::fs::symlink_metadata(&dot_git) {
         Ok(metadata) => metadata,

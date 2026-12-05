@@ -93,6 +93,8 @@ mod status_formats_cli;
 #[cfg(unix)]
 mod status_renames_cli;
 #[cfg(unix)]
+mod status_review_cli;
+#[cfg(unix)]
 mod storage_gc_cli;
 #[cfg(unix)]
 mod streaming_cli;

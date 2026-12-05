@@ -24,6 +24,8 @@ pub struct BranchEntry {
     pub name: BString,
     pub oid: GitOid,
     pub is_current: bool,
+    /// True when another linked worktree has this branch checked out.
+    pub checked_out_elsewhere: bool,
     /// True for `refs/remotes/` entries.
     pub is_remote: bool,
     pub subject: BString,
@@ -100,15 +102,22 @@ pub fn list(repo: &LocalRepository) -> Result<BranchList> {
     let raw_branches = refs::read_refs_with_prefix(repo, b"refs/heads/")?;
     let raw_remotes = refs::read_refs_with_prefix(repo, b"refs/remotes/")?;
     let remote_aliases = remote_aliases(&view);
+    let other_worktree_heads = repo.layout().other_worktree_heads(repo.ref_storage())?;
     let mut branches = Vec::with_capacity(raw_branches.len());
     for (name, oid) in raw_branches {
         let is_current = current_branch.as_ref() == Some(&name);
+        let mut full_name = BString::from("refs/heads/");
+        full_name.extend_from_slice(name.as_slice());
+        let checked_out_elsewhere = other_worktree_heads
+            .iter()
+            .any(|head| head.as_slice() == full_name.as_slice());
         let subject = refs::commit_subject(&mut reader, oid)?;
         let upstream = branch_upstream(repo, &raw_remotes, name.as_slice(), oid)?;
         branches.push(BranchEntry {
             name,
             oid,
             is_current,
+            checked_out_elsewhere,
             is_remote: false,
             subject,
             upstream,
@@ -124,6 +133,7 @@ pub fn list(repo: &LocalRepository) -> Result<BranchList> {
             name,
             oid,
             is_current: false,
+            checked_out_elsewhere: false,
             is_remote: true,
             subject,
             upstream: None,
@@ -141,6 +151,16 @@ pub fn list(repo: &LocalRepository) -> Result<BranchList> {
         branches,
         remote_branches,
     })
+}
+
+/// Match a branch name against a `git branch --list` wildmatch pattern.
+#[must_use]
+pub fn name_matches(pattern: &[u8], name: &[u8]) -> bool {
+    gix::glob::wildmatch(
+        bstr::BStr::new(pattern),
+        bstr::BStr::new(name),
+        gix::glob::wildmatch::Mode::empty(),
+    )
 }
 
 /// Map `refs/remotes/<remote>/HEAD`-style symrefs to their abbreviated targets.

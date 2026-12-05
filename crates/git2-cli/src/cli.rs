@@ -1607,6 +1607,10 @@ pub(crate) struct BranchArgs {
     #[arg(short = 'm', long = "move", conflicts_with_all = ["delete", "force_delete"])]
     pub(crate) move_branch: bool,
 
+    /// List branch names, optionally filtered by `<pattern>...`.
+    #[arg(short = 'l', long = "list", conflicts_with_all = ["delete", "force_delete", "move_branch"])]
+    pub(crate) list: bool,
+
     /// Branch name(s) or start point.
     #[arg(value_name = "ARG")]
     pub(crate) args: Vec<String>,
