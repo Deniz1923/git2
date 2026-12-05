@@ -361,11 +361,17 @@ enum ItemKind {
     Special(Vec<Hunk>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItemUse {
+    Undecided,
+    Skip,
+    Use,
+}
+
 #[derive(Debug, Clone)]
 struct Item {
     kind: ItemKind,
-    selected: bool,
-    printed: bool,
+    decision: ItemUse,
 }
 
 #[derive(Debug)]
@@ -380,7 +386,6 @@ struct SessionFile {
     /// Addition half of a type change: Git refuses to add over the still-present index entry.
     type_change_addition: bool,
     header: Vec<u8>,
-    p_prefix: Vec<u8>,
     items: Vec<Item>,
 }
 
@@ -410,28 +415,24 @@ impl SessionFile {
             Vec::new()
         };
         let has_hunks = !hunks.is_empty();
-        let (header, p_prefix) =
-            render_file_header(&path, old.as_ref(), new.as_ref(), labels, has_hunks);
+        let header = render_file_header(&path, old.as_ref(), new.as_ref(), labels, has_hunks);
         let mut items = Vec::new();
         if mode_change {
             items.push(Item {
                 kind: ItemKind::Mode,
-                selected: false,
-                printed: false,
+                decision: ItemUse::Undecided,
             });
         }
         if special {
             items.push(Item {
                 kind: ItemKind::Special(hunks),
-                selected: false,
-                printed: false,
+                decision: ItemUse::Undecided,
             });
         } else {
             for hunk in hunks {
                 items.push(Item {
                     kind: ItemKind::Hunk(hunk),
-                    selected: false,
-                    printed: false,
+                    decision: ItemUse::Undecided,
                 });
             }
         }
@@ -444,7 +445,6 @@ impl SessionFile {
             deletion,
             type_change_addition: false,
             header,
-            p_prefix,
             items,
         })
     }
@@ -505,7 +505,7 @@ fn render_file_header(
     new: Option<&SideFile>,
     labels: Labels,
     has_hunks: bool,
-) -> (Vec<u8>, Vec<u8>) {
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"diff --git ");
     out.extend_from_slice(&diff::quoted_two(labels.old_prefix(), path));
@@ -552,7 +552,7 @@ fn render_file_header(
         (None, None) => {}
     }
     out.extend_from_slice(&p_prefix);
-    (out, p_prefix)
+    out
 }
 
 fn extend_index_line(
@@ -580,20 +580,8 @@ fn extend_mode(out: &mut Vec<u8>, mode: u32) {
     out.extend_from_slice(format!("{mode:o}").as_bytes());
 }
 
-/// Git's `j`, `J`, `k`, `K`, `g`, and `/` navigation commands are intentionally omitted from
-/// the prompt and help; line-by-line `y`/`n`/`a`/`d`/`q` traversal remains Git-compatible.
-fn prompt_letters(file: &SessionFile, item: &Item) -> String {
-    let mut letters = String::from("y,n,q,a,d");
-    if let ItemKind::Hunk(hunk) = &item.kind
-        && hunk.can_split()
-    {
-        letters.push_str(",s");
-    }
-    if item_supports_edit(file, item) {
-        letters.push_str(",e");
-    }
-    letters.push_str(",p,P,?");
-    letters
+fn item_can_split(item: &Item) -> bool {
+    matches!(&item.kind, ItemKind::Hunk(hunk) if hunk.can_split())
 }
 
 fn item_supports_edit(file: &SessionFile, item: &Item) -> bool {
@@ -602,6 +590,40 @@ fn item_supports_edit(file: &SessionFile, item: &Item) -> bool {
         ItemKind::Special(hunks) => file.addition && hunks.len() == 1 && !hunks.is_empty(),
         ItemKind::Mode => false,
     }
+}
+
+/// Git's optional navigation/split/edit letters, in Git's prompt order. The leading comma is
+/// part of the string because Git appends it directly after `d` in the prompt.
+fn navigation_letters(
+    file: &SessionFile,
+    current: usize,
+    previous_undecided: Option<usize>,
+    next_undecided: Option<usize>,
+) -> String {
+    let total = file.items.len();
+    let mut letters = String::new();
+    if previous_undecided.is_some() {
+        letters.push_str(",k");
+    }
+    if total > 1 {
+        letters.push_str(",K");
+    }
+    if next_undecided.is_some() {
+        letters.push_str(",j");
+    }
+    if total > 1 {
+        letters.push_str(",J");
+    }
+    if total > 1 {
+        letters.push_str(",g,/");
+    }
+    if item_can_split(&file.items[current]) {
+        letters.push_str(",s");
+    }
+    if item_supports_edit(file, &file.items[current]) {
+        letters.push_str(",e");
+    }
+    letters
 }
 
 fn item_label(file: &SessionFile, item: &Item, flavor: Flavor) -> &'static str {
@@ -614,9 +636,8 @@ fn item_label(file: &SessionFile, item: &Item, flavor: Flavor) -> &'static str {
 }
 
 fn print_help(
-    file: &SessionFile,
-    item: &Item,
     flavor: Flavor,
+    permitted: &str,
     out: &mut dyn Write,
     palette: Option<&crate::color::Palette>,
 ) -> Result<()> {
@@ -630,17 +651,30 @@ fn print_help(
         text,
         "d - do not {verb} or any of the later hunks in the file"
     )?;
-    if let ItemKind::Hunk(hunk) = &item.kind
-        && hunk.can_split()
-    {
-        writeln!(text, "s - split the current hunk into smaller hunks")?;
+    let remainder = [
+        (
+            'j',
+            "j - go to the next undecided hunk, roll over at the bottom",
+        ),
+        ('J', "J - go to the next hunk, roll over at the bottom"),
+        (
+            'k',
+            "k - go to the previous undecided hunk, roll over at the top",
+        ),
+        ('K', "K - go to the previous hunk, roll over at the top"),
+        ('g', "g - select a hunk to go to"),
+        ('/', "/ - search for a hunk matching the given regex"),
+        ('s', "s - split the current hunk into smaller hunks"),
+        ('e', "e - manually edit the current hunk"),
+        ('p', "p - print the current hunk"),
+        ('P', "P - print the current hunk using the pager"),
+        ('?', "? - print help"),
+    ];
+    for (letter, line) in remainder {
+        if matches!(letter, '?' | 'p' | 'P') || permitted.contains(letter) {
+            writeln!(text, "{line}")?;
+        }
     }
-    if item_supports_edit(file, item) {
-        writeln!(text, "e - manually edit the current hunk")?;
-    }
-    writeln!(text, "p - print the current hunk")?;
-    writeln!(text, "P - print the current hunk using the pager")?;
-    writeln!(text, "? - print help")?;
     if let Some(palette) = palette {
         let mut painted = Vec::new();
         crate::color::Palette::paint(&mut painted, &palette.interactive_help, &text);
@@ -649,6 +683,118 @@ fn print_help(
         out.write_all(&text)?;
     }
     Ok(())
+}
+
+fn undecided_previous(items: &[Item], current: usize) -> Option<usize> {
+    let total = items.len();
+    if total == 0 {
+        return None;
+    }
+    let mut index = if current == 0 { total - 1 } else { current - 1 };
+    while index != current {
+        if items[index].decision == ItemUse::Undecided {
+            return Some(index);
+        }
+        index = if index == 0 { total - 1 } else { index - 1 };
+    }
+    None
+}
+
+fn undecided_next(items: &[Item], current: usize) -> Option<usize> {
+    let total = items.len();
+    if total == 0 {
+        return None;
+    }
+    let mut index = (current + 1) % total;
+    while index != current {
+        if items[index].decision == ItemUse::Undecided {
+            return Some(index);
+        }
+        index = (index + 1) % total;
+    }
+    None
+}
+
+fn first_undecided(items: &[Item]) -> Option<usize> {
+    items
+        .iter()
+        .position(|item| item.decision == ItemUse::Undecided)
+}
+
+fn summarize_item(file: &SessionFile, item: &Item) -> Vec<u8> {
+    let (old_start, old_len, new_start, new_len) = match &item.kind {
+        ItemKind::Mode => (0, 0, 0, 0),
+        ItemKind::Hunk(hunk) => (hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len),
+        ItemKind::Special(hunks) => hunks.first().map_or((0, 0, 0, 0), |hunk| {
+            (hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len)
+        }),
+    };
+    let mut summary = format!(" -{old_start},{old_len} +{new_start},{new_len} ");
+    while summary.len() < 20 {
+        summary.push(' ');
+    }
+    match &item.kind {
+        ItemKind::Mode => {
+            for line in file.body(item).split_inclusive(|&byte| byte == b'\n') {
+                let line = line.strip_suffix(b"\n").unwrap_or(line);
+                if line.first() != Some(&b' ') {
+                    summary.push_str(&String::from_utf8_lossy(line));
+                    break;
+                }
+            }
+        }
+        ItemKind::Hunk(hunk) => {
+            if let Some(line) = hunk
+                .lines
+                .iter()
+                .find(|line| line.kind != LineKind::Context)
+            {
+                summary.push(match line.kind {
+                    LineKind::Add => '+',
+                    LineKind::Remove => '-',
+                    LineKind::Context => ' ',
+                });
+                let content = line.content.strip_suffix(b"\n").unwrap_or(&line.content);
+                summary.push_str(&String::from_utf8_lossy(content));
+            }
+        }
+        ItemKind::Special(hunks) => {
+            if let Some(line) = hunks.first().and_then(|hunk| {
+                hunk.lines
+                    .iter()
+                    .find(|line| line.kind != LineKind::Context)
+            }) {
+                summary.push(match line.kind {
+                    LineKind::Add => '+',
+                    LineKind::Remove => '-',
+                    LineKind::Context => ' ',
+                });
+                let content = line.content.strip_suffix(b"\n").unwrap_or(&line.content);
+                summary.push_str(&String::from_utf8_lossy(content));
+            }
+        }
+    }
+    summary.into_bytes()
+}
+
+fn display_hunks(file: &SessionFile, start: usize, out: &mut dyn Write) -> Result<usize> {
+    let end = (start + 20).min(file.items.len());
+    for index in start..end {
+        let item = &file.items[index];
+        let marker = match item.decision {
+            ItemUse::Use => '+',
+            ItemUse::Skip => '-',
+            ItemUse::Undecided => ' ',
+        };
+        let mut line = format!("{marker}{:>2}: ", index + 1).into_bytes();
+        line.extend_from_slice(&summarize_item(file, item));
+        if line.len() > 80 {
+            line.truncate(80);
+        }
+        line.push(b'\n');
+        out.write_all(&line)?;
+    }
+    Ok(end)
 }
 
 struct Session<'a> {
@@ -661,7 +807,6 @@ struct Session<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decision {
     Continue,
-    StopFile,
     Quit,
 }
 
@@ -670,27 +815,26 @@ impl Session<'_> {
         write_colored_patch(out, header, self.palette, false)
     }
 
-    fn write_body(&self, out: &mut dyn Write, file: &SessionFile, item: &Item) -> Result<()> {
-        if matches!(item.kind, ItemKind::Special(_)) {
-            write_colored_patch(out, &file.p_prefix, self.palette, false)?;
-        }
-        write_colored_patch(out, &file.body(item), self.palette, true)
-    }
-
     fn prompt(
         &self,
         file: &SessionFile,
-        item: &Item,
         index: usize,
         total: usize,
+        navigation: &str,
         out: &mut dyn Write,
     ) -> Result<()> {
+        let item = &file.items[index];
+        let decision = match item.decision {
+            ItemUse::Use => " (was: y)",
+            ItemUse::Skip => " (was: n)",
+            ItemUse::Undecided => "",
+        };
         let text = format!(
-            "({}/{}) {} [{}]? ",
+            "({}/{}) {}{} [y,n,q,a,d{navigation},p,P,?]? ",
             index + 1,
             total,
             item_label(file, item, self.flavor),
-            prompt_letters(file, item)
+            decision,
         );
         if let Some(palette) = self.palette {
             let mut painted = Vec::new();
@@ -707,21 +851,20 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn read_answer(input: &mut dyn BufRead) -> Result<Option<u8>> {
+    fn read_line(input: &mut dyn BufRead) -> Result<Option<Vec<u8>>> {
         let mut line = Vec::new();
         let read = input.read_until(b'\n', &mut line)?;
         if read == 0 {
             return Ok(None);
         }
-        let trimmed = line
-            .strip_suffix(b"\n")
-            .unwrap_or(&line)
-            .strip_suffix(b"\r")
-            .unwrap_or(&line);
-        Ok(trimmed
-            .iter()
-            .copied()
-            .find(|byte| !byte.is_ascii_whitespace()))
+        let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
+        let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+        Ok(Some(trimmed.to_vec()))
+    }
+
+    fn read_answer(input: &mut dyn BufRead) -> Result<Option<u8>> {
+        Ok(Self::read_line(input)?
+            .and_then(|line| line.into_iter().find(|byte| !byte.is_ascii_whitespace())))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -734,47 +877,162 @@ impl Session<'_> {
     ) -> Result<Decision> {
         self.write_header(out, &file.header)?;
         let mut current = 0_usize;
+        let mut rendered: Option<usize> = None;
         loop {
-            if current >= file.items.len() {
+            let total = file.items.len();
+            if total == 0 {
                 out.write_all(b"\n")?;
                 return Ok(Decision::Continue);
             }
-            if !file.items[current].printed {
-                write_colored_patch(out, &file.body(&file.items[current]), self.palette, true)?;
-                file.items[current].printed = true;
+            if current >= total {
+                current = 0;
             }
-            let total = file.items.len();
-            let item = &file.items[current];
-            self.prompt(file, item, current, total, out)?;
-            let Some(answer) = Self::read_answer(input)? else {
+            let previous_undecided = undecided_previous(&file.items, current);
+            let next_undecided = undecided_next(&file.items, current);
+            if previous_undecided.is_none()
+                && next_undecided.is_none()
+                && file.items[current].decision != ItemUse::Undecided
+            {
+                out.write_all(b"\n")?;
+                return Ok(Decision::Continue);
+            }
+            if rendered != Some(current) {
+                write_colored_patch(out, &file.body(&file.items[current]), self.palette, true)?;
+                rendered = Some(current);
+            }
+            let navigation = navigation_letters(file, current, previous_undecided, next_undecided);
+            self.prompt(file, current, total, &navigation, out)?;
+            let Some(answer) = Self::read_line(input)? else {
                 out.write_all(b"\n")?;
                 return Ok(Decision::Quit);
             };
-            match answer {
-                b'y' => {
-                    file.items[current].selected = true;
-                    current += 1;
-                }
-                b'n' => {
-                    current += 1;
-                }
-                b'a' => {
-                    for item in &mut file.items[current..] {
-                        item.selected = true;
+            if answer.is_empty() {
+                continue;
+            }
+            let first = answer[0];
+            let lower = first.to_ascii_lowercase();
+            if answer.len() != 1 && first != b'g' && first != b'/' {
+                writeln!(
+                    out,
+                    "Only one letter is expected, got '{}'",
+                    String::from_utf8_lossy(&answer)
+                )?;
+                continue;
+            }
+            match first {
+                b'K' => {
+                    if total > 1 {
+                        current = if current == 0 { total - 1 } else { current - 1 };
+                    } else {
+                        writeln!(out, "No other hunk")?;
                     }
-                    out.write_all(b"\n")?;
-                    return Ok(Decision::StopFile);
                 }
-                b'd' => {
-                    out.write_all(b"\n")?;
-                    return Ok(Decision::StopFile);
+                b'J' => {
+                    if total > 1 {
+                        current = (current + 1) % total;
+                    } else {
+                        writeln!(out, "No other hunk")?;
+                    }
                 }
-                b'q' => {
-                    out.write_all(b"\n")?;
-                    return Ok(Decision::Quit);
+                b'k' => {
+                    if let Some(index) = previous_undecided {
+                        current = index;
+                    } else {
+                        writeln!(out, "No other undecided hunk")?;
+                    }
                 }
-                b's' => match &file.items[current].kind {
-                    ItemKind::Hunk(hunk) => {
+                b'j' => {
+                    if let Some(index) = next_undecided {
+                        current = index;
+                    } else {
+                        writeln!(out, "No other undecided hunk")?;
+                    }
+                }
+                b'g' => {
+                    if total <= 1 {
+                        writeln!(out, "No other hunks to goto")?;
+                        continue;
+                    }
+                    let mut argument = String::from_utf8_lossy(&answer[1..]).trim().to_owned();
+                    let mode_offset = usize::from(matches!(file.items[0].kind, ItemKind::Mode));
+                    let mut start = current.saturating_sub(10).max(mode_offset);
+                    while argument.is_empty() {
+                        start = display_hunks(file, start, out)?;
+                        if start < total {
+                            out.write_all(b"go to which hunk (<ret> to see more)? ")?;
+                        } else {
+                            out.write_all(b"go to which hunk? ")?;
+                        }
+                        out.flush()?;
+                        let Some(line) = Self::read_line(input)? else {
+                            break;
+                        };
+                        String::from_utf8_lossy(&line)
+                            .trim()
+                            .clone_into(&mut argument);
+                    }
+                    if argument.is_empty() {
+                        continue;
+                    }
+                    match argument.parse::<usize>() {
+                        Err(_) => {
+                            writeln!(out, "Invalid number: '{argument}'")?;
+                        }
+                        Ok(response) if response > 0 && response <= total => {
+                            current = response - 1;
+                        }
+                        Ok(_) => {
+                            let plural = if total == 1 { "hunk" } else { "hunks" };
+                            writeln!(out, "Sorry, only {total} {plural} available.")?;
+                        }
+                    }
+                }
+                b'/' => {
+                    if total <= 1 {
+                        writeln!(out, "No other hunks to search")?;
+                        continue;
+                    }
+                    let mut pattern = String::from_utf8_lossy(&answer[1..]).to_string();
+                    if pattern.is_empty() {
+                        out.write_all(b"search for regex? ")?;
+                        out.flush()?;
+                        let Some(line) = Self::read_line(input)? else {
+                            continue;
+                        };
+                        pattern = String::from_utf8_lossy(&line).to_string();
+                        if pattern.is_empty() {
+                            continue;
+                        }
+                    }
+                    let regex = match regex::bytes::RegexBuilder::new(&pattern)
+                        .multi_line(true)
+                        .build()
+                    {
+                        Ok(regex) => regex,
+                        Err(error) => {
+                            writeln!(out, "Malformed search regexp {pattern}: {error}")?;
+                            continue;
+                        }
+                    };
+                    let mut index = current;
+                    let mut found = None;
+                    loop {
+                        if regex.is_match(&file.body(&file.items[index])) {
+                            found = Some(index);
+                            break;
+                        }
+                        index = (index + 1) % total;
+                        if index == current {
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(index) => current = index,
+                        None => writeln!(out, "No hunk matches the given pattern")?,
+                    }
+                }
+                b's' => {
+                    if let ItemKind::Hunk(hunk) = &file.items[current].kind {
                         let parts = hunk.split();
                         if parts.len() <= 1 {
                             writeln!(out, "Sorry, cannot split this hunk")?;
@@ -786,18 +1044,18 @@ impl Session<'_> {
                             .into_iter()
                             .map(|hunk| Item {
                                 kind: ItemKind::Hunk(hunk),
-                                selected: false,
-                                printed: false,
+                                decision: ItemUse::Undecided,
                             })
                             .collect();
                         file.items.splice(current..=current, replacement);
-                    }
-                    _ => {
+                        rendered = None;
+                    } else {
                         writeln!(out, "Sorry, cannot split this hunk")?;
                     }
-                },
+                }
                 b'e' => {
                     if !item_supports_edit(file, &file.items[current]) {
+                        writeln!(out, "Sorry, cannot edit this hunk")?;
                         continue;
                     }
                     let edited = self.edit_hunk(file, current, input, out, err)?;
@@ -809,19 +1067,54 @@ impl Session<'_> {
                         };
                         file.items[current] = Item {
                             kind,
-                            selected: true,
-                            printed: true,
+                            decision: ItemUse::Use,
                         };
-                        current += 1;
+                        current = next_undecided.unwrap_or(total);
                     }
                 }
                 b'p' | b'P' => {
-                    self.write_body(out, file, &file.items[current])?;
+                    rendered = None;
                 }
                 b'?' => {
-                    print_help(file, &file.items[current], self.flavor, out, self.palette)?;
+                    print_help(self.flavor, &navigation, out, self.palette)?;
                 }
-                _ => {}
+                _ => match lower {
+                    b'y' => {
+                        file.items[current].decision = ItemUse::Use;
+                        current = next_undecided.unwrap_or(total);
+                    }
+                    b'n' => {
+                        file.items[current].decision = ItemUse::Skip;
+                        current = next_undecided.unwrap_or(total);
+                    }
+                    b'a' => {
+                        for item in &mut file.items[current..] {
+                            if item.decision == ItemUse::Undecided {
+                                item.decision = ItemUse::Use;
+                            }
+                        }
+                        current = first_undecided(&file.items).unwrap_or(0);
+                    }
+                    b'd' => {
+                        for item in &mut file.items[current..] {
+                            if item.decision == ItemUse::Undecided {
+                                item.decision = ItemUse::Skip;
+                            }
+                        }
+                        current = first_undecided(&file.items).unwrap_or(0);
+                    }
+                    b'q' => {
+                        out.write_all(b"\n")?;
+                        return Ok(Decision::Quit);
+                    }
+                    _ => {
+                        writeln!(
+                            out,
+                            "Unknown command '{}' (use '?' for help)",
+                            String::from_utf8_lossy(&answer)
+                        )?;
+                    }
+                },
             }
         }
     }
@@ -1039,7 +1332,7 @@ impl Selection {
 fn collect_selection(file: &SessionFile) -> Selection {
     let mut selection = Selection::default();
     for item in &file.items {
-        if !item.selected {
+        if item.decision != ItemUse::Use {
             continue;
         }
         match &item.kind {
@@ -1201,6 +1494,27 @@ fn apply_hunk(
     *delta += isize::try_from(output_len).unwrap_or(isize::MAX)
         - isize::try_from(len).unwrap_or(isize::MAX);
     Ok(())
+}
+
+/// Apply the line hunks between `base` and `target` to `current`, like `git apply`.
+///
+/// Returns `None` when a hunk's context does not match `current`. Binary content has no line
+/// hunks and is handled by the caller.
+pub(crate) fn apply_text_patch(
+    base: &[u8],
+    target: &[u8],
+    current: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let hunks = diff::collect_hunks(base, target)?;
+    let mut lines = split_byte_lines(current);
+    let mut delta = 0_isize;
+    for collected in hunks {
+        let hunk = Hunk::from_collected(collected);
+        if apply_hunk(&mut lines, &hunk, Direction::Forward, &mut delta).is_err() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(join_byte_lines(&lines)))
 }
 
 const fn bits_mode(bits: u32) -> Mode {
@@ -1741,7 +2055,7 @@ fn run_session(
 ) -> Result<bool> {
     for file in sessions {
         match session.run_file(file, input, out, err)? {
-            Decision::Continue | Decision::StopFile => {}
+            Decision::Continue => {}
             Decision::Quit => return Ok(true),
         }
     }

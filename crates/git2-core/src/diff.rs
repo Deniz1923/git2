@@ -10,7 +10,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use bstr::BString;
+use bstr::{BString, ByteSlice};
 use gix::attrs::StateRef;
 use gix::diff::blob::unified_diff::{ConsumeHunk, ContextSize, DiffLineKind, HunkHeader};
 use gix::diff::blob::{Algorithm, Diff, InternedInput, UnifiedDiff, sources};
@@ -47,6 +47,18 @@ pub enum RewriteMode {
     Copies,
     /// Detect copies from every source, including unchanged files (`--find-copies-harder`).
     CopiesHarder,
+}
+
+/// How submodule gitlink changes are rendered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubmoduleMode {
+    /// Print `Subproject commit <oid>` pseudo-content (the default).
+    #[default]
+    Short,
+    /// Print Git's `Submodule <path> ...` summary of commits.
+    Log,
+    /// Recurse into the submodule. Refused because nested diffs are outside this engine's scope.
+    Diff,
 }
 
 /// Primary machine-readable output format.
@@ -125,6 +137,8 @@ pub struct DiffOptions<'a> {
     pub word_diff_regex: Option<&'a str>,
     /// Line diff algorithm.
     pub algorithm: DiffAlgorithm,
+    /// Submodule change rendering mode (`--submodule` / `diff.submodule`).
+    pub submodule: Option<SubmoduleMode>,
     /// Zero, one, or two commit revisions (`HEAD`, branches, tags, object IDs, and `~N`).
     pub commits: &'a [String],
     /// CWD-relative Git pathspecs; an empty slice means every path.
@@ -153,6 +167,7 @@ impl Default for DiffOptions<'_> {
             word_diff: WordDiffMode::None,
             word_diff_regex: None,
             algorithm: DiffAlgorithm::Myers,
+            submodule: None,
             commits: &[],
             paths: &[],
             palette: None,
@@ -178,6 +193,7 @@ pub(crate) struct RenderOptions {
     pub(crate) word_diff: WordDiffMode,
     pub(crate) word_diff_regex: Option<String>,
     pub(crate) algorithm: DiffAlgorithm,
+    pub(crate) submodule: SubmoduleMode,
     pub(crate) worktree_new: bool,
     pub(crate) palette: Option<crate::color::Palette>,
     pub(crate) quote_path: bool,
@@ -200,6 +216,7 @@ impl RenderOptions {
             word_diff: options.word_diff,
             word_diff_regex: options.word_diff_regex.map(ToOwned::to_owned),
             algorithm: options.algorithm,
+            submodule: options.submodule.unwrap_or_default(),
             worktree_new,
             palette: options.palette.cloned(),
             quote_path: options.quote_path,
@@ -302,6 +319,8 @@ pub(crate) struct PreparedPatch<'a> {
     /// Git renders a type change as a deletion followed by an addition, while stat output still
     /// uses the plain content diff in `hunks`.
     type_change: Option<(Vec<LineHunk>, Vec<LineHunk>)>,
+    /// Pre-rendered `--submodule=log` summary for a gitlink change.
+    submodule_log: Option<Vec<u8>>,
     added: u32,
     deleted: u32,
     binary: bool,
@@ -338,6 +357,32 @@ pub fn resolve_diff_args(
     after_separator: &[OsString],
     separator: bool,
 ) -> Result<(Vec<String>, Vec<OsString>)> {
+    resolve_revision_and_path_args(repo, cwd, args, after_separator, separator, true)
+}
+
+/// Resolve `git2 show` positionals the same way, accepting non-commit objects (trees and blobs).
+///
+/// # Errors
+///
+/// Returns the same errors as [`resolve_diff_args`].
+pub fn resolve_show_args(
+    repo: &LocalRepository,
+    cwd: &Path,
+    args: &[OsString],
+    after_separator: &[OsString],
+    separator: bool,
+) -> Result<(Vec<String>, Vec<OsString>)> {
+    resolve_revision_and_path_args(repo, cwd, args, after_separator, separator, false)
+}
+
+fn resolve_revision_and_path_args(
+    repo: &LocalRepository,
+    cwd: &Path,
+    args: &[OsString],
+    after_separator: &[OsString],
+    separator: bool,
+    peel_commit: bool,
+) -> Result<(Vec<String>, Vec<OsString>)> {
     if separator {
         let mut commits = Vec::with_capacity(args.len());
         for arg in args {
@@ -360,7 +405,7 @@ pub fn resolve_diff_args(
 
     for arg in args {
         let revision = arg.to_str().and_then(|rev| {
-            refs::resolve_revision_oid_with_reader(repo, &mut reader, rev, true)
+            refs::resolve_revision_oid_with_reader(repo, &mut reader, rev, peel_commit)
                 .ok()
                 .map(|_| rev.to_owned())
         });
@@ -465,24 +510,19 @@ pub fn diff_trees_with_paths(
 ) -> Result<Vec<u8>> {
     let options = resolved_diff_options(repo, options);
     let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
-    let objects = ObjectStore::open(repo.git_dir())?;
-    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let index = read_index(repo, &repo.meta_root()?)
-        .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
-    let mut attributes = AttrResolver::new(&repo.inner, &index);
-    let rendering = RenderOptions::from_diff(&options, false);
-    let patch_options = rendering.patch_options();
-    let (old, new) = tree_pair_entries(
-        old_tree,
-        new_tree,
-        &mut reader,
-        &specs,
-        &mut attributes,
-        rendering.needs_data(),
-        patch_options.renames == RewriteMode::CopiesHarder,
-    )?;
-    let prepared = prepare_patches(&old, &new, &specs, &patch_options)?;
-    render_output(&prepared, &rendering)
+    render_tree_diff_with_specs(repo, old_tree, new_tree, &options, &specs)
+}
+
+/// Render a tree-to-tree diff with an already parsed pathspec.
+pub(crate) fn diff_trees_with_specs(
+    repo: &LocalRepository,
+    old_tree: GitOid,
+    new_tree: GitOid,
+    options: &DiffOptions<'_>,
+    specs: &Pathspec,
+) -> Result<Vec<u8>> {
+    let options = resolved_diff_options(repo, options);
+    render_tree_diff_with_specs(repo, old_tree, new_tree, &options, specs)
 }
 
 fn resolved_diff_options<'a>(repo: &LocalRepository, options: &DiffOptions<'a>) -> DiffOptions<'a> {
@@ -499,7 +539,23 @@ fn resolved_diff_options<'a>(repo: &LocalRepository, options: &DiffOptions<'a>) 
     if let Some(value) = config.boolean("core.quotePath") {
         resolved.quote_path = value;
     }
+    if resolved.submodule.is_none() {
+        resolved.submodule = Some(match config.string("diff.submodule").as_deref() {
+            Some(value) if value.as_bytes() == b"log" => SubmoduleMode::Log,
+            Some(value) if value.as_bytes() == b"diff" => SubmoduleMode::Diff,
+            _ => SubmoduleMode::Short,
+        });
+    }
     resolved
+}
+
+fn ensure_supported_submodule(options: &DiffOptions<'_>) -> Result<()> {
+    if options.submodule == Some(SubmoduleMode::Diff) {
+        return Err(Error::UnsupportedRepository(
+            "--submodule=diff is not supported by the native diff engine because it would recurse into nested repository contents; use `--submodule=short` or `--submodule=log`, or run `git diff --submodule=diff` directly".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn render_tree_diff(
@@ -509,7 +565,17 @@ fn render_tree_diff(
     options: &DiffOptions<'_>,
 ) -> Result<Vec<u8>> {
     let options = resolved_diff_options(repo, options);
-    let options = &options;
+    render_tree_diff_with_specs(repo, old_tree, new_tree, &options, &Pathspec::default())
+}
+
+fn render_tree_diff_with_specs(
+    repo: &LocalRepository,
+    old_tree: GitOid,
+    new_tree: GitOid,
+    options: &DiffOptions<'_>,
+    specs: &Pathspec,
+) -> Result<Vec<u8>> {
+    ensure_supported_submodule(options)?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let index = read_index(repo, &repo.meta_root()?)
@@ -521,12 +587,17 @@ fn render_tree_diff(
         old_tree,
         new_tree,
         &mut reader,
-        &Pathspec::default(),
+        specs,
         &mut attributes,
         rendering.needs_data(),
         patch_options.renames == RewriteMode::CopiesHarder,
     )?;
-    let prepared = prepare_patches(&old, &new, &Pathspec::default(), &patch_options)?;
+    let prepared = prepare_patches(&old, &new, specs, &patch_options)?;
+    let prepared = if rendering.submodule == SubmoduleMode::Log {
+        attach_submodule_logs(repo, prepared)?
+    } else {
+        prepared
+    };
     render_output(&prepared, &rendering)
 }
 
@@ -574,6 +645,7 @@ pub fn configured_rewrites(repo: &LocalRepository) -> RewriteMode {
 pub fn diff(repo: &LocalRepository, cwd: &Path, options: &DiffOptions<'_>) -> Result<Vec<u8>> {
     let resolved = resolved_diff_options(repo, options);
     let options = &resolved;
+    ensure_supported_submodule(options)?;
     let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
     let meta = repo.meta_root()?;
     let index = read_index(repo, &meta)?;
@@ -585,6 +657,11 @@ pub fn diff(repo: &LocalRepository, cwd: &Path, options: &DiffOptions<'_>) -> Re
     let worktree_new = !options.staged;
     let render = RenderOptions::from_diff(options, worktree_new);
     let prepared = prepare_patches(&old, &new, &Pathspec::default(), &render.patch_options())?;
+    let prepared = if render.submodule == SubmoduleMode::Log {
+        attach_submodule_logs(repo, prepared)?
+    } else {
+        prepared
+    };
     render_output(&prepared, &render)
 }
 
@@ -633,6 +710,7 @@ pub fn diff_stat(
 ) -> Result<DiffStatReport> {
     let resolved = resolved_diff_options(repo, options);
     let options = &resolved;
+    ensure_supported_submodule(options)?;
     let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
     let meta = repo.meta_root()?;
     let index = read_index(repo, &meta)?;
@@ -1354,12 +1432,16 @@ fn append_mixed_shortstat(
 /// # Errors
 ///
 /// Returns an error if a tree or referenced blob is missing or corrupt.
-pub(crate) fn diff_trees_combined(
+pub(crate) fn diff_trees_combined_with_specs(
     repo: &LocalRepository,
     parent_trees: &[GitOid],
     result_tree: GitOid,
     options: &DiffOptions<'_>,
+    specs: &Pathspec,
 ) -> Result<Vec<u8>> {
+    let resolved = resolved_diff_options(repo, options);
+    let options = &resolved;
+    ensure_supported_submodule(options)?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let index = read_index(repo, &repo.meta_root()?)
@@ -1367,19 +1449,9 @@ pub(crate) fn diff_trees_combined(
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let mut parents = Vec::with_capacity(parent_trees.len());
     for tree in parent_trees {
-        parents.push(tree_entries(
-            *tree,
-            &mut reader,
-            &Pathspec::default(),
-            &mut attributes,
-        )?);
+        parents.push(tree_entries(*tree, &mut reader, specs, &mut attributes)?);
     }
-    let result = tree_entries(
-        result_tree,
-        &mut reader,
-        &Pathspec::default(),
-        &mut attributes,
-    )?;
+    let result = tree_entries(result_tree, &mut reader, specs, &mut attributes)?;
 
     let mut out = Vec::new();
     for (path, result_file) in &result {
@@ -1460,12 +1532,17 @@ pub(crate) fn diff_trees_combined(
 /// # Errors
 ///
 /// Returns an error if a tree or referenced blob is missing or corrupt.
-pub(crate) fn diff_trees_combined_names(
+pub(crate) fn diff_trees_combined_names_with_specs(
     repo: &LocalRepository,
     parent_trees: &[GitOid],
     result_tree: GitOid,
     status: bool,
+    options: &DiffOptions<'_>,
+    specs: &Pathspec,
 ) -> Result<Vec<u8>> {
+    let resolved = resolved_diff_options(repo, options);
+    let options = &resolved;
+    ensure_supported_submodule(options)?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let index = read_index(repo, &repo.meta_root()?)
@@ -1473,19 +1550,9 @@ pub(crate) fn diff_trees_combined_names(
     let mut attributes = AttrResolver::new(&repo.inner, &index);
     let mut parents = Vec::with_capacity(parent_trees.len());
     for tree in parent_trees {
-        parents.push(tree_entries(
-            *tree,
-            &mut reader,
-            &Pathspec::default(),
-            &mut attributes,
-        )?);
+        parents.push(tree_entries(*tree, &mut reader, specs, &mut attributes)?);
     }
-    let result = tree_entries(
-        result_tree,
-        &mut reader,
-        &Pathspec::default(),
-        &mut attributes,
-    )?;
+    let result = tree_entries(result_tree, &mut reader, specs, &mut attributes)?;
     let mut out = Vec::new();
     for (path, result_file) in &result {
         if !parents.iter().all(|side| {
@@ -2337,6 +2404,68 @@ fn gitlink_file(oid: GitOid) -> SideFile {
     }
 }
 
+/// Resolve the worktree side of one gitlink the way Git's default `diff` does.
+///
+/// The submodule's checked-out commit replaces the pinned index commit, and `-dirty` marks
+/// tracked content that differs from that commit. Untracked and ignored content does not count,
+/// matching `git diff` without an explicit `--ignore-submodules=none`.
+fn submodule_worktree_file(
+    repo: &LocalRepository,
+    worktree: &CheckedRoot,
+    path: &[u8],
+    entry: &gix::index::Entry,
+    reader: &mut BoundedReader,
+    index: &gix::index::State,
+    attributes: &mut AttrResolver<'_>,
+) -> Result<SideFile> {
+    // A gitlink replaced by a symlink or file is compared using the index; never follow it.
+    if !matches!(
+        worktree.entry_kind(path)?,
+        Some(crate::paths::PathEntryKind::Directory)
+    ) {
+        return indexed_file_at(reader, entry, index, attributes);
+    }
+    let Some(head) = crate::status::submodule_head_oid(repo.workdir(), path)? else {
+        return indexed_file_at(reader, entry, index, attributes);
+    };
+    let index_oid = GitOid::from_raw(entry.id.as_slice(), reader.format())?;
+    let dirty = submodule_is_dirty(repo.workdir(), path);
+    if head == index_oid && !dirty {
+        return indexed_file_at(reader, entry, index, attributes);
+    }
+    let mut data = b"Subproject commit ".to_vec();
+    data.extend_from_slice(head.to_hex().as_bytes());
+    if dirty {
+        data.extend_from_slice(b"-dirty");
+    }
+    data.push(b'\n');
+    Ok(SideFile {
+        mode: 0o160_000,
+        oid: head,
+        data,
+        binary: Some(false),
+        loaded: true,
+    })
+}
+
+/// True when tracked content in the submodule differs from its checked-out commit.
+fn submodule_is_dirty(workdir: &Path, path: &[u8]) -> bool {
+    let submodule = workdir.join(OsStr::from_bytes(path));
+    let Ok(repo) = LocalRepository::discover_read_only(&submodule) else {
+        return false;
+    };
+    let Ok(status) = repo.status() else {
+        return false;
+    };
+    status.entries.iter().any(|entry| {
+        entry.staged.is_some()
+            || entry.conflict.is_some()
+            || entry
+                .worktree
+                .is_some_and(|code| code != crate::status::StatusCode::Untracked)
+    })
+}
+
 pub(crate) fn worktree_side(
     repo: &LocalRepository,
     reader: &mut BoundedReader,
@@ -2376,8 +2505,15 @@ fn worktree_side_inner(
             continue;
         }
         let skipped = entry.flags.contains(Flags::SKIP_WORKTREE);
-        if entry.mode == Mode::COMMIT || (skipped && !sparse) {
-            // The submodule is opaque and skipped entries can be compared using the index.
+        if entry.mode == Mode::COMMIT {
+            out.insert(
+                path.to_owned(),
+                submodule_worktree_file(repo, &worktree, path, entry, reader, index, attributes)?,
+            );
+            continue;
+        }
+        if skipped && !sparse {
+            // Skipped entries can be compared using the index.
             out.insert(
                 path.to_owned(),
                 indexed_file_at(reader, entry, index, attributes)?,
@@ -3188,6 +3324,7 @@ pub(crate) fn prepare_patches<'a>(
         if let (Some(before), Some(after)) = (old_file, new_file)
             && before.oid == after.oid
             && before.mode == after.mode
+            && before.data == after.data
         {
             continue;
         }
@@ -3195,6 +3332,207 @@ pub(crate) fn prepare_patches<'a>(
     }
     out.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(out)
+}
+
+/// Pre-render `--submodule=log` summaries for patches that touch a gitlink.
+fn attach_submodule_logs<'a>(
+    repo: &LocalRepository,
+    mut patches: Vec<PreparedPatch<'a>>,
+) -> Result<Vec<PreparedPatch<'a>>> {
+    for patch in &mut patches {
+        if is_gitlink(patch.old) || is_gitlink(patch.new) {
+            let log = submodule_log(repo, patch)?;
+            patch.submodule_log = log;
+        }
+    }
+    Ok(patches)
+}
+
+fn is_gitlink(file: Option<&SideFile>) -> bool {
+    file.is_some_and(|file| file.mode & 0o170_000 == 0o160_000)
+}
+
+fn short7(oid: GitOid) -> String {
+    oid.to_hex()[..7].to_owned()
+}
+
+fn submodule_log(repo: &LocalRepository, patch: &PreparedPatch<'_>) -> Result<Option<Vec<u8>>> {
+    let old = patch.old.filter(|file| file.mode & 0o170_000 == 0o160_000);
+    let new = patch.new.filter(|file| file.mode & 0o170_000 == 0o160_000);
+    if old.is_none() && new.is_none() {
+        return Ok(None);
+    }
+    let dirty = new.is_some_and(|file| file.data.ends_with(b"-dirty\n"));
+    let old_oid = old.map(|file| file.oid);
+    let new_oid = new.map(|file| file.oid);
+    let gitlink_path = patch.path.as_slice();
+    if old_oid == new_oid {
+        if dirty {
+            let mut out = b"Submodule ".to_vec();
+            out.extend_from_slice(gitlink_path);
+            out.extend_from_slice(b" contains modified content\n");
+            return Ok(Some(out));
+        }
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    if old_oid.is_none() {
+        out.extend_from_slice(b"Submodule ");
+        out.extend_from_slice(gitlink_path);
+        out.extend_from_slice(b" 0000000...");
+        out.extend_from_slice(short7(new_oid.expect("new gitlink exists")).as_bytes());
+        out.extend_from_slice(b" (new submodule)\n");
+        return Ok(Some(out));
+    }
+    if new_oid.is_none() {
+        out.extend_from_slice(b"Submodule ");
+        out.extend_from_slice(gitlink_path);
+        out.push(b' ');
+        out.extend_from_slice(short7(old_oid.expect("old gitlink exists")).as_bytes());
+        out.extend_from_slice(b"...0000000 (submodule deleted)\n");
+        return Ok(Some(out));
+    }
+    let old_oid = old_oid.expect("old gitlink exists");
+    let new_oid = new_oid.expect("new gitlink exists");
+    if dirty {
+        out.extend_from_slice(b"Submodule ");
+        out.extend_from_slice(gitlink_path);
+        out.extend_from_slice(b" contains modified content\n");
+    }
+    let submodule = repo.workdir().join(OsStr::from_bytes(gitlink_path));
+    let Ok(subrepo) = LocalRepository::discover_read_only(&submodule) else {
+        append_submodule_range(&mut out, gitlink_path, old_oid, new_oid, true, false);
+        return Ok(Some(out));
+    };
+    let old_tip = gix::ObjectId::from_bytes_or_panic(old_oid.as_slice());
+    let new_tip = gix::ObjectId::from_bytes_or_panic(new_oid.as_slice());
+    let base = subrepo
+        .gix_repository()
+        .merge_base(old_tip, new_tip)
+        .ok()
+        .map(|id| GitOid::from_raw(id.detach().as_slice(), subrepo.object_format()))
+        .transpose()?;
+    let old_is_ancestor = base == Some(old_oid);
+    let new_is_ancestor = base == Some(new_oid);
+    let objects = ObjectStore::open(subrepo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let revision = subrepo.gix_repository();
+    if old_is_ancestor {
+        append_submodule_range(&mut out, gitlink_path, old_oid, new_oid, false, false);
+        append_submodule_commits(&mut out, revision, new_tip, old_tip, &mut reader, b'>')?;
+    } else if new_is_ancestor {
+        append_submodule_range(&mut out, gitlink_path, old_oid, new_oid, false, true);
+        append_submodule_commits(&mut out, revision, old_tip, new_tip, &mut reader, b'<')?;
+    } else {
+        append_submodule_range(&mut out, gitlink_path, old_oid, new_oid, true, false);
+        append_submodule_diverged(&mut out, revision, old_tip, new_tip, base, &mut reader)?;
+    }
+    Ok(Some(out))
+}
+
+fn append_submodule_range(
+    out: &mut Vec<u8>,
+    path: &[u8],
+    old: GitOid,
+    new: GitOid,
+    diverged: bool,
+    rewind: bool,
+) {
+    out.extend_from_slice(b"Submodule ");
+    out.extend_from_slice(path);
+    out.push(b' ');
+    out.extend_from_slice(short7(old).as_bytes());
+    out.extend_from_slice(if diverged { &b"..."[..] } else { &b".."[..] });
+    out.extend_from_slice(short7(new).as_bytes());
+    if rewind {
+        out.extend_from_slice(b" (rewind)");
+    }
+    out.extend_from_slice(b":\n");
+}
+
+fn append_submodule_diverged(
+    out: &mut Vec<u8>,
+    repo: &gix::Repository,
+    old: gix::ObjectId,
+    new: gix::ObjectId,
+    base: Option<GitOid>,
+    reader: &mut BoundedReader,
+) -> Result<()> {
+    let base_id = base.map(|oid| gix::ObjectId::from_bytes_or_panic(oid.as_slice()));
+    let hidden: Vec<gix::ObjectId> = base_id.into_iter().collect();
+    let old_commits: BTreeSet<gix::ObjectId> = repo
+        .rev_walk([old])
+        .with_hidden(hidden.clone())
+        .all()
+        .map_err(|error| Error::Gix(error.to_string()))?
+        .map(|info| {
+            info.map(|info| info.id)
+                .map_err(|error| Error::Gix(error.to_string()))
+        })
+        .collect::<Result<_>>()?;
+    let walk = repo
+        .rev_walk([old, new])
+        .with_hidden(hidden)
+        .all()
+        .map_err(|error| Error::Gix(error.to_string()))?;
+    for info in walk {
+        let info = info.map_err(|error| Error::Gix(error.to_string()))?;
+        let marker = if old_commits.contains(&info.id) {
+            b'<'
+        } else {
+            b'>'
+        };
+        append_submodule_commit_line(out, info.id, reader, marker)?;
+    }
+    Ok(())
+}
+
+fn append_submodule_commits(
+    out: &mut Vec<u8>,
+    repo: &gix::Repository,
+    from: gix::ObjectId,
+    hidden: gix::ObjectId,
+    reader: &mut BoundedReader,
+    marker: u8,
+) -> Result<()> {
+    let walk = repo
+        .rev_walk([from])
+        .with_hidden([hidden])
+        .all()
+        .map_err(|error| Error::Gix(error.to_string()))?;
+    for info in walk {
+        let info = info.map_err(|error| Error::Gix(error.to_string()))?;
+        append_submodule_commit_line(out, info.id, reader, marker)?;
+    }
+    Ok(())
+}
+
+fn append_submodule_commit_line(
+    out: &mut Vec<u8>,
+    id: gix::ObjectId,
+    reader: &mut BoundedReader,
+    marker: u8,
+) -> Result<()> {
+    let oid = GitOid::from_raw(id.as_slice(), reader.format())?;
+    let raw = reader.read(oid)?;
+    if raw.kind != ObjectKind::Commit {
+        return Err(Error::CorruptObject(format!(
+            "submodule object {oid} is a {}, expected commit",
+            raw.kind
+        )));
+    }
+    let message = Commit::parse(&raw.data)?;
+    let subject = message
+        .message
+        .split(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    out.extend_from_slice(b"  ");
+    out.push(marker);
+    out.push(b' ');
+    out.extend_from_slice(subject);
+    out.push(b'\n');
+    Ok(())
 }
 
 fn build_patch<'a>(
@@ -3206,8 +3544,16 @@ fn build_patch<'a>(
     options: &PatchOptions,
 ) -> Result<PreparedPatch<'a>> {
     let binary = side_is_binary(old_file) || side_is_binary(new_file);
+    let gitlink = old_file.is_some_and(|file| file.mode & 0o170_000 == 0o160_000)
+        || new_file.is_some_and(|file| file.mode & 0o170_000 == 0o160_000);
     let content_changed = match (old_file, new_file) {
-        (Some(before), Some(after)) => before.oid != after.oid,
+        (Some(before), Some(after)) => {
+            if gitlink {
+                before.data != after.data
+            } else {
+                before.oid != after.oid
+            }
+        }
         _ => true,
     };
     let (hunks, added, deleted) = if !content_changed || binary || !options.counts {
@@ -3216,6 +3562,13 @@ fn build_patch<'a>(
         let before = old_file.map_or(&[][..], |file| file.data.as_slice());
         let after = new_file.map_or(&[][..], |file| file.data.as_slice());
         compute_line_hunks(before, after, options)?
+    };
+    // Git counts a changed gitlink as one insertion and one deletion, and a `-dirty`-only
+    // change as no line changes at all, regardless of the pseudo-content lines.
+    let (added, deleted) = if gitlink && old_file.is_some() && new_file.is_some() {
+        if content_changed { (1, 1) } else { (0, 0) }
+    } else {
+        (added, deleted)
     };
     let type_change = match (old_file, new_file) {
         (Some(before), Some(after))
@@ -3244,6 +3597,7 @@ fn build_patch<'a>(
         new: new_file,
         hunks,
         type_change,
+        submodule_log: None,
         added,
         deleted,
         binary,
@@ -3762,6 +4116,10 @@ pub(crate) fn render_unified(patches: &[PreparedPatch<'_>], options: &RenderOpti
     let palette = options.palette.as_ref();
     let mut out = Vec::new();
     for patch in patches {
+        if let Some(log) = &patch.submodule_log {
+            out.extend_from_slice(log);
+            continue;
+        }
         if let Some((deleted, added)) = &patch.type_change {
             if append_patch_header_sides(
                 &mut out,
@@ -4329,6 +4687,7 @@ fn append_shortstat(out: &mut Vec<u8>, patches: &[PreparedPatch<'_>]) {
     out.push(b'\n');
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> Result<Vec<u8>> {
     let regex = match options.word_diff_regex.as_deref() {
         Some(pattern) => Some(Regex::new(pattern).map_err(|error| {
@@ -4339,6 +4698,10 @@ fn render_word_patch(patches: &[PreparedPatch<'_>], options: &RenderOptions) -> 
     let palette = options.palette.as_ref();
     let mut out = Vec::new();
     for patch in patches {
+        if let Some(log) = &patch.submodule_log {
+            out.extend_from_slice(log);
+            continue;
+        }
         if let Some((deleted, added)) = &patch.type_change {
             if append_patch_header_sides(
                 &mut out,

@@ -83,6 +83,7 @@ pub(crate) fn plan_with_store(
     transaction::ensure_no_other_worktree_branch(
         &repo.layout(),
         repo.object_format(),
+        repo.ref_storage(),
         &plan.actions,
     )?;
     Ok(plan)
@@ -1306,7 +1307,9 @@ pub(crate) fn preserve_untracked_actions(
     actions
         .into_iter()
         .filter(|action| match action {
-            Action::RemoveWorktreeEntry { path, .. } => !kept.contains(path),
+            Action::WriteWorktreeEntry { path, .. } | Action::RemoveWorktreeEntry { path, .. } => {
+                !kept.contains(path)
+            }
             Action::RemoveEmptyDir { path, .. } => !kept.iter().any(|kept| {
                 kept.len() > path.len()
                     && kept.as_slice().starts_with(path.as_slice())

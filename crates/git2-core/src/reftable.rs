@@ -1,8 +1,8 @@
 //! Standalone implementation of Git's reftable reference storage format.
 //!
 //! The module decodes a repository's `reftable/tables.list` stack into merged refs and
-//! reflogs, and encodes a single new table that Git can append to the stack. It is not yet
-//! wired into repository discovery or the pending journal.
+//! reflogs, merges the common and per-worktree stacks of a linked worktree, and encodes new
+//! tables that Git can append to either stack.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -365,6 +365,79 @@ pub fn read_stack(common_dir: &Path) -> Result<RefStack> {
     })
 }
 
+/// Read and merge the stacks of one worktree: shared refs from `common_dir` and per-worktree
+/// refs from `git_dir`.
+///
+/// Git stores `HEAD`, `refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`, and their reflogs
+/// in the worktree's own stack, and everything else in the common stack. The common stack of a
+/// linked worktree is the main worktree's stack, so its `HEAD` and private refs must not leak
+/// into this worktree's view.
+///
+/// # Errors
+///
+/// Returns an error for the same reasons as [`read_stack`], or when the two stacks use
+/// different object formats.
+pub(crate) fn read_stack_scoped(git_dir: &Path, common_dir: &Path) -> Result<RefStack> {
+    if git_dir == common_dir {
+        return read_stack(common_dir);
+    }
+    let common = read_stack(common_dir)?;
+    let worktree = read_stack(git_dir)?;
+    if !common.tables.is_empty() && !worktree.tables.is_empty() && common.format != worktree.format
+    {
+        return Err(corrupt(
+            "reftable stacks use mismatched hash formats".to_owned(),
+        ));
+    }
+    let format = if worktree.tables.is_empty() {
+        common.format
+    } else {
+        worktree.format
+    };
+    let mut refs = BTreeMap::new();
+    for (name, value) in &common.refs {
+        if crate::paths::metadata_is_shared(name) {
+            refs.insert(name.clone(), value.clone());
+        }
+    }
+    for (name, value) in &worktree.refs {
+        if !crate::paths::metadata_is_shared(name) {
+            refs.insert(name.clone(), value.clone());
+        }
+    }
+    let mut logs = BTreeMap::new();
+    for (refname, entries) in &common.logs {
+        if crate::paths::metadata_is_shared(refname) {
+            logs.insert(refname.clone(), entries.clone());
+        }
+    }
+    for (refname, entries) in &worktree.logs {
+        if !crate::paths::metadata_is_shared(refname) {
+            logs.insert(refname.clone(), entries.clone());
+        }
+    }
+    let mut tables = common.tables;
+    tables.extend(worktree.tables);
+    Ok(RefStack {
+        format,
+        refs,
+        logs,
+        tables,
+    })
+}
+
+/// Return the directory whose `reftable/` stack holds the logical `path`.
+///
+/// `HEAD`, pseudo-refs, and Git's per-worktree ref prefixes live in `git_dir`; everything else
+/// is shared through `common_dir`. For an ordinary repository both are the same.
+pub(crate) fn stack_dir_for<'a>(git_dir: &'a Path, common_dir: &'a Path, path: &[u8]) -> &'a Path {
+    if git_dir != common_dir && !crate::paths::metadata_is_shared(path) {
+        git_dir
+    } else {
+        common_dir
+    }
+}
+
 /// Render one merged reference value as the bytes a files-backend ref file would contain.
 #[must_use]
 pub fn synthesize_ref_value(value: &RefValue) -> BString {
@@ -570,6 +643,86 @@ pub fn append_updates_checked(
     logs: &[LogRecord],
 ) -> Result<u64> {
     append_updates_impl(common_dir, format, expected, updates, logs, true)
+}
+
+/// Append updates to the stack that owns each logical path.
+///
+/// `HEAD`, pseudo-refs, and Git's per-worktree ref prefixes are written to `git_dir`; shared refs
+/// and their reflogs are written to `common_dir`. Each stack has its own `tables.list.lock`, so
+/// the two writes are serialized independently and a crash between them leaves a recoverable
+/// pending action.
+///
+/// # Errors
+///
+/// Returns an error for the same reasons as [`append_updates_checked`].
+pub(crate) fn append_updates_scoped(
+    git_dir: &Path,
+    common_dir: &Path,
+    format: ObjectFormat,
+    expected: &[(BString, Option<BString>)],
+    updates: &[RefUpdate],
+    logs: &[LogRecord],
+) -> Result<u64> {
+    if updates.is_empty() && logs.is_empty() {
+        return Err(Error::UnsupportedRepository(
+            "refusing to append an empty reftable".to_owned(),
+        ));
+    }
+    let mut worktree_updates = Vec::new();
+    let mut common_updates = Vec::new();
+    for update in updates {
+        if stack_dir_for(git_dir, common_dir, update.name.as_slice()) == git_dir {
+            worktree_updates.push(update.clone());
+        } else {
+            common_updates.push(update.clone());
+        }
+    }
+    let mut worktree_logs = Vec::new();
+    let mut common_logs = Vec::new();
+    for log in logs {
+        let path = log_path_bytes(log.refname.as_slice());
+        if stack_dir_for(git_dir, common_dir, path.as_slice()) == git_dir {
+            worktree_logs.push(log.clone());
+        } else {
+            common_logs.push(log.clone());
+        }
+    }
+    let mut worktree_expected = Vec::new();
+    let mut common_expected = Vec::new();
+    for (path, bytes) in expected {
+        if stack_dir_for(git_dir, common_dir, path.as_slice()) == git_dir {
+            worktree_expected.push((path.clone(), bytes.clone()));
+        } else {
+            common_expected.push((path.clone(), bytes.clone()));
+        }
+    }
+
+    let mut appended = Vec::new();
+    if !worktree_updates.is_empty() || !worktree_logs.is_empty() {
+        appended.push(append_updates_checked(
+            git_dir,
+            format,
+            &worktree_expected,
+            &worktree_updates,
+            &worktree_logs,
+        )?);
+    }
+    if !common_updates.is_empty() || !common_logs.is_empty() {
+        appended.push(append_updates_checked(
+            common_dir,
+            format,
+            &common_expected,
+            &common_updates,
+            &common_logs,
+        )?);
+    }
+    Ok(appended.into_iter().max().unwrap_or(0))
+}
+
+fn log_path_bytes(refname: &[u8]) -> BString {
+    let mut path = BString::from(b"logs/".to_vec());
+    path.extend_from_slice(refname);
+    path
 }
 
 fn append_updates_impl(

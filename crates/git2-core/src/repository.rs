@@ -93,12 +93,11 @@ impl GitLayout {
     }
 
     /// Collect the symbolic `HEAD` targets of every worktree except this one.
-    pub(crate) fn other_worktree_heads(&self) -> Result<Vec<BString>> {
+    pub(crate) fn other_worktree_heads(&self, ref_storage: RefStorage) -> Result<Vec<BString>> {
         let mut heads = Vec::new();
         let common = CheckedRoot::open(&self.common_dir)?;
         if self.is_linked()
-            && let Some(raw) = read_metadata(&common, b"HEAD", MAX_FIELD_BYTES)?
-            && let Some(target) = crate::refs::direct_head_symref(&raw)
+            && let Some(target) = worktree_head(&self.common_dir, ref_storage, &common)?
         {
             heads.push(target);
         }
@@ -113,9 +112,7 @@ impl GitLayout {
                 continue;
             }
             let root = CheckedRoot::open(&path)?;
-            if let Some(raw) = read_metadata(&root, b"HEAD", MAX_FIELD_BYTES)?
-                && let Some(target) = crate::refs::direct_head_symref(&raw)
-            {
+            if let Some(target) = worktree_head(&path, ref_storage, &root)? {
                 heads.push(target);
             }
         }
@@ -145,6 +142,22 @@ impl GitLayout {
         let common_dir = common_dir_from_git_dir(&git_dir)?;
         Ok(Some(Self::new(git_dir, common_dir)))
     }
+}
+
+/// Read one worktree's symbolic `HEAD` through the repository's reference backend.
+fn worktree_head(
+    git_dir: &Path,
+    ref_storage: RefStorage,
+    root: &CheckedRoot,
+) -> Result<Option<BString>> {
+    let raw = match ref_storage {
+        RefStorage::Files => read_metadata(root, b"HEAD", MAX_FIELD_BYTES)?,
+        RefStorage::Reftable => {
+            let stack = crate::reftable::read_stack(git_dir)?;
+            crate::reftable::synthesize_head(&stack).map(|head| head.to_vec())
+        }
+    };
+    Ok(raw.and_then(|raw| crate::refs::direct_head_symref(&raw)))
 }
 
 /// Resolve `$GIT_COMMON_DIR` from a per-worktree git directory.
@@ -483,12 +496,7 @@ impl LocalRepository {
             }
         };
         if ref_storage == RefStorage::Reftable {
-            if common_dir != git_dir {
-                return Err(Error::UnsupportedRepository(
-                    "linked worktrees of a reftable repository are not supported".to_owned(),
-                ));
-            }
-            let stack = crate::reftable::read_stack(&common_dir)?;
+            let stack = crate::reftable::read_stack_scoped(&git_dir, &common_dir)?;
             if !stack.tables.is_empty() && stack.format != format {
                 return Err(Error::UnsupportedRepository(format!(
                     "the reftable stack uses the {} object format but the repository uses {format}",
@@ -590,7 +598,7 @@ impl LocalRepository {
                 .map(BString::from)
                 .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned())),
             RefStorage::Reftable => {
-                let stack = crate::reftable::read_stack(&self.common_dir)?;
+                let stack = crate::reftable::read_stack_scoped(&self.git_dir, &self.common_dir)?;
                 crate::reftable::synthesize_head(&stack)
                     .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))
             }
@@ -627,7 +635,7 @@ impl LocalRepository {
             }
             return read_metadata(&root, path, MAX_CAS_BYTES);
         }
-        let stack = crate::reftable::read_stack(&self.common_dir)?;
+        let stack = crate::reftable::read_stack_scoped(&self.git_dir, &self.common_dir)?;
         if path == b"HEAD" {
             return Ok(crate::reftable::synthesize_head(&stack).map(|bytes| bytes.to_vec()));
         }
@@ -637,7 +645,7 @@ impl LocalRepository {
         if let Some(refname) = path.strip_prefix(b"logs/") {
             return Ok(crate::reftable::synthesize_log(&stack, refname).map(|bytes| bytes.to_vec()));
         }
-        if path.starts_with(b"refs/") {
+        if path.starts_with(b"refs/") || crate::refs::is_pseudo_ref(path) {
             return Ok(stack
                 .refs
                 .get(path)
@@ -664,7 +672,7 @@ impl LocalRepository {
                 )
             }
             RefStorage::Reftable => {
-                let stack = crate::reftable::read_stack(&self.common_dir)?;
+                let stack = crate::reftable::read_stack_scoped(&self.git_dir, &self.common_dir)?;
                 (
                     crate::reftable::synthesize_head(&stack).ok_or_else(|| {
                         Error::UnsupportedRepository("Git HEAD is missing".to_owned())
@@ -751,11 +759,11 @@ impl LocalRepository {
         // Validate every eligible path before the sidecar exists, so refusals leave no
         // new bytes. Content is not read twice: the streaming capture below hashes and
         // stores it in one pass.
-        let _validation = self.capture_draft(options, CaptureSink::Validate)?;
+        let _validation = self.capture_draft_strict(options, CaptureSink::Validate)?;
         let store = RecoveryStore::initialize(&self.git_dir, options)?;
         let _lock = store.try_lock()?;
         let empty_known = BTreeSet::new();
-        let draft = self.capture_draft(options, CaptureSink::Store(&store))?;
+        let draft = self.capture_draft_strict(options, CaptureSink::Store(&store))?;
         let persisted = self.persist_draft(&store, draft, &empty_known)?;
         let operation = Operation {
             parent: None,
@@ -1130,7 +1138,17 @@ impl LocalRepository {
     /// file's stat identity is re-checked afterwards. A changing repository is retried a bounded
     /// number of times before refusing with a clear retry error, so no torn view is persisted.
     fn capture_draft(&self, options: AdoptOptions, sink: CaptureSink<'_>) -> Result<ViewDraft> {
-        self.capture_draft_with_locks(options, sink, true)
+        self.capture_draft_with_locks(options, sink, true, true)
+    }
+
+    /// Capture for adoption: a tracked path below a symlink is still refused before the sidecar
+    /// exists, because adoption must never bless an unverifiable worktree layout.
+    fn capture_draft_strict(
+        &self,
+        options: AdoptOptions,
+        sink: CaptureSink<'_>,
+    ) -> Result<ViewDraft> {
+        self.capture_draft_with_locks(options, sink, true, false)
     }
 
     /// Capture for a mutation plan, whose journal already owns lock attribution and must be able
@@ -1140,7 +1158,7 @@ impl LocalRepository {
         options: AdoptOptions,
         sink: CaptureSink<'_>,
     ) -> Result<ViewDraft> {
-        self.capture_draft_with_locks(options, sink, false)
+        self.capture_draft_with_locks(options, sink, false, true)
     }
 
     fn capture_draft_with_locks(
@@ -1148,6 +1166,7 @@ impl LocalRepository {
         options: AdoptOptions,
         sink: CaptureSink<'_>,
         check_locks: bool,
+        tolerate_symlink_missing: bool,
     ) -> Result<ViewDraft> {
         for attempt in 0..consistency::CAPTURE_RETRIES {
             if check_locks && let Err(error) = self.ensure_no_foreign_locks() {
@@ -1159,7 +1178,7 @@ impl LocalRepository {
                 return Err(error);
             }
             let before = self.metadata_fingerprint()?;
-            match self.capture_draft_once(options, sink, || {}) {
+            match self.capture_draft_once(options, sink, || {}, tolerate_symlink_missing) {
                 Ok(draft) => {
                     if check_locks && let Err(error) = self.ensure_no_foreign_locks() {
                         crate::trace::emit(|| crate::trace::TraceEvent::Lock {
@@ -1279,7 +1298,7 @@ impl LocalRepository {
         let mut paths = tracked_paths.clone();
         paths.extend(untracked);
         let (files, _, _) =
-            self.capture_files(&paths, &tracked_paths, options, CaptureSink::Hash)?;
+            self.capture_files(&paths, &tracked_paths, options, CaptureSink::Hash, true)?;
         Ok(files
             .into_iter()
             .map(|file| FileRecord {
@@ -1307,7 +1326,7 @@ impl LocalRepository {
         let untracked = self.untracked_paths(expanded_index)?;
         let mut paths = tracked_paths.clone();
         paths.extend(untracked);
-        self.capture_files(&paths, &tracked_paths, options, CaptureSink::Validate)?;
+        self.capture_files(&paths, &tracked_paths, options, CaptureSink::Validate, true)?;
         Ok(())
     }
 
@@ -1316,6 +1335,7 @@ impl LocalRepository {
         options: AdoptOptions,
         sink: CaptureSink<'_>,
         after_capture: impl FnOnce(),
+        tolerate_symlink_missing: bool,
     ) -> Result<Option<ViewDraft>> {
         let head = self.logical_head_bytes()?.to_vec();
         let refs = capture_refs(&self.layout(), self.ref_storage)?;
@@ -1337,8 +1357,13 @@ impl LocalRepository {
         let mut paths = tracked_paths.clone();
         paths.extend(untracked.iter().cloned());
 
-        let (files, stat_cache, entry_fingerprints) =
-            self.capture_files(&paths, &tracked_paths, options, sink)?;
+        let (files, stat_cache, entry_fingerprints) = self.capture_files(
+            &paths,
+            &tracked_paths,
+            options,
+            sink,
+            tolerate_symlink_missing,
+        )?;
         after_capture();
         if untracked != self.untracked_paths(expanded_index)?
             || !consistency::fingerprints_match(
@@ -1370,12 +1395,14 @@ impl LocalRepository {
     }
 
     /// Classify and hash all eligible worktree paths, consulting and refreshing the stat cache.
+    #[allow(clippy::too_many_lines)]
     fn capture_files(
         &self,
         paths: &BTreeSet<Vec<u8>>,
         tracked_paths: &BTreeSet<Vec<u8>>,
         options: AdoptOptions,
         sink: CaptureSink<'_>,
+        tolerate_symlink_missing: bool,
     ) -> Result<CapturedFiles> {
         let use_cache = sink.store().is_some()
             && self.inner.config_snapshot().boolean("git2.statCache") != Some(false);
@@ -1395,6 +1422,15 @@ impl LocalRepository {
                 Err(Error::Io(error))
                     if tracked_paths.contains(path)
                         && error.kind() == std::io::ErrorKind::NotADirectory =>
+                {
+                    None
+                }
+                // A tracked path below a symlinked directory is absent from the worktree exactly
+                // as Git reports it; the symlink itself is captured as an untracked entry.
+                Err(Error::UnsupportedRepository(message))
+                    if tolerate_symlink_missing
+                        && tracked_paths.contains(path)
+                        && message.contains("crosses a symlink") =>
                 {
                     None
                 }
@@ -1597,6 +1633,11 @@ impl ReadOnlyRepository {
         self.repo.object_format()
     }
 
+    /// Borrow the underlying gix repository for read-only graph traversal.
+    pub(crate) fn gix_repository(&self) -> &gix::Repository {
+        &self.repo.inner
+    }
+
     /// Return the Git metadata directory.
     #[must_use]
     pub fn git_dir(&self) -> &Path {
@@ -1718,6 +1759,21 @@ impl ReadOnlyRepository {
         crate::diff::resolve_diff_args(&self.repo, cwd, args, after_separator, separator)
     }
 
+    /// Resolve `git2 show` positionals, accepting tree and blob objects as revisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::diff::resolve_show_args`].
+    pub fn resolve_show_args(
+        &self,
+        cwd: &Path,
+        args: &[std::ffi::OsString],
+        after_separator: &[std::ffi::OsString],
+        separator: bool,
+    ) -> Result<(Vec<String>, Vec<std::ffi::OsString>)> {
+        crate::diff::resolve_show_args(&self.repo, cwd, args, after_separator, separator)
+    }
+
     /// Return the configured `diff.renames` policy.
     #[must_use]
     pub fn configured_rewrites(&self) -> crate::diff::RewriteMode {
@@ -1764,6 +1820,20 @@ impl ReadOnlyRepository {
         options: &crate::show::ShowOptions<'_>,
     ) -> Result<Vec<u8>> {
         crate::show::show_with(&self.repo, object, options)
+    }
+
+    /// Inspect an object with pathspec filtering relative to `cwd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`crate::show::show_with_paths`].
+    pub fn show_with_paths(
+        &self,
+        cwd: &Path,
+        object: Option<&str>,
+        options: &crate::show::ShowOptions<'_>,
+    ) -> Result<Vec<u8>> {
+        crate::show::show_with_paths(&self.repo, cwd, object, options)
     }
 
     /// List local branches.
@@ -2067,7 +2137,7 @@ pub(crate) fn capture_refs(
     ref_storage: RefStorage,
 ) -> Result<Vec<(BString, BString)>> {
     if ref_storage == RefStorage::Reftable {
-        let stack = crate::reftable::read_stack(layout.common_dir())?;
+        let stack = crate::reftable::read_stack_scoped(layout.git_dir(), layout.common_dir())?;
         let mut collected: BTreeMap<BString, BString> = crate::reftable::synthesize_refs(&stack)
             .into_iter()
             .collect();
@@ -2679,10 +2749,14 @@ mod capture_tests {
             fs::remove_file(root.join("tracked")).unwrap();
 
             let repo = LocalRepository::discover(root).unwrap();
-            let result =
-                repo.capture_draft_once(CapturePolicy::default(), CaptureSink::Hash, || {
+            let result = repo.capture_draft_once(
+                CapturePolicy::default(),
+                CaptureSink::Hash,
+                || {
                     fs::write(root.join(filename), b"arrived during capture\n").unwrap();
-                });
+                },
+                true,
+            );
             assert!(matches!(result, Ok(None)), "{filename}");
         }
     }

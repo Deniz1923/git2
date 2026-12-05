@@ -562,7 +562,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             separate,
             first_parent,
             cc,
-            object,
+            args,
+            paths,
         } => run_show(
             view.as_deref(),
             &format,
@@ -572,7 +573,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             first_parent,
             cc,
             json,
-            object.as_deref(),
+            &args,
+            &paths,
         ),
         #[cfg(unix)]
         Command::RangeDiff { op, args } => run_range_diff(op.as_deref(), &args),

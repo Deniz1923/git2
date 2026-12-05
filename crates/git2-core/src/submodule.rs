@@ -642,8 +642,18 @@ pub(crate) fn validate_created_submodule(
     let marker_metadata = match fs::symlink_metadata(&marker) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A kill can happen after the module checkout wrote files but before Git created
+            // the absorbed `.git` marker. Prove the files are that checkout by comparing them
+            // to the module repository's HEAD; user files stop the rollback.
+            for module in module_candidates(workdir, common, path) {
+                if module.is_dir()
+                    && crate::worktree::checkout_is_disposable_with_git_dir(&target, &module)?
+                {
+                    return Ok(true);
+                }
+            }
             return Err(Error::UnsupportedRepository(format!(
-                "refusing to remove {:?} during rollback: it has no `.git` marker, so nested history cannot be proven safe",
+                "refusing to remove {:?} during rollback: it has no `.git` marker, so nested history cannot be proven safe. Check that the directory contains no files you need, then delete it and run the rollback again",
                 BString::from(path.as_slice())
             )));
         }
@@ -701,6 +711,24 @@ pub(crate) fn validate_created_submodule(
         )));
     }
     Ok(true)
+}
+
+/// Candidate `.git/modules/<name>` directories for a created submodule path.
+fn module_candidates(workdir: &Path, common: &Path, path: &BString) -> Vec<PathBuf> {
+    let mut names = BTreeSet::new();
+    names.insert(path.clone());
+    for (_, name) in module_locations(workdir, std::slice::from_ref(path)) {
+        names.insert(name);
+    }
+    names
+        .into_iter()
+        .filter(|name| checked_split(name.as_slice()).is_ok())
+        .map(|name| {
+            common
+                .join("modules")
+                .join(Path::new(OsStr::from_bytes(name.as_slice())))
+        })
+        .collect()
 }
 
 /// Remove a validated created submodule worktree; `.git/modules/<name>` is kept.

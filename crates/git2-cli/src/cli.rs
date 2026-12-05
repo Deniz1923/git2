@@ -322,6 +322,42 @@ impl FromStr for WordDiffArg {
     }
 }
 
+/// Submodule rendering mode accepted by `--submodule`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SubmoduleArg {
+    Short,
+    Log,
+    Diff,
+}
+
+#[cfg(unix)]
+impl FromStr for SubmoduleArg {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "short" => Ok(Self::Short),
+            "log" => Ok(Self::Log),
+            "diff" => Ok(Self::Diff),
+            other => Err(format!(
+                "invalid submodule format {other:?}; expected short, log, or diff"
+            )),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl From<SubmoduleArg> for git2_core::diff::SubmoduleMode {
+    fn from(value: SubmoduleArg) -> Self {
+        match value {
+            SubmoduleArg::Short => Self::Short,
+            SubmoduleArg::Log => Self::Log,
+            SubmoduleArg::Diff => Self::Diff,
+        }
+    }
+}
+
 /// Line diff algorithm accepted by `--diff-algorithm`.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy)]
@@ -451,6 +487,16 @@ pub(crate) struct DiffCliArgs {
     #[arg(long = "diff-algorithm", value_name = "ALGORITHM", conflicts_with_all = ["minimal", "histogram"])]
     pub(crate) diff_algorithm: Option<DiffAlgorithmArg>,
 
+    /// Render submodule changes (`short`, `log`, or refuse `diff`).
+    #[arg(
+        long = "submodule",
+        num_args = 0..=1,
+        default_missing_value = "short",
+        require_equals = true,
+        value_name = "MODE"
+    )]
+    pub(crate) submodule: Option<SubmoduleArg>,
+
     /// Suppress patch and stat output (`-s`).
     #[arg(short = 's', long = "no-patch")]
     pub(crate) no_patch: bool,
@@ -539,6 +585,7 @@ impl DiffCliArgs {
             Some(WordDiffArg::None) | None => WordDiffMode::None,
         };
         options.word_diff_regex = self.word_diff_regex.as_deref();
+        options.submodule = self.submodule.map(Into::into);
         if self.patience {
             return Err(
                 "--patience is not supported by the bundled diff engine; use --histogram or --minimal"
@@ -1025,9 +1072,13 @@ pub(crate) enum Command {
         #[arg(long)]
         cc: bool,
 
-        /// Revision/object ID to inspect, or literal file path when `--view` is given.
-        #[arg(value_name = "OBJECT")]
-        object: Option<OsString>,
+        /// Revision or object ID to inspect, or pathspecs; disambiguation applies without `--`.
+        #[arg(value_name = "ARG")]
+        args: Vec<OsString>,
+
+        /// Git pathspecs relative to the current directory (after `--`).
+        #[arg(last = true, value_name = "PATHSPEC")]
+        paths: Vec<OsString>,
     },
 
     /// Compare two commit ranges, or the before/after of one git2 operation.
@@ -1344,11 +1395,17 @@ pub(crate) enum StashCommand {
     },
     /// Apply a stash without dropping it.
     Apply {
+        /// Also restore the index state recorded by the stash.
+        #[arg(long = "index")]
+        index: bool,
         /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
         stash: Option<String>,
     },
     /// Apply a stash and drop it in one journaled transaction.
     Pop {
+        /// Also restore the index state recorded by the stash.
+        #[arg(long = "index")]
+        index: bool,
         /// Stash entry (`stash@{N}` or `N`); defaults to `stash@{0}`.
         stash: Option<String>,
     },
@@ -1502,9 +1559,32 @@ pub(crate) struct InitArgs {
 #[derive(Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct BranchArgs {
-    /// Show commit hash and subject alongside each branch.
-    #[arg(short = 'v', long, conflicts_with_all = ["delete", "force_delete", "move_branch"])]
-    pub(crate) verbose: bool,
+    /// Show commit hash and subject alongside each branch (`-vv` also shows upstream).
+    #[arg(short = 'v', long, action = clap::ArgAction::Count, conflicts_with_all = ["delete", "force_delete", "move_branch"])]
+    pub(crate) verbose: u8,
+
+    /// List remote-tracking branches.
+    #[arg(short = 'r', long = "remotes", conflicts_with = "all")]
+    pub(crate) remotes: bool,
+
+    /// List both local and remote-tracking branches.
+    #[arg(short = 'a', long = "all")]
+    pub(crate) all: bool,
+
+    /// Color output (`always`, `never`, or `auto`).
+    #[arg(
+        long,
+        value_name = "WHEN",
+        num_args = 0..=1,
+        default_missing_value = "always",
+        require_equals = true,
+        conflicts_with = "no_color"
+    )]
+    pub(crate) color: Option<git2_core::color::ColorWhen>,
+
+    /// Disable colored output.
+    #[arg(long = "no-color")]
+    pub(crate) no_color: bool,
 
     /// Delete a fully merged branch.
     #[arg(short = 'd', long, conflicts_with_all = ["force_delete", "move_branch"])]

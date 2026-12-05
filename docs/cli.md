@@ -212,7 +212,7 @@ git2 diff [--staged | --cached] [--stat[=<width>]] [--name-only | --name-status 
           [--shortstat] [--summary] [-M[<n>]] [-C[<n>]] [--find-copies-harder] [--no-renames]
           [-U<n>] [--word-diff[=plain|porcelain|color|none]] [--word-diff-regex <re>]
           [--minimal | --histogram | --diff-algorithm <alg>] [-s|--no-patch]
-          [--color[=<when>] | --no-color] [--json]
+          [--submodule[=short|log|diff]] [--color[=<when>] | --no-color] [--json]
           [<commit> [<commit>]] [--] [<path>...]
 git2 diff --view <id|prefix> [<id|prefix>] [<format flags>] [--] [<path>...]
 ```
@@ -227,17 +227,19 @@ Rich formatting options:
 - `--minimal` and `--histogram` select a line algorithm; `--diff-algorithm myers|minimal|histogram` does the same by name. `--patience` and `--diff-algorithm=patience` are refused because the bundled engine does not implement them.
 - `-s`/`--no-patch` suppresses patch and stat output. Binary detection honors `.gitattributes` `-diff`/`binary` as well as NUL in the first 8000 bytes.
 - `--color[=<when>]` / `--no-color` control ANSI color, and `diff` pages by default on a terminal unless `--no-pager`, `pager.diff`, or `GIT_PAGER` disables it.
+- `--submodule[=short|log]` controls gitlink rendering; without the flag `diff.submodule` is honored. `short` prints `Subproject commit <oid>[-dirty]` and `log` prints Git's `Submodule <path> ...` commit summary. `--submodule=diff` (or `diff.submodule=diff`) is refused: recursively diffing nested repository contents is outside the native engine, so use Git directly for that mode.
 
 Arguments before `--` are disambiguated as Git does: a value that resolves as a revision (or stored view under `--view`) and does not exist as a path (or captured path in the base view) is a revision/view, a non-existing value with wildcard characters or pathspec magic starts the pathspec list, and a value that is both (or neither) is refused. After `--`, every value is a CWD-relative Git pathspec. Revisions use the shared [revision syntax](#revision-syntax).
 
 Output matches Git's unified format byte-for-byte: `diff --git a/<p> b/<p>`, mode changes, `index <7hex>..<7hex>[ <mode>]`, rename/copy headers, `---`/`+++`, context lines, `\ No newline at end of file`, binary notices, and C-quoted paths with default `core.quotePath=true`. `--stat` emits Git's diffstat with insertion/deletion counts and byte sizes for binary files. It writes no files, never acquires `.git/git2/lock`, and runs no installed `git`.
 
-Refusals include more than two commits (or more than one target view), `--staged` with two commits or `--view`, ambiguous object-ID or view prefixes, unsupported revision syntax, `--patience`, conflicted/split indexes, and pathspecs escaping the worktree. Gitlink changes render byte-identically to Git as mode `160000` with `-Subproject commit <old>` / `+Subproject commit <new>` lines, without reading the submodule's object store; worktree-side dirty submodule decoration is not emitted.
+Refusals include more than two commits (or more than one target view), `--staged` with two commits or `--view`, ambiguous object-ID or view prefixes, unsupported revision syntax, `--patience`, conflicted/split indexes, and pathspecs escaping the worktree. Gitlink changes render byte-identically to Git as mode `160000` with `-Subproject commit <old>` / `+Subproject commit <new>` lines; the worktree side reads the submodule's checked-out commit (including reftable submodules) and appends `-dirty` for tracked local changes, matching Git's default `diff`. `--submodule=short|log` and `diff.submodule` select the rendering; `--submodule=diff` is refused.
 
 ## `git2 show`
 
 ```text
 git2 show [<object>] [<format flags>] [--color[=<when>] | --no-color]
+          [--] [<pathspec>...]
 git2 show --view <id|prefix|tag> [<path>] [--json]
 ```
 
@@ -245,7 +247,7 @@ Prints a read-only inspection of the object named by `<object>` (default `HEAD`)
 
 Commit formatting accepts `--oneline`, `--format <format>` (`%H`, `%h`, `%s`, `%an`, `%ae`, `%ad`, `%n`, `%%`), and the full diff formatting/rename/copy/word-diff flags documented under [`git2 diff`](#git2-diff), including `--stat`, `--name-only`, `--name-status`, `--numstat`, `--raw`, `--summary`, `--shortstat`, `-M`, `-C`, `-U`, `--word-diff`, and `--color`/`--no-color`. `--json` is accepted only with `--view`. On a terminal, `show` pages by default unless `--no-pager`, `pager.show`, or `GIT_PAGER` disables it.
 
-The argument accepts the shared [revision syntax](#revision-syntax), including `HEAD`, branches, tags, full or abbreviated object IDs, `~N`, `HEAD^{tree}`, and `HEAD:path`. Output is raw bytes on standard output; the command never mutates Git state and works in repositories that were never adopted.
+The argument accepts the shared [revision syntax](#revision-syntax), including `HEAD`, branches, tags, full or abbreviated object IDs, `~N`, `HEAD^{tree}`, and `HEAD:path`. Without `--`, arguments are disambiguated as in `git2 diff`: revisions and existing paths are distinguished, an ambiguous value is refused, and one optional revision may be followed by pathspecs. With `--`, every following value is a CWD-relative Git pathspec. Pathspecs limit the patch and the `--stat`/`--name-only`/`--name-status`/`--numstat`/`--raw` summaries, including combined merge diffs, and suppress the whole output when no changed path matches, exactly like Git. Output is raw bytes on standard output; the command never mutates Git state and works in repositories that were never adopted.
 
 ## `git2 range-diff`
 
@@ -526,7 +528,7 @@ Formatting and filtering:
 ## `git2 branch`
 
 ```text
-git2 branch [-v|--verbose]
+git2 branch [-v|-vv] [-a|--all | -r|--remotes] [--color[=<when>] | --no-color]
 git2 branch <name> [<start-point>]
 git2 branch (-d|--delete | -D) <branch-name>
 git2 branch (-m|--move) [<old-branch>] <new-branch>
@@ -536,7 +538,7 @@ Requires an adopted repository for mutating operations (listing is read-only) an
 
 Behavior:
 
-- listing reads both loose `refs/heads/` and `.git/packed-refs`, marking the active branch (or `(HEAD detached at <short-id>)`) with `*`, and `-v` appends the 7-character OID and commit subject; branch listing is not colored;
+- listing reads both loose `refs/heads/`, `.git/packed-refs`, and `refs/remotes/`, marking the active branch (or `(HEAD detached at <short-id>)`) with `*`; `-a` adds remote-tracking branches, `-r` lists only remotes, `-v` appends the 7-character OID, tracking state, and commit subject, and `-vv` also names the upstream. Symbolic remote refs print as `<ref> -> <target>`. `--color=always|never|auto`, `color.branch`, and `color.branch.current/local/remote/upstream/plain` match Git's ANSI output byte-for-byte;
 - create resolves `<start-point>` (default `HEAD`, supporting branches, tags with annotated tag peeling, 40-hex commit IDs, and `~N`) and refuses invalid names, duplicates, D/F ref collisions, and foreign ref locks;
 - delete handles both loose and packed branches (refusing to delete the branch checked out at `HEAD` or targeted by another symbolic ref; `-d` verifies full ancestry reachability from `HEAD` across merge commits while `-D` deletes unmerged branches cleanly with full object rehydration on `git2 undo`);
 - rename updates loose/packed refs, D/F swaps (`a` ↔ `a/b`), and `HEAD` when renaming the current branch;

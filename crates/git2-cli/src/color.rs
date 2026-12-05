@@ -10,6 +10,7 @@ use git2_core::repository::{LocalRepository, ReadOnlyRepository, global_config_s
 pub(crate) enum ColorKind {
     Diff,
     Status,
+    Branch,
     Interactive,
     Oplog,
 }
@@ -91,6 +92,9 @@ pub(crate) fn resolve_color<R: ConfigSource + ?Sized>(
             .or_else(|| configured_when(repo, "color.ui"))
             .unwrap_or(ColorWhen::Auto),
         ColorKind::Status => configured_when(repo, "color.status")
+            .or_else(|| configured_when(repo, "color.ui"))
+            .unwrap_or(ColorWhen::Auto),
+        ColorKind::Branch => configured_when(repo, "color.branch")
             .or_else(|| configured_when(repo, "color.ui"))
             .unwrap_or(ColorWhen::Auto),
         ColorKind::Interactive => configured_when(repo, "color.interactive")
