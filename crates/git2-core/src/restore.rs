@@ -83,6 +83,7 @@ pub(crate) fn plan_with_store(
     transaction::ensure_no_other_worktree_branch(
         &repo.layout(),
         repo.object_format(),
+        repo.ref_storage(),
         &plan.actions,
     )?;
     Ok(plan)

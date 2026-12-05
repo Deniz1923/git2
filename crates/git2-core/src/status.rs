@@ -929,7 +929,7 @@ fn submodule_head_oid(workdir: &Path, rela_path: &[u8]) -> std::io::Result<Optio
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     match storage {
         crate::recovery::RefStorage::Files => files_head_oid(&git_dir, &common_dir),
-        crate::recovery::RefStorage::Reftable => reftable_head_oid(&common_dir),
+        crate::recovery::RefStorage::Reftable => reftable_head_oid(&git_dir, &common_dir),
     }
 }
 
@@ -970,8 +970,8 @@ fn files_head_oid(git_dir: &Path, common_dir: &Path) -> std::io::Result<Option<G
     Ok(GitOid::from_hex(trimmed).ok())
 }
 
-fn reftable_head_oid(common_dir: &Path) -> std::io::Result<Option<GitOid>> {
-    let stack = crate::reftable::read_stack(common_dir)
+fn reftable_head_oid(git_dir: &Path, common_dir: &Path) -> std::io::Result<Option<GitOid>> {
+    let stack = crate::reftable::read_stack_scoped(git_dir, common_dir)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let Some(head) = crate::reftable::synthesize_head(&stack) else {
         return Ok(None);
