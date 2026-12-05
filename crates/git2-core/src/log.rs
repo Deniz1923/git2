@@ -51,11 +51,24 @@ impl Default for LogOptions {
     }
 }
 
+/// Reflog metadata attached to a commit while walking `--walk-reflogs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflogInfo {
+    /// Ref name exactly as selected for `%gD` and the built-in headers.
+    pub ref_name: BString,
+    /// Zero-based position in the log, newest first (`@{0}`).
+    pub index: usize,
+    /// Parsed reflog entry.
+    pub entry: crate::reflog::ReflogEntry,
+}
+
 /// One commit yielded by [`walk`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
     pub oid: GitOid,
     pub commit: Commit,
+    /// Reflog metadata when this commit came from a `-g` walk.
+    pub reflog: Option<ReflogInfo>,
 }
 
 impl LogEntry {
@@ -147,7 +160,11 @@ pub fn walk(repo: &LocalRepository, options: LogOptions) -> Result<Vec<LogEntry>
         }
         let commit = Commit::parse(&raw.data)?;
         current = commit.parents.first().copied();
-        entries.push(LogEntry { oid, commit });
+        entries.push(LogEntry {
+            oid,
+            commit,
+            reflog: None,
+        });
     }
     Ok(entries)
 }
@@ -231,10 +248,16 @@ pub struct LogQuery {
     pub date_order: bool,
     /// Keep all parents instead of simplifying TREESAME merges.
     pub full_history: bool,
+    /// Walk reflog entries (`-g`/`--walk-reflogs`) instead of commit parents.
+    pub walk_reflogs: bool,
+    /// Reflog-message regexes (AND with the other filter categories).
+    pub grep_reflog: Vec<String>,
     /// Commit layout.
     pub format: LogFormat,
     /// Date rendering.
     pub date: DateMode,
+    /// Whether `--date` was given explicitly, which makes `%gd` use a date selector.
+    pub date_explicit: bool,
     /// Abbreviation width for `%h`, `%p`, oneline hashes and merge headers.
     pub abbrev: usize,
     /// Print full hashes on the oneline header (`--no-abbrev-commit`).
@@ -297,8 +320,11 @@ impl Default for LogQuery {
             topo_order: false,
             date_order: false,
             full_history: false,
+            walk_reflogs: false,
+            grep_reflog: Vec::new(),
             format: LogFormat::Medium,
             date: DateMode::Default,
+            date_explicit: false,
             abbrev: 7,
             oneline_full: false,
             abbrev_header: false,
@@ -459,6 +485,9 @@ pub fn run<W: Write>(
     out: &mut W,
 ) -> Result<()> {
     validate_query(query)?;
+    if query.walk_reflogs {
+        return run_reflog_walk(repo, cwd, query, out);
+    }
     let specs = Pathspec::parse(repo.workdir(), cwd, &query.paths)?;
     let matcher = Matcher::new(query)?;
     let since = query.since.as_deref().map(parse_date).transpose()?;
@@ -480,11 +509,12 @@ pub fn run<W: Write>(
     let decorate_mode = resolve_decorate(repo, query)?;
     let decorations = Decorations::collect(repo, &mut reader, decorate_mode)?;
     let excludes = query_excludes(repo, &mut reader, query)?;
+    let (diff_options, attributes) = prepare_diff_session(repo, query)?;
     let mut engine = Engine {
-        repo,
         reader: &mut reader,
-        cwd,
         specs: &specs,
+        attributes,
+        diff_options,
         first_parent: query.first_parent,
         full_history: query.full_history,
         cache: HashMap::new(),
@@ -544,7 +574,262 @@ pub fn run_to_vec(repo: &LocalRepository, cwd: &Path, query: &LogQuery) -> Resul
     Ok(out)
 }
 
+struct ReflogSource {
+    ref_name: BString,
+    entries: Vec<crate::reflog::ReflogEntry>,
+    cursor: usize,
+}
+
+fn run_reflog_walk<W: Write>(
+    repo: &LocalRepository,
+    cwd: &Path,
+    query: &LogQuery,
+    out: &mut W,
+) -> Result<()> {
+    let specs = Pathspec::parse(repo.workdir(), cwd, &query.paths)?;
+    let matcher = Matcher::new(query)?;
+    let since = query.since.as_deref().map(parse_date).transpose()?;
+    let until = query.until.as_deref().map(parse_date).transpose()?;
+    let objects = ObjectStore::open(repo.git_dir())?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    let sources = collect_reflog_sources(repo, query, &mut reader)?;
+    if sources.is_empty() || query.max_count == Some(0) {
+        return Ok(());
+    }
+    let decorate_mode = resolve_decorate(repo, query)?;
+    let decorations = Decorations::collect(repo, &mut reader, decorate_mode)?;
+    let (diff_options, attributes) = prepare_diff_session(repo, query)?;
+    let mut engine = Engine {
+        reader: &mut reader,
+        specs: &specs,
+        attributes,
+        diff_options,
+        first_parent: query.first_parent,
+        full_history: query.full_history,
+        cache: HashMap::new(),
+        graph_parents: None,
+    };
+    let mut sources = sources;
+    let mut skipped = 0_usize;
+    let mut shown = 0_usize;
+    let mut rendered_any = false;
+    while let Some(source_index) = next_reflog_source(&sources) {
+        let source = &mut sources[source_index];
+        let index = source.cursor;
+        source.cursor += 1;
+        let reflog = source.entries[index].clone();
+        if since.is_some_and(|since| reflog.timestamp < since)
+            || until.is_some_and(|until| reflog.timestamp > until)
+        {
+            continue;
+        }
+        let Ok(commit) = engine.load(reflog.new_oid) else {
+            continue;
+        };
+        if !matcher.matches_reflog(&commit, &reflog.message)
+            || !engine.reflog_commit_touches_paths(&commit)?
+        {
+            continue;
+        }
+        if skipped < query.skip {
+            skipped += 1;
+            continue;
+        }
+        let entry = LogEntry {
+            oid: reflog.new_oid,
+            commit,
+            reflog: Some(ReflogInfo {
+                ref_name: source.ref_name.clone(),
+                index,
+                entry: reflog,
+            }),
+        };
+        write_one(
+            out,
+            &mut engine,
+            &entry,
+            query,
+            &decorations,
+            decorate_mode,
+            rendered_any,
+        )?;
+        rendered_any = true;
+        shown += 1;
+        if query.max_count.is_some_and(|limit| shown >= limit) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Pick the source with the newest remaining reflog entry, keeping the earliest source on ties
+/// like Git's `next_reflog_entry`.
+fn next_reflog_source(sources: &[ReflogSource]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (index, source) in sources.iter().enumerate() {
+        let Some(entry) = source.entries.get(source.cursor) else {
+            continue;
+        };
+        match best {
+            None => best = Some(index),
+            Some(current) => {
+                let current_time = sources[current].entries[sources[current].cursor].timestamp;
+                if entry.timestamp > current_time {
+                    best = Some(index);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn collect_reflog_sources(
+    repo: &LocalRepository,
+    query: &LogQuery,
+    reader: &mut BoundedReader,
+) -> Result<Vec<ReflogSource>> {
+    let mut sources = Vec::new();
+    let mut seen = HashSet::new();
+    for revision in &query.revisions {
+        reject_reflog_range(revision)?;
+        refs::resolve_revision_oid_with_reader(repo, reader, revision, true)?;
+        let (base, _selector) = split_reflog_revision(revision);
+        if let Some(source) = resolve_reflog_source(repo, &base)?
+            && seen.insert(source.ref_name.clone())
+        {
+            sources.push(source);
+        }
+    }
+    if !query.revisions.is_empty() {
+        return Ok(sources);
+    }
+    if query.selects_refs() {
+        let refs = refs::read_refs_with_prefix(repo, b"refs/")?;
+        for short in refs.keys() {
+            let mut full = b"refs/".to_vec();
+            full.extend_from_slice(short.as_slice());
+            let full = BString::from(full);
+            let selected = query.all
+                || (query.branches && full.starts_with(b"refs/heads/"))
+                || (query.tags && full.starts_with(b"refs/tags/"))
+                || (query.remotes && full.starts_with(b"refs/remotes/"));
+            if !selected || seen.contains(&full) {
+                continue;
+            }
+            let display = if query.all {
+                full.as_slice()
+            } else {
+                shorten_reflog_name(full.as_slice())
+            };
+            if let Some(source) = read_reflog_source(repo, full.as_slice(), display)? {
+                seen.insert(full);
+                sources.push(source);
+            }
+        }
+        if query.all
+            && let Some(source) = read_reflog_source(repo, b"HEAD", b"HEAD")?
+        {
+            sources.push(source);
+        }
+        return Ok(sources);
+    }
+    if let Some(source) = read_reflog_source(repo, b"HEAD", b"HEAD")? {
+        sources.push(source);
+    } else {
+        refs::resolve_revision_oid_with_reader(repo, reader, "HEAD", true)?;
+    }
+    Ok(sources)
+}
+
+fn split_reflog_revision(revision: &str) -> (String, Option<String>) {
+    let (base, selector) = match revision.find("@{") {
+        Some(at) => (&revision[..at], Some(revision[at + 2..].to_owned())),
+        None => (revision, None),
+    };
+    let base = if base.is_empty() || base == "@" {
+        "HEAD".to_owned()
+    } else {
+        base.to_owned()
+    };
+    (base, selector)
+}
+
+fn reject_reflog_range(revision: &str) -> Result<()> {
+    if let Some(position) = revision.find("..") {
+        let left = &revision[..position];
+        let left = if left.is_empty() {
+            revision[position..].trim_start_matches('.')
+        } else {
+            left
+        };
+        return Err(Error::UnsupportedRepository(format!(
+            "cannot walk reflogs for {left}"
+        )));
+    }
+    if let Some(name) = revision.strip_prefix('^') {
+        return Err(Error::UnsupportedRepository(format!(
+            "cannot walk reflogs for {name}"
+        )));
+    }
+    Ok(())
+}
+
+fn resolve_reflog_source(repo: &LocalRepository, base: &str) -> Result<Option<ReflogSource>> {
+    let mut candidates = Vec::new();
+    if base == "HEAD" {
+        candidates.push("HEAD".to_owned());
+    } else if base.starts_with("refs/") {
+        candidates.push(base.to_owned());
+    } else {
+        candidates.push(format!("refs/{base}"));
+        candidates.push(format!("refs/heads/{base}"));
+        candidates.push(format!("refs/tags/{base}"));
+        candidates.push(format!("refs/remotes/{base}"));
+    }
+    for candidate in candidates {
+        if let Some(source) = read_reflog_source(repo, candidate.as_bytes(), base.as_bytes())? {
+            return Ok(Some(source));
+        }
+    }
+    Ok(None)
+}
+
+fn read_reflog_source(
+    repo: &LocalRepository,
+    refname: &[u8],
+    display: &[u8],
+) -> Result<Option<ReflogSource>> {
+    let Some(entries) = crate::reflog::read_reflog(repo, refname)? else {
+        return Ok(None);
+    };
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ReflogSource {
+        ref_name: BString::from(display),
+        entries,
+        cursor: 0,
+    }))
+}
+
 fn validate_query(query: &LogQuery) -> Result<()> {
+    if !query.walk_reflogs && !query.grep_reflog.is_empty() {
+        return Err(Error::UnsupportedRepository(
+            "the option '--grep-reflog' requires '--walk-reflogs'".to_owned(),
+        ));
+    }
+    if query.walk_reflogs {
+        if query.reverse {
+            return Err(Error::UnsupportedRepository(
+                "options '--reverse' and '--walk-reflogs' cannot be used together".to_owned(),
+            ));
+        }
+        if query.graph || query.topo_order || query.date_order {
+            return Err(Error::UnsupportedRepository(
+                "cannot combine --walk-reflogs with history-limiting options".to_owned(),
+            ));
+        }
+    }
     if query.graph && query.reverse {
         return Err(Error::UnsupportedRepository(
             "options '--graph' and '--reverse' cannot be used together".to_owned(),
@@ -608,14 +893,28 @@ fn resolve_decorate(repo: &LocalRepository, query: &LogQuery) -> Result<Decorate
 }
 
 struct Engine<'a> {
-    repo: &'a LocalRepository,
     reader: &'a mut BoundedReader,
-    cwd: &'a Path,
     specs: &'a Pathspec,
+    attributes: diff::AttrResolver<'a>,
+    diff_options: DiffOptions<'a>,
     first_parent: bool,
     full_history: bool,
     cache: HashMap<GitOid, CacheEntry>,
     graph_parents: Option<HashMap<GitOid, Vec<GitOid>>>,
+}
+
+fn prepare_diff_session<'opt, 'repo>(
+    repo: &'repo LocalRepository,
+    query: &'opt LogQuery,
+) -> Result<(DiffOptions<'opt>, diff::AttrResolver<'repo>)> {
+    let requested = DiffOptions {
+        renames: query.renames,
+        rename_threshold: query.rename_threshold,
+        paths: &query.paths,
+        palette: query.palette.as_ref(),
+        ..DiffOptions::default()
+    };
+    diff::prepare_tree_diff(repo, &requested)
 }
 
 #[derive(Clone)]
@@ -721,6 +1020,22 @@ impl Engine<'_> {
         Ok(entries.is_empty())
     }
 
+    fn reflog_commit_touches_paths(&mut self, commit: &Commit) -> Result<bool> {
+        if self.specs.is_empty() {
+            return Ok(true);
+        }
+        match commit.parents.first() {
+            Some(parent) => {
+                let parent_tree = self.parent_tree(*parent)?;
+                if parent_tree == commit.tree {
+                    return Ok(false);
+                }
+                Ok(!self.tree_same(commit.tree, parent_tree)?)
+            }
+            None => Ok(!self.tree_same_empty(commit.tree)?),
+        }
+    }
+
     fn parent_tree_for_diff(&mut self, commit: &Commit) -> Result<GitOid> {
         match commit.parents.first() {
             Some(parent) => self.parent_tree(*parent),
@@ -754,14 +1069,17 @@ impl Engine<'_> {
             patch: false,
             format,
             stat_width: query.stat_width.saturating_sub(graph_width.unwrap_or(0)),
-            renames: query.renames,
-            rename_threshold: query.rename_threshold,
-            paths: &query.paths,
-            palette: query.palette.as_ref(),
-            ..DiffOptions::default()
+            ..self.diff_options
         };
         if names {
-            return diff::diff_trees_with_paths(self.repo, self.cwd, old_tree, commit.tree, &base);
+            return diff::diff_tree_pair_with_reader(
+                self.reader,
+                old_tree,
+                commit.tree,
+                self.specs,
+                &mut self.attributes,
+                &base,
+            );
         }
         let mut out = Vec::new();
         if query.stat && query.patch {
@@ -770,11 +1088,12 @@ impl Engine<'_> {
         }
         if query.stat {
             let options = DiffOptions { stat: true, ..base };
-            out.extend_from_slice(&diff::diff_trees_with_paths(
-                self.repo,
-                self.cwd,
+            out.extend_from_slice(&diff::diff_tree_pair_with_reader(
+                self.reader,
                 old_tree,
                 commit.tree,
+                self.specs,
+                &mut self.attributes,
                 &options,
             )?);
         }
@@ -783,8 +1102,14 @@ impl Engine<'_> {
                 patch: true,
                 ..base
             };
-            let patch =
-                diff::diff_trees_with_paths(self.repo, self.cwd, old_tree, commit.tree, &options)?;
+            let patch = diff::diff_tree_pair_with_reader(
+                self.reader,
+                old_tree,
+                commit.tree,
+                self.specs,
+                &mut self.attributes,
+                &options,
+            )?;
             if !out.is_empty() && !patch.is_empty() {
                 out.push(b'\n');
             }
@@ -851,6 +1176,7 @@ impl Engine<'_> {
             shown.push(LogEntry {
                 oid,
                 commit: entry.commit.clone(),
+                reflog: None,
             });
         }
         if query.graph {
@@ -1143,6 +1469,7 @@ struct Matcher {
     author: Vec<Regex>,
     committer: Vec<Regex>,
     grep: Vec<Regex>,
+    grep_reflog: Vec<Regex>,
     all_match: bool,
     merges: bool,
     no_merges: bool,
@@ -1169,10 +1496,25 @@ impl Matcher {
             author: compile(&query.author)?,
             committer: compile(&query.committer)?,
             grep: compile(&query.grep)?,
+            grep_reflog: compile(&query.grep_reflog)?,
             all_match: query.all_match,
             merges: query.merges,
             no_merges: query.no_merges,
         })
+    }
+
+    fn matches_reflog(&self, commit: &Commit, message: &[u8]) -> bool {
+        if !self.matches(commit) {
+            return false;
+        }
+        if self.grep_reflog.is_empty() {
+            return true;
+        }
+        if self.all_match {
+            self.grep_reflog.iter().all(|regex| regex.is_match(message))
+        } else {
+            self.grep_reflog.iter().any(|regex| regex.is_match(message))
+        }
     }
 
     fn matches(&self, commit: &Commit) -> bool {
@@ -1376,6 +1718,7 @@ fn stream_entries<W: Write>(
         let entry = LogEntry {
             oid,
             commit: entry.commit.clone(),
+            reflog: None,
         };
         write_one(
             out,
@@ -1583,7 +1926,7 @@ fn render_commit_parts(
             );
             append_paren_decoration(&mut out, decoration, query.palette.as_ref());
             out.push(b' ');
-            out.extend_from_slice(&subject(entry.commit.message.as_slice()));
+            append_oneline_tail(&mut out, entry, query);
             out.push(b'\n');
         }
         LogFormat::OnelinePretty => {
@@ -1599,11 +1942,12 @@ fn render_commit_parts(
             );
             append_paren_decoration(&mut out, decoration, query.palette.as_ref());
             out.push(b' ');
-            out.extend_from_slice(&subject(entry.commit.message.as_slice()));
+            append_oneline_tail(&mut out, entry, query);
             out.push(b'\n');
         }
         LogFormat::Short => {
             append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
+            append_reflog_lines(&mut out, entry, query);
             append_merge_line(&mut out, entry, query);
             out.extend_from_slice(b"Author: ");
             out.extend_from_slice(entry.commit.author.name.as_slice());
@@ -1614,6 +1958,7 @@ fn render_commit_parts(
         }
         LogFormat::Medium => {
             append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
+            append_reflog_lines(&mut out, entry, query);
             append_merge_line(&mut out, entry, query);
             out.extend_from_slice(b"Author: ");
             out.extend_from_slice(entry.commit.author.name.as_slice());
@@ -1626,6 +1971,7 @@ fn render_commit_parts(
         }
         LogFormat::Full => {
             append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
+            append_reflog_lines(&mut out, entry, query);
             append_merge_line(&mut out, entry, query);
             out.extend_from_slice(b"Author: ");
             append_identity(&mut out, &entry.commit.author);
@@ -1636,6 +1982,7 @@ fn render_commit_parts(
         }
         LogFormat::Fuller => {
             append_commit_line(&mut out, entry, query, decoration, query.palette.as_ref());
+            append_reflog_lines(&mut out, entry, query);
             append_merge_line(&mut out, entry, query);
             out.extend_from_slice(b"Author:     ");
             append_identity(&mut out, &entry.commit.author);
@@ -1657,6 +2004,7 @@ fn render_commit_parts(
                 &line,
             );
             out.push(b'\n');
+            append_reflog_lines(&mut out, entry, query);
             out.extend_from_slice(b"tree ");
             out.extend_from_slice(entry.commit.tree.to_hex().as_bytes());
             out.push(b'\n');
@@ -1733,6 +2081,67 @@ fn append_commit_line(
     append_colored(out, palette.map(|p| p.diff_commit.as_slice()), &line);
     append_paren_decoration(out, decoration, palette);
     out.push(b'\n');
+}
+
+fn append_oneline_tail(out: &mut Vec<u8>, entry: &LogEntry, query: &LogQuery) {
+    if let Some(reflog) = &entry.reflog {
+        out.extend_from_slice(&reflog_selector(reflog, query, false));
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(&reflog.entry.message);
+    } else {
+        out.extend_from_slice(&subject(entry.commit.message.as_slice()));
+    }
+}
+
+fn append_reflog_lines(out: &mut Vec<u8>, entry: &LogEntry, query: &LogQuery) {
+    let Some(reflog) = &entry.reflog else {
+        return;
+    };
+    out.extend_from_slice(b"Reflog: ");
+    out.extend_from_slice(&reflog_selector(reflog, query, false));
+    out.extend_from_slice(b" (");
+    out.extend_from_slice(&reflog.entry.name);
+    out.extend_from_slice(b" <");
+    out.extend_from_slice(&reflog.entry.email);
+    out.extend_from_slice(b">)\nReflog message: ");
+    out.extend_from_slice(&reflog.entry.message);
+    out.push(b'\n');
+}
+
+fn shorten_reflog_name(full: &[u8]) -> &[u8] {
+    full.strip_prefix(b"refs/heads/")
+        .or_else(|| full.strip_prefix(b"refs/tags/"))
+        .or_else(|| full.strip_prefix(b"refs/remotes/"))
+        .or_else(|| full.strip_prefix(b"refs/"))
+        .unwrap_or(full)
+}
+
+fn reflog_selector(reflog: &ReflogInfo, query: &LogQuery, shorten: bool) -> Vec<u8> {
+    let full: &[u8] = reflog.ref_name.as_slice();
+    let name: &[u8] = if shorten {
+        shorten_reflog_name(full)
+    } else {
+        full
+    };
+    let mut out = name.to_vec();
+    out.extend_from_slice(b"@{");
+    if query.date_explicit {
+        out.extend_from_slice(format_reflog_date(reflog, query.date).as_bytes());
+    } else {
+        out.extend_from_slice(reflog.index.to_string().as_bytes());
+    }
+    out.push(b'}');
+    out
+}
+
+fn format_reflog_date(reflog: &ReflogInfo, mode: DateMode) -> String {
+    let signature = Signature {
+        name: reflog.entry.name.clone(),
+        email: reflog.entry.email.clone(),
+        timestamp: reflog.entry.timestamp,
+        timezone_offset_minutes: reflog.entry.timezone_offset_minutes,
+    };
+    format_date(&signature, mode)
 }
 
 fn append_merge_line(out: &mut Vec<u8>, entry: &LogEntry, query: &LogQuery) {
@@ -2201,6 +2610,46 @@ fn expand_template(
                     _ => {
                         out.push(b'%');
                         out.push(b'c');
+                        index -= 1;
+                    }
+                }
+            }
+            b'g' => {
+                index += 1;
+                match bytes.get(index - 1).copied() {
+                    Some(b'd') => {
+                        if let Some(reflog) = &entry.reflog {
+                            out.extend_from_slice(&reflog_selector(reflog, query, true));
+                        }
+                    }
+                    Some(b'D') => {
+                        if let Some(reflog) = &entry.reflog {
+                            out.extend_from_slice(&reflog_selector(reflog, query, false));
+                        }
+                    }
+                    Some(b's') => {
+                        if let Some(reflog) = &entry.reflog {
+                            out.extend_from_slice(&reflog.entry.message);
+                        }
+                    }
+                    Some(b'n') => {
+                        if let Some(reflog) = &entry.reflog {
+                            out.extend_from_slice(&reflog.entry.name);
+                        }
+                    }
+                    Some(b'e') => {
+                        if let Some(reflog) = &entry.reflog {
+                            out.extend_from_slice(&reflog.entry.email);
+                        }
+                    }
+                    Some(b't') => {
+                        if let Some(reflog) = &entry.reflog {
+                            out.extend_from_slice(reflog.entry.timestamp.to_string().as_bytes());
+                        }
+                    }
+                    _ => {
+                        out.push(b'%');
+                        out.push(b'g');
                         index -= 1;
                     }
                 }

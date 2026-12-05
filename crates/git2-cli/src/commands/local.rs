@@ -1102,7 +1102,12 @@ pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
     } else {
         LogFormat::Medium
     };
-    let date = parse_date_mode(&args.date)?;
+    let date = args
+        .date
+        .as_deref()
+        .map(parse_date_mode)
+        .transpose()?
+        .unwrap_or(DateMode::Default);
     let decorate = if args.no_decorate {
         Decorate::None
     } else if let Some(raw) = args.decorate.as_deref() {
@@ -1140,8 +1145,11 @@ pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
         topo_order: args.topo_order,
         date_order: args.date_order,
         full_history: args.full_history,
+        walk_reflogs: args.walk_reflogs,
+        grep_reflog: args.grep_reflog.clone(),
         format,
         date,
+        date_explicit: args.date.is_some(),
         abbrev: args.abbrev.unwrap_or(7),
         oneline_full: args.no_abbrev_commit,
         abbrev_header: args.abbrev_commit,
