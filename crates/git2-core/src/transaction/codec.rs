@@ -617,13 +617,25 @@ fn validate_pseudo_file_name(name: &[u8]) -> Result<()> {
 
 /// Report whether a recorded command's first word is `kind`.
 ///
-/// A conflicted `pull` stops inside a merge or a rebase, so those commands also own its record.
+/// A conflicted `pull` stops inside the merge or rebase selected on its command line, so only the
+/// matching continuation owns its record.
 pub(crate) fn command_matches_kind(command: &[u8], kind: &[u8]) -> bool {
-    let word = command
-        .split(|byte| *byte == b' ')
-        .next()
-        .unwrap_or(command);
-    !kind.is_empty() && (word == kind || (word == b"pull" && matches!(kind, b"merge" | b"rebase")))
+    let mut words = command.split(|byte| *byte == b' ');
+    let word = words.next().unwrap_or(command);
+    if kind.is_empty() {
+        return false;
+    }
+    if word == kind {
+        return true;
+    }
+    if word != b"pull" {
+        return false;
+    }
+    match kind {
+        b"rebase" => words.any(|token| token == b"--rebase" || token.starts_with(b"--rebase=")),
+        b"merge" => words.any(|token| token == b"--no-rebase"),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

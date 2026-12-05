@@ -24,6 +24,13 @@ use crate::statcache::StatCache;
 use crate::store::{BoundedReader, ObjectStore};
 use crate::{Error, PendingDetails, Result};
 
+/// Raw index bytes plus decoded and sparse-expanded index states.
+type CaptureIndex = (
+    Option<Vec<u8>>,
+    Option<gix::index::State>,
+    Option<gix::index::State>,
+);
+
 /// Safety limits persisted when adopting an existing repository.
 pub type AdoptOptions = CapturePolicy;
 
@@ -1233,25 +1240,14 @@ impl LocalRepository {
         ))
     }
 
-    fn capture_draft_once(
-        &self,
-        options: AdoptOptions,
-        sink: CaptureSink<'_>,
-        after_capture: impl FnOnce(),
-    ) -> Result<Option<ViewDraft>> {
+    /// Decode the live index and expand a sparse index to concrete worktree paths.
+    fn capture_index(&self) -> Result<CaptureIndex> {
         let metadata = self.meta_root()?;
-        let head = self.logical_head_bytes()?.to_vec();
-        let refs = capture_refs(&self.layout(), self.ref_storage)?;
         let index_bytes = read_metadata(&metadata, b"index", MAX_CAS_BYTES)?;
         let index = index_bytes
             .as_deref()
             .map(|bytes| decode_index_in(bytes, self.format))
             .transpose()?;
-        // Validate the same semantics that discovery checked, so the raw bytes about to
-        // be persisted can only carry modeled index states even if Git changed them
-        // after discovery. Roots are computed from the raw index so sparse-directory
-        // trees (and their descendants) are retained with the view.
-        let roots = retention::roots(&head, &refs, index.as_ref(), self.format)?;
         let expanded = index
             .as_ref()
             .filter(|index| index.is_sparse())
@@ -1261,6 +1257,75 @@ impl LocalRepository {
                 expand_sparse_index(&mut reader, index)
             })
             .transpose()?;
+        Ok((index_bytes, index, expanded))
+    }
+
+    /// Capture the eligible live worktree files without needing a valid persisted view.
+    ///
+    /// This tolerates an in-progress operation and a resolve-undo index, which a full capture
+    /// refuses while a conflict is being resolved.
+    pub(crate) fn capture_live_files_readonly(
+        &self,
+        options: AdoptOptions,
+    ) -> Result<Vec<FileRecord>> {
+        let (_, index, expanded) = self.capture_index()?;
+        let expanded_index = expanded.as_ref().or(index.as_ref());
+        let mut tracked_paths = BTreeSet::<Vec<u8>>::new();
+        if let Some(index) = expanded_index {
+            for entry in index.entries() {
+                tracked_paths.insert(entry.path(index).to_vec());
+            }
+        }
+        let untracked = self.untracked_paths(expanded_index)?;
+        let mut paths = tracked_paths.clone();
+        paths.extend(untracked);
+        let (files, _, _) =
+            self.capture_files(&paths, &tracked_paths, options, CaptureSink::Hash)?;
+        Ok(files
+            .into_iter()
+            .map(|file| FileRecord {
+                path: file.path,
+                kind: file.kind,
+                content: file.content,
+            })
+            .collect())
+    }
+
+    /// Check that every eligible live worktree entry can be captured.
+    ///
+    /// Unlike a full capture this tolerates a resolve-undo index (Git removes it while
+    /// completing a merge), but still refuses nested repositories, special files, and
+    /// oversized entries before a delegated commit runs.
+    pub(crate) fn ensure_worktree_capturable(&self, options: AdoptOptions) -> Result<()> {
+        let (_, index, expanded) = self.capture_index()?;
+        let expanded_index = expanded.as_ref().or(index.as_ref());
+        let mut tracked_paths = BTreeSet::<Vec<u8>>::new();
+        if let Some(index) = expanded_index {
+            for entry in index.entries() {
+                tracked_paths.insert(entry.path(index).to_vec());
+            }
+        }
+        let untracked = self.untracked_paths(expanded_index)?;
+        let mut paths = tracked_paths.clone();
+        paths.extend(untracked);
+        self.capture_files(&paths, &tracked_paths, options, CaptureSink::Validate)?;
+        Ok(())
+    }
+
+    fn capture_draft_once(
+        &self,
+        options: AdoptOptions,
+        sink: CaptureSink<'_>,
+        after_capture: impl FnOnce(),
+    ) -> Result<Option<ViewDraft>> {
+        let head = self.logical_head_bytes()?.to_vec();
+        let refs = capture_refs(&self.layout(), self.ref_storage)?;
+        let (index_bytes, index, expanded) = self.capture_index()?;
+        // Validate the same semantics that discovery checked, so the raw bytes about to
+        // be persisted can only carry modeled index states even if Git changed them
+        // after discovery. Roots are computed from the raw index so sparse-directory
+        // trees (and their descendants) are retained with the view.
+        let roots = retention::roots(&head, &refs, index.as_ref(), self.format)?;
         let expanded_index = expanded.as_ref().or(index.as_ref());
 
         let mut tracked_paths = BTreeSet::<Vec<u8>>::new();
@@ -1492,6 +1557,19 @@ impl LocalRepository {
 }
 
 impl ReadOnlyRepository {
+    /// Capture the live worktree files without requiring an uninterrupted operation.
+    pub(crate) fn capture_live_files_readonly(
+        &self,
+        policy: AdoptOptions,
+    ) -> Result<Vec<FileRecord>> {
+        self.repo.capture_live_files_readonly(policy)
+    }
+
+    /// Check the live worktree without requiring an uninterrupted operation.
+    pub(crate) fn ensure_worktree_capturable(&self, policy: AdoptOptions) -> Result<()> {
+        self.repo.ensure_worktree_capturable(policy)
+    }
+
     /// Return this repository's Git object format.
     #[must_use]
     pub fn object_format(&self) -> ObjectFormat {
