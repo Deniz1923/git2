@@ -27,10 +27,10 @@ The repository and status modules intentionally use Unix byte-path and permissio
 | Separate Git directory or metadata outside `.git` | Supported | `gitdir:` files and `git init --separate-git-dir` resolve the worktree git dir and common dir |
 | Alternate object databases | Refused | Borrowed objects cannot be vouched for locally |
 | Shallow clones | Refused | `shallow` file detected; borrowed history breaks complete capture |
-| Reftable reference storage | Refused | Only file-backed loose and packed refs are captured |
+| Reftable reference storage (`extensions.refStorage = reftable`) | Supported (SHA-1 and SHA-256); linked worktrees of a reftable repository are refused | Views store files-shaped ref records in a v4 view that records the backend; ref and reflog writes append reftable tables under `tables.list.lock`, and git2 compacts the stack geometrically after its own writes. Restoring a view across `git refs migrate` is refused |
 | Split index | Refused at discovery and again at capture | The raw top-level index is not self-contained; the `link` extension is refused |
 | Sparse checkout with a regular index | Supported (cone and non-cone) | Skip-worktree entries stay absent and keep their flags; `.gitmodules`-style tracked content is ordinary |
-| Sparse index (`index.sparse=true`, `sdir` entries) | Refused | `sparse indexes are not supported; use \`git sparse-checkout set --no-sparse-index\`` |
+| Sparse index (`index.sparse=true`, `sdir` entries) | Supported in cone mode; non-cone sparse indexes are refused | Raw index bytes are captured unchanged; commands work on an expanded index and git2 collapses it again on write. Trees named by `sdir` entries are retained with the view |
 | Partial/promisor clone | Refused when promisor packs, `remote.*.promisor`, or `extensions.partialClone` are detected | Retention requires every reachable object to be present locally |
 | Submodules/gitlinks | Supported as opaque pinned pointers | Index/tree `160000` entries retain no submodule objects; recovery views never read or restore submodule worktrees |
 | Submodule management (`git2 submodule`) | Supported for `status`/`summary`/`init`/`sync`/`add`/`update` (delegated) | Superproject mutations are journaled; nested repository contents stay outside views. `foreach`, `deinit`, and `absorbgitdirs` are refused |

@@ -51,6 +51,7 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D043 | Interactive patch selection inside one journaled operation | Accepted |
 | D044 | Submodule and interactive-rebase recovery boundaries | Accepted |
 | D045 | Recorded created paths, rescue views, and refusal-first rollback | Accepted |
+| D046 | Reftable through files-shaped views; sparse indexes expanded on read and collapsed on write | Accepted |
 
 ## D001 — ordinary Git remains the repository format
 
@@ -424,11 +425,19 @@ Implement `rebase -i` as delegated Git with the user's normal sequence/editor pr
 
 **Consequences:** A crash rollback is itself recoverable and no longer silently discards the interrupted state. Created-path removal cannot delete nested history, and the command prints the rescue view and restore command. Refusal errors name the obstacle so the operator can resolve it and retry rather than bypassing safety.
 
+## D046 — reftable through files-shaped views; sparse indexes expanded on read and collapsed on write
+
+**Context:** M26 removes two refusals. Every git2 component models refs as files (loose ref bytes, `packed-refs`, `logs/`) and works on captured views; `gix` cannot read reftable. Index-based commands expect one entry per file, but a sparse index stores whole directories as `sdir` entries.
+
+**Decision:** Keep views files-shaped and translate only at the live boundaries. Capture synthesizes loose-ref records, HEAD, and the `logs/refs/stash` record from the reftable stack; journal metadata actions read and write the same logical bytes through the stack, so crash resume keeps its rule (logical value equals target: done; equals `expected_before`: apply; otherwise divergence). Each action appends one table under `tables.list.lock`; after a successful append git2 compacts the stack geometrically, skipping silently when Git holds the lock. A reftable view uses view record v4, which records the backend, and restoring across backends is refused. For sparse indexes, capture stores the raw index bytes; one shared helper expands `sdir` entries into skip-worktree file entries for commands, and writes collapse directories outside the cone back into `sdir` entries when `index.sparse = true` (mirroring Git's `ensure_full_index` / `convert_to_sparse`). Trees named by `sdir` entries are retained with the view.
+
+**Consequences:** The rest of git2 is unchanged and both features share the existing proofs. Linked worktrees of reftable repositories, non-cone sparse indexes, and submodule dirty-state in reftable `status` stay unsupported. Git's cache-tree extension is not written, so Git rebuilds it.
+
 ## Open decisions
 
-Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling), and D042–D045 (color/pager, interactive patch mode, submodule/`rebase -i` boundaries, and created-path/rescue rollback). Remaining decisions for upcoming milestones:
+Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling), D042–D045 (color/pager, interactive patch mode, submodule/`rebase -i` boundaries, and created-path/rescue rollback), and D046 (reftable and sparse indexes). Remaining decisions for upcoming milestones:
 
-- additive format-4 recovery-view representation for reftable refs, sparse indexes, shallow boundaries, and external clean/smudge filters / Git LFS (`v0.7` M26–M27);
+- additive format-4 recovery-view representation for shallow boundaries and external clean/smudge filters / Git LFS (`v0.7` M27);
 - packed/delta sidecar storage format, verified `git2 sidecar migrate` (format `4 -> 5`), undo-safe `.git/` repacking, and `fsmonitor` / opt-in `watch` boundaries (`v0.7` M28–M29);
 - native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M30–M32);
 - isolated `git2-kernel` verified subcrate boundary (D005) for Verus/Kani (`v0.9` M34);

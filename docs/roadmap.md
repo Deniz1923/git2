@@ -1,9 +1,9 @@
 # Roadmap
 
-Last reconciled with `main`: 2026-12-04.
+Last reconciled with `main`: 2026-12-05.
 
 > [!WARNING]
-> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–25** (`v0.2`–`v0.6`) are complete. Milestones **26–37** (`v0.7`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
+> `git2` is currently at `0.1.0-alpha.1` (`publish = false`, **experimental and not safe for important repositories**). **v0.1 (Milestones 0–10)** and Milestones **11–26** (`v0.2`–`v0.6`, and M26 of `v0.7`) are complete. Milestones **27–37** (`v0.7`–`v1.1+`) remain Planned or Future. The experimental warning stays in place until every **v1.0** gate passes.
 
 ## How to read this roadmap
 
@@ -330,14 +330,14 @@ Eliminate common real-world repository refusals in [compatibility.md](compatibil
 
 ### Milestone 26 — Reftable Backend & Sparse Indexes
 
-**Status: Future**
+**Status: Delivered (2026-12-05)**
 
 - **Deliverables:**
-  - **Reftable reference storage (`extensions.refStorage = reftable`):** capture, verify, and transactionally restore reftable ref state alongside reflog integration and additive format-4 versioned view records, matching Git's ref visibility and locking semantics.
-  - **Sparse indexes (`index.sparse = true`, `sdir` entries):** decode, semantically validate, retain reachable tree objects for collapsed sparse directory entries, and restore sparse indexes cleanly in `status`, `add`, `commit`, `switch`, `restore`, `stash`, and `undo`.
-  - Extend M22's TLA+ transaction specs and `cargo-fuzz` targets to cover reftable and sparse-index codecs.
+  - **Reftable reference storage (`extensions.refStorage = reftable`):** capture, verify, and transactionally restore reftable ref state alongside reflog integration and additive format-4 versioned view records, matching Git's ref visibility and locking semantics. **Delivered:** git2 reads and writes the stack natively, compacts it after its own writes, and refuses linked worktrees of reftable repositories.
+  - **Sparse indexes (`index.sparse = true`, `sdir` entries):** decode, semantically validate, retain reachable tree objects for collapsed sparse directory entries, and restore sparse indexes cleanly in `status`, `add`, `commit`, `switch`, `restore`, `stash`, and `undo`. **Delivered** in cone mode; non-cone sparse indexes stay refused.
+  - Extend M22's TLA+ transaction specs and `cargo-fuzz` targets to cover reftable and sparse-index codecs. **Delivered:** `ReftableStack.tla`, `SparseTreeRetention.tla`, and the `fuzz_reftable` / `fuzz_sparse_index` targets.
 - **Exit criteria:**
-  - Full adoption, status, staging, commit, branch/switch, undo/redo, GC, fuzzing, and child-process crash-recovery suites pass on both reftable and sparse-index repositories (SHA-1 and SHA-256), verified with `git fsck --full --strict`.
+  - Full adoption, status, staging, commit, branch/switch, undo/redo, GC, fuzzing, and child-process crash-recovery suites pass on both reftable and sparse-index repositories (SHA-1 and SHA-256), verified with `git fsck --full --strict`. **Met**, with one exception inherited from Git: right after `git add`, Git 2.56's own sparse index can fail `fsck --strict` on cache-tree trees, so sparse-index tests run `fsck` after the next commit.
 
 ### Milestone 27 — Shallow Clones & Safe External Filters / Git LFS
 

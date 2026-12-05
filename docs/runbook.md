@@ -9,8 +9,8 @@
 
 Before any mutation, `git2` validates supported repository invariants and **refuses before touching Git state or creating pending records** when it sees:
 
-- bare repositories, symlinked or unrecognized `.git` entries, shallow clones, partial/promisor clones, reftable refs, alternate object stores, or mixed-hash repositories (`extensions.compatObjectFormat`);
-- split indexes, sparse indexes (`index.sparse=true` / `sdir` entries), resolve-undo (`REUC`) index extensions, unresolved merge conflicts, or in-progress `MERGE_HEAD` / `rebase-*` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `sequencer`. A `BISECT_*` session is supported: `git2 bisect` snapshots it and native commands keep running;
+- bare repositories, symlinked or unrecognized `.git` entries, shallow clones, partial/promisor clones, linked worktrees of a reftable repository, alternate object stores, or mixed-hash repositories (`extensions.compatObjectFormat`);
+- split indexes, non-cone sparse indexes, resolve-undo (`REUC`) index extensions, unresolved merge conflicts, or in-progress `MERGE_HEAD` / `rebase-*` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `sequencer`. A `BISECT_*` session is supported: `git2 bisect` snapshots it and native commands keep running;
 - a branch checked out in another worktree that the planned mutation would move or delete;
 - nested or uninitialized submodules under the worktree; index/tree gitlinks themselves are supported as opaque pinned pointers, and sparse checkouts with a regular index work in cone and non-cone mode. `git2 submodule add`/`update` additionally refuse an existing worktree target or module directory (`--force` reuses the module directory), `ext::` URLs, and dirty targeted submodules before running Git;
 - active external `filter=` clean/smudge/process drivers (`git2 add`, `git2 reset --hard`) or non-UTF-8 `working-tree-encoding`;

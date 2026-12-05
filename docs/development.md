@@ -96,7 +96,7 @@ git --version
 │   │       ├── fixtures/
 │   │       └── integration/
 │   │           ├── main.rs
-│   │           └── ... (45 test modules in one harness binary)
+│   │           └── ... (48 test modules in one harness binary)
 │   └── git2-cli/
 │       ├── src/
 │       │   ├── main.rs
@@ -117,7 +117,7 @@ git --version
 │       └── tests/
 │           └── integration/
 │               ├── main.rs
-│               └── ... (45 test modules in one harness binary)
+│               └── ... (50 test modules in one harness binary)
 ├── docs/
 ├── fuzz/
 │   ├── Cargo.toml
@@ -381,6 +381,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `stash.rs`: Git-byte-identical stash commits/reflogs, three-way apply, drop/pop rewrites, malformed-log and conflict refusals, undo, submodule/sparse/linked-worktree behavior, and failpoints.
   - `scan_concurrency.rs`: warm-cache reads, racy-clean/coarse-timestamp re-hashing, corrupt-cache rebuild, config opt-out, byte-unsafe paths, foreign-lock refusals, touched-path rechecks, and concurrent ordinary-Git stress.
   - `linked_worktrees.rs`: `.git`-file/common-dir discovery, per-worktree sidecars, shared-ref routing, checked-out-elsewhere refusals, separate Git dirs, and crash matrices.
+  - `reftable.rs`, `sparse_index.rs`: reftable codec parity with Git (multi-block, SHA-256, compaction, corruption) and sparse-index expansion/collapse/retention.
   - `submodules_sparse.rs`: gitlink adoption/status/add/commit/diff/switch/reset/clean/undo, sparse cone/non-cone policy, retention survival, and failpoints.
   - `submodule.rs`: delegated `submodule add`/`update` refusal-before-mutation (dirty targets, `ext::` URLs), superproject recovery/undo, and kept nested module history.
   - `sha256.rs`: 32-byte OIDs, twin-repo differential parity, golden v3 view fixtures and corruption refusals, compat-format refusal, and retained-object rehydration.
@@ -392,6 +393,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
   - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.
   - `init_cli.rs`, `rm_cli.rs`, `mv_cli.rs`, `checkout_cli.rs`, `global_options_cli.rs`, `editor_cli.rs`, `range_diff_cli.rs`, `plumbing_cli.rs`, `patches_cli.rs`, `worktree_cli.rs`, `bisect_cli.rs`, `completion_cli.rs`: native init/rm/mv, strict checkout shims/refusals, global/environment context and alias policy, editor commit/amend/tag, range-diff `--op`, plumbing refusals, patch/worktree/bisect lifecycles, and completion/manpage output.
+  - `reftable_cli.rs`, `sparse_index_cli.rs`, `conflict_review_cli.rs`, `conflict_lifecycle_cli.rs`: reftable workflows (status, commit, branch/tag/switch, reset/stash/gc/undo, delegated merge/rebase, crash recovery, compaction) and sparse-index workflows checked against Git, plus regression tests from the conflict-support review rounds.
   - `color_pager_cli.rs`, `conflict_cli.rs`, `log_rich_cli.rs`, `patch_mode_cli.rs`, `rebase_interactive_cli.rs`, `submodule_cli.rs`: byte-identical color/pager behavior and quiet pipe exits, rich `log` CLI parity, scripted `add -p`/`restore -p`, interactive rebase editor/stops/recovery, and submodule status/add/update/undo flows.
   - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`, `surgical_view_cli.rs`, `json_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, SHA-256 64-hex output with failpoint recovery, Milestone 20 surgical recovery/`verify`/`sidecar` workflows, and Milestone 21 `--json`/tags/structured exit codes (`0`–`6`).
   - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `init`, `rm`, `mv`, `checkout`, pathspecs, `add -p`/`restore -p`, rich `log`, `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, surgical `restore --view -- <path>`, `verify`, `sidecar export`/`import`, `clean`, `stash`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
@@ -424,7 +426,7 @@ Environment-dependent tests:
 6. `cargo build --release --workspace`;
 7. `GIT2_BIN="$PWD/target/release/git2" bash scripts/demo.sh`.
 
-A parallel `tla` job downloads pinned `tla2tools.jar` `v1.7.4` (verified against its SHA-256 checksum inside `scripts/verify-tla.sh`) and runs TLC across all 4 protocol specifications (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`) plus runtime trace validation (`PendingTransactionTrace`). A parallel `fuzz-smoke` job runs `codec_fuzz_smoke`, and `audit` runs `rustsec/audit-check@v2` against `Cargo.lock` to flag RustSec security advisories automatically.
+A parallel `tla` job downloads pinned `tla2tools.jar` `v1.7.4` (verified against its SHA-256 checksum inside `scripts/verify-tla.sh`) and runs TLC across all 6 protocol specifications (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`, `ReftableStack`, `SparseTreeRetention`) plus runtime trace validation (`PendingTransactionTrace`). A parallel `fuzz-smoke` job runs `codec_fuzz_smoke`, and `audit` runs `rustsec/audit-check@v2` against `Cargo.lock` to flag RustSec security advisories automatically.
 
 The [Codec fuzzing workflow](../.github/workflows/fuzz.yml) runs daily and on manual dispatch. It uses nightly Rust and a pinned `cargo-fuzz` version to build and run each target for 30 seconds, with a five-second timeout per input.
 
