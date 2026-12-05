@@ -944,21 +944,20 @@ fn other_worktree_head_sources(repo: &LocalRepository) -> Result<Vec<ReflogSourc
     {
         sources.push(source);
     }
-    let root = crate::paths::CheckedRoot::open(common)?;
-    let entries = match root.list_dir_entries(b"worktrees") {
+    // Git lists worktrees in raw directory order (`get_worktrees` does not sort), so read the
+    // directory unsorted instead of through the sorting `list_dir_entries`.
+    let entries = match std::fs::read_dir(common.join("worktrees")) {
         Ok(entries) => entries,
-        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(sources);
-        }
-        Err(error) => return Err(error),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(sources),
+        Err(error) => return Err(error.into()),
     };
-    let mut names: Vec<_> = entries
-        .into_iter()
-        .filter(|(_, kind)| *kind == crate::paths::PathEntryKind::Directory)
-        .map(|(name, _)| name)
-        .collect();
-    // Git walks worktrees newest first; temp-dir names are created in increasing order.
-    names.sort_by(|left, right| right.cmp(left));
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            names.push(BString::from(entry.file_name().as_bytes()));
+        }
+    }
     for name in names {
         let directory = common
             .join("worktrees")
