@@ -77,6 +77,8 @@ mod scan_concurrency_cli;
 #[cfg(unix)]
 mod sha256_cli;
 #[cfg(unix)]
+mod show_branch_submodule_cli;
+#[cfg(unix)]
 mod signing_cli;
 #[cfg(unix)]
 mod sparse_index_cli;
@@ -84,6 +86,8 @@ mod sparse_index_cli;
 mod stage_cli;
 #[cfg(unix)]
 mod stash_cli;
+#[cfg(unix)]
+mod status_formats_cli;
 #[cfg(unix)]
 mod status_renames_cli;
 #[cfg(unix)]

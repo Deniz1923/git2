@@ -4,9 +4,13 @@
 //! parent. Annotated tags print their own header and message before recursing into the target,
 //! trees list immediate entries, and blobs print raw payload bytes.
 
+use std::ffi::OsString;
+use std::path::Path;
+
 use crate::diff::{self, DiffOptions, EMPTY_TREE};
 use crate::log::format_git_date;
 use crate::object::{Commit, GitOid, ObjectKind, Tag, Tree};
+use crate::pathspec::Pathspec;
 use crate::refs;
 use crate::repository::LocalRepository;
 use crate::retention::MAX_OBJECT_BYTES;
@@ -31,6 +35,8 @@ pub struct ShowOptions<'a> {
     pub no_patch: bool,
     /// Force the default dense combined diff for merges (`--cc`).
     pub cc: bool,
+    /// CWD-relative Git pathspecs limiting commit patches and summaries.
+    pub paths: &'a [OsString],
     /// Diff rendering options (format, stat, renames, context, ...).
     pub diff: DiffOptions<'a>,
 }
@@ -58,9 +64,26 @@ pub fn show_with(
     object: Option<&str>,
     options: &ShowOptions<'_>,
 ) -> Result<Vec<u8>> {
+    show_with_paths(repo, repo.workdir(), object, options)
+}
+
+/// Inspect an object, limiting commit patches and summaries to `options.paths`.
+///
+/// `cwd` resolves relative pathspecs exactly like `git2 diff` and `git2 log`.
+///
+/// # Errors
+///
+/// Returns the same errors as [`show`], plus invalid pathspecs.
+pub fn show_with_paths(
+    repo: &LocalRepository,
+    cwd: &Path,
+    object: Option<&str>,
+    options: &ShowOptions<'_>,
+) -> Result<Vec<u8>> {
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
     let mut out = Vec::new();
+    let specs = Pathspec::parse(repo.workdir(), cwd, options.paths)?;
 
     let (oid, label) = match object {
         Some(rev) => (
@@ -84,7 +107,13 @@ pub fn show_with(
             }
             ObjectKind::Commit => {
                 let commit = Commit::parse(&raw.data)?;
-                format_commit(repo, current, &commit, options, &mut out)?;
+                if !commit_touches_paths(repo, &commit, options, &specs)? {
+                    if out.ends_with(b"\n\n") {
+                        out.pop();
+                    }
+                    return Ok(out);
+                }
+                format_commit(repo, current, &commit, options, &specs, &mut out)?;
                 if options.no_patch && out.ends_with(b"\n\n") {
                     out.pop();
                 }
@@ -166,11 +195,65 @@ fn format_tag(
     }
 }
 
+/// Git suppresses the whole `show` output when a pathspec matches no changed path.
+fn commit_touches_paths(
+    repo: &LocalRepository,
+    commit: &Commit,
+    options: &ShowOptions<'_>,
+    specs: &Pathspec,
+) -> Result<bool> {
+    if options.paths.is_empty() {
+        return Ok(true);
+    }
+    let probe = DiffOptions {
+        stat: false,
+        format: crate::diff::DiffFormat::NameOnly,
+        patch: false,
+        summary: false,
+        shortstat: false,
+        renames: crate::diff::RewriteMode::Off,
+        ..options.diff
+    };
+    if options.separate && commit.parents.len() > 1 {
+        for parent in &commit.parents {
+            let parent_tree = parent_tree(repo, *parent)?;
+            let output =
+                diff::diff_trees_with_specs(repo, parent_tree, commit.tree, &probe, specs)?;
+            if !output.is_empty() {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if commit.parents.len() > 1 && !options.first_parent {
+        let mut parent_trees = Vec::with_capacity(commit.parents.len());
+        for parent in &commit.parents {
+            parent_trees.push(parent_tree(repo, *parent)?);
+        }
+        let output = diff::diff_trees_combined_names_with_specs(
+            repo,
+            &parent_trees,
+            commit.tree,
+            false,
+            &probe,
+            specs,
+        )?;
+        return Ok(!output.is_empty());
+    }
+    let parent_tree = match commit.parents.first() {
+        Some(parent) => parent_tree(repo, *parent)?,
+        None => GitOid::from_hex(EMPTY_TREE.as_bytes())?,
+    };
+    let output = diff::diff_trees_with_specs(repo, parent_tree, commit.tree, &probe, specs)?;
+    Ok(!output.is_empty())
+}
+
 fn format_commit(
     repo: &LocalRepository,
     oid: GitOid,
     commit: &Commit,
     options: &ShowOptions<'_>,
+    specs: &Pathspec,
     out: &mut Vec<u8>,
 ) -> Result<()> {
     if options.separate && commit.parents.len() > 1 {
@@ -181,11 +264,12 @@ fn format_commit(
             append_commit_header(out, oid, commit, Some(*parent), options);
             if !options.no_patch {
                 let parent_tree = parent_tree(repo, *parent)?;
-                out.extend_from_slice(&diff::diff_trees_with(
+                out.extend_from_slice(&diff::diff_trees_with_specs(
                     repo,
                     parent_tree,
                     commit.tree,
                     &options.diff,
+                    specs,
                 )?);
             }
         }
@@ -205,20 +289,23 @@ fn format_commit(
             options.diff.format,
             crate::diff::DiffFormat::NameOnly | crate::diff::DiffFormat::NameStatus
         ) {
-            out.extend_from_slice(&diff::diff_trees_combined_names(
+            out.extend_from_slice(&diff::diff_trees_combined_names_with_specs(
                 repo,
                 &parent_trees,
                 commit.tree,
                 options.diff.format == crate::diff::DiffFormat::NameStatus,
+                &options.diff,
+                specs,
             )?);
             return Ok(());
         }
         if options.cc || wants_combined(&options.diff) {
-            out.extend_from_slice(&diff::diff_trees_combined(
+            out.extend_from_slice(&diff::diff_trees_combined_with_specs(
                 repo,
                 &parent_trees,
                 commit.tree,
                 &options.diff,
+                specs,
             )?);
             return Ok(());
         }
@@ -226,22 +313,24 @@ fn format_commit(
             .first()
             .copied()
             .ok_or_else(|| Error::UnsupportedRepository("merge has no parents".to_owned()))?;
-        out.extend_from_slice(&diff::diff_trees_with(
+        out.extend_from_slice(&diff::diff_trees_with_specs(
             repo,
             parent_tree,
             commit.tree,
             &options.diff,
+            specs,
         )?);
     } else {
         let parent_tree = match commit.parents.first() {
             Some(parent) => parent_tree(repo, *parent)?,
             None => GitOid::from_hex(EMPTY_TREE.as_bytes())?,
         };
-        out.extend_from_slice(&diff::diff_trees_with(
+        out.extend_from_slice(&diff::diff_trees_with_specs(
             repo,
             parent_tree,
             commit.tree,
             &options.diff,
+            specs,
         )?);
     }
     Ok(())

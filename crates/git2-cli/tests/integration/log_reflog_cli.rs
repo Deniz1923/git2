@@ -196,6 +196,17 @@ fn reflog_walk_matches_git_for_files_and_reftable() {
             &["log", "-g", "main", "--oneline"],
             &["log", "-g", "side", "--oneline"],
             &["log", "-g", "refs/heads/side", "--oneline"],
+            &["log", "-g", "main@{1}", "--oneline"],
+            &["log", "-g", "main@{2}", "--format=%gd|%gD|%gs"],
+            &["log", "-g", "HEAD@{1}", "--oneline"],
+            &["log", "-g", "main@{2023-11-14T22:14:00Z}", "--oneline"],
+            &[
+                "log",
+                "-g",
+                "main@{2023-11-14T22:14:00Z}",
+                "--date=iso",
+                "--format=%gd|%gs",
+            ],
             &["log", "-g", "--branches", "--oneline"],
             &["log", "-g", "--all", "--oneline"],
             &["log", "-g", "-n", "2", "--oneline"],
@@ -219,22 +230,12 @@ fn reflog_walk_matches_git_for_files_and_reftable() {
 }
 
 #[test]
-fn reflog_timestamp_placeholder_reports_the_entry_time() {
+fn unknown_reflog_timestamp_placeholder_stays_literal() {
     let fixture = build_fixture(&[]);
-    let expected = String::from_utf8(
-        git_ok(
-            fixture.dir.path(),
-            &["reflog", "show", "--date=unix", "-n", "1"],
-        )
-        .stdout,
-    )
-    .unwrap();
-    let expected = expected
-        .split("@{")
-        .nth(1)
-        .and_then(|tail| tail.split('}').next())
-        .unwrap()
-        .to_owned();
+    compare(
+        fixture.dir.path(),
+        &["log", "-g", "-n", "1", "--format=%gt"],
+    );
     let actual = git2_os(
         fixture.dir.path(),
         &[
@@ -246,7 +247,7 @@ fn reflog_timestamp_placeholder_reports_the_entry_time() {
         ],
     );
     assert!(actual.status.success());
-    assert_eq!(String::from_utf8_lossy(&actual.stdout).trim(), expected);
+    assert_eq!(actual.stdout, b"%gt\n");
 }
 
 #[test]

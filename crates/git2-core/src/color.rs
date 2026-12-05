@@ -294,6 +294,7 @@ pub struct Palette {
     pub diff_whitespace: Slot,
     pub diff_context: Slot,
     pub status_header: Slot,
+    pub status_nobranch: Slot,
     pub status_added: Slot,
     pub status_updated: Slot,
     pub status_changed: Slot,
@@ -307,6 +308,11 @@ pub struct Palette {
     pub decorate_remote_branch: Slot,
     pub decorate_tag: Slot,
     pub decorate_stash: Slot,
+    pub branch_current: Slot,
+    pub branch_local: Slot,
+    pub branch_remote: Slot,
+    pub branch_upstream: Slot,
+    pub branch_plain: Slot,
     pub interactive_prompt: Slot,
     pub interactive_header: Slot,
     pub interactive_help: Slot,
@@ -339,6 +345,9 @@ impl Palette {
         let decorate = |slot: &str, default: &[u8], lookup: &mut F| {
             slot_value(lookup, &format!("color.decorate.{slot}"), default)
         };
+        let branch = |slot: &str, default: &[u8], lookup: &mut F| {
+            slot_value(lookup, &format!("color.branch.{slot}"), default)
+        };
         let interactive = |slot: &str, default: &[u8], lookup: &mut F| {
             slot_value(lookup, &format!("color.interactive.{slot}"), default)
         };
@@ -356,11 +365,12 @@ impl Palette {
                 .unwrap_or_else(|| b"\x1b[41m".to_vec()),
             diff_context: diff("context", b"normal", &mut lookup),
             status_header: status("header", b"normal", &mut lookup),
+            status_nobranch: status("nobranch", b"red", &mut lookup),
             status_added: status("added", b"green", &mut lookup),
             status_updated: status("updated", b"green", &mut lookup),
             status_changed: status("changed", b"red", &mut lookup),
             status_untracked: status("untracked", b"red", &mut lookup),
-            status_branch: status("branch", b"green", &mut lookup),
+            status_branch: status("branch", b"normal", &mut lookup),
             status_local_branch: status("localBranch", b"green", &mut lookup),
             status_remote_branch: status("remoteBranch", b"red", &mut lookup),
             status_unmerged: status("unmerged", b"red", &mut lookup),
@@ -369,6 +379,11 @@ impl Palette {
             decorate_remote_branch: decorate("remoteBranch", b"bold red", &mut lookup),
             decorate_tag: decorate("tag", b"bold yellow", &mut lookup),
             decorate_stash: decorate("stash", b"bold magenta", &mut lookup),
+            branch_current: branch("current", b"green", &mut lookup),
+            branch_local: branch("local", b"normal", &mut lookup),
+            branch_remote: branch("remote", b"red", &mut lookup),
+            branch_upstream: branch("upstream", b"blue", &mut lookup),
+            branch_plain: branch("plain", b"normal", &mut lookup),
             interactive_prompt: interactive("prompt", b"bold", &mut lookup),
             interactive_header: interactive("header", b"bold", &mut lookup),
             interactive_help: interactive("help", b"normal", &mut lookup),

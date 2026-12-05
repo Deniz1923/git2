@@ -85,13 +85,13 @@ fn change_directory_accepts_repetition_and_empty_values() {
     fs::create_dir(repo.join("a")).unwrap();
     fs::write(repo.join("a/file.txt"), b"nested\n").unwrap();
 
-    let simple = git2(outer.path(), &["-C", "repo", "status"]);
+    let simple = git2(outer.path(), &["-C", "repo", "status", "-uall"]);
     assert_success(&simple, "git2 -C repo status");
     assert!(stdout(&simple).contains("a/file.txt"));
 
-    let stacked = git2(outer.path(), &["-C", "repo", "-C", "a", "status"]);
+    let stacked = git2(outer.path(), &["-C", "repo", "-C", "a", "status", "-uall"]);
     assert_success(&stacked, "git2 -C repo -C a status");
-    assert!(stdout(&stacked).contains("a/file.txt"));
+    assert!(stdout(&stacked).contains("file.txt"));
 
     let empty = git2(outer.path(), &["-C", "", "-C", "repo", "status"]);
     assert_success(&empty, "empty -C is a no-op");

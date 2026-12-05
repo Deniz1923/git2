@@ -58,6 +58,9 @@ pub struct ReflogInfo {
     pub ref_name: BString,
     /// Zero-based position in the log, newest first (`@{0}`).
     pub index: usize,
+    /// Whether the user selected this walk with a date (`@{yesterday}`), which makes `%gd`
+    /// render a date instead of the positional index.
+    pub date_selector: bool,
     /// Parsed reflog entry.
     pub entry: crate::reflog::ReflogEntry,
 }
@@ -511,6 +514,7 @@ pub fn run<W: Write>(
     let excludes = query_excludes(repo, &mut reader, query)?;
     let (diff_options, attributes) = prepare_diff_session(repo, query)?;
     let mut engine = Engine {
+        repo,
         reader: &mut reader,
         specs: &specs,
         attributes,
@@ -578,6 +582,7 @@ struct ReflogSource {
     ref_name: BString,
     entries: Vec<crate::reflog::ReflogEntry>,
     cursor: usize,
+    date_selector: bool,
 }
 
 fn run_reflog_walk<W: Write>(
@@ -600,6 +605,7 @@ fn run_reflog_walk<W: Write>(
     let decorations = Decorations::collect(repo, &mut reader, decorate_mode)?;
     let (diff_options, attributes) = prepare_diff_session(repo, query)?;
     let mut engine = Engine {
+        repo,
         reader: &mut reader,
         specs: &specs,
         attributes,
@@ -641,6 +647,7 @@ fn run_reflog_walk<W: Write>(
             reflog: Some(ReflogInfo {
                 ref_name: source.ref_name.clone(),
                 index,
+                date_selector: source.date_selector,
                 entry: reflog,
             }),
         };
@@ -693,10 +700,25 @@ fn collect_reflog_sources(
     for revision in &query.revisions {
         reject_reflog_range(revision)?;
         refs::resolve_revision_oid_with_reader(repo, reader, revision, true)?;
-        let (base, _selector) = split_reflog_revision(revision);
-        if let Some(source) = resolve_reflog_source(repo, &base)?
+        let (base, selector) = split_reflog_revision(revision);
+        let selector = parse_reflog_selector(selector.as_deref())?;
+        if let Some(mut source) = resolve_reflog_source(repo, &base)?
             && seen.insert(source.ref_name.clone())
         {
+            match selector {
+                ReflogSelector::Newest => {}
+                ReflogSelector::Index(index) => {
+                    source.cursor = index.min(source.entries.len());
+                }
+                ReflogSelector::Date(timestamp) => {
+                    source.cursor = source
+                        .entries
+                        .iter()
+                        .position(|entry| entry.timestamp <= timestamp)
+                        .unwrap_or(source.entries.len());
+                    source.date_selector = true;
+                }
+            }
             sources.push(source);
         }
     }
@@ -741,9 +763,39 @@ fn collect_reflog_sources(
     Ok(sources)
 }
 
+enum ReflogSelector {
+    Newest,
+    Index(usize),
+    Date(i64),
+}
+
+fn parse_reflog_selector(selector: Option<&str>) -> Result<ReflogSelector> {
+    let Some(selector) = selector else {
+        return Ok(ReflogSelector::Newest);
+    };
+    if selector.is_empty() {
+        return Ok(ReflogSelector::Newest);
+    }
+    if let Ok(index) = selector.parse::<usize>() {
+        return Ok(ReflogSelector::Index(index));
+    }
+    let timestamp = parse_date(selector).map_err(|_| {
+        Error::UnsupportedRepository(format!("reflog selector {selector:?} is not a valid date"))
+    })?;
+    Ok(ReflogSelector::Date(timestamp))
+}
+
 fn split_reflog_revision(revision: &str) -> (String, Option<String>) {
     let (base, selector) = match revision.find("@{") {
-        Some(at) => (&revision[..at], Some(revision[at + 2..].to_owned())),
+        Some(at) => (
+            &revision[..at],
+            Some(
+                revision[at + 2..]
+                    .strip_suffix('}')
+                    .unwrap_or(&revision[at + 2..])
+                    .to_owned(),
+            ),
+        ),
         None => (revision, None),
     };
     let base = if base.is_empty() || base == "@" {
@@ -809,6 +861,7 @@ fn read_reflog_source(
         ref_name: BString::from(display),
         entries,
         cursor: 0,
+        date_selector: false,
     }))
 }
 
@@ -893,6 +946,7 @@ fn resolve_decorate(repo: &LocalRepository, query: &LogQuery) -> Result<Decorate
 }
 
 struct Engine<'a> {
+    repo: &'a LocalRepository,
     reader: &'a mut BoundedReader,
     specs: &'a Pathspec,
     attributes: diff::AttrResolver<'a>,
@@ -1073,6 +1127,7 @@ impl Engine<'_> {
         };
         if names {
             return diff::diff_tree_pair_with_reader(
+                self.repo,
                 self.reader,
                 old_tree,
                 commit.tree,
@@ -1089,6 +1144,7 @@ impl Engine<'_> {
         if query.stat {
             let options = DiffOptions { stat: true, ..base };
             out.extend_from_slice(&diff::diff_tree_pair_with_reader(
+                self.repo,
                 self.reader,
                 old_tree,
                 commit.tree,
@@ -1103,6 +1159,7 @@ impl Engine<'_> {
                 ..base
             };
             let patch = diff::diff_tree_pair_with_reader(
+                self.repo,
                 self.reader,
                 old_tree,
                 commit.tree,
@@ -2125,7 +2182,7 @@ fn reflog_selector(reflog: &ReflogInfo, query: &LogQuery, shorten: bool) -> Vec<
     };
     let mut out = name.to_vec();
     out.extend_from_slice(b"@{");
-    if query.date_explicit {
+    if reflog.date_selector || query.date_explicit {
         out.extend_from_slice(format_reflog_date(reflog, query.date).as_bytes());
     } else {
         out.extend_from_slice(reflog.index.to_string().as_bytes());
@@ -2640,11 +2697,6 @@ fn expand_template(
                     Some(b'e') => {
                         if let Some(reflog) = &entry.reflog {
                             out.extend_from_slice(&reflog.entry.email);
-                        }
-                    }
-                    Some(b't') => {
-                        if let Some(reflog) = &entry.reflog {
-                            out.extend_from_slice(reflog.entry.timestamp.to_string().as_bytes());
                         }
                     }
                     _ => {

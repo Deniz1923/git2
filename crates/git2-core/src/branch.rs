@@ -18,13 +18,30 @@ use crate::store::ObjectStore;
 use crate::transaction::{self, Action, Failpoint, MutationPlan, escape_path_bytes};
 use crate::{Error, Result};
 
-/// One local branch entry returned by [`list`].
+/// One local or remote-tracking branch entry returned by [`list`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchEntry {
     pub name: BString,
     pub oid: GitOid,
     pub is_current: bool,
+    /// True for `refs/remotes/` entries.
+    pub is_remote: bool,
     pub subject: BString,
+    /// Configured upstream and divergence for a local branch.
+    pub upstream: Option<BranchUpstream>,
+    /// Target of a symbolic remote ref such as `refs/remotes/origin/HEAD`.
+    pub alias: Option<BString>,
+}
+
+/// Git's `[upstream: ahead N, behind M]` tracking state for a local branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchUpstream {
+    /// Abbreviated upstream name (`origin/main`, or a local branch name for `.` remotes).
+    pub name: BString,
+    /// The upstream ref no longer exists.
+    pub gone: bool,
+    pub ahead: u32,
+    pub behind: u32,
 }
 
 /// A detached `HEAD` that belongs to an in-progress rebase or bisect.
@@ -42,6 +59,8 @@ pub struct BranchList {
     pub detached_head: Option<(GitOid, BString)>,
     pub in_progress_head: Option<InProgressHead>,
     pub branches: Vec<BranchEntry>,
+    /// Branches below `refs/remotes/`, with the prefix removed (`origin/main`).
+    pub remote_branches: Vec<BranchEntry>,
 }
 
 /// Summary returned after a durable `git2 branch` mutation.
@@ -53,7 +72,7 @@ pub struct BranchOutcome {
     pub changed: bool,
 }
 
-/// List local branches from `refs/heads/` and `packed-refs`, marking the checked-out branch.
+/// List local and remote-tracking branches, marking the checked-out branch and tracking state.
 ///
 /// # Errors
 ///
@@ -79,15 +98,35 @@ pub fn list(repo: &LocalRepository) -> Result<BranchList> {
         };
 
     let raw_branches = refs::read_refs_with_prefix(repo, b"refs/heads/")?;
+    let raw_remotes = refs::read_refs_with_prefix(repo, b"refs/remotes/")?;
+    let remote_aliases = remote_aliases(&view);
     let mut branches = Vec::with_capacity(raw_branches.len());
     for (name, oid) in raw_branches {
         let is_current = current_branch.as_ref() == Some(&name);
         let subject = refs::commit_subject(&mut reader, oid)?;
+        let upstream = branch_upstream(repo, &raw_remotes, name.as_slice(), oid)?;
         branches.push(BranchEntry {
             name,
             oid,
             is_current,
+            is_remote: false,
             subject,
+            upstream,
+            alias: None,
+        });
+    }
+
+    let mut remote_branches = Vec::with_capacity(raw_remotes.len());
+    for (name, oid) in raw_remotes {
+        let subject = refs::commit_subject(&mut reader, oid)?;
+        remote_branches.push(BranchEntry {
+            alias: remote_aliases.get(name.as_slice()).cloned(),
+            name,
+            oid,
+            is_current: false,
+            is_remote: true,
+            subject,
+            upstream: None,
         });
     }
 
@@ -100,7 +139,100 @@ pub fn list(repo: &LocalRepository) -> Result<BranchList> {
         detached_head,
         in_progress_head,
         branches,
+        remote_branches,
     })
+}
+
+/// Map `refs/remotes/<remote>/HEAD`-style symrefs to their abbreviated targets.
+fn remote_aliases(view: &View) -> BTreeMap<BString, BString> {
+    let mut aliases = BTreeMap::new();
+    for (name, value) in &view.refs {
+        let Some(short) = name.as_slice().strip_prefix(b"refs/remotes/") else {
+            continue;
+        };
+        let trimmed = trim_newline(value.as_slice());
+        let Some(target) = trimmed.strip_prefix(b"ref: ") else {
+            continue;
+        };
+        let Some(target) = target.strip_prefix(b"refs/remotes/") else {
+            continue;
+        };
+        aliases.insert(BString::from(short), BString::from(target));
+    }
+    aliases
+}
+
+/// Resolve `branch.<name>.remote` / `.merge` into Git's tracking display and counts.
+fn branch_upstream(
+    repo: &LocalRepository,
+    remote_refs: &BTreeMap<BString, GitOid>,
+    local_name: &[u8],
+    local_oid: GitOid,
+) -> Result<Option<BranchUpstream>> {
+    let Ok(local_name) = std::str::from_utf8(local_name) else {
+        return Ok(None);
+    };
+    let config = repo.inner.config_snapshot();
+    let Some(remote) = config.string(&format!("branch.{local_name}.remote")) else {
+        return Ok(None);
+    };
+    let Some(merge) = config.string(&format!("branch.{local_name}.merge")) else {
+        return Ok(None);
+    };
+    let Some(short) = merge.as_ref().strip_prefix(b"refs/heads/") else {
+        return Ok(None);
+    };
+    let (display, upstream_oid) = if remote.as_ref() == b"." {
+        (
+            BString::from(short.to_vec()),
+            repo.live_ref_view().ok().and_then(|view| {
+                let mut full = BString::from(b"refs/heads/");
+                full.extend_from_slice(short);
+                refs::lookup_ref_in_view(&view, full.as_slice())
+                    .ok()
+                    .and_then(|lookup| lookup.resolved_oid)
+            }),
+        )
+    } else {
+        let mut display = remote.as_ref().to_vec();
+        display.push(b'/');
+        display.extend_from_slice(short);
+        let display = BString::from(display);
+        (
+            display.clone(),
+            remote_refs.get(display.as_slice()).copied(),
+        )
+    };
+    let Some(upstream_oid) = upstream_oid else {
+        return Ok(Some(BranchUpstream {
+            name: display,
+            gone: true,
+            ahead: 0,
+            behind: 0,
+        }));
+    };
+    let local_tip = gix::ObjectId::from_bytes_or_panic(local_oid.as_slice());
+    let upstream_tip = gix::ObjectId::from_bytes_or_panic(upstream_oid.as_slice());
+    let ahead = repo
+        .inner
+        .rev_walk([local_tip])
+        .with_hidden([upstream_tip])
+        .all()
+        .map_err(|error| Error::Gix(error.to_string()))?
+        .count();
+    let behind = repo
+        .inner
+        .rev_walk([upstream_tip])
+        .with_hidden([local_tip])
+        .all()
+        .map_err(|error| Error::Gix(error.to_string()))?
+        .count();
+    Ok(Some(BranchUpstream {
+        name: display,
+        gone: false,
+        ahead: u32::try_from(ahead).unwrap_or(u32::MAX),
+        behind: u32::try_from(behind).unwrap_or(u32::MAX),
+    }))
 }
 
 /// Report Git's `(no branch, rebasing ...)` / `(no branch, bisect started on ...)` state.

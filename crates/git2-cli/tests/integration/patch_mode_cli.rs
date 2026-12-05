@@ -89,20 +89,7 @@ fn init_pair() -> (tempfile::TempDir, tempfile::TempDir) {
     (a, b)
 }
 
-fn normalize_prompts(mut bytes: Vec<u8>) -> Vec<u8> {
-    for needle in [&b",k"[..], b",K", b",j", b",J", b",g", b",/"] {
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut index = 0;
-        while index < bytes.len() {
-            if bytes[index..].starts_with(needle) {
-                index += needle.len();
-            } else {
-                out.push(bytes[index]);
-                index += 1;
-            }
-        }
-        bytes = out;
-    }
+fn normalize_prompts(bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 

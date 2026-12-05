@@ -523,8 +523,12 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             paths,
             color,
             no_color,
-            short: _,
+            short,
+            long: _,
             porcelain,
+            branch,
+            ignored,
+            untracked_files,
         } => run_status(
             nul,
             find_renames,
@@ -532,7 +536,11 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             &paths,
             color,
             no_color,
-            porcelain.is_some(),
+            short,
+            porcelain.as_deref(),
+            branch,
+            ignored.as_deref(),
+            untracked_files.as_deref(),
         ),
         #[cfg(unix)]
         Command::Diff {
@@ -554,7 +562,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             separate,
             first_parent,
             cc,
-            object,
+            args,
+            paths,
         } => run_show(
             view.as_deref(),
             &format,
@@ -564,7 +573,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             first_parent,
             cc,
             json,
-            object.as_deref(),
+            &args,
+            &paths,
         ),
         #[cfg(unix)]
         Command::RangeDiff { op, args } => run_range_diff(op.as_deref(), &args),

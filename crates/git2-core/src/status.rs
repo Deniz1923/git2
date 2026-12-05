@@ -24,6 +24,7 @@ pub enum StatusCode {
     Copied,
     Unmerged,
     Untracked,
+    Ignored,
 }
 
 impl StatusCode {
@@ -39,6 +40,7 @@ impl StatusCode {
             Self::Copied => b'C',
             Self::Unmerged => b'U',
             Self::Untracked => b'?',
+            Self::Ignored => b'!',
         }
     }
 }
@@ -97,6 +99,39 @@ struct ConflictInfo {
     stage_zero: BTreeMap<Vec<u8>, (u32, GitOid)>,
 }
 
+/// Detailed state of a submodule relative to the commit pinned in its gitlink.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubmoduleState {
+    /// The submodule's `HEAD` differs from the pinned commit.
+    pub commit_changed: bool,
+    /// The submodule has tracked changes in its index or worktree.
+    pub modified: bool,
+    /// The submodule has untracked files.
+    pub untracked: bool,
+}
+
+impl SubmoduleState {
+    /// Return true when any part of the submodule differs from the pinned commit.
+    #[must_use]
+    pub const fn is_dirty(self) -> bool {
+        self.commit_changed || self.modified || self.untracked
+    }
+
+    /// Return Git's short-format worktree letter for this state.
+    #[must_use]
+    pub const fn short_letter(self) -> u8 {
+        if self.commit_changed {
+            b'M'
+        } else if self.modified {
+            b'm'
+        } else if self.untracked {
+            b'?'
+        } else {
+            b' '
+        }
+    }
+}
+
 /// Status for one byte-safe repository-relative path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusEntry {
@@ -110,9 +145,58 @@ pub struct StatusEntry {
     pub source_path: Option<BString>,
     /// Git's two-letter unmerged status when the index has conflict stages.
     pub conflict: Option<ConflictCode>,
+    /// Dirty state for a gitlink path, when the submodule is initialized.
+    pub submodule: Option<SubmoduleState>,
 }
 
-/// Options controlling rename detection for [`LocalRepository::status_with_options`].
+/// How untracked files are reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UntrackedMode {
+    /// Do not report untracked files (`-uno`).
+    No,
+    /// Collapse wholly untracked directories (`-unormal`, Git's default).
+    Normal,
+    /// Report every untracked file (`-uall`).
+    #[default]
+    All,
+}
+
+/// Status output format selected by the CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusFormat {
+    /// Git's default human-readable long format.
+    #[default]
+    Long,
+    /// Two-column short format (`-s`).
+    Short,
+    /// Machine-readable porcelain v1.
+    PorcelainV1,
+    /// Machine-readable porcelain v2.
+    PorcelainV2,
+}
+
+/// Options controlling how a computed status is rendered.
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct StatusRenderOptions<'a> {
+    /// Selected output format.
+    pub format: StatusFormat,
+    /// Terminate records with NUL (`-z`); valid for porcelain formats only.
+    pub nul: bool,
+    /// Emit branch headers for short and v2 formats (`-b`).
+    pub branch: bool,
+    /// How untracked files are shown.
+    pub untracked: UntrackedMode,
+    /// Whether ignored entries were collected and should be shown.
+    pub include_ignored: bool,
+    /// Resolved status color palette, when color is enabled.
+    pub color: Option<&'a crate::color::Palette>,
+    /// Whether `core.quotePath` asks for non-ASCII bytes to be C-quoted.
+    pub quote_high_bytes: bool,
+}
+
+/// Options controlling rename detection and untracked reporting for
+/// [`LocalRepository::status_with_options`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatusOptions {
     /// Detect rewrites (renames) between `HEAD` and the index.
@@ -125,6 +209,10 @@ pub struct StatusOptions {
     /// `None` uses Git's default of 50 percent. `Some(1.0)` requires an exact
     /// rename, while `Some(0.0)` accepts any delete/add pair.
     pub rename_threshold: Option<f32>,
+    /// How untracked files are reported.
+    pub untracked: UntrackedMode,
+    /// Also collect ignored files (`--ignored`).
+    pub include_ignored: bool,
 }
 
 /// A deterministic, path-sorted repository status.
@@ -188,9 +276,24 @@ impl RepositoryStatus {
                 } else {
                     output.extend_from_slice(letter);
                 }
+            } else if entry.staged.is_none() && entry.worktree == Some(StatusCode::Ignored) {
+                let letter = b"!!";
+                if let Some(palette) = palette {
+                    crate::color::Palette::paint(&mut output, &palette.status_untracked, letter);
+                } else {
+                    output.extend_from_slice(letter);
+                }
             } else {
                 let staged = entry.staged.map_or(b' ', StatusCode::as_byte);
-                let worktree = entry.worktree.map_or(b' ', StatusCode::as_byte);
+                let worktree = match entry.worktree {
+                    Some(StatusCode::Modified)
+                        if entry.submodule.is_some_and(SubmoduleState::is_dirty) =>
+                    {
+                        entry.submodule.map_or(b'M', SubmoduleState::short_letter)
+                    }
+                    Some(code) => code.as_byte(),
+                    None => b' ',
+                };
                 for (letter, status, is_staged) in [
                     (staged, entry.staged, true),
                     (worktree, entry.worktree, false),
@@ -347,6 +450,7 @@ impl LocalRepository {
                             worktree: None,
                             source_path: None,
                             conflict: None,
+                            submodule: None,
                         });
                     }
                 }
@@ -388,11 +492,29 @@ impl LocalRepository {
             .status(gix::progress::Discard)
             .map_err(|error| Error::Gix(error.to_string()))?
             .index(index_file.into())
-            .untracked_files(gix::status::UntrackedFiles::Files)
+            .untracked_files(match options.untracked {
+                UntrackedMode::No => gix::status::UntrackedFiles::None,
+                // A sparse index's directory entries hide which files are tracked below them,
+                // so gix would collapse a directory that still contains tracked files.
+                UntrackedMode::Normal
+                    if self.inner.config_snapshot().boolean("core.sparseCheckout")
+                        != Some(true) =>
+                {
+                    gix::status::UntrackedFiles::Collapsed
+                }
+                UntrackedMode::Normal | UntrackedMode::All => gix::status::UntrackedFiles::Files,
+            })
+            .dirwalk_options(|opts| {
+                opts.emit_ignored(
+                    options
+                        .include_ignored
+                        .then_some(gix::dir::walk::EmissionMode::CollapseDirectory),
+                )
+            })
             // Git reports initialized submodules whose checked-out commit, index, or worktree
             // differs from the pinned gitlink (` M sub`). `AsConfigured` honours
             // `diff.ignoreSubmodules` / `submodule.<name>.ignore` the same way Git does.
-            .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: false });
+            .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true });
         let platform = if options.find_renames {
             let percentage = options.rename_threshold.unwrap_or(0.5);
             let rewrites = gix::diff::Rewrites {
@@ -412,6 +534,16 @@ impl LocalRepository {
             let status = status.map_err(|error| Error::Gix(error.to_string()))?;
             match status {
                 gix::status::Item::IndexWorktree(change) => {
+                    let path = change.rela_path().to_vec();
+                    if let gix::status::index_worktree::Item::DirectoryContents { entry, .. } =
+                        &change
+                        && matches!(entry.status, gix::dir::entry::Status::Ignored(_))
+                    {
+                        if options.include_ignored {
+                            entry_for(&mut entries, path).worktree = Some(StatusCode::Ignored);
+                        }
+                        continue;
+                    }
                     let Some(summary) = change.summary() else {
                         continue;
                     };
@@ -433,7 +565,6 @@ impl LocalRepository {
                             StatusCode::Unmerged
                         }
                     };
-                    let path = change.rela_path().to_vec();
                     // An out-of-cone path that is absent stays skip-worktree in Git; do not
                     // turn it into a deletion merely because status cleared the flag to scan
                     // materialized files and untracked entries.
@@ -485,6 +616,7 @@ impl LocalRepository {
                         worktree: None,
                         source_path: None,
                         conflict: None,
+                        submodule: None,
                     });
                     entries.len() - 1
                 };
@@ -513,9 +645,11 @@ impl LocalRepository {
                     worktree: None,
                     source_path: None,
                     conflict: Some(code),
+                    submodule: None,
                 }),
             }
         }
+        self.apply_submodule_state(&mut entries)?;
         // A conflicted path replaced by a directory stays opaque: Git does not walk it as an
         // untracked directory, so no child below a conflict is reported separately.
         entries.retain(|entry| {
@@ -526,13 +660,30 @@ impl LocalRepository {
                         && entry.path[conflict.len()] == b'/'
                 })
         });
+        // Collapsed untracked and ignored directories must carry Git's trailing slash in
+        // every format, including short porcelain where the renderer has no worktree access.
+        for entry in &mut entries {
+            if matches!(
+                entry.worktree,
+                Some(StatusCode::Untracked | StatusCode::Ignored)
+            ) && !entry.path.ends_with(b"/")
+                && path_is_directory(self.workdir(), entry.path.as_slice())
+            {
+                entry.path.push(b'/');
+            }
+        }
         entries.sort_by(|left, right| {
-            let left_untracked =
-                left.staged.is_none() && left.worktree == Some(StatusCode::Untracked);
-            let right_untracked =
-                right.staged.is_none() && right.worktree == Some(StatusCode::Untracked);
-            left_untracked
-                .cmp(&right_untracked)
+            let rank = |entry: &StatusEntry| {
+                if entry.staged.is_none() && entry.worktree == Some(StatusCode::Untracked) {
+                    1
+                } else if entry.staged.is_none() && entry.worktree == Some(StatusCode::Ignored) {
+                    2
+                } else {
+                    0
+                }
+            };
+            rank(left)
+                .cmp(&rank(right))
                 .then_with(|| left.path.cmp(&right.path))
         });
         Ok(RepositoryStatus { entries })
@@ -588,7 +739,15 @@ impl LocalRepository {
             .inner
             .dirwalk_options()
             .map_err(|error| Error::Gix(error.to_string()))?
-            .emit_untracked(gix::dir::walk::EmissionMode::Matching);
+            .emit_untracked(match options.untracked {
+                UntrackedMode::Normal => gix::dir::walk::EmissionMode::CollapseDirectory,
+                UntrackedMode::No | UntrackedMode::All => gix::dir::walk::EmissionMode::Matching,
+            })
+            .emit_ignored(
+                options
+                    .include_ignored
+                    .then_some(gix::dir::walk::EmissionMode::CollapseDirectory),
+            );
         let mut worktree = WorktreeEntries::default();
         let mut progress = gix::progress::Discard;
         let should_interrupt = std::sync::atomic::AtomicBool::new(false);
@@ -600,6 +759,7 @@ impl LocalRepository {
                 gix::status::plumbing::index_as_worktree::traits::FastEq,
                 ReftableSubmodules {
                     workdir: self.workdir().to_owned(),
+                    format: self.object_format(),
                 },
                 &mut progress,
                 &should_interrupt,
@@ -611,13 +771,19 @@ impl LocalRepository {
                 },
             )
             .map_err(|error| Error::Gix(error.to_string()))?;
-        for (summary, path) in worktree.items {
-            if summary == gix::status::index_worktree::iter::Summary::Removed
+        for (summary, path, ignored) in worktree.items {
+            if ignored {
+                if options.include_ignored {
+                    entry_for(&mut entries, path).worktree = Some(StatusCode::Ignored);
+                }
+                continue;
+            }
+            if summary == Some(gix::status::index_worktree::iter::Summary::Removed)
                 && skipped.contains(&path)
             {
                 continue;
             }
-            apply_index_worktree_change(&mut entries, Some(summary), path);
+            apply_index_worktree_change(&mut entries, summary, path);
         }
         if !skipped.is_empty() {
             collapse_sparse_untracked(self, &mut entries, &tracked_paths)?;
@@ -649,6 +815,78 @@ impl LocalRepository {
             }
         }
         self.finalize_status_entries(entries)
+    }
+
+    /// Render a computed status in the requested Git-compatible format.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when long/v2 rendering needs Git metadata that cannot be read.
+    pub fn render_status(
+        &self,
+        status: &RepositoryStatus,
+        options: &StatusRenderOptions<'_>,
+    ) -> Result<Vec<u8>> {
+        match options.format {
+            StatusFormat::Long => self.long_status(status, options),
+            StatusFormat::Short | StatusFormat::PorcelainV1 => {
+                let mut output = Vec::new();
+                if options.branch && options.format == StatusFormat::Short {
+                    let head = self.head_state()?;
+                    write_short_branch_header(&head, &mut output);
+                }
+                output.extend_from_slice(&status.porcelain_v1_with(options.nul, options.color));
+                Ok(output)
+            }
+            StatusFormat::PorcelainV2 => self.porcelain_v2(status, options),
+        }
+    }
+
+    /// Read stage-0 gitlink entries for submodule status augmentation.
+    fn index_gitlinks(&self) -> Result<BTreeMap<Vec<u8>, GitOid>> {
+        let Some(bytes) = self
+            .meta_root()?
+            .read_file_raw(b"index", MAX_CAS_BYTES as u64)?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let index = decode_index_in(&bytes, self.object_format())?;
+        let mut gitlinks = BTreeMap::new();
+        for entry in index.entries() {
+            if entry.stage_raw() == 0 && entry.mode.bits() & 0o170_000 == 0o160_000 {
+                gitlinks.insert(
+                    entry.path(&index).to_vec(),
+                    GitOid::from_raw(entry.id.as_slice(), self.object_format())?,
+                );
+            }
+        }
+        Ok(gitlinks)
+    }
+
+    /// Attach dirty submodule state and add the worktree modification Git reports for it.
+    fn apply_submodule_state(&self, entries: &mut [StatusEntry]) -> Result<()> {
+        let gitlinks = self.index_gitlinks()?;
+        for (path, oid) in gitlinks {
+            let Some(position) = entries
+                .iter()
+                .position(|entry| entry.path.as_slice() == path.as_slice())
+            else {
+                continue;
+            };
+            let Some(state) = submodule_state_at(self.workdir(), &path, oid)? else {
+                continue;
+            };
+            let entry = &mut entries[position];
+            entry.submodule = Some(state);
+            if state.is_dirty()
+                && entry.conflict.is_none()
+                && entry.staged != Some(StatusCode::Deleted)
+                && entry.worktree.is_none()
+            {
+                entry.worktree = Some(StatusCode::Modified);
+            }
+        }
+        Ok(())
     }
 
     /// Read unmerged index stages into Git's two-letter conflict codes.
@@ -688,6 +926,1907 @@ impl LocalRepository {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    mode: u32,
+    oid: GitOid,
+}
+
+#[derive(Debug, Clone, Default)]
+struct IndexInfo {
+    stage0: Option<Identity>,
+    stages: [Option<Identity>; 3],
+}
+
+#[derive(Debug, Default)]
+struct StatusMetadata {
+    head: BTreeMap<Vec<u8>, Identity>,
+    index: BTreeMap<Vec<u8>, IndexInfo>,
+    worktree_modes: BTreeMap<Vec<u8>, u32>,
+    submodules: BTreeMap<Vec<u8>, SubmoduleState>,
+}
+
+impl LocalRepository {
+    fn status_metadata(&self, status: &RepositoryStatus) -> Result<StatusMetadata> {
+        let mut metadata = StatusMetadata {
+            head: self.head_tree_map()?,
+            index: self.index_info()?,
+            ..StatusMetadata::default()
+        };
+        for entry in &status.entries {
+            if let Some(mode) = worktree_mode(self.workdir(), entry.path.as_slice()) {
+                metadata.worktree_modes.insert(entry.path.to_vec(), mode);
+            }
+            if let Some(state) = entry.submodule {
+                metadata.submodules.insert(entry.path.to_vec(), state);
+            }
+        }
+        Ok(metadata)
+    }
+
+    fn index_info(&self) -> Result<BTreeMap<Vec<u8>, IndexInfo>> {
+        let Some(bytes) = self
+            .meta_root()?
+            .read_file_raw(b"index", MAX_CAS_BYTES as u64)?
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let index = decode_index_in(&bytes, self.object_format())?;
+        let index = crate::repository::expand_index_from_git_dir(self.git_dir(), &index)?;
+        let mut info = BTreeMap::<Vec<u8>, IndexInfo>::new();
+        for entry in index.entries() {
+            let path = entry.path(&index).to_vec();
+            let identity = Identity {
+                mode: entry.mode.bits(),
+                oid: GitOid::from_raw(entry.id.as_slice(), self.object_format())?,
+            };
+            let slot = info.entry(path).or_default();
+            let stage = entry.stage_raw();
+            if stage == 0 {
+                slot.stage0 = Some(identity);
+            } else if (1..=3).contains(&stage) {
+                slot.stages[(stage - 1) as usize] = Some(identity);
+            }
+        }
+        Ok(info)
+    }
+
+    fn head_tree_map(&self) -> Result<BTreeMap<Vec<u8>, Identity>> {
+        let view = self.live_ref_view()?;
+        let trimmed = crate::reset::trim_newline(view.head.as_slice());
+        let head_oid = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
+            crate::refs::resolve_view_ref(&view, target)?.1
+        } else {
+            Some(GitOid::from_hex(trimmed)?)
+        };
+        let Some(head_oid) = head_oid else {
+            return Ok(BTreeMap::new());
+        };
+        let objects = crate::store::ObjectStore::open(self.git_dir())?;
+        let mut reader = objects.bounded_reader(crate::retention::MAX_OBJECT_BYTES)?;
+        let commit_oid = crate::refs::peel_to_commit(&mut reader, head_oid)?;
+        let object = reader.read(commit_oid)?;
+        let tree = crate::object::Commit::parse(&object.data)?.tree;
+        let mut out = BTreeMap::new();
+        flatten_identity_tree(&mut reader, tree, &mut Vec::new(), &mut out, 0)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn porcelain_v2(
+        &self,
+        status: &RepositoryStatus,
+        options: &StatusRenderOptions<'_>,
+    ) -> Result<Vec<u8>> {
+        let metadata = self.status_metadata(status)?;
+        let mut output = Vec::new();
+        let terminator = if options.nul { 0 } else { b'\n' };
+        if options.branch {
+            write_v2_branch_headers(self, &mut output, options.nul)?;
+        }
+        let zero = self.object_format().zero();
+        let mut ordered = Vec::with_capacity(status.entries.len());
+        for rank in 0..=2 {
+            ordered.extend(status.entries.iter().filter(|entry| {
+                let entry_rank = if entry.staged.is_none()
+                    && entry.worktree == Some(StatusCode::Untracked)
+                {
+                    1
+                } else if entry.staged.is_none() && entry.worktree == Some(StatusCode::Ignored) {
+                    2
+                } else {
+                    0
+                };
+                entry_rank == rank
+            }));
+        }
+        for entry in ordered {
+            if entry.staged.is_none() && entry.worktree == Some(StatusCode::Ignored) {
+                if !options.include_ignored {
+                    continue;
+                }
+                output.extend_from_slice(b"! ");
+                write_v2_path(
+                    self.workdir(),
+                    entry.path.as_slice(),
+                    &mut output,
+                    options.nul,
+                    options.quote_high_bytes,
+                    true,
+                );
+                output.push(terminator);
+                continue;
+            }
+            if entry.staged.is_none() && entry.worktree == Some(StatusCode::Untracked) {
+                if options.untracked == UntrackedMode::No {
+                    continue;
+                }
+                output.extend_from_slice(b"? ");
+                write_v2_path(
+                    self.workdir(),
+                    entry.path.as_slice(),
+                    &mut output,
+                    options.nul,
+                    options.quote_high_bytes,
+                    true,
+                );
+                output.push(terminator);
+                continue;
+            }
+            let index_info = metadata.index.get(entry.path.as_slice());
+            let head = metadata.head.get(entry.path.as_slice()).copied();
+            let index = index_info.and_then(|info| info.stage0);
+            let worktree_mode = metadata
+                .worktree_modes
+                .get(entry.path.as_slice())
+                .copied()
+                .unwrap_or(0);
+            let sub = submodule_field(
+                head.map_or(0, |identity| identity.mode),
+                index.map_or(0, |identity| identity.mode),
+                metadata.submodules.get(entry.path.as_slice()).copied(),
+            );
+            if let Some(conflict) = entry.conflict {
+                output.extend_from_slice(b"u ");
+                output.extend_from_slice(conflict.as_bytes());
+                output.push(b' ');
+                output.extend_from_slice(sub.as_bytes());
+                output.push(b' ');
+                let stages = index_info.map_or([None; 3], |info| info.stages);
+                for stage in &stages {
+                    let (mode, _) =
+                        stage.map_or((0, zero), |identity| (identity.mode, identity.oid));
+                    write_mode(&mut output, mode);
+                    output.push(b' ');
+                }
+                write_mode(&mut output, worktree_mode);
+                output.push(b' ');
+                for stage in &stages {
+                    let (_, oid) =
+                        stage.map_or((0, zero), |identity| (identity.mode, identity.oid));
+                    write_oid(&mut output, oid, zero);
+                    output.push(b' ');
+                }
+                write_v2_path(
+                    self.workdir(),
+                    entry.path.as_slice(),
+                    &mut output,
+                    options.nul,
+                    options.quote_high_bytes,
+                    false,
+                );
+                output.push(terminator);
+                continue;
+            }
+            let staged = entry.staged.map_or(b'.', StatusCode::as_byte);
+            let worktree = entry.worktree.map_or(b'.', StatusCode::as_byte);
+            if entry.staged == Some(StatusCode::Deleted)
+                && entry.worktree == Some(StatusCode::Untracked)
+            {
+                output.extend_from_slice(b"1 D. ");
+                output.extend_from_slice(sub.as_bytes());
+                output.push(b' ');
+                write_mode(&mut output, head.map_or(0, |identity| identity.mode));
+                output.push(b' ');
+                write_mode(&mut output, 0);
+                output.push(b' ');
+                write_mode(&mut output, 0);
+                output.push(b' ');
+                write_oid(
+                    &mut output,
+                    head.map_or(zero, |identity| identity.oid),
+                    zero,
+                );
+                output.push(b' ');
+                write_oid(&mut output, zero, zero);
+                output.push(b' ');
+                write_v2_path(
+                    self.workdir(),
+                    entry.path.as_slice(),
+                    &mut output,
+                    options.nul,
+                    options.quote_high_bytes,
+                    false,
+                );
+                output.push(terminator);
+                output.extend_from_slice(b"? ");
+                write_v2_path(
+                    self.workdir(),
+                    entry.path.as_slice(),
+                    &mut output,
+                    options.nul,
+                    options.quote_high_bytes,
+                    true,
+                );
+                output.push(terminator);
+                continue;
+            }
+            if let Some(source) = &entry.source_path {
+                let source_identity = metadata.head.get(source.as_slice()).copied();
+                output.extend_from_slice(b"2 ");
+                output.push(staged);
+                output.push(worktree);
+                output.push(b' ');
+                output.extend_from_slice(sub.as_bytes());
+                output.push(b' ');
+                write_mode(
+                    &mut output,
+                    source_identity.map_or(0, |identity| identity.mode),
+                );
+                output.push(b' ');
+                write_mode(&mut output, index.map_or(0, |identity| identity.mode));
+                output.push(b' ');
+                write_mode(&mut output, worktree_mode);
+                output.push(b' ');
+                let head_oid = source_identity.map_or(zero, |identity| identity.oid);
+                let index_oid = index.map_or(zero, |identity| identity.oid);
+                write_oid(&mut output, head_oid, zero);
+                output.push(b' ');
+                write_oid(&mut output, index_oid, zero);
+                output.push(b' ');
+                let letter = if staged == b'C' { b'C' } else { b'R' };
+                output.push(letter);
+                let score = self.rename_score(head_oid, index_oid, zero)?;
+                output.extend_from_slice(score.to_string().as_bytes());
+                output.push(b' ');
+                if options.nul {
+                    output.extend_from_slice(entry.path.as_ref());
+                    output.push(0);
+                    output.extend_from_slice(source.as_ref());
+                    output.push(0);
+                    continue;
+                }
+                quote_path_long(entry.path.as_slice(), &mut output, options.quote_high_bytes);
+                output.push(b'\t');
+                quote_path_long(source.as_slice(), &mut output, options.quote_high_bytes);
+                output.push(terminator);
+                continue;
+            }
+            output.extend_from_slice(b"1 ");
+            output.push(staged);
+            output.push(worktree);
+            output.push(b' ');
+            output.extend_from_slice(sub.as_bytes());
+            output.push(b' ');
+            write_mode(&mut output, head.map_or(0, |identity| identity.mode));
+            output.push(b' ');
+            write_mode(&mut output, index.map_or(0, |identity| identity.mode));
+            output.push(b' ');
+            write_mode(&mut output, worktree_mode);
+            output.push(b' ');
+            write_oid(
+                &mut output,
+                head.map_or(zero, |identity| identity.oid),
+                zero,
+            );
+            output.push(b' ');
+            write_oid(
+                &mut output,
+                index.map_or(zero, |identity| identity.oid),
+                zero,
+            );
+            output.push(b' ');
+            write_v2_path(
+                self.workdir(),
+                entry.path.as_slice(),
+                &mut output,
+                options.nul,
+                options.quote_high_bytes,
+                false,
+            );
+            output.push(terminator);
+        }
+        Ok(output)
+    }
+
+    fn rename_score(&self, old: GitOid, new: GitOid, zero: GitOid) -> Result<u32> {
+        if old == new {
+            return Ok(100);
+        }
+        if old == zero || new == zero {
+            return Ok(0);
+        }
+        let objects = crate::store::ObjectStore::open(self.git_dir())?;
+        let mut reader = objects.bounded_reader(crate::retention::MAX_OBJECT_BYTES)?;
+        let old = reader.read(old)?.data;
+        let new = reader.read(new)?.data;
+        Ok(git_similarity_score(&old, &new) * 100 / 60_000)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn long_status(
+        &self,
+        status: &RepositoryStatus,
+        options: &StatusRenderOptions<'_>,
+    ) -> Result<Vec<u8>> {
+        let head = self.head_state()?;
+        let state = in_progress_state(self.git_dir());
+        let hints = self
+            .inner
+            .config_snapshot()
+            .boolean("advice.statusHints")
+            .unwrap_or(true);
+        let mut out = Vec::new();
+        let header = options
+            .color
+            .map_or(&[][..], |palette| palette.status_header.as_slice());
+        if !header.is_empty() {
+            write_colored(&mut out, header, b"");
+        }
+        let branch_color = options.color.map_or(&[][..], |palette| {
+            if palette.status_branch.is_empty() {
+                palette.status_header.as_slice()
+            } else {
+                palette.status_branch.as_slice()
+            }
+        });
+        let mut wrote_header = false;
+
+        if let Some(rebase) = &state.rebase {
+            let onto = rebase
+                .onto
+                .clone()
+                .unwrap_or_else(|| BString::from(head.short_oid()));
+            let prefix = if rebase.interactive {
+                "interactive rebase in progress; onto "
+            } else {
+                "rebase in progress; onto "
+            };
+            let mut line = Vec::from(prefix.as_bytes());
+            line.extend_from_slice(onto.as_slice());
+            write_colored_line(&mut out, header, &line);
+            wrote_header = true;
+        } else if let Some(name) = &head.branch {
+            write_colored(&mut out, header, b"On branch ");
+            write_colored(&mut out, branch_color, name);
+            out.push(b'\n');
+            wrote_header = true;
+        } else if let Some(oid) = head.oid {
+            if let Some(detached) = &head.detached {
+                let label = if detached.at {
+                    b"HEAD detached at ".as_slice()
+                } else {
+                    b"HEAD detached from "
+                };
+                let detached_color = options
+                    .color
+                    .map_or(&[][..], |palette| palette.status_nobranch.as_slice());
+                write_colored(&mut out, detached_color, label);
+                write_colored(&mut out, branch_color, detached.display.as_slice());
+                out.push(b'\n');
+            } else {
+                write_colored(&mut out, header, b"HEAD detached at ");
+                let short = oid.to_hex();
+                write_colored(&mut out, branch_color, &short.as_bytes()[..7]);
+                out.push(b'\n');
+            }
+            wrote_header = true;
+        }
+        if let Some(name) = &head.upstream
+            && let Some(tracking) = &head.tracking
+            && state.rebase.is_none()
+        {
+            write_tracking_info(&mut out, header, name, tracking, hints);
+        }
+        if head.unborn && head.branch.is_some() {
+            if !wrote_header {
+                out.push(b'\n');
+            }
+            write_colored_line(&mut out, header, b"");
+            write_colored_line(&mut out, header, b"No commits yet");
+            write_colored_line(&mut out, header, b"");
+        }
+        if state.merge
+            || state.rebase.is_some()
+            || state.am
+            || state.cherry_pick.is_some()
+            || state.revert.is_some()
+            || state.bisect.is_some()
+        {
+            write_state_paragraph(&mut out, header, &state, status, hints);
+        }
+        if let Some(paragraph) = self.sparse_checkout_paragraph(status)? {
+            write_colored_line(&mut out, header, paragraph.as_bytes());
+            write_colored_line(&mut out, header, b"");
+        }
+
+        let mut worktree_changes = false;
+        let mut has_unmerged = false;
+        let mut worktree_deleted = false;
+        let mut dirty_submodules = false;
+        let mut staged_changes = false;
+        let mut unmerged = BTreeMap::new();
+        for entry in &status.entries {
+            if entry.conflict.is_some() {
+                unmerged.insert(entry.path.clone(), entry.conflict);
+                has_unmerged = true;
+                continue;
+            }
+            if entry.staged.is_some() {
+                staged_changes = true;
+            }
+            if let Some(code) = entry.worktree
+                && code != StatusCode::Untracked
+                && code != StatusCode::Ignored
+            {
+                worktree_changes = true;
+                if code == StatusCode::Deleted {
+                    worktree_deleted = true;
+                }
+                if entry.submodule.is_some_and(SubmoduleState::is_dirty) {
+                    dirty_submodules = true;
+                }
+            }
+        }
+
+        if !unmerged.is_empty() {
+            write_colored_line(&mut out, header, b"Unmerged paths:");
+            if hints {
+                if state.revert.is_some() || state.rebase.is_some() {
+                    write_colored_line(
+                        &mut out,
+                        header,
+                        b"  (use \"git restore --staged <file>...\" to unstage)",
+                    );
+                }
+                let mut both_deleted = false;
+                let mut del_mod = false;
+                for entry in &status.entries {
+                    match entry.conflict {
+                        Some(ConflictCode::BothDeleted) => both_deleted = true,
+                        Some(ConflictCode::DeletedByThem | ConflictCode::DeletedByUs) => {
+                            del_mod = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !both_deleted && !del_mod {
+                    write_colored_line(
+                        &mut out,
+                        header,
+                        b"  (use \"git add <file>...\" to mark resolution)",
+                    );
+                } else if both_deleted && !del_mod {
+                    write_colored_line(
+                        &mut out,
+                        header,
+                        b"  (use \"git rm <file>...\" to mark resolution)",
+                    );
+                } else {
+                    write_colored_line(
+                        &mut out,
+                        header,
+                        b"  (use \"git add/rm <file>...\" as appropriate to mark resolution)",
+                    );
+                }
+            }
+            for entry in &status.entries {
+                let Some(conflict) = entry.conflict else {
+                    continue;
+                };
+                let label = unmerged_label(conflict);
+                write_entry_prefix(&mut out, header);
+                let color = options
+                    .color
+                    .map_or(&[][..], |palette| palette.status_unmerged.as_slice());
+                let mut body = Vec::from(label.as_bytes());
+                pad_label(&mut body, label.len(), 17);
+                quote_path_long(entry.path.as_slice(), &mut body, options.quote_high_bytes);
+                write_colored(&mut out, color, &body);
+                out.push(b'\n');
+            }
+            write_colored_line(&mut out, header, b"");
+        }
+
+        if staged_changes {
+            write_colored_line(&mut out, header, b"Changes to be committed:");
+            if hints
+                && !state.merge
+                && state.rebase.is_none()
+                && !state.am
+                && state.cherry_pick.is_none()
+                && state.revert.is_none()
+            {
+                if head.unborn {
+                    write_colored_line(
+                        &mut out,
+                        header,
+                        b"  (use \"git rm --cached <file>...\" to unstage)",
+                    );
+                } else {
+                    write_colored_line(
+                        &mut out,
+                        header,
+                        b"  (use \"git restore --staged <file>...\" to unstage)",
+                    );
+                }
+            }
+            for entry in &status.entries {
+                let Some(code) = entry.staged else {
+                    continue;
+                };
+                if code == StatusCode::Unmerged {
+                    continue;
+                }
+                let color = options
+                    .color
+                    .map_or(&[][..], |palette| palette.status_added.as_slice());
+                let mut body = Vec::new();
+                append_change_label(
+                    &mut body,
+                    code,
+                    entry.source_path.as_ref().map(|source| source.as_slice()),
+                    entry.path.as_slice(),
+                    options.quote_high_bytes,
+                );
+                write_entry_prefix(&mut out, header);
+                write_colored(&mut out, color, &body);
+                out.push(b'\n');
+            }
+            write_colored_line(&mut out, header, b"");
+        }
+
+        if worktree_changes {
+            write_colored_line(&mut out, header, b"Changes not staged for commit:");
+            if hints {
+                if worktree_deleted {
+                    write_colored_line(
+                        &mut out,
+                        header,
+                        b"  (use \"git add/rm <file>...\" to update what will be committed)",
+                    );
+                } else {
+                    write_colored_line(
+                        &mut out,
+                        header,
+                        b"  (use \"git add <file>...\" to update what will be committed)",
+                    );
+                }
+                write_colored_line(
+                    &mut out,
+                    header,
+                    b"  (use \"git restore <file>...\" to discard changes in working directory)",
+                );
+                if dirty_submodules {
+                    write_colored_line(
+                        &mut out,
+                        header,
+                        b"  (commit or discard the untracked or modified content in submodules)",
+                    );
+                }
+            }
+            for entry in &status.entries {
+                let Some(code) = entry.worktree else {
+                    continue;
+                };
+                if matches!(
+                    code,
+                    StatusCode::Untracked | StatusCode::Ignored | StatusCode::Unmerged
+                ) {
+                    continue;
+                }
+                let color = options
+                    .color
+                    .map_or(&[][..], |palette| palette.status_changed.as_slice());
+                let mut body = Vec::new();
+                append_worktree_label(
+                    &mut body,
+                    code,
+                    entry.path.as_slice(),
+                    options.quote_high_bytes,
+                );
+                if let Some(submodule) = entry.submodule
+                    && submodule.is_dirty()
+                {
+                    body.extend_from_slice(b" (");
+                    let mut parts = Vec::new();
+                    if submodule.commit_changed {
+                        parts.push("new commits");
+                    }
+                    if submodule.modified {
+                        parts.push("modified content");
+                    }
+                    if submodule.untracked {
+                        parts.push("untracked content");
+                    }
+                    body.extend_from_slice(parts.join(", ").as_bytes());
+                    body.push(b')');
+                }
+                write_entry_prefix(&mut out, header);
+                write_colored(&mut out, color, &body);
+                out.push(b'\n');
+            }
+            write_colored_line(&mut out, header, b"");
+        }
+
+        let mut untracked = Vec::new();
+        let mut ignored = Vec::new();
+        let untracked_present = status
+            .entries
+            .iter()
+            .any(|entry| entry.staged.is_none() && entry.worktree == Some(StatusCode::Untracked));
+        for entry in &status.entries {
+            match entry.worktree {
+                Some(StatusCode::Untracked) => {
+                    if options.untracked != UntrackedMode::No {
+                        untracked.push(entry.path.to_vec());
+                    }
+                }
+                Some(StatusCode::Ignored)
+                    if options.include_ignored && options.untracked != UntrackedMode::No =>
+                {
+                    ignored.push(entry.path.to_vec());
+                }
+                _ => {}
+            }
+        }
+        if !untracked.is_empty() {
+            write_colored_line(&mut out, header, b"Untracked files:");
+            if hints {
+                write_colored_line(
+                    &mut out,
+                    header,
+                    b"  (use \"git add <file>...\" to include in what will be committed)",
+                );
+            }
+            let color = options
+                .color
+                .map_or(&[][..], |palette| palette.status_untracked.as_slice());
+            for path in &untracked {
+                write_entry_prefix(&mut out, header);
+                let mut body = Vec::new();
+                write_path_with_dir_slash(
+                    self.workdir(),
+                    path,
+                    &mut body,
+                    options.quote_high_bytes,
+                );
+                write_colored(&mut out, color, &body);
+                out.push(b'\n');
+            }
+            write_colored_line(&mut out, &[], b"");
+        }
+        if !ignored.is_empty() {
+            write_colored_line(&mut out, header, b"Ignored files:");
+            if hints {
+                write_colored_line(
+                    &mut out,
+                    header,
+                    b"  (use \"git add -f <file>...\" to include in what will be committed)",
+                );
+            }
+            let color = options
+                .color
+                .map_or(&[][..], |palette| palette.status_untracked.as_slice());
+            for path in &ignored {
+                write_entry_prefix(&mut out, header);
+                let mut body = Vec::new();
+                write_path_with_dir_slash(
+                    self.workdir(),
+                    path,
+                    &mut body,
+                    options.quote_high_bytes,
+                );
+                write_colored(&mut out, color, &body);
+                out.push(b'\n');
+            }
+            write_colored_line(&mut out, &[], b"");
+        }
+
+        if !staged_changes {
+            if worktree_changes || has_unmerged {
+                if hints {
+                    out.extend_from_slice(
+                        b"no changes added to commit (use \"git add\" and/or \"git commit -a\")\n",
+                    );
+                } else {
+                    out.extend_from_slice(b"no changes added to commit\n");
+                }
+            } else if options.untracked == UntrackedMode::No && untracked_present {
+                if hints {
+                    out.extend_from_slice(b"nothing to commit (use -u to show untracked files)\n");
+                } else {
+                    out.extend_from_slice(b"nothing to commit\n");
+                }
+            } else if !untracked.is_empty() {
+                if hints {
+                    out.extend_from_slice(
+                        b"nothing added to commit but untracked files present (use \"git add\" to track)\n",
+                    );
+                } else {
+                    out.extend_from_slice(b"nothing added to commit but untracked files present\n");
+                }
+            } else {
+                out.extend_from_slice(b"nothing to commit, working tree clean\n");
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Tracking {
+    ahead: u64,
+    behind: u64,
+}
+
+#[derive(Debug)]
+struct DetachedHead {
+    at: bool,
+    display: BString,
+}
+
+#[derive(Debug, Default)]
+struct HeadState {
+    branch: Option<BString>,
+    oid: Option<GitOid>,
+    unborn: bool,
+    detached: Option<DetachedHead>,
+    upstream: Option<BString>,
+    tracking: Option<Tracking>,
+}
+
+impl HeadState {
+    fn short_oid(&self) -> String {
+        self.oid.map_or_else(String::new, |oid| {
+            let hex = oid.to_hex();
+            hex[..7.min(hex.len())].to_owned()
+        })
+    }
+}
+
+impl LocalRepository {
+    fn sparse_checkout_paragraph(&self, status: &RepositoryStatus) -> Result<Option<String>> {
+        if self.inner.config_snapshot().boolean("core.sparseCheckout") != Some(true) {
+            return Ok(None);
+        }
+        let Some(bytes) = self
+            .meta_root()?
+            .read_file_raw(b"index", MAX_CAS_BYTES as u64)?
+        else {
+            return Ok(None);
+        };
+        let index = decode_index_in(&bytes, self.object_format())?;
+        let sparse_index = index
+            .entries()
+            .iter()
+            .any(|entry| entry.path(&index).ends_with(b"/"));
+        if sparse_index {
+            // Working-tree content outside the cone makes Git expand a sparse index before
+            // reporting, after which it prints the present-file percentage instead.
+            let expanded = crate::repository::expand_index_from_git_dir(self.git_dir(), &index)?;
+            let outside = crate::sparse::SparsePatterns::load(self.git_dir(), self.ignore_case())?
+                .is_some_and(|patterns| {
+                    status
+                        .entries
+                        .iter()
+                        .any(|entry| patterns.is_outside_path(entry.path.as_bstr()))
+                });
+            if !outside {
+                return Ok(Some("You are in a sparse checkout.".to_owned()));
+            }
+            return Ok(sparse_percentage(&expanded));
+        }
+        Ok(sparse_percentage(&index))
+    }
+
+    fn head_state(&self) -> Result<HeadState> {
+        let view = self.live_ref_view()?;
+        let head = crate::reset::trim_newline(view.head.as_slice());
+        let mut state = HeadState::default();
+        let (name, oid) = if let Some(target) = head.strip_prefix(b"ref: ") {
+            let resolved = crate::refs::resolve_view_ref(&view, target)?.1;
+            let name = target.strip_prefix(b"refs/heads/").map(BString::from);
+            (name, resolved)
+        } else {
+            (None, Some(GitOid::from_hex(head)?))
+        };
+        state.branch.clone_from(&name);
+        state.oid = oid;
+        state.unborn = oid.is_none();
+        if state.branch.is_none()
+            && let Some(oid) = oid
+        {
+            state.detached = Some(detached_head(self, &view, oid));
+        }
+        if let Some(branch) = &state.branch
+            && let Some((upstream, tracking)) = branch_upstream(self, &view, branch)
+        {
+            state.upstream = Some(upstream);
+            state.tracking = tracking;
+        }
+        Ok(state)
+    }
+}
+
+fn detached_head(
+    repo: &LocalRepository,
+    view: &crate::recovery::View,
+    oid: GitOid,
+) -> DetachedHead {
+    let mut display = None;
+    let mut at = true;
+    if let Some(reflog) = repo.logical_metadata(b"logs/HEAD").ok().flatten() {
+        for line in reflog.rsplit(|byte| *byte == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let Some(tab) = line.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let message = &line[tab + 1..];
+            let Some(rest) = message.strip_prefix(b"checkout: moving from ") else {
+                continue;
+            };
+            let Some(split) = rest.windows(4).position(|window| window == b" to ") else {
+                continue;
+            };
+            let to = rest[split + 4..]
+                .split(|byte| *byte == b'\n')
+                .next()
+                .unwrap_or_default();
+            let new_oid = line
+                .split(|byte| *byte == b' ')
+                .nth(1)
+                .and_then(|bytes| GitOid::from_hex(bytes).ok());
+            let target = resolve_short_ref(view, to);
+            at = new_oid.is_none_or(|new_oid| new_oid == oid);
+            display = Some(match (target, new_oid) {
+                (Some(target), Some(new_oid)) if target == new_oid => BString::from(to),
+                (_, Some(new_oid)) => {
+                    let hex = new_oid.to_hex();
+                    BString::from(&hex[..7.min(hex.len())])
+                }
+                _ => {
+                    let hex = oid.to_hex();
+                    BString::from(&hex[..7.min(hex.len())])
+                }
+            });
+            break;
+        }
+    }
+    if display.is_none()
+        && let Some((name, target)) = refs_pointing_at(view, oid)
+        && target == oid
+    {
+        display = Some(name);
+    }
+    let display = display.unwrap_or_else(|| {
+        let hex = oid.to_hex();
+        BString::from(&hex[..7.min(hex.len())])
+    });
+    DetachedHead { at, display }
+}
+
+fn resolve_short_ref(view: &crate::recovery::View, name: &[u8]) -> Option<GitOid> {
+    if name == b"HEAD" {
+        return None;
+    }
+    for prefix in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/remotes/"] {
+        let full = [prefix, name].concat();
+        if let Some(value) = view.refs.iter().find(|(key, _)| key.as_slice() == full) {
+            let bytes = crate::reset::trim_newline(value.1.as_slice());
+            if let Some(target) = bytes.strip_prefix(b"ref: ") {
+                if let Some((_, value)) = view.refs.iter().find(|(key, _)| key.as_slice() == target)
+                    && let Ok(oid) = GitOid::from_hex(crate::reset::trim_newline(value.as_slice()))
+                {
+                    return Some(oid);
+                }
+            } else if let Ok(oid) = GitOid::from_hex(bytes) {
+                return Some(oid);
+            }
+        }
+    }
+    GitOid::from_hex(name).ok()
+}
+
+fn refs_pointing_at(view: &crate::recovery::View, oid: GitOid) -> Option<(BString, GitOid)> {
+    for (name, value) in &view.refs {
+        let trimmed = crate::reset::trim_newline(value.as_slice());
+        let target = if let Some(target) = trimmed.strip_prefix(b"ref: ") {
+            view.refs
+                .iter()
+                .find(|(key, _)| key.as_slice() == target)
+                .and_then(|(_, value)| {
+                    GitOid::from_hex(crate::reset::trim_newline(value.as_slice())).ok()
+                })
+        } else {
+            GitOid::from_hex(trimmed).ok()
+        };
+        if target == Some(oid) {
+            let short = name
+                .strip_prefix(b"refs/tags/")
+                .or_else(|| name.strip_prefix(b"refs/remotes/"))
+                .or_else(|| name.strip_prefix(b"refs/heads/"));
+            if let Some(short) = short {
+                return Some((BString::from(short), oid));
+            }
+        }
+    }
+    None
+}
+
+fn branch_upstream(
+    repo: &LocalRepository,
+    view: &crate::recovery::View,
+    branch: &[u8],
+) -> Option<(BString, Option<Tracking>)> {
+    let branch = std::str::from_utf8(branch).ok()?;
+    let config = repo.inner.config_snapshot();
+    let remote_key = format!("branch.{branch}.remote");
+    let remote = config.string(&remote_key)?;
+    let merge_key = format!("branch.{branch}.merge");
+    let merge = config.string(&merge_key)?;
+    let merge = merge.to_string();
+    let branch_name = merge.strip_prefix("refs/heads/")?;
+    let remote = remote.to_string();
+    let (display, reference) = if remote == "." {
+        (BString::from(branch_name), BString::from(merge.clone()))
+    } else {
+        (
+            BString::from(format!("{remote}/{branch_name}")),
+            BString::from(format!("refs/remotes/{remote}/{branch_name}")),
+        )
+    };
+    let upstream_oid = view
+        .refs
+        .iter()
+        .find(|(name, _)| name.as_slice() == reference.as_slice())
+        .and_then(|(_, value)| GitOid::from_hex(crate::reset::trim_newline(value.as_slice())).ok());
+    let Some(upstream_oid) = upstream_oid else {
+        return Some((display, None));
+    };
+    let tracking = repo
+        .ahead_behind(upstream_oid)
+        .ok()
+        .map(|(ahead, behind)| Tracking { ahead, behind });
+    Some((display, tracking))
+}
+
+impl LocalRepository {
+    fn ahead_behind(&self, upstream: GitOid) -> Result<(u64, u64)> {
+        let view = self.live_ref_view()?;
+        let head = crate::reset::trim_newline(view.head.as_slice());
+        let head = if let Some(target) = head.strip_prefix(b"ref: ") {
+            crate::refs::resolve_view_ref(&view, target)?.1
+        } else {
+            Some(GitOid::from_hex(head)?)
+        };
+        let Some(head) = head else {
+            return Ok((0, 0));
+        };
+        let head_set = self.ancestors(head)?;
+        let upstream_set = self.ancestors(upstream)?;
+        let ahead = head_set.difference(&upstream_set).count();
+        let behind = upstream_set.difference(&head_set).count();
+        Ok((
+            u64::try_from(ahead).unwrap_or(u64::MAX),
+            u64::try_from(behind).unwrap_or(u64::MAX),
+        ))
+    }
+
+    fn ancestors(&self, start: GitOid) -> Result<BTreeSet<GitOid>> {
+        let objects = crate::store::ObjectStore::open(self.git_dir())?;
+        let mut reader = objects.bounded_reader(crate::retention::MAX_OBJECT_BYTES)?;
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(oid) = stack.pop() {
+            if !seen.insert(oid) {
+                continue;
+            }
+            let Ok(object) = reader.read(oid) else {
+                continue;
+            };
+            if let Ok(commit) = crate::object::Commit::parse(&object.data) {
+                stack.extend(commit.parents);
+            }
+        }
+        Ok(seen)
+    }
+}
+
+fn write_tracking_info(
+    out: &mut Vec<u8>,
+    header: &[u8],
+    upstream: &[u8],
+    tracking: &Tracking,
+    hints: bool,
+) {
+    let up = String::from_utf8_lossy(upstream);
+    if tracking.ahead == 0 && tracking.behind == 0 {
+        write_colored_line(
+            out,
+            header,
+            format!("Your branch is up to date with '{up}'.").as_bytes(),
+        );
+    } else if tracking.behind == 0 {
+        write_colored_line(
+            out,
+            header,
+            format!(
+                "Your branch is ahead of '{up}' by {} {}.",
+                tracking.ahead,
+                plural(tracking.ahead, "commit", "commits")
+            )
+            .as_bytes(),
+        );
+        if hints {
+            write_colored_line(
+                out,
+                header,
+                b"  (use \"git push\" to publish your local commits)",
+            );
+        }
+    } else if tracking.ahead == 0 {
+        write_colored_line(
+            out,
+            header,
+            format!(
+                "Your branch is behind '{up}' by {} {}, and can be fast-forwarded.",
+                tracking.behind,
+                plural(tracking.behind, "commit", "commits")
+            )
+            .as_bytes(),
+        );
+        if hints {
+            write_colored_line(
+                out,
+                header,
+                b"  (use \"git pull\" to update your local branch)",
+            );
+        }
+    } else {
+        write_colored_line(
+            out,
+            header,
+            format!("Your branch and '{up}' have diverged,").as_bytes(),
+        );
+        write_colored_line(
+            out,
+            header,
+            format!(
+                "and have {} and {} different commits each, respectively.",
+                tracking.ahead, tracking.behind
+            )
+            .as_bytes(),
+        );
+        if hints {
+            write_colored_line(
+                out,
+                header,
+                b"  (use \"git pull\" if you want to integrate the remote branch with yours)",
+            );
+        }
+    }
+    out.push(b'\n');
+}
+
+const fn plural(value: u64, one: &'static str, many: &'static str) -> &'static str {
+    if value == 1 { one } else { many }
+}
+
+fn write_short_branch_header(head: &HeadState, out: &mut Vec<u8>) {
+    out.extend_from_slice(b"## ");
+    if let Some(name) = &head.branch {
+        if head.unborn {
+            out.extend_from_slice(b"No commits yet on ");
+        } else {
+            out.extend_from_slice(name);
+            if let (Some(upstream), Some(tracking)) = (&head.upstream, &head.tracking) {
+                out.extend_from_slice(b"...");
+                out.extend_from_slice(upstream);
+                if tracking.ahead != 0 || tracking.behind != 0 {
+                    out.extend_from_slice(b" [");
+                    if tracking.ahead != 0 {
+                        out.extend_from_slice(format!("ahead {}", tracking.ahead).as_bytes());
+                        if tracking.behind != 0 {
+                            out.extend_from_slice(b", ");
+                        }
+                    }
+                    if tracking.behind != 0 {
+                        out.extend_from_slice(format!("behind {}", tracking.behind).as_bytes());
+                    }
+                    out.push(b']');
+                }
+            }
+        }
+    } else if let Some(detached) = &head.detached {
+        out.extend_from_slice(b"HEAD (no branch)");
+        let _ = detached;
+    } else {
+        out.extend_from_slice(b"No commits yet");
+    }
+    out.push(b'\n');
+}
+
+fn write_v2_branch_headers(repo: &LocalRepository, out: &mut Vec<u8>, nul: bool) -> Result<()> {
+    let head = repo.head_state()?;
+    let terminator = if nul { 0 } else { b'\n' };
+    out.extend_from_slice(b"# branch.oid ");
+    match head.oid {
+        Some(oid) => out.extend_from_slice(oid.to_hex().as_bytes()),
+        None => out.extend_from_slice(b"(initial)"),
+    }
+    out.push(terminator);
+    out.extend_from_slice(b"# branch.head ");
+    match &head.branch {
+        Some(name) => out.extend_from_slice(name),
+        None => out.extend_from_slice(b"(detached)"),
+    }
+    out.push(terminator);
+    if let Some(upstream) = &head.upstream {
+        out.extend_from_slice(b"# branch.upstream ");
+        out.extend_from_slice(upstream);
+        out.push(terminator);
+        if let Some(tracking) = &head.tracking {
+            out.extend_from_slice(
+                format!("# branch.ab +{} -{}", tracking.ahead, tracking.behind).as_bytes(),
+            );
+            out.push(terminator);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+#[allow(clippy::option_option)]
+struct InProgressState {
+    merge: bool,
+    am: bool,
+    am_empty_patch: bool,
+    rebase: Option<RebaseState>,
+    cherry_pick: Option<Option<GitOid>>,
+    revert: Option<Option<GitOid>>,
+    bisect: Option<BString>,
+}
+
+#[derive(Debug)]
+struct RebaseState {
+    interactive: bool,
+    branch: Option<BString>,
+    onto: Option<BString>,
+    done: Vec<BString>,
+    todo: Vec<BString>,
+}
+
+fn in_progress_state(git_dir: &Path) -> InProgressState {
+    let mut state = InProgressState::default();
+    let rebase_apply = git_dir.join("rebase-apply");
+    let rebase_merge = git_dir.join("rebase-merge");
+    if rebase_apply.exists() {
+        if rebase_apply.join("applying").exists() {
+            state.am = true;
+            state.am_empty_patch =
+                std::fs::read(rebase_apply.join("patch")).is_ok_and(|bytes| bytes.is_empty());
+        } else {
+            state.rebase = Some(read_rebase_state(&rebase_apply, false));
+        }
+    } else if rebase_merge.exists() {
+        state.rebase = Some(read_rebase_state(&rebase_merge, true));
+    }
+    if git_dir.join("MERGE_HEAD").exists() {
+        state.merge = true;
+    }
+    if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        state.cherry_pick = Some(read_oid_file(&git_dir.join("CHERRY_PICK_HEAD")).ok());
+    }
+    if git_dir.join("REVERT_HEAD").exists() {
+        state.revert = Some(read_oid_file(&git_dir.join("REVERT_HEAD")).ok());
+    }
+    let sequencer = git_dir.join("sequencer").join("todo");
+    if let Ok(todo) = std::fs::read(&sequencer) {
+        let first = todo
+            .split(|byte| *byte == b' ' || *byte == b'\n' || *byte == b'\t')
+            .find(|word| !word.is_empty());
+        if first == Some(b"revert".as_slice()) {
+            if state.revert.is_none() {
+                state.revert = Some(None);
+            }
+        } else if state.cherry_pick.is_none() {
+            state.cherry_pick = Some(None);
+        }
+    }
+    if git_dir.join("BISECT_LOG").exists() {
+        state.bisect = Some(BString::from(
+            std::fs::read(git_dir.join("BISECT_START"))
+                .ok()
+                .map(|bytes| trim_newline_bytes(&bytes))
+                .unwrap_or_default(),
+        ));
+    }
+    state
+}
+
+fn read_rebase_state(directory: &Path, interactive: bool) -> RebaseState {
+    RebaseState {
+        interactive: interactive && directory.join("interactive").exists(),
+        branch: read_branch_file(&directory.join("head-name")),
+        onto: read_branch_file(&directory.join("onto")),
+        done: read_todo(&directory.join("done")),
+        todo: read_todo(&directory.join("git-rebase-todo")),
+    }
+}
+
+fn read_branch_file(path: &Path) -> Option<BString> {
+    let bytes = std::fs::read(path).ok()?;
+    let trimmed = trim_newline_bytes(&bytes);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(name) = trimmed.strip_prefix(b"refs/heads/") {
+        return Some(BString::from(name));
+    }
+    if trimmed.starts_with(b"refs/") {
+        return Some(BString::from(trimmed));
+    }
+    if let Ok(oid) = GitOid::from_hex(&trimmed) {
+        let hex = oid.to_hex();
+        return Some(BString::from(&hex[..7.min(hex.len())]));
+    }
+    if trimmed == b"detached HEAD" {
+        return None;
+    }
+    Some(BString::from(trimmed))
+}
+
+fn read_todo(path: &Path) -> Vec<BString> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let line = trim_ascii_bytes(line);
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        let mut line = line.to_vec();
+        if !line.starts_with(b"exec ")
+            && !line.starts_with(b"x ")
+            && !line.starts_with(b"label ")
+            && !line.starts_with(b"l ")
+        {
+            let mut parts = line.splitn(3, |byte| *byte == b' ');
+            let command = parts.next().unwrap_or_default().to_vec();
+            let oid = parts.next().unwrap_or_default();
+            let rest = parts.next().unwrap_or_default().to_vec();
+            if let Ok(oid) = GitOid::from_hex(trim_ascii_bytes(oid)) {
+                let hex = oid.to_hex();
+                line = command;
+                line.push(b' ');
+                line.extend_from_slice(&hex.as_bytes()[..7.min(hex.len())]);
+                line.push(b' ');
+                line.extend_from_slice(&rest);
+            }
+        }
+        lines.push(BString::from(line));
+    }
+    lines
+}
+
+fn read_oid_file(path: &Path) -> std::io::Result<GitOid> {
+    let bytes = std::fs::read(path)?;
+    GitOid::from_hex(trim_ascii_bytes(&bytes))
+        .map_err(|error| std::io::Error::other(error.to_string()))
+}
+
+fn trim_newline_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    bytes[..end].to_vec()
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while bytes.first().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[1..];
+    }
+    while bytes.last().is_some_and(u8::is_ascii_whitespace) {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_state_paragraph(
+    out: &mut Vec<u8>,
+    header: &[u8],
+    state: &InProgressState,
+    status: &RepositoryStatus,
+    hints: bool,
+) {
+    let abbrev = |oid: GitOid| {
+        let hex = oid.to_hex();
+        hex[..7.min(hex.len())].to_owned()
+    };
+    if state.merge {
+        if status.entries.iter().any(|entry| entry.conflict.is_some()) {
+            write_colored_line(out, header, b"You have unmerged paths.");
+            if hints {
+                write_colored_line(out, header, b"  (fix conflicts and run \"git commit\")");
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (use \"git merge --abort\" to abort the merge)",
+                );
+            }
+        } else {
+            write_colored_line(
+                out,
+                header,
+                b"All conflicts fixed but you are still merging.",
+            );
+            if hints {
+                write_colored_line(out, header, b"  (use \"git commit\" to conclude merge)");
+            }
+        }
+        write_colored_line(out, header, b"");
+    } else if state.am {
+        write_colored_line(out, header, b"You are in the middle of an am session.");
+        if state.am_empty_patch {
+            write_colored_line(out, header, b"The current patch is empty.");
+        }
+        if hints {
+            if !state.am_empty_patch {
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (fix conflicts and then run \"git am --continue\")",
+                );
+            }
+            write_colored_line(out, header, b"  (use \"git am --skip\" to skip this patch)");
+            if state.am_empty_patch {
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (use \"git am --allow-empty\" to record this patch as an empty commit)",
+                );
+            }
+            write_colored_line(
+                out,
+                header,
+                b"  (use \"git am --abort\" to restore the original branch)",
+            );
+        }
+        write_colored_line(out, header, b"");
+    } else if let Some(rebase) = &state.rebase {
+        if rebase.interactive {
+            let done = rebase.done.len();
+            if done == 0 {
+                write_colored_line(out, header, b"No commands done.");
+            } else {
+                write_colored_line(
+                    out,
+                    header,
+                    format!(
+                        "Last command{} done ({} command{} done):",
+                        if done == 1 { "" } else { "s" },
+                        done,
+                        if done == 1 { "" } else { "s" }
+                    )
+                    .as_bytes(),
+                );
+                for line in rebase.done.iter().skip(done.saturating_sub(2)) {
+                    let mut text = Vec::from(b"   ".as_slice());
+                    text.extend_from_slice(line);
+                    write_colored_line(out, header, &text);
+                }
+                if done > 2 && hints {
+                    write_colored_line(out, header, b"  (see more in file rebase-merge/done)");
+                }
+            }
+            if rebase.todo.is_empty() {
+                write_colored_line(out, header, b"No commands remaining.");
+            } else {
+                write_colored_line(
+                    out,
+                    header,
+                    format!(
+                        "Next command{} to do ({} remaining command{}):",
+                        if rebase.todo.len() == 1 { "" } else { "s" },
+                        rebase.todo.len(),
+                        if rebase.todo.len() == 1 { "" } else { "s" }
+                    )
+                    .as_bytes(),
+                );
+                for line in rebase.todo.iter().take(2) {
+                    let mut text = Vec::from(b"   ".as_slice());
+                    text.extend_from_slice(line);
+                    write_colored_line(out, header, &text);
+                }
+                if hints {
+                    write_colored_line(
+                        out,
+                        header,
+                        b"  (use \"git rebase --edit-todo\" to view and edit)",
+                    );
+                }
+            }
+        }
+        let unmerged = status.entries.iter().any(|entry| entry.conflict.is_some());
+        if let (Some(branch), Some(onto)) = (&rebase.branch, &rebase.onto) {
+            write_colored_line(
+                out,
+                header,
+                format!(
+                    "You are currently rebasing branch '{}' on '{}'.",
+                    String::from_utf8_lossy(branch),
+                    String::from_utf8_lossy(onto)
+                )
+                .as_bytes(),
+            );
+        } else {
+            write_colored_line(out, header, b"You are currently rebasing.");
+        }
+        if hints {
+            if unmerged {
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (fix conflicts and then run \"git rebase --continue\")",
+                );
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (use \"git rebase --skip\" to skip this patch)",
+                );
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (use \"git rebase --abort\" to check out the original branch)",
+                );
+            } else {
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (all conflicts fixed: run \"git rebase --continue\")",
+                );
+            }
+        }
+        write_colored_line(out, header, b"");
+    } else if let Some(cherry_pick) = state.cherry_pick {
+        match cherry_pick {
+            Some(oid) => write_colored_line(
+                out,
+                header,
+                format!("You are currently cherry-picking commit {}.", abbrev(oid)).as_bytes(),
+            ),
+            None => write_colored_line(out, header, b"Cherry-pick currently in progress."),
+        }
+        if hints {
+            let unmerged = status.entries.iter().any(|entry| entry.conflict.is_some());
+            if unmerged {
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (fix conflicts and run \"git cherry-pick --continue\")",
+                );
+            } else if cherry_pick.is_none() {
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (run \"git cherry-pick --continue\" to continue)",
+                );
+            } else {
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (all conflicts fixed: run \"git cherry-pick --continue\")",
+                );
+            }
+            write_colored_line(
+                out,
+                header,
+                b"  (use \"git cherry-pick --skip\" to skip this patch)",
+            );
+            write_colored_line(
+                out,
+                header,
+                b"  (use \"git cherry-pick --abort\" to cancel the cherry-pick operation)",
+            );
+        }
+        write_colored_line(out, header, b"");
+    } else if let Some(revert) = state.revert {
+        match revert {
+            Some(oid) => write_colored_line(
+                out,
+                header,
+                format!("You are currently reverting commit {}.", abbrev(oid)).as_bytes(),
+            ),
+            None => write_colored_line(out, header, b"Revert currently in progress."),
+        }
+        if hints {
+            let unmerged = status.entries.iter().any(|entry| entry.conflict.is_some());
+            if unmerged {
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (fix conflicts and run \"git revert --continue\")",
+                );
+            } else if revert.is_none() {
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (run \"git revert --continue\" to continue)",
+                );
+            } else {
+                write_colored_line(
+                    out,
+                    header,
+                    b"  (all conflicts fixed: run \"git revert --continue\")",
+                );
+            }
+            write_colored_line(
+                out,
+                header,
+                b"  (use \"git revert --skip\" to skip this patch)",
+            );
+            write_colored_line(
+                out,
+                header,
+                b"  (use \"git revert --abort\" to cancel the revert operation)",
+            );
+        }
+        write_colored_line(out, header, b"");
+    }
+    if let Some(bisect) = &state.bisect {
+        if bisect.is_empty() {
+            write_colored_line(out, header, b"You are currently bisecting.");
+        } else {
+            write_colored_line(
+                out,
+                header,
+                format!(
+                    "You are currently bisecting, started from branch '{}'.",
+                    String::from_utf8_lossy(bisect)
+                )
+                .as_bytes(),
+            );
+        }
+        if hints {
+            write_colored_line(
+                out,
+                header,
+                b"  (use \"git bisect reset\" to get back to the original branch)",
+            );
+        }
+        write_colored_line(out, header, b"");
+    }
+}
+
+fn sparse_percentage(index: &gix::index::State) -> Option<String> {
+    let total = index.entries().len();
+    if total == 0 {
+        return None;
+    }
+    let skipped = index
+        .entries()
+        .iter()
+        .filter(|entry| {
+            entry
+                .flags
+                .contains(gix::index::entry::Flags::SKIP_WORKTREE)
+        })
+        .count();
+    let percentage = 100 - (100 * skipped) / total;
+    Some(format!(
+        "You are in a sparse checkout with {percentage}% of tracked files present."
+    ))
+}
+
+fn write_colored(out: &mut Vec<u8>, color: &[u8], text: &[u8]) {
+    if color.is_empty() {
+        out.extend_from_slice(text);
+    } else {
+        crate::color::Palette::paint(out, color, text);
+    }
+}
+
+fn write_colored_line(out: &mut Vec<u8>, color: &[u8], text: &[u8]) {
+    write_colored(out, color, text);
+    out.push(b'\n');
+}
+
+fn write_entry_prefix(out: &mut Vec<u8>, header: &[u8]) {
+    write_colored(out, header, b"\t");
+}
+
+fn pad_label(body: &mut Vec<u8>, label_len: usize, width: usize) {
+    body.extend(std::iter::repeat_n(b' ', width.saturating_sub(label_len)));
+}
+
+fn unmerged_label(code: ConflictCode) -> &'static str {
+    match code {
+        ConflictCode::BothDeleted => "both deleted:",
+        ConflictCode::AddedByUs => "added by us:",
+        ConflictCode::DeletedByThem => "deleted by them:",
+        ConflictCode::AddedByThem => "added by them:",
+        ConflictCode::DeletedByUs => "deleted by us:",
+        ConflictCode::BothAdded => "both added:",
+        ConflictCode::BothModified => "both modified:",
+    }
+}
+
+fn append_change_label(
+    body: &mut Vec<u8>,
+    code: StatusCode,
+    source: Option<&[u8]>,
+    path: &[u8],
+    quote_high: bool,
+) {
+    let label = match code {
+        StatusCode::Added => "new file:",
+        StatusCode::Copied => "copied:",
+        StatusCode::Deleted => "deleted:",
+        StatusCode::Modified => "modified:",
+        StatusCode::Renamed => "renamed:",
+        StatusCode::TypeChanged => "typechange:",
+        StatusCode::Unmerged => "unmerged:",
+        StatusCode::Untracked | StatusCode::Ignored => "unknown:",
+    };
+    body.extend_from_slice(label.as_bytes());
+    pad_label(body, label.len(), 12);
+    if let Some(source) = source {
+        quote_path_long(source, body, quote_high);
+        body.extend_from_slice(b" -> ");
+    }
+    quote_path_long(path, body, quote_high);
+}
+
+fn append_worktree_label(body: &mut Vec<u8>, code: StatusCode, path: &[u8], quote_high: bool) {
+    let label = match code {
+        StatusCode::Added => "new file:",
+        StatusCode::Copied => "copied:",
+        StatusCode::Deleted => "deleted:",
+        StatusCode::Modified => "modified:",
+        StatusCode::Renamed => "renamed:",
+        StatusCode::TypeChanged => "typechange:",
+        StatusCode::Unmerged => "unmerged:",
+        StatusCode::Untracked | StatusCode::Ignored => "unknown:",
+    };
+    body.extend_from_slice(label.as_bytes());
+    pad_label(body, label.len(), 12);
+    quote_path_long(path, body, quote_high);
+}
+
+fn write_v2_path(
+    workdir: &Path,
+    path: &[u8],
+    out: &mut Vec<u8>,
+    nul: bool,
+    quote_high_bytes: bool,
+    dir_slash: bool,
+) {
+    if nul {
+        out.extend_from_slice(path);
+        if dir_slash && path_is_directory(workdir, path) && !path.ends_with(b"/") {
+            out.push(b'/');
+        }
+    } else if dir_slash {
+        write_path_with_dir_slash(workdir, path, out, quote_high_bytes);
+    } else {
+        quote_path_long(path, out, quote_high_bytes);
+    }
+}
+
+fn write_path_with_dir_slash(
+    workdir: &Path,
+    path: &[u8],
+    out: &mut Vec<u8>,
+    quote_high_bytes: bool,
+) {
+    quote_path_long(path, out, quote_high_bytes);
+    if path_is_directory(workdir, path) && !path.ends_with(b"/") {
+        out.push(b'/');
+    }
+}
+
+fn path_is_directory(workdir: &Path, path: &[u8]) -> bool {
+    std::fs::symlink_metadata(workdir.join(std::ffi::OsStr::from_bytes(path)))
+        .is_ok_and(|metadata| metadata.file_type().is_dir())
+}
+
+fn quote_path_long(path: &[u8], out: &mut Vec<u8>, quote_high_bytes: bool) {
+    let needs_quoting = path.iter().any(|&byte| {
+        byte == b'"'
+            || byte == b'\\'
+            || byte < 0x20
+            || byte == 0x7f
+            || (quote_high_bytes && byte >= 0x80)
+    });
+    if !needs_quoting {
+        out.extend_from_slice(path);
+        return;
+    }
+    out.push(b'"');
+    for &byte in path {
+        match byte {
+            b'\x07' => out.extend_from_slice(b"\\a"),
+            b'\x08' => out.extend_from_slice(b"\\b"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\x0b' => out.extend_from_slice(b"\\v"),
+            b'\x0c' => out.extend_from_slice(b"\\f"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            0x20..=0x7e => out.push(byte),
+            other if other < 0x80 || !quote_high_bytes => out.push(other),
+            other => {
+                out.push(b'\\');
+                out.push(b'0' + ((other >> 6) & 0x07));
+                out.push(b'0' + ((other >> 3) & 0x07));
+                out.push(b'0' + (other & 0x07));
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+fn write_mode(out: &mut Vec<u8>, mode: u32) {
+    out.extend_from_slice(format!("{mode:06o}").as_bytes());
+}
+
+fn write_oid(out: &mut Vec<u8>, oid: GitOid, zero: GitOid) {
+    if oid == zero {
+        out.extend(std::iter::repeat_n(b'0', zero.to_hex().len()));
+    } else {
+        out.extend_from_slice(oid.to_hex().as_bytes());
+    }
+}
+
+fn submodule_field(head_mode: u32, index_mode: u32, state: Option<SubmoduleState>) -> String {
+    let gitlink = |mode: u32| mode & 0o170_000 == 0o160_000;
+    if !gitlink(head_mode) && !gitlink(index_mode) {
+        return "N...".to_owned();
+    }
+    let state = state.unwrap_or_default();
+    let commit = if state.commit_changed { 'C' } else { '.' };
+    let modified = if state.modified { 'M' } else { '.' };
+    let untracked = if state.untracked { 'U' } else { '.' };
+    format!("S{commit}{modified}{untracked}")
+}
+
+fn worktree_mode(workdir: &Path, path: &[u8]) -> Option<u32> {
+    let path = workdir.join(std::ffi::OsStr::from_bytes(path));
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        Some(0o120_000)
+    } else if file_type.is_dir() {
+        Some(0o160_000)
+    } else if file_type.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 != 0 {
+                return Some(0o100_755);
+            }
+        }
+        Some(0o100_644)
+    } else {
+        Some(0)
+    }
+}
+
+fn flatten_identity_tree(
+    reader: &mut crate::store::BoundedReader,
+    tree_oid: GitOid,
+    prefix: &mut Vec<u8>,
+    out: &mut BTreeMap<Vec<u8>, Identity>,
+    depth: usize,
+) -> Result<()> {
+    if depth > 256 {
+        return Err(Error::CorruptObject("tree nesting is too deep".to_owned()));
+    }
+    let object = reader.read(tree_oid)?;
+    let tree = crate::object::Tree::parse_in(&object.data, reader.format())?;
+    for entry in tree.entries {
+        let length = prefix.len();
+        prefix.extend_from_slice(entry.name.as_slice());
+        match entry.mode {
+            crate::object::TreeMode::Directory => {
+                prefix.push(b'/');
+                flatten_identity_tree(reader, entry.oid, prefix, out, depth + 1)?;
+            }
+            mode => {
+                out.insert(
+                    prefix.clone(),
+                    Identity {
+                        mode: tree_mode_bits(mode),
+                        oid: entry.oid,
+                    },
+                );
+            }
+        }
+        prefix.truncate(length);
+    }
+    Ok(())
+}
+
+const fn tree_mode_bits(mode: crate::object::TreeMode) -> u32 {
+    match mode {
+        crate::object::TreeMode::File => 0o100_644,
+        crate::object::TreeMode::Executable => 0o100_755,
+        crate::object::TreeMode::Symlink => 0o120_000,
+        crate::object::TreeMode::Directory => 0o040_000,
+        crate::object::TreeMode::Gitlink => 0o160_000,
+    }
+}
+
+fn git_similarity_score(old: &[u8], new: &[u8]) -> u32 {
+    let max_size = old.len().max(new.len());
+    if max_size == 0 || new.is_empty() {
+        return 0;
+    }
+    let old_counts = spanhashes(old);
+    let new_counts = spanhashes(new);
+    let mut copied = 0_u64;
+    let (mut left, mut right) = (0, 0);
+    while left < old_counts.len() {
+        let (hash, count) = old_counts[left];
+        while right < new_counts.len() && new_counts[right].0 < hash {
+            right += 1;
+        }
+        if right < new_counts.len() && new_counts[right].0 == hash {
+            copied += u64::from(count.min(new_counts[right].1));
+        }
+        left += 1;
+    }
+    let score = copied * 60_000 / max_size as u64;
+    u32::try_from(score).unwrap_or(60_000)
+}
+
+fn spanhashes(data: &[u8]) -> Vec<(u32, u32)> {
+    let mut counts = BTreeMap::<u32, u32>::new();
+    let mut accum1 = 0_u32;
+    let mut accum2 = 0_u32;
+    let mut n = 0_u32;
+    let mut index = 0;
+    let is_text = !data[..data.len().min(8000)].contains(&0);
+    while index < data.len() {
+        let byte = u32::from(data[index]);
+        let old1 = accum1;
+        index += 1;
+        if is_text && byte == u32::from(b'\r') && index < data.len() && data[index] == b'\n' {
+            continue;
+        }
+        accum1 = (accum1 << 7) ^ (accum2 >> 25);
+        accum2 = (accum2 << 7) ^ (old1 >> 25);
+        accum1 = accum1.wrapping_add(byte);
+        n += 1;
+        if n < 64 && byte != u32::from(b'\n') {
+            continue;
+        }
+        let hash = (accum1.wrapping_add(accum2.wrapping_mul(0x61))) % 107_927;
+        *counts.entry(hash).or_default() += n;
+        n = 0;
+        accum1 = 0;
+        accum2 = 0;
+    }
+    counts.into_iter().collect()
+}
+
 fn stage_zero_worktree_code(
     repo: &LocalRepository,
     path: &[u8],
@@ -713,7 +2852,11 @@ fn stage_zero_worktree_code(
 
 #[derive(Default)]
 struct WorktreeEntries {
-    items: Vec<(gix::status::index_worktree::iter::Summary, Vec<u8>)>,
+    items: Vec<(
+        Option<gix::status::index_worktree::iter::Summary>,
+        Vec<u8>,
+        bool,
+    )>,
 }
 
 impl<'a> gix::status::plumbing::index_as_worktree_with_renames::VisitEntry<'a> for WorktreeEntries {
@@ -728,9 +2871,19 @@ impl<'a> gix::status::plumbing::index_as_worktree_with_renames::VisitEntry<'a> f
             Self::SubmoduleStatus,
         >,
     ) {
+        if let gix::status::plumbing::index_as_worktree_with_renames::Entry::DirectoryContents {
+            entry,
+            ..
+        } = &entry
+            && matches!(entry.status, gix::dir::entry::Status::Ignored(_))
+        {
+            self.items
+                .push((None, entry.rela_path.as_slice().to_vec(), true));
+            return;
+        }
         if let Some(summary) = entry.summary() {
             self.items
-                .push((summary, entry.destination_rela_path().to_vec()));
+                .push((Some(summary), entry.destination_rela_path().to_vec(), false));
         }
     }
 }
@@ -741,6 +2894,7 @@ impl<'a> gix::status::plumbing::index_as_worktree_with_renames::VisitEntry<'a> f
 #[derive(Clone)]
 struct ReftableSubmodules {
     workdir: PathBuf,
+    format: crate::object::ObjectFormat,
 }
 
 impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for ReftableSubmodules {
@@ -752,11 +2906,10 @@ impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for Refta
         entry: &gix::index::Entry,
         rela_path: &bstr::BStr,
     ) -> std::result::Result<Option<Self::Output>, Self::Error> {
-        let Some(head) = submodule_head_oid(&self.workdir, rela_path.as_ref())? else {
-            return Ok(None);
-        };
-        let expected = entry.id.to_hex().to_string();
-        Ok((!head.to_hex().eq_ignore_ascii_case(&expected)).then_some(()))
+        let expected = GitOid::from_raw(entry.id.as_slice(), self.format)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let state = submodule_state_at(&self.workdir, rela_path.as_ref(), expected)?;
+        Ok(state.is_some_and(SubmoduleState::is_dirty).then_some(()))
     }
 }
 
@@ -823,6 +2976,7 @@ fn collapse_sparse_untracked(
                 worktree: Some(StatusCode::Untracked),
                 source_path: None,
                 conflict: None,
+                submodule: None,
             });
     }
     Ok(())
@@ -885,8 +3039,23 @@ fn prepare_status_index(
     (index, skipped)
 }
 
-fn submodule_head_oid(workdir: &Path, rela_path: &[u8]) -> std::io::Result<Option<GitOid>> {
+pub(crate) fn submodule_head_oid(
+    workdir: &Path,
+    rela_path: &[u8],
+) -> std::io::Result<Option<GitOid>> {
     let submodule = workdir.join(std::ffi::OsStr::from_bytes(rela_path));
+    let Some((git_dir, common_dir)) = submodule_git_dirs(&submodule)? else {
+        return Ok(None);
+    };
+    let storage = crate::repository::ref_storage_from_config(&common_dir)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    match storage {
+        crate::recovery::RefStorage::Files => files_head_oid(&git_dir, &common_dir),
+        crate::recovery::RefStorage::Reftable => reftable_head_oid(&git_dir, &common_dir),
+    }
+}
+
+fn submodule_git_dirs(submodule: &Path) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
     let dot_git = submodule.join(".git");
     let metadata = match std::fs::symlink_metadata(&dot_git) {
         Ok(metadata) => metadata,
@@ -925,12 +3094,44 @@ fn submodule_head_oid(workdir: &Path, rela_path: &[u8]) -> std::io::Result<Optio
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
         Err(error) => return Err(error),
     };
-    let storage = crate::repository::ref_storage_from_config(&common_dir)
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-    match storage {
-        crate::recovery::RefStorage::Files => files_head_oid(&git_dir, &common_dir),
-        crate::recovery::RefStorage::Reftable => reftable_head_oid(&common_dir),
+    Ok(Some((git_dir, common_dir)))
+}
+
+/// Compare an initialized submodule's `HEAD`, index, and worktree with its gitlink.
+///
+/// Git reports a dirty submodule when its checked-out commit differs, when it has staged or
+/// unstaged changes, or when it has untracked files. The submodule's own status is computed with
+/// the same core engine so nested repositories and reftable submodules behave identically.
+fn submodule_state_at(
+    workdir: &Path,
+    rela_path: &[u8],
+    expected: GitOid,
+) -> std::io::Result<Option<SubmoduleState>> {
+    let submodule = workdir.join(std::ffi::OsStr::from_bytes(rela_path));
+    if submodule_git_dirs(&submodule)?.is_none() {
+        return Ok(None);
     }
+    let head = submodule_head_oid(workdir, rela_path)?;
+    let mut state = SubmoduleState {
+        commit_changed: head.is_some_and(|head| head != expected),
+        ..SubmoduleState::default()
+    };
+    if let Ok(repository) = LocalRepository::discover_read_only(&submodule)
+        && let Ok(status) = repository.status_with_options(StatusOptions {
+            untracked: UntrackedMode::All,
+            ..StatusOptions::default()
+        })
+    {
+        for entry in status.entries {
+            if entry.staged.is_none() && entry.worktree == Some(StatusCode::Untracked) {
+                state.untracked = true;
+            } else if entry.conflict.is_some() || entry.staged.is_some() || entry.worktree.is_some()
+            {
+                state.modified = true;
+            }
+        }
+    }
+    Ok(Some(state))
 }
 
 fn files_head_oid(git_dir: &Path, common_dir: &Path) -> std::io::Result<Option<GitOid>> {
@@ -970,8 +3171,8 @@ fn files_head_oid(git_dir: &Path, common_dir: &Path) -> std::io::Result<Option<G
     Ok(GitOid::from_hex(trimmed).ok())
 }
 
-fn reftable_head_oid(common_dir: &Path) -> std::io::Result<Option<GitOid>> {
-    let stack = crate::reftable::read_stack(common_dir)
+fn reftable_head_oid(git_dir: &Path, common_dir: &Path) -> std::io::Result<Option<GitOid>> {
+    let stack = crate::reftable::read_stack_scoped(git_dir, common_dir)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let Some(head) = crate::reftable::synthesize_head(&stack) else {
         return Ok(None);
@@ -1061,6 +3262,7 @@ fn entry_for(entries: &mut BTreeMap<Vec<u8>, StatusEntry>, path: Vec<u8>) -> &mu
         worktree: None,
         source_path: None,
         conflict: None,
+        submodule: None,
     })
 }
 
@@ -1078,6 +3280,7 @@ mod tests {
                     worktree: Some(StatusCode::Deleted),
                     source_path: None,
                     conflict: None,
+                    submodule: None,
                 },
                 StatusEntry {
                     path: BString::from("new"),
@@ -1085,6 +3288,7 @@ mod tests {
                     worktree: Some(StatusCode::Untracked),
                     source_path: None,
                     conflict: None,
+                    submodule: None,
                 },
             ],
         };
@@ -1100,6 +3304,7 @@ mod tests {
                 worktree: Some(StatusCode::Modified),
                 source_path: Some(BString::from("old\tname.txt")),
                 conflict: None,
+                submodule: None,
             }],
         };
         assert_eq!(
