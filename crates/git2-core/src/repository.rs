@@ -93,12 +93,11 @@ impl GitLayout {
     }
 
     /// Collect the symbolic `HEAD` targets of every worktree except this one.
-    pub(crate) fn other_worktree_heads(&self) -> Result<Vec<BString>> {
+    pub(crate) fn other_worktree_heads(&self, ref_storage: RefStorage) -> Result<Vec<BString>> {
         let mut heads = Vec::new();
         let common = CheckedRoot::open(&self.common_dir)?;
         if self.is_linked()
-            && let Some(raw) = read_metadata(&common, b"HEAD", MAX_FIELD_BYTES)?
-            && let Some(target) = crate::refs::direct_head_symref(&raw)
+            && let Some(target) = worktree_head(&self.common_dir, ref_storage, &common)?
         {
             heads.push(target);
         }
@@ -113,9 +112,7 @@ impl GitLayout {
                 continue;
             }
             let root = CheckedRoot::open(&path)?;
-            if let Some(raw) = read_metadata(&root, b"HEAD", MAX_FIELD_BYTES)?
-                && let Some(target) = crate::refs::direct_head_symref(&raw)
-            {
+            if let Some(target) = worktree_head(&path, ref_storage, &root)? {
                 heads.push(target);
             }
         }
@@ -145,6 +142,22 @@ impl GitLayout {
         let common_dir = common_dir_from_git_dir(&git_dir)?;
         Ok(Some(Self::new(git_dir, common_dir)))
     }
+}
+
+/// Read one worktree's symbolic `HEAD` through the repository's reference backend.
+fn worktree_head(
+    git_dir: &Path,
+    ref_storage: RefStorage,
+    root: &CheckedRoot,
+) -> Result<Option<BString>> {
+    let raw = match ref_storage {
+        RefStorage::Files => read_metadata(root, b"HEAD", MAX_FIELD_BYTES)?,
+        RefStorage::Reftable => {
+            let stack = crate::reftable::read_stack(git_dir)?;
+            crate::reftable::synthesize_head(&stack).map(|head| head.to_vec())
+        }
+    };
+    Ok(raw.and_then(|raw| crate::refs::direct_head_symref(&raw)))
 }
 
 /// Resolve `$GIT_COMMON_DIR` from a per-worktree git directory.
@@ -483,12 +496,7 @@ impl LocalRepository {
             }
         };
         if ref_storage == RefStorage::Reftable {
-            if common_dir != git_dir {
-                return Err(Error::UnsupportedRepository(
-                    "linked worktrees of a reftable repository are not supported".to_owned(),
-                ));
-            }
-            let stack = crate::reftable::read_stack(&common_dir)?;
+            let stack = crate::reftable::read_stack_scoped(&git_dir, &common_dir)?;
             if !stack.tables.is_empty() && stack.format != format {
                 return Err(Error::UnsupportedRepository(format!(
                     "the reftable stack uses the {} object format but the repository uses {format}",
@@ -590,7 +598,7 @@ impl LocalRepository {
                 .map(BString::from)
                 .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned())),
             RefStorage::Reftable => {
-                let stack = crate::reftable::read_stack(&self.common_dir)?;
+                let stack = crate::reftable::read_stack_scoped(&self.git_dir, &self.common_dir)?;
                 crate::reftable::synthesize_head(&stack)
                     .ok_or_else(|| Error::UnsupportedRepository("Git HEAD is missing".to_owned()))
             }
@@ -627,7 +635,7 @@ impl LocalRepository {
             }
             return read_metadata(&root, path, MAX_CAS_BYTES);
         }
-        let stack = crate::reftable::read_stack(&self.common_dir)?;
+        let stack = crate::reftable::read_stack_scoped(&self.git_dir, &self.common_dir)?;
         if path == b"HEAD" {
             return Ok(crate::reftable::synthesize_head(&stack).map(|bytes| bytes.to_vec()));
         }
@@ -637,7 +645,7 @@ impl LocalRepository {
         if let Some(refname) = path.strip_prefix(b"logs/") {
             return Ok(crate::reftable::synthesize_log(&stack, refname).map(|bytes| bytes.to_vec()));
         }
-        if path.starts_with(b"refs/") {
+        if path.starts_with(b"refs/") || crate::refs::is_pseudo_ref(path) {
             return Ok(stack
                 .refs
                 .get(path)
@@ -664,7 +672,7 @@ impl LocalRepository {
                 )
             }
             RefStorage::Reftable => {
-                let stack = crate::reftable::read_stack(&self.common_dir)?;
+                let stack = crate::reftable::read_stack_scoped(&self.git_dir, &self.common_dir)?;
                 (
                     crate::reftable::synthesize_head(&stack).ok_or_else(|| {
                         Error::UnsupportedRepository("Git HEAD is missing".to_owned())
@@ -2054,7 +2062,7 @@ pub(crate) fn capture_refs(
     ref_storage: RefStorage,
 ) -> Result<Vec<(BString, BString)>> {
     if ref_storage == RefStorage::Reftable {
-        let stack = crate::reftable::read_stack(layout.common_dir())?;
+        let stack = crate::reftable::read_stack_scoped(layout.git_dir(), layout.common_dir())?;
         let mut collected: BTreeMap<BString, BString> = crate::reftable::synthesize_refs(&stack)
             .into_iter()
             .collect();
