@@ -146,6 +146,11 @@ pub(crate) fn metadata_is_shared(path: &[u8]) -> bool {
     if path == b"packed-refs" || path == b"packed-refs.lock" {
         return true;
     }
+    // The `refs` container itself is shared; individual paths below it are routed by prefix.
+    // Without this, listing `refs` in a linked worktree only sees the empty per-worktree dir.
+    if path == b"refs" {
+        return true;
+    }
     let logical = path.strip_prefix(b"logs/").unwrap_or(path);
     if logical.starts_with(b"refs/") {
         return !(logical.starts_with(b"refs/worktree/")

@@ -10,6 +10,8 @@ pub mod amend;
 #[cfg(unix)]
 pub mod bisect;
 #[cfg(unix)]
+pub(crate) mod bounded_cache;
+#[cfg(unix)]
 pub mod branch;
 #[cfg(unix)]
 pub mod checkout;

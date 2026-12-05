@@ -1243,6 +1243,7 @@ fn commit_sign_request(gpg_sign: Option<&Option<String>>, no_gpg_sign: bool) -> 
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)] // One field per LogQuery flag keeps the mapping auditable.
 pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
     ensure_no_pending_read_only()?;
     let repository = LocalRepository::discover_read_only(".")
@@ -1319,6 +1320,8 @@ pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
         patch: args.patch,
         name_only: args.name_only,
         name_status: args.name_status,
+        numstat: args.numstat,
+        raw: args.raw,
         author: args.author.clone(),
         committer: args.committer.clone(),
         grep: args.grep.clone(),
@@ -1328,10 +1331,18 @@ pub(crate) fn run_log(args: &crate::cli::LogArgs) -> anyhow::Result<()> {
         until: args.until.clone(),
         renames: if args.no_renames {
             RewriteMode::Off
+        } else if args.find_copies_harder {
+            RewriteMode::CopiesHarder
+        } else if args.find_copies.is_some() {
+            RewriteMode::Copies
         } else {
             RewriteMode::Renames
         },
         rename_threshold: args.find_renames.map(|value| value.0),
+        copy_threshold: args
+            .find_copies
+            .map(|value| value.0)
+            .or(args.find_renames.map(|value| value.0)),
         palette,
     };
     let _pager = crate::pager::start("log", true)?;

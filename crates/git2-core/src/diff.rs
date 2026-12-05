@@ -750,7 +750,9 @@ pub fn diff(repo: &LocalRepository, cwd: &Path, options: &DiffOptions<'_>) -> Re
         return diff_with_conflicts(repo, options, &specs, &index, stages);
     }
     let (old, new) = diff_sides(repo, cwd, options)?;
-    let worktree_new = !options.staged;
+    // Only the worktree comparison prints all-zero new object IDs in `--raw`; two explicit
+    // commits and the index side of `--staged` have real IDs.
+    let worktree_new = !options.staged && options.commits.len() < 2;
     let render = RenderOptions::from_diff(options, worktree_new);
     let prepared = prepare_patches(&old, &new, &Pathspec::default(), &render.patch_options())?;
     let prepared = if render.submodule == SubmoduleMode::Log {
@@ -3537,7 +3539,10 @@ pub(crate) fn prepare_patches<'a>(
         if let (Some(before), Some(after)) = (old_file, new_file)
             && before.oid == after.oid
             && before.mode == after.mode
-            && before.data == after.data
+            // `--find-copies-harder` loads unchanged old blobs but leaves the new side as an
+            // unloaded placeholder. Equal IDs are enough then; only compare data when both
+            // sides were actually read (a dirty gitlink keeps the same ID but a different body).
+            && (!before.loaded || !after.loaded || before.data == after.data)
         {
             continue;
         }
