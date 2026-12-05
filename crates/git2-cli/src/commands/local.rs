@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use git2_core::amend::{self, AmendMessage};
-use git2_core::branch::{self, BranchOutcome};
+use git2_core::branch::{self, BranchOutcome, InProgressHead};
 use git2_core::checkout as checkout_core;
 use git2_core::clean::{self, CleanOptions};
 use git2_core::commit::{self, CommitOptions, CommitOutcome};
@@ -403,6 +403,10 @@ fn run_conflict_add(all: bool, paths: &[OsString]) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
     let recovery =
         RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+    if !paths.is_empty() {
+        git2_core::pathspec::Pathspec::parse(recovery.workdir(), &cwd, paths)
+            .context("could not validate paths")?;
+    }
     let mut args = vec![OsString::from("add")];
     if all {
         args.push(OsString::from("-A"));
@@ -1221,6 +1225,7 @@ fn parse_date_mode(raw: &str) -> anyhow::Result<DateMode> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn run_branch(args: &BranchArgs) -> anyhow::Result<()> {
     if args.args.is_empty() && !args.delete && !args.force_delete && !args.move_branch {
         ensure_no_pending_read_only()?;
@@ -1230,7 +1235,35 @@ pub(crate) fn run_branch(args: &BranchArgs) -> anyhow::Result<()> {
             .list_branches()
             .context("could not list branches")?;
         let mut stdout = io::stdout().lock();
-        if let Some((oid, subject)) = &listing.detached_head {
+        if let Some(state) = &listing.in_progress_head {
+            match state {
+                InProgressHead::Rebase {
+                    branch: Some(branch),
+                } => {
+                    stdout.write_all(b"* (no branch, rebasing ")?;
+                    stdout.write_all(branch.as_slice())?;
+                    stdout.write_all(b")")?;
+                }
+                InProgressHead::Bisect {
+                    branch: Some(branch),
+                } => {
+                    stdout.write_all(b"* (no branch, bisect started on ")?;
+                    stdout.write_all(branch.as_slice())?;
+                    stdout.write_all(b")")?;
+                }
+                InProgressHead::Rebase { branch: None }
+                | InProgressHead::Bisect { branch: None } => {
+                    stdout.write_all(b"* (no branch)")?;
+                }
+            }
+            if args.verbose
+                && let Some((oid, subject)) = &listing.detached_head
+            {
+                write!(stdout, " {} ", &oid.to_hex()[..7])?;
+                stdout.write_all(subject.as_slice())?;
+            }
+            writeln!(stdout)?;
+        } else if let Some((oid, subject)) = &listing.detached_head {
             let short = &oid.to_hex()[..7];
             if args.verbose {
                 write!(stdout, "* (HEAD detached at {short}) ")?;

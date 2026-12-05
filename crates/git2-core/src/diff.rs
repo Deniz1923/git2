@@ -1616,11 +1616,10 @@ fn mark_parent(
         let after_start = hunk.after.start as usize;
         let after_end = hunk.after.end as usize;
         let bit = 1_u64 << parent_index;
-        let slot = if after_end == after_start {
-            (after_start + 1).max(1)
-        } else {
-            after_start
-        };
+        // Git hangs a parent-only deletion on the result line it precedes. For a deletion at the
+        // end of the result that is the sentinel slot at `count`, not `count + 1`: the hunk scan
+        // and line-number pass only visit slots up to `count`.
+        let slot = after_start;
         if slot < raw_lost.len() {
             for line in parent_lines
                 .get(before_start..before_end)
@@ -1695,7 +1694,7 @@ fn give_combined_context(
     if count < i {
         return false;
     }
-    while i <= count {
+    'context: while i <= count {
         let mut j = i.saturating_sub(context);
         while j < i {
             if flags[j] & mark == 0 {
@@ -1707,7 +1706,9 @@ fn give_combined_context(
         loop {
             let mut j = find_next(flags, mark, i, count, true);
             if count < j {
-                break;
+                // Git's `break` leaves the context loop entirely; only the inner `goto again`
+                // repeats the lookahead scan.
+                break 'context;
             }
             let k = find_next(flags, mark, j, count, false);
             j = adjust_hunk_tail(flags, all_mask, i, j);
