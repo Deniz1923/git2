@@ -315,9 +315,12 @@ fn apply_index_restores_stashed_index_like_git_and_undoes() {
         let temp = tempfile::tempdir().unwrap();
         let (git_dir, core_dir) = prepare_pair(temp.path());
         push_both(&git_dir, &core_dir, true, None);
+        // Run the oracle first: `git status` may refresh and rewrite the index, and the apply
+        // below must capture the bytes that are on disk when it starts, not a stale snapshot.
+        let status_before = status_z(&core_dir);
         let before = (
             fs::read(core_dir.join(".git/index")).unwrap(),
-            status_z(&core_dir),
+            status_before,
             worktree_digest(&core_dir),
             stash_log(&core_dir),
         );

@@ -34,6 +34,93 @@ use crate::{Error, Result};
 
 const MAX_COMMAND_BYTES: usize = 4096;
 
+/// Compile Git's `/` search pattern. Git uses POSIX extended regexes, where a backslash before
+/// an ordinary character quotes it (`\d` is a literal `d`); Rust's engine would read `\d` as a
+/// digit class, so translate the escapes before compiling.
+fn compile_posix_regex(pattern: &str) -> std::result::Result<regex::bytes::Regex, regex::Error> {
+    let translated = translate_posix_ere(pattern);
+    regex::bytes::RegexBuilder::new(&translated)
+        .multi_line(true)
+        .build()
+}
+
+fn translate_posix_ere(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            out.push(character);
+            continue;
+        }
+        match chars.next() {
+            Some(escaped)
+                if matches!(
+                    escaped,
+                    '^' | '$'
+                        | '.'
+                        | '['
+                        | ']'
+                        | '('
+                        | ')'
+                        | '*'
+                        | '+'
+                        | '?'
+                        | '{'
+                        | '}'
+                        | '|'
+                        | '\\'
+                ) =>
+            {
+                out.push('\\');
+                out.push(escaped);
+            }
+            Some(escaped) => out.push_str(&regex::escape(&escaped.to_string())),
+            // Git's regcomp rejects a trailing backslash as a malformed regexp.
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Parse Git's `g` argument like `strtoul`: an optional sign followed by decimal digits,
+/// saturated to `ULONG_MAX` on overflow. Negative values wrap, so `-1` becomes out of range
+/// instead of an "invalid number".
+fn parse_goto_number(argument: &str) -> Option<usize> {
+    let bytes = argument.as_bytes();
+    let (negative, digits) = match bytes.first() {
+        Some(b'-') => (true, &bytes[1..]),
+        Some(b'+') => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0_u64;
+    let mut overflow = false;
+    for &byte in digits {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        if let Some(next) = value
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(u64::from(byte - b'0')))
+        {
+            value = next;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    let value = if overflow {
+        u64::MAX
+    } else if negative {
+        value.wrapping_neg()
+    } else {
+        value
+    };
+    Some(usize::try_from(value).unwrap_or(usize::MAX))
+}
+
 /// Summary returned by an interactive patch command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchOutcome {
@@ -467,6 +554,20 @@ impl SessionFile {
             }
         }
     }
+
+    /// Git's `p` repeats a deleted file's header (everything after `diff --git`) before its
+    /// hunk; for additions and modifications it repeats only the hunk.
+    fn display_body(&self, item: &Item) -> Vec<u8> {
+        if !self.deletion || !matches!(item.kind, ItemKind::Special(_)) {
+            return self.body(item);
+        }
+        let mut out = Vec::new();
+        if let Some(newline) = self.header.iter().position(|&byte| byte == b'\n') {
+            out.extend_from_slice(&self.header[newline + 1..]);
+        }
+        out.extend_from_slice(&self.body(item));
+        out
+    }
 }
 
 fn write_colored_patch(
@@ -878,6 +979,7 @@ impl Session<'_> {
         self.write_header(out, &file.header)?;
         let mut current = 0_usize;
         let mut rendered: Option<usize> = None;
+        let mut repeat_header = false;
         loop {
             let total = file.items.len();
             if total == 0 {
@@ -897,7 +999,13 @@ impl Session<'_> {
                 return Ok(Decision::Continue);
             }
             if rendered != Some(current) {
-                write_colored_patch(out, &file.body(&file.items[current]), self.palette, true)?;
+                let body = if repeat_header {
+                    file.display_body(&file.items[current])
+                } else {
+                    file.body(&file.items[current])
+                };
+                write_colored_patch(out, &body, self.palette, true)?;
+                repeat_header = false;
                 rendered = Some(current);
             }
             let navigation = navigation_letters(file, current, previous_undecided, next_undecided);
@@ -974,14 +1082,14 @@ impl Session<'_> {
                     if argument.is_empty() {
                         continue;
                     }
-                    match argument.parse::<usize>() {
-                        Err(_) => {
+                    match parse_goto_number(&argument) {
+                        None => {
                             writeln!(out, "Invalid number: '{argument}'")?;
                         }
-                        Ok(response) if response > 0 && response <= total => {
+                        Some(response) if response > 0 && response <= total => {
                             current = response - 1;
                         }
-                        Ok(_) => {
+                        Some(_) => {
                             let plural = if total == 1 { "hunk" } else { "hunks" };
                             writeln!(out, "Sorry, only {total} {plural} available.")?;
                         }
@@ -1004,10 +1112,7 @@ impl Session<'_> {
                             continue;
                         }
                     }
-                    let regex = match regex::bytes::RegexBuilder::new(&pattern)
-                        .multi_line(true)
-                        .build()
-                    {
+                    let regex = match compile_posix_regex(&pattern) {
                         Ok(regex) => regex,
                         Err(error) => {
                             writeln!(out, "Malformed search regexp {pattern}: {error}")?;
@@ -1073,6 +1178,7 @@ impl Session<'_> {
                     }
                 }
                 b'p' | b'P' => {
+                    repeat_header = true;
                     rendered = None;
                 }
                 b'?' => {
@@ -1780,17 +1886,20 @@ pub fn restore_with_hook_colored(
     let (staged, worktree) = (options.staged, options.worktree);
     let worktree = worktree || !staged;
     let source = options.source.as_deref();
-    let direction = if source.is_some() {
+    // Git only treats a literal `--source=HEAD` as the default source (discard); any other
+    // tree-ish, even `HEAD~0`, is a forward apply from that tree.
+    let forward_source = source.is_some_and(|revision| revision != "HEAD");
+    let direction = if forward_source {
         Direction::Forward
     } else {
         Direction::Reverse
     };
-    let labels = if source.is_some() {
+    let labels = if forward_source {
         Labels::Swapped
     } else {
         Labels::Normal
     };
-    let flavor = match (source.is_some(), staged, worktree) {
+    let flavor = match (forward_source, staged, worktree) {
         (true, true, true) => Flavor::ApplyBoth,
         (true, false, true) => Flavor::ApplyWorktree,
         (true, true, false) => Flavor::ApplyIndex,
@@ -1800,19 +1909,27 @@ pub fn restore_with_hook_colored(
     };
 
     let mut attributes = AttrResolver::new(&repo.inner, &base_index);
-    let old = if source.is_some() {
+    let old = if forward_source {
         if worktree {
             diff::worktree_side(repo, &mut reader, &base_index, &specs, &mut attributes)?
         } else {
             diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?
         }
+    } else if let Some(revision) = source {
+        diff::tree_for_revision(repo, &mut reader, revision, &specs, &mut attributes)?
     } else if staged {
         diff::head_tree(repo, &mut reader, &specs, &mut attributes)?
     } else {
         diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?
     };
-    let new = if let Some(revision) = source {
+    let new = if let Some(revision) = source.filter(|_| forward_source) {
         diff::tree_for_revision(repo, &mut reader, revision, &specs, &mut attributes)?
+    } else if source.is_some() {
+        if worktree {
+            diff::worktree_side(repo, &mut reader, &base_index, &specs, &mut attributes)?
+        } else {
+            diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?
+        }
     } else if staged && !worktree {
         diff::index_side(&mut reader, &base_index, &specs, &mut attributes)?
     } else {
