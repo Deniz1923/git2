@@ -780,6 +780,65 @@ fn remove_with_relative_paths_still_archives_the_sidecar() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn rollback_after_a_killed_add_removes_an_empty_target_directory() {
+    let main = main_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let worktree = parent.path().join("early");
+    let crashed = git2(
+        &main.path,
+        &["worktree", "add", "-b", "early", worktree.to_str().unwrap()],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_prepare")],
+    );
+    assert!(!crashed.status.success(), "failpoint should abort");
+    assert!(main.path.join(".git/git2/pending/delegated").exists());
+    // Git creates the target directory before it writes the admin entry.
+    fs::create_dir(&worktree).unwrap();
+
+    let rolled = git2(&main.path, &["recover", "--rollback"], &[]);
+    assert!(rolled.status.success(), "{}", stderr(&rolled));
+    assert!(!main.path.join(".git/git2/pending/delegated").exists());
+    assert!(
+        !worktree.exists(),
+        "empty created directory survived rollback"
+    );
+    assert!(!branch_exists(&main.path, "early"));
+    fsck(&main.path);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn rollback_refuses_an_unproven_nonempty_created_directory() {
+    let main = main_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let worktree = parent.path().join("unproven");
+    let crashed = git2(
+        &main.path,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "unproven",
+            worktree.to_str().unwrap(),
+        ],
+        &[("GIT2_TEST_FAILPOINT", "abort:after_prepare")],
+    );
+    assert!(!crashed.status.success(), "failpoint should abort");
+    fs::create_dir(&worktree).unwrap();
+    fs::write(worktree.join("user.txt"), b"user data\n").unwrap();
+
+    let refused = git2(&main.path, &["recover", "--rollback"], &[]);
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("not a linked worktree created by this command"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(fs::read(worktree.join("user.txt")).unwrap(), b"user data\n");
+    assert!(main.path.join(".git/git2/pending/delegated").exists());
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn rollback_after_a_killed_add_removes_the_created_worktree() {
     let main = main_repo();
     let parent = tempfile::tempdir().unwrap();

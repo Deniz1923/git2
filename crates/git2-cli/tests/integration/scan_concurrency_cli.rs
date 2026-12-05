@@ -4,7 +4,7 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn git2(directory: &Path, arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_git2"))
@@ -163,12 +163,16 @@ fn checkpoint_during_concurrent_git_succeeds_or_retries_cleanly() {
                 ],
             )
             .output();
+            // Leave a short capture window; hammering Git's locks without pause made the
+            // success count depend on scheduler timing under a fully parallel test run.
+            thread::sleep(Duration::from_millis(10));
         }
     });
 
-    let deadline = Instant::now() + Duration::from_secs(2);
     let mut successes = 0_usize;
-    while Instant::now() < deadline {
+    // A fixed number of attempts keeps the stress overlap deterministic; a wall-clock deadline
+    // turned process-start latency under load into a spurious "no checkpoint completed" failure.
+    for _ in 0..32 {
         let output = git2(directory.path(), &["checkpoint"]);
         if output.status.success() {
             successes += 1;

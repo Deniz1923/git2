@@ -751,11 +751,11 @@ impl LocalRepository {
         // Validate every eligible path before the sidecar exists, so refusals leave no
         // new bytes. Content is not read twice: the streaming capture below hashes and
         // stores it in one pass.
-        let _validation = self.capture_draft(options, CaptureSink::Validate)?;
+        let _validation = self.capture_draft_strict(options, CaptureSink::Validate)?;
         let store = RecoveryStore::initialize(&self.git_dir, options)?;
         let _lock = store.try_lock()?;
         let empty_known = BTreeSet::new();
-        let draft = self.capture_draft(options, CaptureSink::Store(&store))?;
+        let draft = self.capture_draft_strict(options, CaptureSink::Store(&store))?;
         let persisted = self.persist_draft(&store, draft, &empty_known)?;
         let operation = Operation {
             parent: None,
@@ -1130,7 +1130,17 @@ impl LocalRepository {
     /// file's stat identity is re-checked afterwards. A changing repository is retried a bounded
     /// number of times before refusing with a clear retry error, so no torn view is persisted.
     fn capture_draft(&self, options: AdoptOptions, sink: CaptureSink<'_>) -> Result<ViewDraft> {
-        self.capture_draft_with_locks(options, sink, true)
+        self.capture_draft_with_locks(options, sink, true, true)
+    }
+
+    /// Capture for adoption: a tracked path below a symlink is still refused before the sidecar
+    /// exists, because adoption must never bless an unverifiable worktree layout.
+    fn capture_draft_strict(
+        &self,
+        options: AdoptOptions,
+        sink: CaptureSink<'_>,
+    ) -> Result<ViewDraft> {
+        self.capture_draft_with_locks(options, sink, true, false)
     }
 
     /// Capture for a mutation plan, whose journal already owns lock attribution and must be able
@@ -1140,7 +1150,7 @@ impl LocalRepository {
         options: AdoptOptions,
         sink: CaptureSink<'_>,
     ) -> Result<ViewDraft> {
-        self.capture_draft_with_locks(options, sink, false)
+        self.capture_draft_with_locks(options, sink, false, true)
     }
 
     fn capture_draft_with_locks(
@@ -1148,6 +1158,7 @@ impl LocalRepository {
         options: AdoptOptions,
         sink: CaptureSink<'_>,
         check_locks: bool,
+        tolerate_symlink_missing: bool,
     ) -> Result<ViewDraft> {
         for attempt in 0..consistency::CAPTURE_RETRIES {
             if check_locks && let Err(error) = self.ensure_no_foreign_locks() {
@@ -1159,7 +1170,7 @@ impl LocalRepository {
                 return Err(error);
             }
             let before = self.metadata_fingerprint()?;
-            match self.capture_draft_once(options, sink, || {}) {
+            match self.capture_draft_once(options, sink, || {}, tolerate_symlink_missing) {
                 Ok(draft) => {
                     if check_locks && let Err(error) = self.ensure_no_foreign_locks() {
                         crate::trace::emit(|| crate::trace::TraceEvent::Lock {
@@ -1279,7 +1290,7 @@ impl LocalRepository {
         let mut paths = tracked_paths.clone();
         paths.extend(untracked);
         let (files, _, _) =
-            self.capture_files(&paths, &tracked_paths, options, CaptureSink::Hash)?;
+            self.capture_files(&paths, &tracked_paths, options, CaptureSink::Hash, true)?;
         Ok(files
             .into_iter()
             .map(|file| FileRecord {
@@ -1307,7 +1318,7 @@ impl LocalRepository {
         let untracked = self.untracked_paths(expanded_index)?;
         let mut paths = tracked_paths.clone();
         paths.extend(untracked);
-        self.capture_files(&paths, &tracked_paths, options, CaptureSink::Validate)?;
+        self.capture_files(&paths, &tracked_paths, options, CaptureSink::Validate, true)?;
         Ok(())
     }
 
@@ -1316,6 +1327,7 @@ impl LocalRepository {
         options: AdoptOptions,
         sink: CaptureSink<'_>,
         after_capture: impl FnOnce(),
+        tolerate_symlink_missing: bool,
     ) -> Result<Option<ViewDraft>> {
         let head = self.logical_head_bytes()?.to_vec();
         let refs = capture_refs(&self.layout(), self.ref_storage)?;
@@ -1337,8 +1349,13 @@ impl LocalRepository {
         let mut paths = tracked_paths.clone();
         paths.extend(untracked.iter().cloned());
 
-        let (files, stat_cache, entry_fingerprints) =
-            self.capture_files(&paths, &tracked_paths, options, sink)?;
+        let (files, stat_cache, entry_fingerprints) = self.capture_files(
+            &paths,
+            &tracked_paths,
+            options,
+            sink,
+            tolerate_symlink_missing,
+        )?;
         after_capture();
         if untracked != self.untracked_paths(expanded_index)?
             || !consistency::fingerprints_match(
@@ -1370,12 +1387,14 @@ impl LocalRepository {
     }
 
     /// Classify and hash all eligible worktree paths, consulting and refreshing the stat cache.
+    #[allow(clippy::too_many_lines)]
     fn capture_files(
         &self,
         paths: &BTreeSet<Vec<u8>>,
         tracked_paths: &BTreeSet<Vec<u8>>,
         options: AdoptOptions,
         sink: CaptureSink<'_>,
+        tolerate_symlink_missing: bool,
     ) -> Result<CapturedFiles> {
         let use_cache = sink.store().is_some()
             && self.inner.config_snapshot().boolean("git2.statCache") != Some(false);
@@ -1395,6 +1414,15 @@ impl LocalRepository {
                 Err(Error::Io(error))
                     if tracked_paths.contains(path)
                         && error.kind() == std::io::ErrorKind::NotADirectory =>
+                {
+                    None
+                }
+                // A tracked path below a symlinked directory is absent from the worktree exactly
+                // as Git reports it; the symlink itself is captured as an untracked entry.
+                Err(Error::UnsupportedRepository(message))
+                    if tolerate_symlink_missing
+                        && tracked_paths.contains(path)
+                        && message.contains("crosses a symlink") =>
                 {
                     None
                 }
@@ -2666,10 +2694,14 @@ mod capture_tests {
             fs::remove_file(root.join("tracked")).unwrap();
 
             let repo = LocalRepository::discover(root).unwrap();
-            let result =
-                repo.capture_draft_once(CapturePolicy::default(), CaptureSink::Hash, || {
+            let result = repo.capture_draft_once(
+                CapturePolicy::default(),
+                CaptureSink::Hash,
+                || {
                     fs::write(root.join(filename), b"arrived during capture\n").unwrap();
-                });
+                },
+                true,
+            );
             assert!(matches!(result, Ok(None)), "{filename}");
         }
     }
