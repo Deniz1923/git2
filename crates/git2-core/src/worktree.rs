@@ -6,6 +6,7 @@
 //! admin directory. `list`, `lock`, `unlock`, and `move` are direct passthroughs:
 //! they touch only admin files that recovery views do not capture.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -16,7 +17,7 @@ use bstr::BString;
 
 use crate::network::{
     format_delegated_argv, format_git_failure, run_git_command, run_git_command_for_parsing,
-    run_git_passthrough,
+    run_git_command_with_env, run_git_passthrough,
 };
 use crate::options::{
     long_option, long_option_takes_next, option_segment, short_option, short_option_takes_next,
@@ -135,12 +136,18 @@ pub fn add_with_hook(
     let mut command_args = vec![OsString::from("worktree"), OsString::from("add")];
     command_args.extend(args.iter().cloned());
     let command = format_delegated_argv("worktree", &command_args);
-    let created = worktree_add_created_path(cwd, args)?;
+    let created = worktree_add_created_path(cwd, args, &repo)?;
+    let existing_admins = existing_worktree_admin_ids(repo.common_dir())?;
     let child_cwd = cwd.to_path_buf();
-    let delegated =
-        transaction::run_delegated_with_hook(&repo, command, false, created, hook, move || {
-            run_delegated_git(&child_cwd, &command_args, "git worktree add")
-        })?;
+    let delegated = transaction::run_delegated_with_hook_and_admins(
+        &repo,
+        command,
+        false,
+        created,
+        existing_admins,
+        hook,
+        move || run_delegated_git(&child_cwd, &command_args, "git worktree add"),
+    )?;
 
     let after_paths = list_worktree_paths(cwd)?;
     let created = after_paths
@@ -493,7 +500,11 @@ fn prunable_ids(cwd: &Path, args: &[OsString]) -> Result<Vec<OsString>> {
 ///
 /// A path that already exists is never recorded: Git accepts an empty directory there, and rollback
 /// must not remove anything that predates the command.
-fn worktree_add_created_path(cwd: &Path, args: &[OsString]) -> Result<Vec<CreatedPath>> {
+fn worktree_add_created_path(
+    cwd: &Path,
+    args: &[OsString],
+    repo: &LocalRepository,
+) -> Result<Vec<CreatedPath>> {
     let raw = worktree_add_path_arg(args)?;
     let path = Path::new(raw);
     let absolute = if path.is_absolute() {
@@ -509,7 +520,176 @@ fn worktree_add_created_path(cwd: &Path, args: &[OsString]) -> Result<Vec<Create
         path: BString::from(absolute.as_os_str().as_bytes()),
         absolute: true,
         kind: CreatedKind::Worktree,
+        expected_head: expected_worktree_head(cwd, args, repo)?,
     }])
+}
+
+/// Snapshot the admin ids that already exist below `<common>/worktrees`.
+fn existing_worktree_admin_ids(common: &Path) -> Result<Vec<BString>> {
+    let root = common.join("worktrees");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if ids.len() == transaction::MAX_WORKTREE_ADMINS {
+            return Err(Error::UnsupportedRepository(format!(
+                "refusing `worktree add`: more than {} existing worktree admin directories cannot be recorded for crash rollback",
+                transaction::MAX_WORKTREE_ADMINS
+            )));
+        }
+        ids.push(BString::from(entry.file_name().as_bytes().to_vec()));
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+#[derive(Default)]
+struct WorktreeAddArguments {
+    new_branch: Option<OsString>,
+    commitish: Option<OsString>,
+    detach: bool,
+    orphan: bool,
+}
+
+fn parse_worktree_add_arguments(args: &[OsString]) -> WorktreeAddArguments {
+    let mut parsed = WorktreeAddArguments::default();
+    let mut positionals = 0_usize;
+    let mut index = 0_usize;
+    let mut after_barrier = false;
+    while index < args.len() {
+        let arg = &args[index];
+        let bytes = arg.as_bytes();
+        if !after_barrier && bytes == b"--" {
+            after_barrier = true;
+            index += 1;
+            continue;
+        }
+        if !after_barrier && bytes.starts_with(b"--") {
+            if crate::options::long_option(arg.as_os_str(), "--detach") {
+                parsed.detach = true;
+            } else if crate::options::long_option(arg.as_os_str(), "--orphan") {
+                parsed.orphan = true;
+            }
+            if crate::options::long_option_takes_next(arg.as_os_str(), "--reason") {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if !after_barrier && bytes.starts_with(b"-") && bytes.len() > 1 {
+            if crate::options::short_option_takes_next(arg.as_os_str(), b'b')
+                || crate::options::short_option_takes_next(arg.as_os_str(), b'B')
+            {
+                if let Some(value) = args.get(index + 1) {
+                    parsed.new_branch = Some(value.clone());
+                }
+                index += 2;
+                continue;
+            }
+            let branch_attached = bytes
+                .strip_prefix(b"-b")
+                .or_else(|| bytes.strip_prefix(b"-B"))
+                .filter(|value| !value.is_empty());
+            if let Some(value) = branch_attached {
+                parsed.new_branch = Some(OsString::from_vec(value.to_vec()));
+                index += 1;
+                continue;
+            }
+            if crate::options::short_option(arg.as_os_str(), b'd') {
+                parsed.detach = true;
+            }
+            index += 1;
+            continue;
+        }
+        positionals += 1;
+        if positionals == 2 {
+            parsed.commitish = Some(arg.clone());
+        }
+        index += 1;
+    }
+    parsed
+}
+
+/// Predict the exact `HEAD` bytes a new linked worktree will hold.
+///
+/// Rollback uses this to tell the worktree this command was creating from one the user created
+/// at the same path after an interruption. `None` means the outcome is not predictable enough
+/// to make that distinction (an unborn `--orphan` checkout), so rollback stays conservative.
+fn expected_worktree_head(
+    cwd: &Path,
+    args: &[OsString],
+    repo: &LocalRepository,
+) -> Result<Option<BString>> {
+    let parsed = parse_worktree_add_arguments(args);
+    if let Some(branch) = parsed.new_branch {
+        return Ok(Some(BString::from(
+            [b"ref: refs/heads/".as_slice(), branch.as_bytes(), b"\n"].concat(),
+        )));
+    }
+    if parsed.orphan {
+        return Ok(None);
+    }
+    if parsed.commitish.is_none() && !parsed.detach {
+        return Ok(Some(repo.logical_head_bytes()?));
+    }
+    let target = parsed.commitish.unwrap_or_else(|| OsString::from("HEAD"));
+    if !parsed.detach
+        && let Some(full_name) = resolve_local_branch(cwd, &target)?
+    {
+        return Ok(Some(BString::from(
+            [b"ref: ".as_slice(), full_name.as_bytes(), b"\n"].concat(),
+        )));
+    }
+    let Some(oid) = resolve_commit_oid(cwd, &target)? else {
+        return Ok(None);
+    };
+    Ok(Some(BString::from([oid.as_bytes(), b"\n"].concat())))
+}
+
+fn resolve_local_branch(cwd: &Path, revision: &OsStr) -> Result<Option<OsString>> {
+    let args = [
+        OsString::from("rev-parse"),
+        OsString::from("--symbolic-full-name"),
+        OsString::from("--end-of-options"),
+        revision.to_os_string(),
+    ];
+    let output = run_git_command_for_parsing(Some(cwd), &args)?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let name = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    if name.starts_with(b"refs/heads/") {
+        return Ok(Some(OsString::from_vec(name.to_vec())));
+    }
+    Ok(None)
+}
+
+fn resolve_commit_oid(cwd: &Path, revision: &OsStr) -> Result<Option<OsString>> {
+    let mut spec = revision.as_bytes().to_vec();
+    spec.extend_from_slice(b"^{commit}");
+    let args = [
+        OsString::from("rev-parse"),
+        OsString::from("--verify"),
+        OsString::from("--end-of-options"),
+        OsString::from_vec(spec),
+    ];
+    let output = run_git_command_for_parsing(Some(cwd), &args)?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let oid = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    if oid.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(OsString::from_vec(oid.to_vec())))
 }
 
 fn worktree_add_path_arg(args: &[OsString]) -> Result<&OsStr> {
@@ -578,10 +758,13 @@ pub(crate) enum WorktreeRollback {
 /// A kill can leave an empty target directory before Git writes the admin entry, or a partial
 /// checkout whose admin entry exists. Both are removable when the directory is provably the
 /// command's own; anything else is refused with the path to inspect.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn validate_created_worktree(
     workdir: &Path,
     common: &Path,
     target: &Path,
+    preexisting_admins: &BTreeSet<OsString>,
+    expected_head: Option<&[u8]>,
 ) -> Result<WorktreeRollback> {
     let metadata = match fs::symlink_metadata(target) {
         Ok(metadata) => metadata,
@@ -610,27 +793,71 @@ pub(crate) fn validate_created_worktree(
             target.display()
         )));
     }
-    if fs::read_dir(target)?.next().is_none()
-        && find_admin(common, target, Some(&target_canon))?.is_none()
-        && admin_from_target_git_file(common, target).is_none()
-    {
-        // Git creates the target before it can register any files; an empty directory cannot
-        // hold user work, so a killed early command leaves it safe to remove.
-        return Ok(WorktreeRollback::Empty);
-    }
-    let admin = find_admin(common, target, Some(&target_canon))?
-        .or_else(|| admin_from_target_git_file(common, target));
-    let Some((id, admin)) = admin else {
+    let from_admin_scan = find_admin(common, target, Some(&target_canon))?;
+    let from_git_file = admin_from_target_git_file(common, target);
+    let Some((id, admin)) = from_git_file else {
+        if fs::read_dir(target)?.next().is_none() && from_admin_scan.is_none() {
+            // Git creates the target before it can register any files; an empty directory cannot
+            // hold user work, so a killed early command leaves it safe to remove. An admin that
+            // already points here makes even an empty directory unproven.
+            return Ok(WorktreeRollback::Empty);
+        }
         return Err(Error::UnsupportedRepository(format!(
-            "refusing to remove {} during rollback: it is not a linked worktree created by this command. Check that it contains no files you need, then delete the directory and run the rollback again",
+            "refusing to remove {} during rollback: it is not a linked worktree created by this command; its `.git` entry does not name a matching admin directory. Check that the directory contains no files you need, then delete it and run the rollback again",
             target.display()
         )));
     };
-    if !admin.join("gitdir").exists() {
+    if let Some((scan_id, scan_admin)) = from_admin_scan
+        && (scan_id != id || fs::canonicalize(&scan_admin)? != fs::canonicalize(&admin)?)
+    {
         return Err(Error::UnsupportedRepository(format!(
-            "refusing to remove {} during rollback: its admin entry is incomplete. Check that the directory contains no files you need, then delete it and run the rollback again",
+            "refusing to remove {} during rollback: its `.git` file and the admin entry disagree about which worktree it belongs to. Check that the directory contains no files you need, then delete it and run the rollback again",
             target.display()
         )));
+    }
+    if preexisting_admins.contains(&id) {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {} during rollback: its admin entry `{}` existed before this command, so it belongs to another worktree. Check that the directory contains no files you need, then delete it and run the rollback again",
+            target.display(),
+            id.to_string_lossy()
+        )));
+    }
+    let Some(admin_target) = admin_worktree_path(&admin) else {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {} during rollback: its admin entry has no readable `gitdir` file",
+            target.display()
+        )));
+    };
+    let admin_target_matches =
+        fs::canonicalize(&admin_target).is_ok_and(|candidate| candidate == target_canon);
+    if !admin_target_matches {
+        return Err(Error::UnsupportedRepository(format!(
+            "refusing to remove {} during rollback: its admin `gitdir` file does not point at this directory",
+            target.display()
+        )));
+    }
+    if let Some(expected) = expected_head {
+        let actual = fs::read(admin.join("HEAD")).map_err(|error| {
+            Error::UnsupportedRepository(format!(
+                "refusing to remove {} during rollback: cannot read its admin HEAD ({error})",
+                target.display()
+            ))
+        })?;
+        // A reftable worktree keeps a placeholder file; its logical HEAD lives in the stack.
+        let actual_head = if actual.split(|byte| *byte == b'\n').next()
+            == Some(b"ref: refs/heads/.invalid".as_slice())
+        {
+            let stack = crate::reftable::read_stack_scoped(&admin, common)?;
+            crate::reftable::synthesize_head(&stack)
+        } else {
+            Some(BString::from(actual))
+        };
+        if actual_head.as_ref().map(|head| head.as_slice()) != Some(expected) {
+            return Err(Error::UnsupportedRepository(format!(
+                "refusing to remove {} during rollback: its checked-out HEAD does not match the worktree this command was creating, so it belongs to another invocation. Check that the directory contains no files you need, then delete it and run the rollback again",
+                target.display()
+            )));
+        }
     }
     if admin.join("locked").exists() {
         return Err(Error::UnsupportedRepository(format!(
@@ -711,7 +938,8 @@ fn checkout_is_disposable_with(target: &Path, git_dir: Option<&Path>) -> Result<
             full.push(target.as_os_str().to_os_string());
         }
         full.extend(args.iter().map(OsString::from));
-        run_git_command_for_parsing(Some(target), &full)
+        // These are read-only probes: never let Git refresh and rewrite the index.
+        run_git_command_with_env(Some(target), &full, true, &[("GIT_OPTIONAL_LOCKS", "0")])
     };
     if !run(&["rev-parse", "--verify", "--quiet", "HEAD"])?
         .status
@@ -732,6 +960,7 @@ fn checkout_is_disposable_with(target: &Path, git_dir: Option<&Path>) -> Result<
             "-z",
             "--untracked-files=all",
             "--ignored",
+            "--ignore-submodules=none",
         ][..],
         &[
             "rev-list",
@@ -758,6 +987,32 @@ fn checkout_is_disposable_with(target: &Path, git_dir: Option<&Path>) -> Result<
                 .filter(|record| !record.is_empty())
                 .all(|record| matches!(record.get(..3), Some(b" D " | b"D  ")));
         if !output.stdout.is_empty() && !only_missing_files {
+            return Ok(false);
+        }
+    }
+    // A skip-worktree file normally has no worktree copy. If one exists, Git would not report an
+    // edit to it but the bytes are still user data, so an unfinished checkout is not disposable.
+    let output = run(&["ls-files", "-t", "-z"])?;
+    if !output.status.success() {
+        return Err(Error::UnsupportedRepository(format_git_failure(
+            "git ls-files",
+            output.status,
+            &output.stderr,
+        )));
+    }
+    for record in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+    {
+        let Some(path) = record
+            .strip_prefix(b"S ")
+            .or_else(|| record.strip_prefix(b"S\t"))
+        else {
+            continue;
+        };
+        crate::paths::checked_split(path)?;
+        if fs::symlink_metadata(target.join(OsStr::from_bytes(path))).is_ok() {
             return Ok(false);
         }
     }

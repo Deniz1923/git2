@@ -40,13 +40,14 @@ pub use self::codec::{
     PendingSummary, RecoveryOutcome, escape_path_bytes, format_change_line,
 };
 pub(crate) use self::codec::{
-    CreatedKind, CreatedPath, DelegatedRecord, PendingRecord, PseudoState, command_matches_kind,
-    decode_plan,
+    CreatedKind, CreatedPath, DelegatedRecord, MAX_WORKTREE_ADMINS, PendingRecord, PseudoState,
+    command_matches_kind, decode_plan,
 };
 use self::codec::{LockOwner, encode_plan};
 pub(crate) use self::delegated::{
     DelegatedExit, capture_pseudo_state, has_git_conflict_state, run_delegated_continue_with_hook,
-    run_delegated_step_with_hook, run_delegated_with_hook, write_pseudo_state,
+    run_delegated_step_with_hook, run_delegated_with_hook, run_delegated_with_hook_and_admins,
+    write_pseudo_state,
 };
 use self::delegated::{recover_delegated, rollback_delegated};
 
@@ -2221,8 +2222,8 @@ fn divergence_error(path: &[u8]) -> Error {
 #[cfg(test)]
 mod tests {
     use super::codec::{
-        CreatedKind, CreatedPath, DELEGATED_MAGIC_V5, MAX_CREATED_PATHS, MAX_PSEUDO_FILES,
-        PseudoFile, PseudoState,
+        CreatedKind, CreatedPath, DELEGATED_MAGIC_V6, MAX_CREATED_PATHS, MAX_PSEUDO_FILES,
+        MAX_WORKTREE_ADMINS, PseudoFile, PseudoState,
     };
     use super::*;
 
@@ -2366,13 +2367,16 @@ mod tests {
                     path: BString::from(b"/tmp/linked \xff worktree".to_vec()),
                     absolute: true,
                     kind: CreatedKind::Worktree,
+                    expected_head: Some(BString::from(b"ref: refs/heads/linked\n".to_vec())),
                 },
                 CreatedPath {
                     path: BString::from("nested/submodule"),
                     absolute: false,
                     kind: CreatedKind::SubmoduleWorktree,
+                    expected_head: None,
                 },
             ],
+            existing_worktree_admins: vec![BString::from("old-admin")],
             object_format: format,
         }
     }
@@ -2402,8 +2406,8 @@ mod tests {
         for format in [ObjectFormat::Sha1, ObjectFormat::Sha256] {
             let delegated = sample_delegated(format, pseudo_state.clone());
             let encoded = delegated.encode().unwrap();
-            assert!(encoded.starts_with(DELEGATED_MAGIC_V5));
-            assert_eq!(encoded[DELEGATED_MAGIC_V5.len()], format.code());
+            assert!(encoded.starts_with(DELEGATED_MAGIC_V6));
+            assert_eq!(encoded[DELEGATED_MAGIC_V6.len()], format.code());
             let decoded = DelegatedRecord::decode(&encoded).unwrap();
             assert_eq!(decoded, delegated);
             assert_eq!(decoded.object_format, format);
@@ -2428,12 +2432,12 @@ mod tests {
             .encode()
             .unwrap();
         let mut unknown_version = sha1.clone();
-        unknown_version[DELEGATED_MAGIC_V5.len() - 1] = 0x09;
+        unknown_version[DELEGATED_MAGIC_V6.len() - 1] = 0x09;
         assert!(DelegatedRecord::decode(&unknown_version).is_err());
 
         for version in [1_u8, 2, 3] {
             let mut old = sha1.clone();
-            old[DELEGATED_MAGIC_V5.len() - 1] = version;
+            old[DELEGATED_MAGIC_V6.len() - 1] = version;
             assert!(
                 DelegatedRecord::decode(&old).is_err(),
                 "v{version} must be refused"
@@ -2443,7 +2447,7 @@ mod tests {
         let mut sha256 = sample_delegated(ObjectFormat::Sha256, sample_pseudo_state())
             .encode()
             .unwrap();
-        sha256[DELEGATED_MAGIC_V5.len()] = 0x7f;
+        sha256[DELEGATED_MAGIC_V6.len()] = 0x7f;
         assert!(DelegatedRecord::decode(&sha256).is_err());
     }
 
@@ -2489,6 +2493,7 @@ mod tests {
                 path: BString::from(format!("nested/{index}")),
                 absolute: false,
                 kind: CreatedKind::SubmoduleWorktree,
+                expected_head: None,
             })
             .collect();
         assert!(record.encode().is_err());
@@ -2507,6 +2512,7 @@ mod tests {
                 path: BString::from(path),
                 absolute,
                 kind,
+                expected_head: None,
             }];
             assert!(
                 record.encode().is_err(),
@@ -2520,14 +2526,34 @@ mod tests {
                 path: BString::from(b"/tmp/linked \xff path".to_vec()),
                 absolute: true,
                 kind: CreatedKind::Worktree,
+                expected_head: Some(BString::from(b"ref: refs/heads/linked\n".to_vec())),
             },
             CreatedPath {
                 path: BString::from(b"- leading/sub".to_vec()),
                 absolute: false,
                 kind: CreatedKind::SubmoduleWorktree,
+                expected_head: None,
             },
         ];
         let encoded = record.encode().unwrap();
         assert_eq!(DelegatedRecord::decode(&encoded).unwrap(), record);
+    }
+
+    #[test]
+    fn delegated_existing_worktree_admins_are_bounded_and_path_safe() {
+        let mut record = sample_delegated(ObjectFormat::Sha1, sample_pseudo_state());
+        record.existing_worktree_admins = (0..=MAX_WORKTREE_ADMINS)
+            .map(|index| BString::from(format!("admin-{index}")))
+            .collect();
+        assert!(record.encode().is_err());
+
+        for id in ["", ".", "..", "dir/admin", "back\\slash", "nul\0id"] {
+            let mut record = sample_delegated(ObjectFormat::Sha1, sample_pseudo_state());
+            record.existing_worktree_admins = vec![BString::from(id)];
+            assert!(
+                record.encode().is_err(),
+                "unsafe admin id {id:?} was accepted"
+            );
+        }
     }
 }
