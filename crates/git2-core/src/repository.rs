@@ -1695,6 +1695,19 @@ impl ReadOnlyRepository {
         self.repo.status_with_options(options)
     }
 
+    /// Render a computed status in a Git-compatible format.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when long or porcelain v2 rendering needs metadata that cannot be read.
+    pub fn render_status(
+        &self,
+        status: &crate::status::RepositoryStatus,
+        options: &crate::status::StatusRenderOptions<'_>,
+    ) -> Result<Vec<u8>> {
+        self.repo.render_status(status, options)
+    }
+
     /// Compare HEAD, the index, and the working tree while limiting results to `paths`.
     ///
     /// # Errors

@@ -832,6 +832,7 @@ const fn status_code_label(code: StatusCode) -> &'static str {
         StatusCode::Copied => "copied",
         StatusCode::Unmerged => "unmerged",
         StatusCode::Untracked => "untracked",
+        StatusCode::Ignored => "ignored",
     }
 }
 

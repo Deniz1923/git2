@@ -940,21 +940,50 @@ pub(crate) enum Command {
         #[arg(long, conflicts_with = "nul")]
         json: bool,
 
-        /// Show the short status format (the default output for this command).
+        /// Show the short status format.
         #[arg(short = 's', long = "short")]
         short: bool,
 
-        /// Use the porcelain v1 format, which is never colored.
+        /// Force the human-readable long format.
+        #[arg(long, conflicts_with_all = ["short", "porcelain"])]
+        long: bool,
+
+        /// Use a porcelain format, which is never colored.
         #[arg(
             long,
             value_name = "VERSION",
             num_args = 0..=1,
             default_missing_value = "v1",
-            value_parser = ["v1"],
+            value_parser = ["v1", "v2"],
             require_equals = true,
             conflicts_with = "json"
         )]
         porcelain: Option<String>,
+
+        /// Show branch information in short and porcelain v2 output.
+        #[arg(short = 'b', long = "branch")]
+        branch: bool,
+
+        /// Show ignored files (`no`, `traditional`, or `matching`).
+        #[arg(
+            long,
+            value_name = "MODE",
+            num_args = 0..=1,
+            default_missing_value = "traditional",
+            value_parser = ["no", "traditional", "matching"]
+        )]
+        ignored: Option<String>,
+
+        /// Show untracked files (`no`, `normal`, or `all`).
+        #[arg(
+            short = 'u',
+            long = "untracked-files",
+            value_name = "MODE",
+            num_args = 0..=1,
+            default_missing_value = "all",
+            value_parser = ["no", "normal", "all"]
+        )]
+        untracked_files: Option<String>,
 
         /// Git pathspecs limiting which changes are reported (use `--` for leading `-`).
         #[arg(value_name = "PATHSPEC")]
