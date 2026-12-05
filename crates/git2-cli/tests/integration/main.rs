@@ -40,6 +40,8 @@ mod json_cli;
 #[cfg(unix)]
 mod linked_worktrees_cli;
 #[cfg(unix)]
+mod log_reflog_cli;
+#[cfg(unix)]
 mod log_rich_cli;
 #[cfg(unix)]
 mod mv_cli;

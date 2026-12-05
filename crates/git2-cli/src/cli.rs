@@ -264,12 +264,20 @@ pub(crate) struct LogArgs {
     pub(crate) format: Option<String>,
 
     /// Date format (default, iso, iso-strict, relative, short, raw, unix).
-    #[arg(long, value_name = "FORMAT", default_value = "default")]
-    pub(crate) date: String,
+    #[arg(long, value_name = "FORMAT")]
+    pub(crate) date: Option<String>,
 
     /// Keep every parent instead of simplifying TREESAME merges.
     #[arg(long = "full-history")]
     pub(crate) full_history: bool,
+
+    /// Walk reflog entries instead of commit parents.
+    #[arg(short = 'g', long = "walk-reflogs")]
+    pub(crate) walk_reflogs: bool,
+
+    /// Limit to reflog messages matching this regular expression.
+    #[arg(long = "grep-reflog", value_name = "PATTERN")]
+    pub(crate) grep_reflog: Vec<String>,
 
     /// Revisions, ranges, or pathspecs; disambiguation applies without an explicit --.
     #[arg(value_name = "ARG")]
@@ -608,6 +616,7 @@ impl DiffCliArgs {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Command {
     /// Capture a recovery baseline for an existing supported Git repository.
     #[cfg(unix)]

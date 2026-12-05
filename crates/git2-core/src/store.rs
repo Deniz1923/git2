@@ -20,6 +20,9 @@ mod packed;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Decoded objects are cached per reader so a history walk does not re-inflate identical trees.
+const MAX_OBJECT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Access to a Git repository's object database.
 pub struct ObjectStore {
     repository: gix::Repository,
@@ -120,6 +123,8 @@ impl ObjectStore {
             root: crate::paths::CheckedRoot::open(&objects_dir)?,
             objects_dir,
             packs: None,
+            cache: std::collections::HashMap::new(),
+            cache_bytes: 0,
             limit,
             format: self.format,
         })
@@ -355,6 +360,8 @@ pub(crate) struct BoundedReader {
     root: crate::paths::CheckedRoot,
     objects_dir: PathBuf,
     packs: Option<packed::PackedObjects>,
+    cache: std::collections::HashMap<GitOid, std::sync::Arc<RawObject>>,
+    cache_bytes: usize,
     limit: usize,
     format: ObjectFormat,
 }
@@ -368,7 +375,16 @@ impl BoundedReader {
     }
 
     pub(crate) fn read(&mut self, id: GitOid) -> Result<RawObject> {
-        match self.read_physical(id) {
+        Ok((*self.read_shared(id)?).clone())
+    }
+
+    /// Read an object without copying cached bytes. Callers that only borrow the payload (for
+    /// example the repeated tree walks in `log --name-status`) avoid a full object copy per hit.
+    pub(crate) fn read_shared(&mut self, id: GitOid) -> Result<std::sync::Arc<RawObject>> {
+        if let Some(object) = self.cache.get(&id) {
+            return Ok(std::sync::Arc::clone(object));
+        }
+        let result = match self.read_physical(id) {
             Err(Error::ObjectNotFound(_))
                 if gix::hash::ObjectId::from_bytes_or_panic(id.as_slice()).is_empty_tree() =>
             {
@@ -378,7 +394,17 @@ impl BoundedReader {
                 })
             }
             other => other,
+        }?;
+        let object = std::sync::Arc::new(result);
+        if object.data.len() <= MAX_OBJECT_CACHE_BYTES {
+            if self.cache_bytes + object.data.len() > MAX_OBJECT_CACHE_BYTES {
+                self.cache.clear();
+                self.cache_bytes = 0;
+            }
+            self.cache_bytes += object.data.len();
+            let _ = self.cache.insert(id, std::sync::Arc::clone(&object));
         }
+        Ok(object)
     }
 
     /// Resolve a unique abbreviated hexadecimal object ID against loose and packed objects.
@@ -463,9 +489,23 @@ impl BoundedReader {
     pub(crate) fn read_physical(&mut self, id: GitOid) -> Result<RawObject> {
         let hex = id.to_hex();
         let path = format!("{}/{}", &hex[..2], &hex[2..]);
+        // A cheap existence check avoids the checked path traversal for the common case of an
+        // object that only exists in a pack. If anything at the loose path needs inspection (a
+        // file, directory, or symlinked parent), the checked read below still has the final say.
+        let loose_path = self.objects_dir.join(&hex[..2]).join(&hex[2..]);
+        let inspect_loose = !matches!(
+            fs::symlink_metadata(&loose_path),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                )
+        );
         // Allow zlib framing/expansion overhead for incompressible payloads.
         let compressed_limit = (self.limit + 1024 * 1024) as u64;
-        if let Some(entry) = self.root.read_entry(path.as_bytes(), compressed_limit)? {
+        if inspect_loose
+            && let Some(entry) = self.root.read_entry(path.as_bytes(), compressed_limit)?
+        {
             if entry.kind == crate::recovery::FileKind::Symlink {
                 return Err(Error::CorruptObject(format!(
                     "loose object {id} is a symlink"
@@ -482,7 +522,7 @@ impl BoundedReader {
         }
         let object = self
             .packs
-            .as_ref()
+            .as_mut()
             .ok_or(Error::ObjectNotFound(id))?
             .read(id)?
             .ok_or(Error::ObjectNotFound(id))?;

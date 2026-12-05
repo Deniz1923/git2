@@ -17,9 +17,7 @@ use gix::diff::blob::{Algorithm, Diff, InternedInput, UnifiedDiff, sources};
 use gix::index::entry::{Flags, Mode};
 use regex::bytes::Regex;
 
-use crate::object::{
-    Commit, GitOid, ObjectFormat, ObjectKind, Tree, TreeEntry, TreeMode, hash_object_in,
-};
+use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tree, TreeMode, hash_object_in};
 use crate::paths::CheckedRoot;
 use crate::pathspec::{Pathspec, looks_like_pathspec, resolve_literal_args};
 use crate::recovery::{FileKind, MAX_CAS_BYTES};
@@ -525,6 +523,67 @@ pub(crate) fn diff_trees_with_specs(
     render_tree_diff_with_specs(repo, old_tree, new_tree, &options, specs)
 }
 
+/// Resolve configuration-dependent diff options and build the attribute resolver once for a
+/// history walk that renders many tree pairs.
+pub(crate) fn prepare_tree_diff<'opt, 'repo>(
+    repo: &'repo LocalRepository,
+    options: &DiffOptions<'opt>,
+) -> Result<(DiffOptions<'opt>, AttrResolver<'repo>)> {
+    let resolved = resolved_diff_options(repo, options);
+    let index = read_index(repo, &repo.meta_root()?)
+        .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
+    Ok((resolved, AttrResolver::new(&repo.inner, &index)))
+}
+
+/// Render one tree pair with an already-open object reader, parsed pathspec, and attribute
+/// resolver. `options` must already be resolved by [`prepare_tree_diff`].
+pub(crate) fn diff_tree_pair_with_reader(
+    repo: &LocalRepository,
+    reader: &mut BoundedReader,
+    old_tree: GitOid,
+    new_tree: GitOid,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    options: &DiffOptions<'_>,
+) -> Result<Vec<u8>> {
+    render_tree_diff_with_reader(repo, reader, old_tree, new_tree, specs, attributes, options)
+}
+
+fn load_rename_data(
+    side: &mut Side,
+    other: &Side,
+    reader: &mut BoundedReader,
+    attributes: &mut AttrResolver<'_>,
+) -> Result<()> {
+    let candidates: Vec<BString> = side
+        .keys()
+        .filter(|path| !other.contains_key(*path))
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    for path in candidates {
+        let Some(file) = side.get_mut(&path) else {
+            continue;
+        };
+        if file.loaded || file.mode & 0o170_000 == 0o160_000 {
+            continue;
+        }
+        let blob = reader.read(file.oid)?;
+        if blob.kind != ObjectKind::Blob {
+            return Err(Error::CorruptObject(format!(
+                "tree entry {path:?} points to a {}, expected blob",
+                blob.kind
+            )));
+        }
+        file.binary = attributes.binary(&path);
+        file.data = blob.data;
+        file.loaded = true;
+    }
+    Ok(())
+}
+
 fn resolved_diff_options<'a>(repo: &LocalRepository, options: &DiffOptions<'a>) -> DiffOptions<'a> {
     let mut resolved = *options;
     if resolved.renames == RewriteMode::Renames && resolved.rename_threshold.is_none() {
@@ -581,17 +640,54 @@ fn render_tree_diff_with_specs(
     let index = read_index(repo, &repo.meta_root()?)
         .unwrap_or_else(|_| gix::index::State::new(repo.object_format().to_gix()));
     let mut attributes = AttrResolver::new(&repo.inner, &index);
-    let rendering = RenderOptions::from_diff(options, false);
-    let patch_options = rendering.patch_options();
-    let (old, new) = tree_pair_entries(
+    render_tree_diff_with_reader(
+        repo,
+        &mut reader,
         old_tree,
         new_tree,
-        &mut reader,
         specs,
         &mut attributes,
-        rendering.needs_data(),
+        options,
+    )
+}
+
+/// Shared tree-pair renderer used by `diff`/`show` (fresh reader per call) and `log` (one reader
+/// and one attribute resolver for the whole history walk).
+fn render_tree_diff_with_reader(
+    repo: &LocalRepository,
+    reader: &mut BoundedReader,
+    old_tree: GitOid,
+    new_tree: GitOid,
+    specs: &Pathspec,
+    attributes: &mut AttrResolver<'_>,
+    options: &DiffOptions<'_>,
+) -> Result<Vec<u8>> {
+    ensure_supported_submodule(options)?;
+    let rendering = RenderOptions::from_diff(options, false);
+    let patch_options = rendering.patch_options();
+    let names = matches!(
+        rendering.format,
+        DiffFormat::NameOnly | DiffFormat::NameStatus
+    );
+    let lazy_rename_data = names && patch_options.renames == RewriteMode::Renames;
+    let (mut old, mut new) = tree_pair_entries(
+        old_tree,
+        new_tree,
+        reader,
+        specs,
+        attributes,
+        rendering.needs_data() && !lazy_rename_data,
         patch_options.renames == RewriteMode::CopiesHarder,
+        !lazy_rename_data,
     )?;
+    if lazy_rename_data {
+        let old_only = old.keys().any(|path| !new.contains_key(path));
+        let new_only = new.keys().any(|path| !old.contains_key(path));
+        if old_only && new_only {
+            load_rename_data(&mut old, &new, reader, attributes)?;
+            load_rename_data(&mut new, &old, reader, attributes)?;
+        }
+    }
     let prepared = prepare_patches(&old, &new, specs, &patch_options)?;
     let prepared = if rendering.submodule == SubmoduleMode::Log {
         attach_submodule_logs(repo, prepared)?
@@ -2242,6 +2338,10 @@ fn collect_sides(
         let new_tree = tree_oid_for_revision(repo, reader, new_rev)?;
         let rendering = RenderOptions::from_diff(options, false);
         let patch_options = rendering.patch_options();
+        let names = matches!(
+            rendering.format,
+            DiffFormat::NameOnly | DiffFormat::NameStatus
+        );
         return tree_pair_entries(
             old_tree,
             new_tree,
@@ -2250,6 +2350,7 @@ fn collect_sides(
             &mut attributes,
             rendering.needs_data(),
             patch_options.renames == RewriteMode::CopiesHarder,
+            !(names && patch_options.renames == RewriteMode::Renames),
         );
     }
     let index = read_index(repo, meta)?;
@@ -2749,7 +2850,8 @@ pub(crate) fn tree_oid_for_revision(
 /// Build both sides of a tree diff while avoiding blobs for identical subtrees and entries.
 ///
 /// `need_data` is false for `--name-only`/`--name-status` without renames; `load_unchanged`
-/// keeps old-side content for `--find-copies-harder`.
+/// keeps old-side content for `--find-copies-harder`. `load_paired` is false for name output
+/// with plain rename detection, where only one-sided paths can be rename sources or targets.
 #[allow(clippy::too_many_arguments)]
 fn tree_pair_entries(
     old_tree: GitOid,
@@ -2759,6 +2861,7 @@ fn tree_pair_entries(
     attributes: &mut AttrResolver<'_>,
     need_data: bool,
     load_unchanged: bool,
+    load_paired: bool,
 ) -> Result<(Side, Side)> {
     let mut old = Side::new();
     let mut new = Side::new();
@@ -2773,6 +2876,7 @@ fn tree_pair_entries(
         attributes,
         need_data,
         load_unchanged,
+        load_paired,
         &mut old,
         &mut new,
         &mut old_ancestors,
@@ -2781,7 +2885,7 @@ fn tree_pair_entries(
     Ok((old, new))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn collect_tree_pair(
     old: Option<GitOid>,
     new: Option<GitOid>,
@@ -2791,78 +2895,110 @@ fn collect_tree_pair(
     attributes: &mut AttrResolver<'_>,
     need_data: bool,
     load_unchanged: bool,
+    load_paired: bool,
     old_side: &mut Side,
     new_side: &mut Side,
     old_ancestors: &mut Vec<GitOid>,
     new_ancestors: &mut Vec<GitOid>,
 ) -> Result<()> {
     match (old, new) {
-        (Some(old_oid), Some(new_oid)) if old_oid == new_oid => collect_identical_tree(
-            old_oid,
-            prefix,
-            reader,
-            specs,
-            attributes,
-            load_unchanged,
-            old_side,
-            new_side,
-            old_ancestors,
-        ),
+        (Some(old_oid), Some(new_oid)) if old_oid == new_oid => {
+            if load_unchanged {
+                collect_identical_tree(
+                    old_oid,
+                    prefix,
+                    reader,
+                    specs,
+                    attributes,
+                    load_unchanged,
+                    old_side,
+                    new_side,
+                    old_ancestors,
+                )
+            } else {
+                Ok(())
+            }
+        }
         (Some(old_oid), Some(new_oid)) => {
-            let old_entries = read_tree_entries(old_oid, reader, old_ancestors)?;
-            let new_entries = read_tree_entries(new_oid, reader, new_ancestors)?;
-            let old_map: BTreeMap<BString, TreeEntry> = old_entries
-                .into_iter()
-                .map(|entry| (entry.name.clone(), entry))
-                .collect();
-            let new_map: BTreeMap<BString, TreeEntry> = new_entries
-                .into_iter()
-                .map(|entry| (entry.name.clone(), entry))
-                .collect();
-            let names: BTreeSet<BString> = old_map.keys().chain(new_map.keys()).cloned().collect();
-            for name in names {
-                let mut path = prefix.clone();
-                path.extend_from_slice(name.as_slice());
-                match (old_map.get(&name), new_map.get(&name)) {
-                    (Some(left), Some(right)) => {
+            let old_raw = read_tree_object(old_oid, reader, old_ancestors)?;
+            let new_raw = read_tree_object(new_oid, reader, new_ancestors)?;
+            let format = reader.format();
+            let mut old_iter = TreeIter::new(&old_raw.data, format);
+            let mut new_iter = TreeIter::new(&new_raw.data, format);
+            let mut old_entry = old_iter.next_entry()?;
+            let mut new_entry = new_iter.next_entry()?;
+            loop {
+                let ordering = match (&old_entry, &new_entry) {
+                    (Some(left), Some(right)) => tree_entry_order(left, right),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => break,
+                };
+                match ordering {
+                    std::cmp::Ordering::Equal => {
+                        let left = old_entry.expect("equal entries exist");
+                        let right = new_entry.expect("equal entries exist");
+                        if left.mode == TreeMode::Directory
+                            && right.mode == TreeMode::Directory
+                            && left.oid == right.oid
+                            && !load_unchanged
+                        {
+                            old_entry = old_iter.next_entry()?;
+                            new_entry = new_iter.next_entry()?;
+                            continue;
+                        }
                         collect_entry_pair(
-                            left,
-                            right,
-                            &path,
+                            &left,
+                            &right,
+                            prefix,
                             reader,
                             specs,
                             attributes,
                             need_data,
                             load_unchanged,
+                            load_paired,
                             old_side,
                             new_side,
                             old_ancestors,
                             new_ancestors,
                         )?;
+                        old_entry = old_iter.next_entry()?;
+                        new_entry = new_iter.next_entry()?;
                     }
-                    (Some(entry), None) => collect_entry_single(
-                        entry,
-                        &path,
-                        reader,
-                        specs,
-                        attributes,
-                        need_data,
-                        old_side,
-                        old_ancestors,
-                        true,
-                    )?,
-                    (None, Some(entry)) => collect_entry_single(
-                        entry,
-                        &path,
-                        reader,
-                        specs,
-                        attributes,
-                        need_data,
-                        new_side,
-                        new_ancestors,
-                        true,
-                    )?,
-                    (None, None) => {}
+                    std::cmp::Ordering::Less => {
+                        let entry = old_entry.expect("old entry exists");
+                        let mut path = prefix.clone();
+                        path.extend_from_slice(entry.name);
+                        collect_entry_single(
+                            &entry,
+                            &path,
+                            reader,
+                            specs,
+                            attributes,
+                            need_data,
+                            old_side,
+                            old_ancestors,
+                            true,
+                        )?;
+                        old_entry = old_iter.next_entry()?;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        let entry = new_entry.expect("new entry exists");
+                        let mut path = prefix.clone();
+                        path.extend_from_slice(entry.name);
+                        collect_entry_single(
+                            &entry,
+                            &path,
+                            reader,
+                            specs,
+                            attributes,
+                            need_data,
+                            new_side,
+                            new_ancestors,
+                            true,
+                        )?;
+                        new_entry = new_iter.next_entry()?;
+                    }
                 }
             }
             Ok(())
@@ -2891,39 +3027,104 @@ fn collect_tree_pair(
     }
 }
 
-fn read_tree_entries(
+/// A tree entry borrowed from its raw tree object, avoiding a name allocation per entry.
+struct TreeEntryRef<'a> {
+    mode: TreeMode,
+    name: &'a [u8],
+    oid: GitOid,
+}
+
+struct TreeIter<'a> {
+    data: &'a [u8],
+    format: ObjectFormat,
+}
+
+impl<'a> TreeIter<'a> {
+    fn new(data: &'a [u8], format: ObjectFormat) -> Self {
+        Self { data, format }
+    }
+
+    fn next_entry(&mut self) -> Result<Option<TreeEntryRef<'a>>> {
+        if self.data.is_empty() {
+            return Ok(None);
+        }
+        let space = self
+            .data
+            .find_byte(b' ')
+            .ok_or_else(|| Error::CorruptObject("tree entry has no mode".to_owned()))?;
+        let mode = TreeMode::from_bytes(&self.data[..space])?;
+        self.data = &self.data[space + 1..];
+        let nul = self
+            .data
+            .find_byte(0)
+            .ok_or_else(|| Error::CorruptObject("tree entry has no NUL".to_owned()))?;
+        let name = &self.data[..nul];
+        self.data = &self.data[nul + 1..];
+        let raw_len = self.format.raw_len();
+        if self.data.len() < raw_len {
+            return Err(Error::CorruptObject(
+                "tree entry has a short object id".to_owned(),
+            ));
+        }
+        let oid = GitOid::from_raw(&self.data[..raw_len], self.format)?;
+        self.data = &self.data[raw_len..];
+        Ok(Some(TreeEntryRef { mode, name, oid }))
+    }
+}
+
+/// Compare tree entries in Git's canonical tree order (directories sort as `name/`).
+fn tree_entry_order(left: &TreeEntryRef<'_>, right: &TreeEntryRef<'_>) -> std::cmp::Ordering {
+    let common = left.name.len().min(right.name.len());
+    let prefix = left.name[..common].cmp(&right.name[..common]);
+    if prefix != std::cmp::Ordering::Equal {
+        return prefix;
+    }
+    let left_next = left
+        .name
+        .get(common)
+        .copied()
+        .or_else(|| (left.mode == TreeMode::Directory).then_some(b'/'));
+    let right_next = right
+        .name
+        .get(common)
+        .copied()
+        .or_else(|| (right.mode == TreeMode::Directory).then_some(b'/'));
+    left_next.cmp(&right_next)
+}
+
+fn read_tree_object(
     oid: GitOid,
     reader: &mut BoundedReader,
     ancestors: &mut Vec<GitOid>,
-) -> Result<Vec<TreeEntry>> {
+) -> Result<std::sync::Arc<crate::object::RawObject>> {
     if ancestors.contains(&oid) {
         return Err(Error::CorruptObject(format!(
             "cycle in tree graph at {oid}"
         )));
     }
     ancestors.push(oid);
-    let raw = reader.read(oid)?;
+    let raw = reader.read_shared(oid)?;
     if raw.kind != ObjectKind::Tree {
         return Err(Error::CorruptObject(format!(
             "object {oid} is a {}, expected tree",
             raw.kind
         )));
     }
-    let entries = Tree::parse_in(&raw.data, reader.format())?.entries;
     ancestors.pop();
-    Ok(entries)
+    Ok(raw)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_entry_pair(
-    old: &TreeEntry,
-    new: &TreeEntry,
-    path: &BString,
+    old: &TreeEntryRef<'_>,
+    new: &TreeEntryRef<'_>,
+    prefix: &BString,
     reader: &mut BoundedReader,
     specs: &Pathspec,
     attributes: &mut AttrResolver<'_>,
     need_data: bool,
     load_unchanged: bool,
+    load_paired: bool,
     old_side: &mut Side,
     new_side: &mut Side,
     old_ancestors: &mut Vec<GitOid>,
@@ -2933,7 +3134,8 @@ fn collect_entry_pair(
     let new_is_dir = new.mode == TreeMode::Directory;
     match (old_is_dir, new_is_dir) {
         (true, true) => {
-            let mut directory = path.clone();
+            let mut directory = prefix.clone();
+            directory.extend_from_slice(old.name);
             if !specs.could_match_dir(&directory) {
                 return Ok(());
             }
@@ -2947,6 +3149,7 @@ fn collect_entry_pair(
                 attributes,
                 need_data,
                 load_unchanged,
+                load_paired,
                 old_side,
                 new_side,
                 old_ancestors,
@@ -2954,12 +3157,13 @@ fn collect_entry_pair(
             )
         }
         (true, false) => {
-            let mut directory = path.clone();
-            if specs.could_match_dir(&directory) {
-                directory.push(b'/');
+            let mut path = prefix.clone();
+            path.extend_from_slice(old.name);
+            if specs.could_match_dir(&path) {
+                path.push(b'/');
                 collect_single_tree(
                     old.oid,
-                    &directory,
+                    &path,
                     reader,
                     specs,
                     attributes,
@@ -2967,22 +3171,24 @@ fn collect_entry_pair(
                     old_side,
                     old_ancestors,
                 )?;
+                path.pop();
             }
-            if specs.matches(path, false) {
-                push_tree_file(new_side, path, new, reader, attributes, need_data)?;
+            if specs.matches(&path, false) {
+                push_tree_file(new_side, &path, new, reader, attributes, need_data)?;
             }
             Ok(())
         }
         (false, true) => {
-            if specs.matches(path, false) {
-                push_tree_file(old_side, path, old, reader, attributes, need_data)?;
+            let mut path = prefix.clone();
+            path.extend_from_slice(new.name);
+            if specs.matches(&path, false) {
+                push_tree_file(old_side, &path, old, reader, attributes, need_data)?;
             }
-            let mut directory = path.clone();
-            if specs.could_match_dir(&directory) {
-                directory.push(b'/');
+            if specs.could_match_dir(&path) {
+                path.push(b'/');
                 collect_single_tree(
                     new.oid,
-                    &directory,
+                    &path,
                     reader,
                     specs,
                     attributes,
@@ -2994,20 +3200,25 @@ fn collect_entry_pair(
             Ok(())
         }
         (false, false) => {
-            if !specs.matches(path, false) {
+            if old.oid == new.oid && old.mode == new.mode && !load_unchanged {
+                return Ok(());
+            }
+            let mut path = prefix.clone();
+            path.extend_from_slice(old.name);
+            if !specs.matches(&path, false) {
                 return Ok(());
             }
             if old.oid == new.oid && old.mode == new.mode {
-                if load_unchanged {
-                    push_tree_file(old_side, path, old, reader, attributes, true)?;
-                } else {
-                    push_placeholder(old_side, path, old);
-                }
-                push_placeholder(new_side, path, new);
+                push_tree_file(old_side, &path, old, reader, attributes, true)?;
+                push_placeholder(new_side, &path, new);
                 Ok(())
+            } else if load_paired {
+                push_tree_file(old_side, &path, old, reader, attributes, need_data)?;
+                push_tree_file(new_side, &path, new, reader, attributes, need_data)
             } else {
-                push_tree_file(old_side, path, old, reader, attributes, need_data)?;
-                push_tree_file(new_side, path, new, reader, attributes, need_data)
+                push_placeholder(old_side, &path, old);
+                push_placeholder(new_side, &path, new);
+                Ok(())
             }
         }
     }
@@ -3015,7 +3226,7 @@ fn collect_entry_pair(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_entry_single(
-    entry: &TreeEntry,
+    entry: &TreeEntryRef<'_>,
     path: &BString,
     reader: &mut BoundedReader,
     specs: &Pathspec,
@@ -3052,10 +3263,11 @@ fn collect_single_tree(
     side: &mut Side,
     ancestors: &mut Vec<GitOid>,
 ) -> Result<()> {
-    let entries = read_tree_entries(root, reader, ancestors)?;
-    for entry in entries {
+    let raw = read_tree_object(root, reader, ancestors)?;
+    let mut entries = TreeIter::new(&raw.data, reader.format());
+    while let Some(entry) = entries.next_entry()? {
         let mut path = prefix.clone();
-        path.extend_from_slice(entry.name.as_slice());
+        path.extend_from_slice(entry.name);
         if entry.mode == TreeMode::Directory {
             if !specs.could_match_dir(&path) {
                 continue;
@@ -3083,10 +3295,11 @@ fn collect_identical_tree(
     new_side: &mut Side,
     ancestors: &mut Vec<GitOid>,
 ) -> Result<()> {
-    let entries = read_tree_entries(root, reader, ancestors)?;
-    for entry in entries {
+    let raw = read_tree_object(root, reader, ancestors)?;
+    let mut entries = TreeIter::new(&raw.data, reader.format());
+    while let Some(entry) = entries.next_entry()? {
         let mut path = prefix.clone();
-        path.extend_from_slice(entry.name.as_slice());
+        path.extend_from_slice(entry.name);
         if entry.mode == TreeMode::Directory {
             if !specs.could_match_dir(&path) {
                 continue;
@@ -3108,7 +3321,7 @@ fn collect_identical_tree(
     Ok(())
 }
 
-fn push_placeholder(side: &mut Side, path: &BString, entry: &TreeEntry) {
+fn push_placeholder(side: &mut Side, path: &BString, entry: &TreeEntryRef<'_>) {
     if entry.mode == TreeMode::Gitlink {
         side.insert(path.clone(), gitlink_file(entry.oid));
         return;
@@ -3128,7 +3341,7 @@ fn push_placeholder(side: &mut Side, path: &BString, entry: &TreeEntry) {
 fn push_tree_file(
     side: &mut Side,
     path: &BString,
-    entry: &TreeEntry,
+    entry: &TreeEntryRef<'_>,
     reader: &mut BoundedReader,
     attributes: &mut AttrResolver<'_>,
     load: bool,

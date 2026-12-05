@@ -292,6 +292,14 @@ fn verify_offline_rich_log(repo_dir: &Path, no_path: &[(&str, &str)]) {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("offline commit"));
+
+    let reflog = git2(repo_dir, &["log", "-g", "-n", "2", "--oneline"], no_path);
+    assert!(
+        reflog.status.success(),
+        "reflog log: {}",
+        String::from_utf8_lossy(&reflog.stderr)
+    );
+    assert!(String::from_utf8_lossy(&reflog.stdout).contains("HEAD@{0}"));
 }
 
 fn verify_offline_pathspecs(repo_dir: &Path, no_path: &[(&str, &str)]) {
