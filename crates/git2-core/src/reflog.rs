@@ -27,7 +27,7 @@ use crate::transaction::Action;
 use crate::{Error, Result};
 
 /// Maximum bytes read from one existing reflog file during an append.
-const MAX_REFLOG_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_REFLOG_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum bytes in one generated reflog line.
 const MAX_REFLOG_LINE_BYTES: usize = 64 * 1024;
 
@@ -129,26 +129,36 @@ pub fn read_reflog(repo: &LocalRepository, refname: &[u8]) -> Result<Option<Vec<
     let Some(bytes) = repo.logical_metadata(&path)? else {
         return Ok(None);
     };
-    let mut entries = parse_reflog_entries(&bytes, repo.object_format())?;
-    entries.reverse();
-    Ok(Some(entries))
+    parse_reflog_bytes(&bytes, repo.object_format())
 }
 
-fn parse_reflog_entries(bytes: &[u8], format: ObjectFormat) -> Result<Vec<ReflogEntry>> {
+/// Parse complete reflog bytes, newest entry first.
+///
+/// A torn final line is ignored like Git does: every complete entry before the suffix is
+/// returned. A reflog line without a message tab is valid and carries an empty message.
+///
+/// # Errors
+///
+/// Returns an error for a malformed complete line.
+pub(crate) fn parse_reflog_bytes(
+    bytes: &[u8],
+    format: ObjectFormat,
+) -> Result<Option<Vec<ReflogEntry>>> {
     let mut entries = Vec::new();
     let mut offset = 0;
     while offset < bytes.len() {
-        let relative_end = bytes[offset..]
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .ok_or_else(|| {
-                Error::CorruptObject("reflog ends with an incomplete line".to_owned())
-            })?;
+        let Some(relative_end) = bytes[offset..].iter().position(|&byte| byte == b'\n') else {
+            break;
+        };
         let end = offset + relative_end;
         entries.push(parse_reflog_entries_line(&bytes[offset..end], format)?);
         offset = end + 1;
     }
-    Ok(entries)
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    entries.reverse();
+    Ok(Some(entries))
 }
 
 fn parse_reflog_entries_line(line: &[u8], format: ObjectFormat) -> Result<ReflogEntry> {
@@ -157,12 +167,11 @@ fn parse_reflog_entries_line(line: &[u8], format: ObjectFormat) -> Result<Reflog
             "reflog line contains a NUL byte".to_owned(),
         ));
     }
-    let tab = line
-        .iter()
-        .position(|&byte| byte == b'\t')
-        .ok_or_else(|| Error::CorruptObject("reflog line is missing its message tab".to_owned()))?;
-    let left = &line[..tab];
-    let message = BString::from(line[tab + 1..].to_vec());
+    // `git update-ref` without `-m` writes a line with no tab; its message is empty.
+    let (left, message) = match line.iter().position(|&byte| byte == b'\t') {
+        Some(tab) => (&line[..tab], BString::from(line[tab + 1..].to_vec())),
+        None => (line, BString::new(Vec::new())),
+    };
     let mut fields = left.splitn(3, |&byte| byte == b' ');
     let old_oid = parse_reflog_entry_oid(fields.next(), format)?;
     let new_oid = parse_reflog_entry_oid(fields.next(), format)?;

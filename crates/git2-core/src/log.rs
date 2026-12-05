@@ -7,7 +7,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bstr::{BString, ByteSlice};
 use regex::bytes::Regex;
 
+use crate::bounded_cache::BoundedCache;
 use crate::diff::{self, DiffFormat, DiffOptions, EMPTY_TREE, RewriteMode};
 use crate::object::{Commit, GitOid, ObjectKind, Signature};
 use crate::oplog::parse_since;
@@ -30,6 +31,10 @@ use crate::{Error, Result};
 mod graph {
     pub(crate) use crate::log_graph::Graph;
 }
+
+/// Per-walk commit/treeness cache bounds. Both limits are enforced with eviction.
+const MAX_LOG_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOG_CACHE_ENTRIES: usize = 4096;
 
 /// Default maximum number of commits returned by [`walk`].
 pub const DEFAULT_LOG_COUNT: usize = 50;
@@ -283,6 +288,10 @@ pub struct LogQuery {
     pub name_only: bool,
     /// Show changed paths with status letters.
     pub name_status: bool,
+    /// Show added/deleted line counts (`--numstat`).
+    pub numstat: bool,
+    /// Show raw mode/object-ID records (`--raw`).
+    pub raw: bool,
     /// Author header regexes (OR).
     pub author: Vec<String>,
     /// Committer header regexes (OR).
@@ -301,6 +310,8 @@ pub struct LogQuery {
     pub renames: RewriteMode,
     /// Optional rename similarity threshold in `0.0..=1.0`.
     pub rename_threshold: Option<f32>,
+    /// Optional copy similarity threshold in `0.0..=1.0`.
+    pub copy_threshold: Option<f32>,
     /// Terminal color palette, or `None` for uncolored output.
     pub palette: Option<crate::color::Palette>,
 }
@@ -339,6 +350,8 @@ impl Default for LogQuery {
             patch: false,
             name_only: false,
             name_status: false,
+            numstat: false,
+            raw: false,
             author: Vec::new(),
             committer: Vec::new(),
             grep: Vec::new(),
@@ -348,6 +361,7 @@ impl Default for LogQuery {
             until: None,
             renames: RewriteMode::Renames,
             rename_threshold: None,
+            copy_threshold: None,
             palette: None,
         }
     }
@@ -521,8 +535,9 @@ pub fn run<W: Write>(
         diff_options,
         first_parent: query.first_parent,
         full_history: query.full_history,
-        cache: HashMap::new(),
+        cache: BoundedCache::new(MAX_LOG_CACHE_ENTRIES, MAX_LOG_CACHE_BYTES),
         graph_parents: None,
+        mailmap: Mailmap::load(repo)?,
     };
 
     if query.needs_full_order() {
@@ -597,7 +612,10 @@ fn run_reflog_walk<W: Write>(
     let until = query.until.as_deref().map(parse_date).transpose()?;
     let objects = ObjectStore::open(repo.git_dir())?;
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let sources = collect_reflog_sources(repo, query, &mut reader)?;
+    let (sources, warnings) = collect_reflog_sources(repo, query, &mut reader)?;
+    for warning in warnings {
+        let _ = std::io::stderr().write_all(&warning);
+    }
     if sources.is_empty() || query.max_count == Some(0) {
         return Ok(());
     }
@@ -612,8 +630,9 @@ fn run_reflog_walk<W: Write>(
         diff_options,
         first_parent: query.first_parent,
         full_history: query.full_history,
-        cache: HashMap::new(),
+        cache: BoundedCache::new(MAX_LOG_CACHE_ENTRIES, MAX_LOG_CACHE_BYTES),
         graph_parents: None,
+        mailmap: Mailmap::load(repo)?,
     };
     let mut sources = sources;
     let mut skipped = 0_usize;
@@ -694,36 +713,43 @@ fn collect_reflog_sources(
     repo: &LocalRepository,
     query: &LogQuery,
     reader: &mut BoundedReader,
-) -> Result<Vec<ReflogSource>> {
+) -> Result<(Vec<ReflogSource>, Vec<Vec<u8>>)> {
     let mut sources = Vec::new();
+    let mut warnings = Vec::new();
     let mut seen = HashSet::new();
     for revision in &query.revisions {
         reject_reflog_range(revision)?;
         refs::resolve_revision_oid_with_reader(repo, reader, revision, true)?;
-        let (base, selector) = split_reflog_revision(revision);
-        let selector = parse_reflog_selector(selector.as_deref())?;
-        if let Some(mut source) = resolve_reflog_source(repo, &base)?
-            && seen.insert(source.ref_name.clone())
-        {
+        let target = reflog_revision_target(repo, revision)?;
+        let selector = parse_reflog_selector(target.selector.as_deref())?;
+        // Git prints one walk per argument; duplicate revisions are not deduplicated.
+        if let Some(mut source) = resolve_reflog_source(repo, &target.base)? {
             match selector {
                 ReflogSelector::Newest => {}
                 ReflogSelector::Index(index) => {
                     source.cursor = index.min(source.entries.len());
                 }
                 ReflogSelector::Date(timestamp) => {
-                    source.cursor = source
-                        .entries
-                        .iter()
-                        .position(|entry| entry.timestamp <= timestamp)
-                        .unwrap_or(source.entries.len());
+                    let oldest = source.entries.last().expect("source is non-empty");
+                    if timestamp < oldest.timestamp {
+                        warnings.push(reflog_date_warning(&target.warning_name, oldest));
+                        source.cursor = source.entries.len();
+                    } else {
+                        source.cursor = source
+                            .entries
+                            .iter()
+                            .position(|entry| entry.timestamp <= timestamp)
+                            .unwrap_or(source.entries.len());
+                    }
                     source.date_selector = true;
                 }
             }
+            seen.insert(source.ref_name.clone());
             sources.push(source);
         }
     }
     if !query.revisions.is_empty() {
-        return Ok(sources);
+        return Ok((sources, warnings));
     }
     if query.selects_refs() {
         let refs = refs::read_refs_with_prefix(repo, b"refs/")?;
@@ -748,19 +774,251 @@ fn collect_reflog_sources(
                 sources.push(source);
             }
         }
-        if query.all
-            && let Some(source) = read_reflog_source(repo, b"HEAD", b"HEAD")?
-        {
-            sources.push(source);
+        if query.all {
+            if let Some(source) = read_reflog_source(repo, b"HEAD", b"HEAD")? {
+                sources.push(source);
+            }
+            sources.extend(other_worktree_head_sources(repo)?);
         }
-        return Ok(sources);
+        return Ok((sources, warnings));
     }
     if let Some(source) = read_reflog_source(repo, b"HEAD", b"HEAD")? {
         sources.push(source);
     } else {
         refs::resolve_revision_oid_with_reader(repo, reader, "HEAD", true)?;
     }
+    Ok((sources, warnings))
+}
+
+struct ReflogRevisionTarget {
+    base: String,
+    selector: Option<String>,
+    warning_name: String,
+}
+
+/// Resolve the shorthand selectors that Git interprets against HEAD before reading a reflog.
+///
+/// `@{N}` and `@{date}` without a ref name the current branch (or `HEAD` when detached);
+/// `@{-N}` names the branch checked out N checkouts ago; `@{upstream}`/`@{u}` name the current
+/// branch's upstream tracking ref.
+fn reflog_revision_target(repo: &LocalRepository, revision: &str) -> Result<ReflogRevisionTarget> {
+    let (raw_base, mut selector) = split_reflog_revision(revision);
+    let mut base = raw_base.clone();
+    let mut warning_name = raw_base.clone();
+    let local = raw_base.is_empty() || raw_base == "@";
+    if let Some(special) = selector.as_deref() {
+        if let Some(previous) = special.strip_prefix('-') {
+            if local {
+                let previous = previous.parse::<usize>().map_err(|_| {
+                    Error::UnsupportedRepository(format!(
+                        "reflog selector {special:?} is not a valid date"
+                    ))
+                })?;
+                base = previous_branch_name(repo, previous)?;
+                warning_name.clone_from(&base);
+                selector = None;
+            }
+        } else if matches!(special, "u" | "upstream") {
+            let branch = if local {
+                current_branch_short(repo)?
+            } else {
+                branch_short_name(&raw_base)?.to_owned()
+            };
+            base = upstream_ref_name(repo, &branch)?;
+            warning_name.clone_from(&base);
+            selector = None;
+        } else if local {
+            let current = current_reflog_ref(repo)?;
+            warning_name =
+                String::from_utf8_lossy(shorten_reflog_name(current.as_bytes())).into_owned();
+            base = current;
+        }
+    } else if local {
+        // A bare `@` still means HEAD (`log -g @` walks the HEAD reflog).
+        "HEAD".clone_into(&mut base);
+        "HEAD".clone_into(&mut warning_name);
+    }
+    Ok(ReflogRevisionTarget {
+        base,
+        selector,
+        warning_name,
+    })
+}
+
+/// The full ref name Git walks for `@{N}`: the current branch, or HEAD when detached.
+fn current_reflog_ref(repo: &LocalRepository) -> Result<String> {
+    let raw = repo.logical_head_bytes()?;
+    match refs::direct_head_symref(raw.as_slice()) {
+        Some(target) => String::from_utf8(target.to_vec()).map_err(|_| {
+            Error::UnsupportedRepository("HEAD points at a non-UTF-8 ref name".to_owned())
+        }),
+        None => Ok("HEAD".to_owned()),
+    }
+}
+
+fn current_branch_short(repo: &LocalRepository) -> Result<String> {
+    let raw = repo.logical_head_bytes()?;
+    let Some(target) = refs::direct_head_symref(raw.as_slice()) else {
+        return Err(Error::UnsupportedRepository(
+            "HEAD does not point to a branch".to_owned(),
+        ));
+    };
+    branch_short_name(&String::from_utf8_lossy(target.as_slice())).map(ToOwned::to_owned)
+}
+
+fn branch_short_name(base: &str) -> Result<&str> {
+    base.strip_prefix("refs/heads/")
+        .or_else(|| (!base.starts_with("refs/")).then_some(base))
+        .ok_or_else(|| Error::UnsupportedRepository(format!("{base:?} is not a local branch")))
+}
+
+/// Resolve `branch.<name>.remote`/`.merge` into the tracking ref Git's `@{upstream}` walks.
+fn upstream_ref_name(repo: &LocalRepository, branch: &str) -> Result<String> {
+    let config = repo.inner.config_snapshot();
+    let remote = config
+        .string(&format!("branch.{branch}.remote"))
+        .ok_or_else(|| {
+            Error::UnsupportedRepository(format!("no upstream configured for branch '{branch}'"))
+        })?;
+    let merge = config
+        .string(&format!("branch.{branch}.merge"))
+        .ok_or_else(|| {
+            Error::UnsupportedRepository(format!("no upstream configured for branch '{branch}'"))
+        })?;
+    if remote.as_ref() == b"." {
+        return Ok(String::from_utf8_lossy(merge.as_ref()).into_owned());
+    }
+    let short = merge.as_ref().strip_prefix(b"refs/heads/").ok_or_else(|| {
+        Error::UnsupportedRepository(format!(
+            "upstream {merge:?} of branch '{branch}' is not a branch"
+        ))
+    })?;
+    Ok(format!(
+        "refs/remotes/{}/{}",
+        String::from_utf8_lossy(remote.as_ref()),
+        String::from_utf8_lossy(short)
+    ))
+}
+
+/// Walk the HEAD reflog for `@{-N}` and return the branch that was checked out.
+fn previous_branch_name(repo: &LocalRepository, previous: usize) -> Result<String> {
+    if previous == 0 {
+        return Err(Error::UnsupportedRepository(
+            "@{-0} is not a valid reflog entry".to_owned(),
+        ));
+    }
+    let entries = crate::reflog::read_reflog(repo, b"HEAD")?.ok_or_else(|| {
+        Error::UnsupportedRepository("reflog for \"HEAD\" does not exist".to_owned())
+    })?;
+    let mut seen = 0_usize;
+    for entry in entries {
+        let Some(rest) = entry
+            .message
+            .strip_prefix(b"checkout: moving from ".as_slice())
+        else {
+            continue;
+        };
+        let Some(position) = rest.find(b" to ") else {
+            continue;
+        };
+        seen += 1;
+        if seen == previous {
+            return String::from_utf8(rest[..position].to_vec()).map_err(|_| {
+                Error::UnsupportedRepository("@{-N} names a non-UTF-8 branch".to_owned())
+            });
+        }
+    }
+    Err(Error::UnsupportedRepository(format!(
+        "@{{-{previous}}} is not a valid reflog entry"
+    )))
+}
+
+/// Include the other worktrees' HEAD reflogs for `--all`, named like Git.
+fn other_worktree_head_sources(repo: &LocalRepository) -> Result<Vec<ReflogSource>> {
+    let current = repo.git_dir();
+    let common = repo.common_dir();
+    let current = std::fs::canonicalize(current).unwrap_or_else(|_| current.to_path_buf());
+    let mut sources = Vec::new();
+    if current != common
+        && let Some(source) = read_worktree_head_reflog(repo, common, b"main-worktree/HEAD")?
+    {
+        sources.push(source);
+    }
+    let root = crate::paths::CheckedRoot::open(common)?;
+    let entries = match root.list_dir_entries(b"worktrees") {
+        Ok(entries) => entries,
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(sources);
+        }
+        Err(error) => return Err(error),
+    };
+    let mut names: Vec<_> = entries
+        .into_iter()
+        .filter(|(_, kind)| *kind == crate::paths::PathEntryKind::Directory)
+        .map(|(name, _)| name)
+        .collect();
+    // Git walks worktrees newest first; temp-dir names are created in increasing order.
+    names.sort_by(|left, right| right.cmp(left));
+    for name in names {
+        let directory = common
+            .join("worktrees")
+            .join(OsStr::from_bytes(name.as_slice()));
+        let canonical = std::fs::canonicalize(&directory).unwrap_or_else(|_| directory.clone());
+        if canonical == current {
+            continue;
+        }
+        let mut display = b"worktrees/".to_vec();
+        display.extend_from_slice(name.as_slice());
+        display.extend_from_slice(b"/HEAD");
+        if let Some(source) = read_worktree_head_reflog(repo, &directory, &display)? {
+            sources.push(source);
+        }
+    }
     Ok(sources)
+}
+
+fn read_worktree_head_reflog(
+    repo: &LocalRepository,
+    git_dir: &Path,
+    display: &[u8],
+) -> Result<Option<ReflogSource>> {
+    let bytes = match repo.ref_storage() {
+        crate::recovery::RefStorage::Files => {
+            let root = crate::paths::CheckedRoot::open(git_dir)?;
+            match root.read_file_raw(b"logs/HEAD", crate::reflog::MAX_REFLOG_BYTES) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        crate::recovery::RefStorage::Reftable => {
+            let stack = crate::reftable::read_stack_scoped(git_dir, repo.common_dir())?;
+            let Some(log) = crate::reftable::synthesize_log(&stack, b"HEAD") else {
+                return Ok(None);
+            };
+            log.to_vec()
+        }
+    };
+    let Some(entries) = crate::reflog::parse_reflog_bytes(&bytes, repo.object_format())? else {
+        return Ok(None);
+    };
+    Ok(Some(ReflogSource {
+        ref_name: BString::from(display.to_vec()),
+        entries,
+        cursor: 0,
+        date_selector: false,
+    }))
+}
+
+fn reflog_date_warning(name: &str, oldest: &crate::reflog::ReflogEntry) -> Vec<u8> {
+    let time = gix::date::Time::new(
+        oldest.timestamp,
+        i32::from(oldest.timezone_offset_minutes) * 60,
+    );
+    let date = time
+        .format(gix::date::time::format::RFC2822)
+        .unwrap_or_default();
+    format!("warning: log for '{name}' only goes back to {date}\n").into_bytes()
 }
 
 enum ReflogSelector {
@@ -786,9 +1044,9 @@ fn parse_reflog_selector(selector: Option<&str>) -> Result<ReflogSelector> {
 }
 
 fn split_reflog_revision(revision: &str) -> (String, Option<String>) {
-    let (base, selector) = match revision.find("@{") {
+    match revision.find("@{") {
         Some(at) => (
-            &revision[..at],
+            revision[..at].to_owned(),
             Some(
                 revision[at + 2..]
                     .strip_suffix('}')
@@ -796,14 +1054,8 @@ fn split_reflog_revision(revision: &str) -> (String, Option<String>) {
                     .to_owned(),
             ),
         ),
-        None => (revision, None),
-    };
-    let base = if base.is_empty() || base == "@" {
-        "HEAD".to_owned()
-    } else {
-        base.to_owned()
-    };
-    (base, selector)
+        None => (revision.to_owned(), None),
+    }
 }
 
 fn reject_reflog_range(revision: &str) -> Result<()> {
@@ -953,8 +1205,9 @@ struct Engine<'a> {
     diff_options: DiffOptions<'a>,
     first_parent: bool,
     full_history: bool,
-    cache: HashMap<GitOid, CacheEntry>,
+    cache: BoundedCache<GitOid, CacheEntry>,
     graph_parents: Option<HashMap<GitOid, Vec<GitOid>>>,
+    mailmap: Mailmap,
 }
 
 fn prepare_diff_session<'opt, 'repo>(
@@ -964,6 +1217,7 @@ fn prepare_diff_session<'opt, 'repo>(
     let requested = DiffOptions {
         renames: query.renames,
         rename_threshold: query.rename_threshold,
+        copy_threshold: query.copy_threshold,
         paths: &query.paths,
         palette: query.palette.as_ref(),
         ..DiffOptions::default()
@@ -976,6 +1230,24 @@ struct CacheEntry {
     commit: Commit,
     treesame: bool,
     follow: Vec<GitOid>,
+}
+
+impl CacheEntry {
+    fn heap_bytes(&self) -> usize {
+        let commit = &self.commit;
+        let mut bytes = std::mem::size_of::<Self>()
+            + commit.message.len()
+            + commit.author.name.len()
+            + commit.author.email.len()
+            + commit.committer.name.len()
+            + commit.committer.email.len()
+            + commit.parents.len() * std::mem::size_of::<GitOid>()
+            + self.follow.len() * std::mem::size_of::<GitOid>();
+        for (name, value) in &commit.extra_headers {
+            bytes += name.len() + value.len() + std::mem::size_of::<(BString, BString)>();
+        }
+        bytes
+    }
 }
 
 impl Engine<'_> {
@@ -1005,7 +1277,8 @@ impl Engine<'_> {
             treesame,
             follow,
         };
-        self.cache.insert(oid, entry.clone());
+        let bytes = entry.heap_bytes();
+        self.cache.insert(oid, entry.clone(), bytes);
         Ok(entry)
     }
 
@@ -1078,16 +1351,19 @@ impl Engine<'_> {
         if self.specs.is_empty() {
             return Ok(true);
         }
-        match commit.parents.first() {
-            Some(parent) => {
-                let parent_tree = self.parent_tree(*parent)?;
-                if parent_tree == commit.tree {
-                    return Ok(false);
-                }
-                Ok(!self.tree_same(commit.tree, parent_tree)?)
+        // Git's default history simplification drops a commit that is TREESAME to *any* parent.
+        // For merges that is not necessarily the first parent, so check every one.
+        let parent_trees = commit
+            .parents
+            .iter()
+            .map(|parent| self.parent_tree(*parent))
+            .collect::<Result<Vec<_>>>()?;
+        for parent_tree in parent_trees {
+            if parent_tree == commit.tree || self.tree_same(commit.tree, parent_tree)? {
+                return Ok(false);
             }
-            None => Ok(!self.tree_same_empty(commit.tree)?),
         }
+        Ok(!commit.parents.is_empty() || !self.tree_same_empty(commit.tree)?)
     }
 
     fn parent_tree_for_diff(&mut self, commit: &Commit) -> Result<GitOid> {
@@ -1103,17 +1379,27 @@ impl Engine<'_> {
         query: &LogQuery,
         graph_width: Option<usize>,
     ) -> Result<Vec<u8>> {
-        if !(query.stat || query.patch || query.name_only || query.name_status) {
+        if !(query.stat
+            || query.patch
+            || query.name_only
+            || query.name_status
+            || query.numstat
+            || query.raw)
+        {
             return Ok(Vec::new());
         }
         if commit.parents.len() > 1 && !query.first_parent {
             return Ok(Vec::new());
         }
         let old_tree = self.parent_tree_for_diff(commit)?;
-        let format = if query.name_status {
+        let format = if query.raw {
+            DiffFormat::Raw
+        } else if query.name_status {
             DiffFormat::NameStatus
         } else if query.name_only {
             DiffFormat::NameOnly
+        } else if query.numstat {
+            DiffFormat::Numstat
         } else {
             DiffFormat::Patch
         };
@@ -2081,7 +2367,14 @@ fn render_commit_parts(
             template,
             separator,
         } => {
-            expand_template(&mut out, template, entry, query, raw_decoration);
+            expand_template(
+                &mut out,
+                template,
+                entry,
+                query,
+                raw_decoration,
+                &engine.mailmap,
+            );
             if !separator && !template.is_empty() {
                 out.push(b'\n');
             }
@@ -2576,6 +2869,95 @@ fn count(value: i64, unit: &str) -> String {
     }
 }
 
+#[derive(Default)]
+struct Mailmap {
+    entries: Vec<MailmapEntry>,
+}
+
+struct MailmapEntry {
+    proper_name: Option<BString>,
+    proper_email: Option<BString>,
+    match_name: Option<BString>,
+    match_email: BString,
+}
+
+impl Mailmap {
+    fn load(repo: &LocalRepository) -> Result<Self> {
+        let root = crate::paths::CheckedRoot::open(repo.workdir())?;
+        let Ok(Some(bytes)) = root.read_file_raw(b".mailmap", 4 * 1024 * 1024) else {
+            return Ok(Self::default());
+        };
+        Ok(Self::parse(&bytes))
+    }
+
+    fn parse(bytes: &[u8]) -> Self {
+        let mut entries = Vec::new();
+        for line in bytes.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(b"#") {
+                continue;
+            }
+            let mut pairs = Vec::new();
+            let mut rest = line;
+            while let Some(open) = rest.find_byte(b'<') {
+                let Some(close) = rest[open + 1..].find_byte(b'>') else {
+                    break;
+                };
+                let name = rest[..open].trim();
+                pairs.push((
+                    (!name.is_empty()).then(|| BString::from(name)),
+                    BString::from(&rest[open + 1..open + 1 + close]),
+                ));
+                rest = &rest[open + close + 2..];
+            }
+            match pairs.as_slice() {
+                [(name, email)] => entries.push(MailmapEntry {
+                    proper_name: name.clone(),
+                    proper_email: None,
+                    match_name: None,
+                    match_email: email.clone(),
+                }),
+                [(proper_name, proper_email), (match_name, match_email)] => {
+                    entries.push(MailmapEntry {
+                        proper_name: proper_name.clone(),
+                        proper_email: Some(proper_email.clone()),
+                        match_name: match_name.clone(),
+                        match_email: match_email.clone(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Self { entries }
+    }
+
+    fn map(&self, name: &[u8], email: &[u8]) -> (BString, BString) {
+        for entry in self.entries.iter().rev() {
+            if !entry.match_email.as_slice().eq_ignore_ascii_case(email) {
+                continue;
+            }
+            if entry
+                .match_name
+                .as_ref()
+                .is_some_and(|match_name| match_name.as_slice() != name)
+            {
+                continue;
+            }
+            return (
+                entry
+                    .proper_name
+                    .clone()
+                    .unwrap_or_else(|| BString::from(name)),
+                entry
+                    .proper_email
+                    .clone()
+                    .unwrap_or_else(|| BString::from(email)),
+            );
+        }
+        (BString::from(name), BString::from(email))
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn expand_template(
     out: &mut Vec<u8>,
@@ -2583,6 +2965,7 @@ fn expand_template(
     entry: &LogEntry,
     query: &LogQuery,
     decoration: &[DecoPart],
+    mailmap: &Mailmap,
 ) {
     let bytes = template.as_bytes();
     let mut index = 0;
@@ -2697,6 +3080,17 @@ fn expand_template(
                     Some(b'e') => {
                         if let Some(reflog) = &entry.reflog {
                             out.extend_from_slice(&reflog.entry.email);
+                        }
+                    }
+                    Some(b'N' | b'E') => {
+                        if let Some(reflog) = &entry.reflog {
+                            let (name, email) =
+                                mailmap.map(&reflog.entry.name, &reflog.entry.email);
+                            if bytes.get(index - 1) == Some(&b'N') {
+                                out.extend_from_slice(&name);
+                            } else {
+                                out.extend_from_slice(&email);
+                            }
                         }
                     }
                     _ => {

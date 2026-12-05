@@ -385,9 +385,9 @@ fn v4_view_with_files_storage_is_rejected() {
     );
 }
 
-/// A zero-new-oid rename deletion is a reftable bookkeeping record, not a reflog line.
+/// A zero-new-oid rename deletion is a reflog slot even though `log -g` does not print it.
 #[test]
-fn zero_new_oid_rename_deletion_is_not_synthesized() {
+fn zero_new_oid_rename_deletion_is_synthesized_as_a_slot() {
     let format = ObjectFormat::Sha1;
     let oid = format
         .parse_hex(b"1111111111111111111111111111111111111111")
@@ -442,8 +442,19 @@ fn zero_new_oid_rename_deletion_is_not_synthesized() {
     };
     let synthesized = synthesize_log(&stack, b"refs/heads/new").unwrap();
     let text = String::from_utf8_lossy(&synthesized);
-    assert_eq!(text.lines().count(), 1, "{text:?}");
-    assert!(text.contains("Branch: renamed"), "{text:?}");
-    let new_oid = text.lines().next().unwrap().split(' ').nth(1).unwrap();
-    assert_ne!(new_oid, zero.to_hex(), "{text:?}");
+    assert_eq!(text.lines().count(), 2, "{text:?}");
+    let mut lines = text.lines();
+    let deletion = lines.next().unwrap();
+    let creation = lines.next().unwrap();
+    assert!(deletion.contains("Branch: renamed"), "{text:?}");
+    assert_eq!(
+        deletion.split(' ').nth(1).unwrap(),
+        zero.to_hex(),
+        "{text:?}"
+    );
+    assert_ne!(
+        creation.split(' ').nth(1).unwrap(),
+        zero.to_hex(),
+        "{text:?}"
+    );
 }

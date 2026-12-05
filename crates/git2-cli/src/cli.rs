@@ -184,6 +184,14 @@ pub(crate) struct LogArgs {
     #[arg(long = "name-status")]
     pub(crate) name_status: bool,
 
+    /// Show added and deleted line counts per file.
+    #[arg(long)]
+    pub(crate) numstat: bool,
+
+    /// Show raw mode and object ID records.
+    #[arg(long)]
+    pub(crate) raw: bool,
+
     /// Detect renames with an optional similarity threshold (default 50%).
     #[arg(
         short = 'M',
@@ -194,7 +202,21 @@ pub(crate) struct LogArgs {
     )]
     pub(crate) find_renames: Option<RenameThreshold>,
 
-    /// Disable rename detection.
+    /// Detect copies with an optional similarity threshold (default 50%).
+    #[arg(
+        short = 'C',
+        long = "find-copies",
+        num_args = 0..=1,
+        default_missing_value = "50",
+        value_name = "n"
+    )]
+    pub(crate) find_copies: Option<RenameThreshold>,
+
+    /// Search every source file for copies, not only modified or deleted files.
+    #[arg(long)]
+    pub(crate) find_copies_harder: bool,
+
+    /// Disable rename and copy detection.
     #[arg(long = "no-renames")]
     pub(crate) no_renames: bool,
 

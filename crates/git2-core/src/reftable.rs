@@ -488,11 +488,9 @@ pub fn synthesize_log(stack: &RefStack, refname: &[u8]) -> Option<BString> {
         else {
             continue;
         };
-        // Git encodes a rename as a zero-new-oid deletion plus a zero-old-oid creation. Only the
-        // creation is a reflog line; `git reflog show` hides the deletion record.
-        if new_oid.is_zero() {
-            continue;
-        }
+        // Git encodes a rename as a zero-new-oid deletion plus a zero-old-oid creation. Both are
+        // reflog slots: the deletion is not printed by `log -g`/`reflog show`, but it occupies an
+        // `@{N}` index so the creation and the copied history keep Git's numbering.
         out.extend_from_slice(old_oid.to_hex().as_bytes());
         out.push(b' ');
         out.extend_from_slice(new_oid.to_hex().as_bytes());

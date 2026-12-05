@@ -22,6 +22,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Decoded objects are cached per reader so a history walk does not re-inflate identical trees.
 const MAX_OBJECT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Cap the cache by entry count as well: many tiny trees must not pin one hash-map node each.
+const MAX_OBJECT_CACHE_ENTRIES: usize = 4096;
 
 /// Access to a Git repository's object database.
 pub struct ObjectStore {
@@ -123,8 +125,10 @@ impl ObjectStore {
             root: crate::paths::CheckedRoot::open(&objects_dir)?,
             objects_dir,
             packs: None,
-            cache: std::collections::HashMap::new(),
-            cache_bytes: 0,
+            cache: crate::bounded_cache::BoundedCache::new(
+                MAX_OBJECT_CACHE_ENTRIES,
+                MAX_OBJECT_CACHE_BYTES,
+            ),
             limit,
             format: self.format,
         })
@@ -360,8 +364,7 @@ pub(crate) struct BoundedReader {
     root: crate::paths::CheckedRoot,
     objects_dir: PathBuf,
     packs: Option<packed::PackedObjects>,
-    cache: std::collections::HashMap<GitOid, std::sync::Arc<RawObject>>,
-    cache_bytes: usize,
+    cache: crate::bounded_cache::BoundedCache<GitOid, std::sync::Arc<RawObject>>,
     limit: usize,
     format: ObjectFormat,
 }
@@ -397,12 +400,11 @@ impl BoundedReader {
         }?;
         let object = std::sync::Arc::new(result);
         if object.data.len() <= MAX_OBJECT_CACHE_BYTES {
-            if self.cache_bytes + object.data.len() > MAX_OBJECT_CACHE_BYTES {
-                self.cache.clear();
-                self.cache_bytes = 0;
-            }
-            self.cache_bytes += object.data.len();
-            let _ = self.cache.insert(id, std::sync::Arc::clone(&object));
+            let bytes = object
+                .data
+                .len()
+                .saturating_add(std::mem::size_of::<RawObject>());
+            self.cache.insert(id, std::sync::Arc::clone(&object), bytes);
         }
         Ok(object)
     }
@@ -466,15 +468,17 @@ impl BoundedReader {
             }
         }
 
-        if self.packs.is_none() {
-            self.packs = Some(packed::PackedObjects::open(
-                &self.objects_dir,
-                self.limit,
-                self.format,
-            )?);
-        }
+        self.ensure_packs()?;
         if let Some(packs) = &self.packs {
             candidates.extend(packs.lookup_prefix(prefix)?);
+        }
+        // A repack during this process can move an object into a pack that did not exist when
+        // this reader first opened its pack list. Retry once against a fresh list on a miss.
+        if candidates.is_empty() {
+            self.refresh_packs()?;
+            if let Some(packs) = &self.packs {
+                candidates.extend(packs.lookup_prefix(prefix)?);
+            }
         }
 
         match candidates.len() {
@@ -513,21 +517,51 @@ impl BoundedReader {
             }
             return decode_loose(entry.bytes.as_slice(), id, Some(self.limit));
         }
-        if self.packs.is_none() {
-            self.packs = Some(packed::PackedObjects::open(
-                &self.objects_dir,
-                self.limit,
-                self.format,
-            )?);
-        }
-        let object = self
-            .packs
-            .as_mut()
-            .ok_or(Error::ObjectNotFound(id))?
-            .read(id)?
-            .ok_or(Error::ObjectNotFound(id))?;
+        let object = self.read_packed(id)?.ok_or(Error::ObjectNotFound(id))?;
         verify_object_id(&object, id)?;
         Ok(object)
+    }
+
+    fn ensure_packs(&mut self) -> Result<()> {
+        if self.packs.is_none() {
+            self.refresh_packs()?;
+        }
+        Ok(())
+    }
+
+    fn refresh_packs(&mut self) -> Result<()> {
+        self.packs = Some(packed::PackedObjects::open(
+            &self.objects_dir,
+            self.limit,
+            self.format,
+        )?);
+        Ok(())
+    }
+
+    /// Read from the pack list, refreshing it once when the cached list misses.
+    ///
+    /// Git rescans the object database after an on-disk miss so a concurrent repack/gc cannot
+    /// make objects disappear from an already-open reader.
+    fn read_packed(&mut self, id: GitOid) -> Result<Option<RawObject>> {
+        // The all-zero ID never exists; avoid a pointless pack rescan for deleted reflog entries.
+        if id.as_slice().iter().all(|byte| *byte == 0) {
+            return Ok(None);
+        }
+        self.ensure_packs()?;
+        let first = self
+            .packs
+            .as_mut()
+            .expect("packs were just opened")
+            .read(id);
+        if let Ok(Some(object)) = first {
+            return Ok(Some(object));
+        }
+        // A miss or a stale-pack error is retried against a freshly scanned pack list.
+        self.refresh_packs()?;
+        self.packs
+            .as_mut()
+            .expect("packs were just opened")
+            .read(id)
     }
 }
 
@@ -605,5 +639,49 @@ mod tests {
             decode_loose(compressed.as_slice(), object.id(), Some(256)).unwrap(),
             object
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_refreshes_its_pack_list_after_a_repack() {
+        use std::process::Command;
+
+        let directory = tempfile::tempdir().unwrap();
+        let run = |arguments: &[&str]| {
+            let output = Command::new("git")
+                .args(arguments)
+                .current_dir(directory.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {arguments:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        };
+        run(&["init", "--quiet", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.invalid"]);
+        fs::write(directory.path().join("a"), b"one\n").unwrap();
+        fs::write(directory.path().join("b"), b"two\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "--quiet", "-m", "one"]);
+        let head = String::from_utf8(run(&["rev-parse", "HEAD"]).stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let head = GitOid::from_hex(head.as_bytes()).unwrap();
+
+        let store = ObjectStore::open(directory.path()).unwrap();
+        let mut reader = store.bounded_reader(1024 * 1024).unwrap();
+        // Populate the cached (currently empty) pack list while the objects are all loose.
+        assert_eq!(reader.lookup_abbreviated("dead").unwrap(), None);
+        run(&["gc", "--quiet", "--prune=now"]);
+
+        let object = reader.read(head).expect("committed object after repack");
+        assert_eq!(object.kind, ObjectKind::Commit);
     }
 }
