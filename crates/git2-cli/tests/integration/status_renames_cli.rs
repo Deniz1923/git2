@@ -201,20 +201,24 @@ fn cli_status_m_reports_combined_rm_state() {
 }
 
 #[test]
-fn cli_status_without_m_keeps_the_diff_renames_false_oracle() {
+fn cli_status_renames_config_controls_detection() {
     let directory = base_repository();
     git(directory.path(), &["mv", "a.txt", "b.txt"]);
 
+    let default_expected = git(
+        directory.path(),
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+    )
+    .stdout;
+    let actual = git2(directory.path(), &["status", "-z"]);
+    assert!(actual.status.success());
+    assert_eq!(actual.stdout, default_expected);
+    assert_eq!(actual.stdout, b"R  b.txt\0a.txt\0");
+
+    git(directory.path(), &["config", "status.renames", "false"]);
     let expected = git(
         directory.path(),
-        &[
-            "-c",
-            "diff.renames=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-        ],
+        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )
     .stdout;
     let actual = git2(directory.path(), &["status", "-z"]);

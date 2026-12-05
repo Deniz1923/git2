@@ -396,6 +396,12 @@ impl LocalRepository {
             .map(std::borrow::Cow::into_owned)
     }
 
+    /// Read a configuration boolean from this repository's combined configuration.
+    #[must_use]
+    pub fn config_boolean(&self, key: &str) -> Option<bool> {
+        self.inner.config_snapshot().boolean(key)
+    }
+
     // A flat checklist of refusals; splitting it would only scatter the policy.
     #[allow(clippy::too_many_lines)]
     fn validate(inner: gix::Repository, mode: ValidationMode) -> Result<(Self, bool)> {
@@ -1633,11 +1639,6 @@ impl ReadOnlyRepository {
         self.repo.object_format()
     }
 
-    /// Borrow the underlying gix repository for read-only graph traversal.
-    pub(crate) fn gix_repository(&self) -> &gix::Repository {
-        &self.repo.inner
-    }
-
     /// Return the Git metadata directory.
     #[must_use]
     pub fn git_dir(&self) -> &Path {
@@ -1660,6 +1661,12 @@ impl ReadOnlyRepository {
     #[must_use]
     pub fn config_string(&self, key: &str) -> Option<BString> {
         self.repo.config_string(key)
+    }
+
+    /// Read a configuration boolean from this repository's combined configuration.
+    #[must_use]
+    pub fn config_boolean(&self, key: &str) -> Option<bool> {
+        self.repo.config_boolean(key)
     }
 
     /// Return true when a merge, rebase, cherry-pick, revert, or am is in progress.

@@ -3399,35 +3399,49 @@ fn submodule_log(repo: &LocalRepository, patch: &PreparedPatch<'_>) -> Result<Op
         out.extend_from_slice(gitlink_path);
         out.extend_from_slice(b" contains modified content\n");
     }
-    let submodule = repo.workdir().join(OsStr::from_bytes(gitlink_path));
-    let Ok(subrepo) = LocalRepository::discover_read_only(&submodule) else {
-        append_submodule_range(&mut out, gitlink_path, old_oid, new_oid, true, false);
+    let Some(git_dir) =
+        crate::submodule::module_git_dir(repo.workdir(), repo.common_dir(), gitlink_path)
+    else {
+        append_submodule_missing(&mut out, gitlink_path, old_oid, new_oid);
         return Ok(Some(out));
     };
+    let objects = ObjectStore::open(&git_dir)?;
+    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
+    if reader.read(old_oid).is_err() || reader.read(new_oid).is_err() {
+        append_submodule_missing(&mut out, gitlink_path, old_oid, new_oid);
+        return Ok(Some(out));
+    }
     let old_tip = gix::ObjectId::from_bytes_or_panic(old_oid.as_slice());
     let new_tip = gix::ObjectId::from_bytes_or_panic(new_oid.as_slice());
-    let base = subrepo
-        .gix_repository()
+    let revision = gix::open(&git_dir).map_err(|error| Error::Gix(error.to_string()))?;
+    let base = revision
         .merge_base(old_tip, new_tip)
         .ok()
-        .map(|id| GitOid::from_raw(id.detach().as_slice(), subrepo.object_format()))
+        .map(|id| GitOid::from_raw(id.detach().as_slice(), objects.object_format()))
         .transpose()?;
     let old_is_ancestor = base == Some(old_oid);
     let new_is_ancestor = base == Some(new_oid);
-    let objects = ObjectStore::open(subrepo.git_dir())?;
-    let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    let revision = subrepo.gix_repository();
     if old_is_ancestor {
         append_submodule_range(&mut out, gitlink_path, old_oid, new_oid, false, false);
-        append_submodule_commits(&mut out, revision, new_tip, old_tip, &mut reader, b'>')?;
+        append_submodule_commits(&mut out, &revision, new_tip, old_tip, &mut reader, b'>')?;
     } else if new_is_ancestor {
         append_submodule_range(&mut out, gitlink_path, old_oid, new_oid, false, true);
-        append_submodule_commits(&mut out, revision, old_tip, new_tip, &mut reader, b'<')?;
+        append_submodule_commits(&mut out, &revision, old_tip, new_tip, &mut reader, b'<')?;
     } else {
         append_submodule_range(&mut out, gitlink_path, old_oid, new_oid, true, false);
-        append_submodule_diverged(&mut out, revision, old_tip, new_tip, base, &mut reader)?;
+        append_submodule_diverged(&mut out, &revision, old_tip, new_tip, base, &mut reader)?;
     }
     Ok(Some(out))
+}
+
+fn append_submodule_missing(out: &mut Vec<u8>, path: &[u8], old: GitOid, new: GitOid) {
+    out.extend_from_slice(b"Submodule ");
+    out.extend_from_slice(path);
+    out.push(b' ');
+    out.extend_from_slice(short7(old).as_bytes());
+    out.extend_from_slice(b"...");
+    out.extend_from_slice(short7(new).as_bytes());
+    out.extend_from_slice(b" (commits not present)\n");
 }
 
 fn append_submodule_range(
