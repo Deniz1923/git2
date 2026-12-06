@@ -2,9 +2,9 @@
 
 ## Status and compatibility
 
-The recovery sidecar format is currently version 4 and is experimental. Formats 1, 2, and 3 are refused in place; git2 does not migrate, delete, or overwrite them. If you want to adopt again, first archive the entire existing `.git/git2/` directory separately while nothing is using it. All recovery, local mutation, inspection, storage-management, verification, archiving, and delegated commands (`init`, `adopt`, `checkpoint [-m <label>]`, `status`, `oplog [--path]`, `restore --view <id|prefix> [--dry-run] [-- <path>...]`, path-scoped `restore` and `restore -p`, `recover [--status | --rollback]`, `reset`, `undo`, `redo`, `add` and `add -p`, `rm`, `mv`, `clean`, `stash`, `commit`, `commit --amend`, `log`, `branch`, `switch`, `checkout`, `tag`, `diff [--view]`, `show [--view]`, `storage`, `gc`, `verify`, `sidecar export|import`, `merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `apply`, `am`, `worktree`, `submodule add|update`, `bisect`, `range-diff`, the read-only plumbing passthroughs, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 4 stores. Plain `diff`/`show` (without `--view`), `completion`, `manpage`, and reading plumbing commands do not open the store.
+The recovery sidecar format is currently version 5 (`5\n`) and is experimental. Legacy Formats 1, 2, and 3 are refused in place; Format `4\n` stores are refused on normal opens with explicit migration guidance and are upgraded cleanly in place via `git2 sidecar migrate [--pack]`. All recovery, local mutation, inspection, storage-management, verification, archiving, maintenance, and delegated commands (`init`, `adopt`, `checkpoint [-m <label>]`, `status`, `oplog [--path]`, `restore --view <id|prefix> [--dry-run] [-- <path>...]`, path-scoped `restore` and `restore -p`, `recover [--status | --rollback]`, `reset`, `undo`, `redo`, `add` and `add -p`, `rm`, `mv`, `clean`, `stash`, `commit`, `commit --amend`, `log`, `branch`, `switch`, `checkout`, `tag`, `diff [--view]`, `show [--view]`, `storage`, `gc [--pack]`, `verify`, `sidecar export|import|migrate`, `repack`, `maintenance`, `merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `apply`, `am`, `worktree`, `submodule add|update`, `bisect`, `range-diff`, the read-only plumbing passthroughs, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 5 stores. Plain `diff`/`show` (without `--view`), `completion`, `manpage`, and reading plumbing commands do not open the store.
 
-The reader also refuses unknown top-level versions. Any incompatible change must increment that version and update this document and fixtures. Format 4 keeps the format-3 binary view, operation, policy, pending, and CAS record layouts intact; it changes the top-level marker and the linked-worktree private-ref semantics. Format-3 views captured in a linked worktree could include another worktree's `refs/worktree/*`, `refs/bisect/*`, or `refs/rewritten/*`; format 4 captures only the current worktree's own private refs. Formats 1–3 are refused. The additive `.git/git2/horizon` pointer, the two reflog action tags below, the additive `git2-operation\0\x02` labeled operation header, delegated record v6 created paths (with expected `HEAD` and pre-existing worktree admin ids), plan v3/v4 mode hints, and the `pseudo/` snapshot namespace do not change the format marker or existing record layouts; `v1` operations and tags 1–11 decode unchanged. Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
+The reader refuses unknown top-level versions. Format 5 preserves the Format 4 binary view, operation, policy, pending, and loose CAS record formats intact while adding content-defined packed CAS deduplication (`packs/*.g2p` + `.g2i` using FastCDC + zstd, and `recipes/<2>/<62>` `git2-recipe\0\x01`), crash-recoverable `pending/migrate` (`git2-migrate\0\x01`), and `git2 repack` / `git2 maintenance`. Existing loose `cas/` records remain valid and readable transparently alongside `recipes/` + `packs/` (payloads `< 64 KiB` remain loose zlib CAS; `>= 64 KiB` payloads can pack on `sidecar migrate --pack`, `gc --pack`, or `maintenance`). Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
 
 SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x03`, operation `git2-operation\0\x01` (or `\x02` when a label message is attached). Delegated pending records always carry an explicit object-format byte after `git2-delegated\0\x05` (`0x01` = SHA-1, `0x02` = SHA-256). SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x04` + `0x02`, and operation v1/v2 records. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
 
@@ -22,6 +22,9 @@ The format is private to one clone. It is stored below the Git directory and nev
   statcache      (optional; derived, rebuildable — see below)
   tags/<name>    (optional; named checkpoint session tags, added in M21)
   cas/<2 hex>/<62 hex>
+  packs/<pack-id>.g2p        (Format 5; zstd-compressed FastCDC chunks)
+  packs/<pack-id>.g2i        (Format 5; git2-pidx\0\x01 chunk index)
+  recipes/<2 hex>/<62 hex>   (Format 5; git2-recipe\0\x01 chunk list)
   views/<2 hex>/<62 hex>
   operations/<2 hex>/<62 hex>
   pseudo/<2 hex>/<62 hex>   (optional; pre-operation pseudo-state, M25)
@@ -29,6 +32,7 @@ The format is private to one clone. It is stored below the Git directory and nev
     active
     plan
     delegated
+    migrate                  (Format 4 -> 5 crash-recovery marker, git2-migrate\0\x01)
     stage_<16hex>_<index>
 ```
 
@@ -53,11 +57,11 @@ The store is versioned per worktree rather than per repository. For the main wor
 
 ## Non-goals
 
-Version 4 does not:
+Version 5 does not:
 
 - encrypt recovery content;
 - authenticate content against a secret key;
-- deltify CAS payloads across records;
+- perform whole-object binary xdelta across packs beyond FastCDC content-defined chunking and zstd frames;
 - garbage-collect unreachable records automatically — `git2 gc` is an explicit, verified operation that publishes a horizon before deleting anything;
 - preserve ACLs, ownership, xattrs, or timestamps;
 - capture ignored files, config, hooks, or reflogs;
@@ -330,9 +334,9 @@ Timestamps are whole seconds relative to the Unix epoch. They are descriptive, n
 
 An adoption operation has no parent and currently uses the same view ID for `before` and `after`. An external import points to the previous selected operation, uses its current view as `before`, and the newly captured view as `after`. An explicit checkpoint uses kind 3 with the command byte string `checkpoint`; when unlabeled (`v1`) and the state changed it points to the previous selected operation with the current view as `before` and the new view as `after`, while an unchanged unlabeled checkpoint appends no operation and reuses the current operation and view. A labeled checkpoint (`-m <label>`, `v2`) always appends an operation even when `before == after` so the label is never silently dropped. Embedded remote URL credentials (`scheme://user:secret@host`) are redacted (`https://***@host`) before persisting delegated command strings, and `git2 undo` explicitly refuses operations whose command is `push` or begins with `push `.
 
-## Sidecar archives (`git2 sidecar export | import`)
+## Sidecar archives (`git2 sidecar export | import | migrate`)
 
-`git2 sidecar export <archive>` writes a standalone, SHA-256-verified binary archive of a verified format-4 sidecar (after acquiring the advisory lock, refusing non-empty `pending/`, and passing a full read-only `verify` audit):
+`git2 sidecar export <archive>` writes a standalone, SHA-256-verified binary archive of a verified format-5 sidecar (after acquiring the advisory lock, refusing non-empty `pending/`, and passing a full read-only `verify` audit):
 
 ```text
 magic:                  22 bytes ("git2-sidecar-archive\0\x01")
@@ -340,12 +344,18 @@ object_format:          u8 (0x01 = SHA-1, 0x02 = SHA-256)
 entry_count:            u64
 entries[entry_count]:   strictly sorted by UTF-8 relative path
   path:                 bytes (<= 4096 bytes)
-  data:                 bytes (raw on-disk bytes; CAS entries stay zlib-compressed)
+  data:                 bytes (raw on-disk bytes; CAS entries stay zlib-compressed, packs/recipes verbatim)
 archive_sha256:         32 bytes (SHA-256 over all preceding bytes)
 end of archive
 ```
 
-Only allowlisted relative paths (`format`, `policy`, `HEAD`, optional `horizon`, and lowercase-hex `operations/<2>/<62>`, `views/<2>/<62>`, `cas/<2>/<62>` entries within per-kind size caps) are accepted; `lock`, `statcache`, `pending/`, temporary files, traversal components, unsorted/duplicate paths, format mismatches, and trailing bytes are refused. `git2 sidecar import <archive>` refuses existing sidecars, verifies the full archive digest inside a private staging directory, runs full `verify_store` validation before atomic `renameat_with(..., NOREPLACE)` publication into `<git_dir>/git2`, and cleans up any staging directory on failure.
+Only allowlisted relative paths (`format`, `policy`, `HEAD`, optional `horizon`, `tags/*`, and lowercase-hex `operations/<2>/<62>`, `views/<2>/<62>`, `cas/<2>/<62>`, `recipes/<2>/<62>`, `packs/<64hex>.g2i`, `packs/<64hex>.g2p` entries within per-kind size caps) are accepted; `lock`, `statcache`, `pending/`, temporary files, traversal components, unsorted/duplicate paths, format mismatches, and trailing bytes are refused. `git2 sidecar import <archive>` refuses existing sidecars, verifies the full archive digest inside a private staging directory, runs full `verify_store` validation before atomic `renameat_with(..., NOREPLACE)` publication into `<git_dir>/git2`, and cleans up any staging directory on failure. Format `4\n` sidecars upgrade cleanly in place with `git2 sidecar migrate [--pack] [--dry-run] [--json]` (preserving loose copies until `format` flips atomically to `5\n`, guarded by `pending/migrate` `git2-migrate\0\x01`).
+
+### Format 5 Packed CAS codecs (`packs/*.g2p`, `packs/*.g2i`, `recipes/*`)
+
+- **`ChunkRecipe` (`git2-recipe\0\x01`)**: total logical length `u64`, `u32` chunk count, sequence of `(chunk_id: [u8; 32], logical_len: u32)`, trailing 32-byte SHA-256 (verified `content_id == whole_payload_sha256`).
+- **`PackIndex` (`git2-pidx\0\x01`)**: `pack_id` `[u8; 32]`, `u32` entry count, sorted entries `(chunk_id: [u8; 32], offset: u64, compressed_len: u32, raw_len: u32, crc32: u32)`, trailing 32-byte SHA-256.
+- **`PackData` (`git2-pack\0\x01`)**: concatenated per-chunk `zstd` frames whose offsets and CRC32s are authoritative in `.g2i`, followed by a trailing 32-byte SHA-256 of the whole `.g2p` stream. Decoding verifies bounds (`single_frame().take(raw_len + 1)`) against zstd bombs.
 
 ## Atomicity and durability
 

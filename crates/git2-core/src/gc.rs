@@ -416,7 +416,8 @@ fn compact_live_packs(
     let mut writer = PackWriter::start(&packs_dir)?;
     for (pack_id, meta) in partial_packs {
         for entry in &meta.verified.entries {
-            if !live_chunks.contains(&entry.chunk_id) || wholly_live_chunks.contains(&entry.chunk_id)
+            if !live_chunks.contains(&entry.chunk_id)
+                || wholly_live_chunks.contains(&entry.chunk_id)
             {
                 continue;
             }
@@ -424,7 +425,12 @@ fn compact_live_packs(
                 continue;
             }
             let raw_payload = read_raw_encoded_chunk(&packs_dir, pack_id, entry)?;
-            writer.add_raw_encoded_chunk(entry.chunk_id, entry.raw_len, entry.codec, &raw_payload)?;
+            writer.add_raw_encoded_chunk(
+                entry.chunk_id,
+                entry.raw_len,
+                entry.codec,
+                &raw_payload,
+            )?;
         }
     }
     if writer.is_empty() {
@@ -992,11 +998,7 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
         report.tags_bytes += bytes;
         report.reachable_bytes += bytes;
     }
-    let pack_temp_count = scan
-        .entries
-        .iter()
-        .filter(|e| e.namespace == PACKS)
-        .count() as u64;
+    let pack_temp_count = scan.entries.iter().filter(|e| e.namespace == PACKS).count() as u64;
     report.total_count = report.cas_count
         + report.views_count
         + report.operations_count

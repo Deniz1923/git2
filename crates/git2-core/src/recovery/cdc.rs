@@ -28,7 +28,9 @@ const fn generate_gear_table() -> [u64; 256] {
     let mut i = 0;
     while i < 256 {
         // SplitMix64 seeded deterministically per byte value for high bit diffusion.
-        let mut x = (i as u64).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut x = (i as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
         x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         table[i] = x ^ (x >> 31);

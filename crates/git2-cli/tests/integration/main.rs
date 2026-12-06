@@ -50,6 +50,8 @@ mod mv_cli;
 #[cfg(unix)]
 mod network_cli;
 #[cfg(unix)]
+mod packed_cas_cli;
+#[cfg(unix)]
 mod patch_mode_cli;
 mod patches_cli;
 #[cfg(unix)]

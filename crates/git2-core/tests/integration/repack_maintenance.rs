@@ -50,7 +50,10 @@ fn init_history_repo(object_format: &str, commit_count: usize) -> tempfile::Temp
 
     let mut base = String::new();
     for line in 0..80 {
-        let _ = writeln!(base, "line {line:03}: stable prefix content for delta compression");
+        let _ = writeln!(
+            base,
+            "line {line:03}: stable prefix content for delta compression"
+        );
     }
 
     for i in 0..commit_count {
@@ -58,7 +61,10 @@ fn init_history_repo(object_format: &str, commit_count: usize) -> tempfile::Temp
         let _ = writeln!(body, "revision {i:03} unique trailer");
         fs::write(dir.path().join("notes.txt"), body).unwrap();
         git(dir.path(), &["add", "notes.txt"]);
-        git(dir.path(), &["commit", "--quiet", "-m", &format!("c{i:03}")]);
+        git(
+            dir.path(),
+            &["commit", "--quiet", "-m", &format!("c{i:03}")],
+        );
     }
 
     // Create a branch & pack-refs before testing repack so we can prove packed-refs stays untouched.

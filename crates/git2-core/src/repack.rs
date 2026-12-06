@@ -407,38 +407,37 @@ fn write_pack_and_index_temp(
             let entry_offset = offset;
             let mut crc = Crc32Hasher::new();
 
-            let depth_used =
-                if let Some((base_offset, next_depth, delta_bytes)) = best_delta {
-                    let raw_compressed = compress_zlib(&delta_bytes)?;
-                    let hdr = encode_pack_entry_header(6, delta_bytes.len());
-                    let dist = entry_offset - base_offset;
-                    let ofs = encode_ofs_delta_distance(dist);
+            let depth_used = if let Some((base_offset, next_depth, delta_bytes)) = best_delta {
+                let raw_compressed = compress_zlib(&delta_bytes)?;
+                let hdr = encode_pack_entry_header(6, delta_bytes.len());
+                let dist = entry_offset - base_offset;
+                let ofs = encode_ofs_delta_distance(dist);
 
-                    pack_file.write_all(&hdr)?;
-                    pack_file.write_all(&ofs)?;
-                    pack_file.write_all(&raw_compressed)?;
-                    pack_hasher.update(&hdr);
-                    pack_hasher.update(&ofs);
-                    pack_hasher.update(&raw_compressed);
-                    crc.update(&hdr);
-                    crc.update(&ofs);
-                    crc.update(&raw_compressed);
-                    offset += (hdr.len() + ofs.len() + raw_compressed.len()) as u64;
-                    delta_objects += 1;
-                    next_depth
-                } else {
-                    let raw_compressed = compress_zlib(&obj.data)?;
-                    let hdr = encode_pack_entry_header(kind_code(obj.kind), obj.data.len());
+                pack_file.write_all(&hdr)?;
+                pack_file.write_all(&ofs)?;
+                pack_file.write_all(&raw_compressed)?;
+                pack_hasher.update(&hdr);
+                pack_hasher.update(&ofs);
+                pack_hasher.update(&raw_compressed);
+                crc.update(&hdr);
+                crc.update(&ofs);
+                crc.update(&raw_compressed);
+                offset += (hdr.len() + ofs.len() + raw_compressed.len()) as u64;
+                delta_objects += 1;
+                next_depth
+            } else {
+                let raw_compressed = compress_zlib(&obj.data)?;
+                let hdr = encode_pack_entry_header(kind_code(obj.kind), obj.data.len());
 
-                    pack_file.write_all(&hdr)?;
-                    pack_file.write_all(&raw_compressed)?;
-                    pack_hasher.update(&hdr);
-                    pack_hasher.update(&raw_compressed);
-                    crc.update(&hdr);
-                    crc.update(&raw_compressed);
-                    offset += (hdr.len() + raw_compressed.len()) as u64;
-                    0
-                };
+                pack_file.write_all(&hdr)?;
+                pack_file.write_all(&raw_compressed)?;
+                pack_hasher.update(&hdr);
+                pack_hasher.update(&raw_compressed);
+                crc.update(&hdr);
+                crc.update(&raw_compressed);
+                offset += (hdr.len() + raw_compressed.len()) as u64;
+                0
+            };
 
             written_entries.push(WrittenEntry {
                 oid: *oid,
@@ -843,11 +842,15 @@ fn apply_git_delta_bounded(base: &[u8], delta: &[u8], limit: usize) -> Result<Ve
     let mut pos = 0_usize;
     let base_len = read_leb128(delta, &mut pos)?;
     if base_len != base.len() {
-        return Err(Error::CorruptObject("delta base length mismatch".to_owned()));
+        return Err(Error::CorruptObject(
+            "delta base length mismatch".to_owned(),
+        ));
     }
     let target_len = read_leb128(delta, &mut pos)?;
     if target_len > limit {
-        return Err(Error::CorruptObject("delta target exceeds limit".to_owned()));
+        return Err(Error::CorruptObject(
+            "delta target exceeds limit".to_owned(),
+        ));
     }
     let mut out = Vec::with_capacity(target_len);
     while pos < delta.len() {
@@ -914,9 +917,9 @@ fn read_leb128(bytes: &[u8], pos: &mut usize) -> Result<usize> {
             .get(*pos)
             .ok_or_else(|| Error::CorruptObject("truncated leb128".to_owned()))?;
         *pos += 1;
-        val |= usize::from(b & 0x7f).checked_shl(shift).ok_or_else(|| {
-            Error::CorruptObject("leb128 shift overflow".to_owned())
-        })?;
+        val |= usize::from(b & 0x7f)
+            .checked_shl(shift)
+            .ok_or_else(|| Error::CorruptObject("leb128 shift overflow".to_owned()))?;
         if b & 0x80 == 0 {
             return Ok(val);
         }

@@ -909,11 +909,7 @@ impl RecoveryStore {
     }
 
     /// Open a bounded streaming reader over a loose or packed CAS record.
-    pub(crate) fn content_reader(
-        &self,
-        id: ContentId,
-        limit: usize,
-    ) -> Result<ContentReader> {
+    pub(crate) fn content_reader(&self, id: ContentId, limit: usize) -> Result<ContentReader> {
         let limit = limit.min(MAX_CAS_BYTES);
         let name = record_name(id);
         if let Some(dir) = self.open_fanout_if_exists("cas", id)?

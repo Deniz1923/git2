@@ -245,7 +245,9 @@ impl PackIndex {
                 self.entries
                     .len()
                     .checked_mul(PIDX_ENTRY_BYTES)
-                    .ok_or_else(|| Error::CorruptRecovery("pack index size overflows".to_owned()))?,
+                    .ok_or_else(|| {
+                        Error::CorruptRecovery("pack index size overflows".to_owned())
+                    })?,
             )
             .ok_or_else(|| Error::CorruptRecovery("pack index size overflows".to_owned()))?;
         let total_len = add_sizes(body_len, DIGEST_LEN)?;
@@ -671,12 +673,14 @@ impl PackCatalog {
                 )));
             }
             let g2p_name = pack_file_name(expected_id);
-            let _ = packs_dir.file_size(&g2p_name).map_err(|error| match error {
-                Error::Io(io_err) if io_err.kind() == io::ErrorKind::NotFound => {
-                    Error::CorruptRecovery(format!("pack index {name} is missing {g2p_name}"))
-                }
-                other => other,
-            })?;
+            let _ = packs_dir
+                .file_size(&g2p_name)
+                .map_err(|error| match error {
+                    Error::Io(io_err) if io_err.kind() == io::ErrorKind::NotFound => {
+                        Error::CorruptRecovery(format!("pack index {name} is missing {g2p_name}"))
+                    }
+                    other => other,
+                })?;
             packs.push(index);
         }
         Ok(Self { packs })
@@ -1313,8 +1317,12 @@ pub(crate) fn pack_loose_cas_entries(
             return Err(super::cas::stream_record_too_large(id, compressed_limit));
         }
 
-        let cas_reader =
-            super::cas::CasReader::new(file.take(compressed_len), MAX_CAS_BYTES, compressed_len, id);
+        let cas_reader = super::cas::CasReader::new(
+            file.take(compressed_len),
+            MAX_CAS_BYTES,
+            compressed_len,
+            id,
+        );
         let mut cdc = FastCdc::new(cas_reader);
         let mut chunk_buf = Vec::new();
         let mut chunks: Vec<(ContentId, u32)> = Vec::new();
@@ -1333,9 +1341,8 @@ pub(crate) fn pack_loose_cas_entries(
                 continue;
             }
             for (small_id, small_bytes) in buffered_small.drain(..) {
-                let small_len = u32::try_from(small_bytes.len()).map_err(|_| {
-                    Error::CorruptRecovery("chunk length overflows u32".to_owned())
-                })?;
+                let small_len = u32::try_from(small_bytes.len())
+                    .map_err(|_| Error::CorruptRecovery("chunk length overflows u32".to_owned()))?;
                 stage_chunk(
                     &existing_catalog,
                     &mut writer,
@@ -1433,15 +1440,12 @@ pub fn open_packed_reader_at(
     PackedCasReader::new(dir, catalog, recipe, expected_id, limit)
 }
 
-/// Write chunks through a [`PackWriter`] into `packs_dir` and return the resulting `pack_id`.
+/// Write chunks through `PackWriter` into `packs_dir` and return the resulting `pack_id`.
 ///
 /// # Errors
 ///
 /// Returns an error if writing, compressing, or publishing the pack fails.
-pub fn write_pack_at(
-    packs_dir: &std::path::Path,
-    chunks: &[&[u8]],
-) -> Result<Option<ContentId>> {
+pub fn write_pack_at(packs_dir: &std::path::Path, chunks: &[&[u8]]) -> Result<Option<ContentId>> {
     let dir = Directory::open_git_dir(packs_dir)?;
     let mut writer = PackWriter::start(&dir)?;
     for chunk in chunks {
@@ -1499,13 +1503,13 @@ fn read_digest(input: &mut &[u8], label: &str) -> Result<ContentId> {
 }
 
 fn read_u64_le(input: &mut &[u8], label: &str) -> Result<u64> {
-    let bytes = take_exact(input, 8)
-        .ok_or_else(|| Error::CorruptRecovery(format!("truncated {label}")))?;
+    let bytes =
+        take_exact(input, 8).ok_or_else(|| Error::CorruptRecovery(format!("truncated {label}")))?;
     Ok(u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
 }
 
 fn read_u32_le(input: &mut &[u8], label: &str) -> Result<u32> {
-    let bytes = take_exact(input, 4)
-        .ok_or_else(|| Error::CorruptRecovery(format!("truncated {label}")))?;
+    let bytes =
+        take_exact(input, 4).ok_or_else(|| Error::CorruptRecovery(format!("truncated {label}")))?;
     Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
 }

@@ -104,3 +104,23 @@ printf "  %-32s %6d ms\n" "git2 checkpoint (1 edit, warm):" "$git2_ckpt_1file_ms
 echo ""
 echo "=== sidecar storage footprint ==="
 "$GIT2_BIN" storage --porcelain
+
+echo ""
+echo "=== Format 5 packed CAS multi-version compression benchmark (256 KiB payload x 5 edits) ==="
+python3 -c '
+import os
+with open("large_asset.bin", "wb") as f:
+    for i in range(256 * 1024 // 32):
+        f.write(f"block-{i:05d}-payload-seed-data!\n".encode("ascii")[:32].ljust(32, b"X"))
+'
+"$GIT2_BIN" checkpoint -m "large baseline" >/dev/null
+for v in 1 2 3 4 5; do
+  python3 -c "
+with open('large_asset.bin', 'r+b') as f:
+    f.seek(128 * 1024)
+    f.write(b'VERSION_${v}_PATCHED_WINDOW_')
+"
+  "$GIT2_BIN" checkpoint -m "large edit $v" >/dev/null
+done
+"$GIT2_BIN" gc --pack --porcelain
+"$GIT2_BIN" storage --porcelain

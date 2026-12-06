@@ -20,7 +20,7 @@ use git2_core::context::{self, ConfigOverride, Context, PagerChoice};
 
 #[cfg(unix)]
 use self::cli::HookCliFlags;
-use self::cli::{Cli, Command};
+use self::cli::{Cli, Command, SidecarCommand};
 use self::commands::debug::run_debug;
 #[cfg(unix)]
 use self::commands::delegated::{
@@ -40,8 +40,8 @@ use self::commands::local::{
 use self::commands::plumbing::run_plumbing;
 #[cfg(unix)]
 use self::commands::recovery::{
-    run_adopt, run_checkpoint, run_gc, run_oplog, run_recover, run_redo, run_restore, run_sidecar,
-    run_storage, run_undo, run_verify,
+    run_adopt, run_checkpoint, run_gc, run_maintenance, run_oplog, run_recover, run_redo,
+    run_repack, run_restore, run_sidecar, run_storage, run_undo, run_verify,
 };
 #[cfg(unix)]
 use self::commands::{
@@ -344,8 +344,15 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Oplog(args) => ("oplog", args.json),
         Command::Storage { json, .. } => ("storage", *json),
         Command::Verify { json } => ("verify", *json),
-        Command::Sidecar(_) => ("sidecar", false),
+        Command::Sidecar(args) => (
+            "sidecar",
+            matches!(args.command, SidecarCommand::Migrate { json: true, .. }),
+        ),
         Command::Gc { json, .. } => ("gc", *json),
+        #[cfg(unix)]
+        Command::Repack { json, .. } => ("repack", *json),
+        #[cfg(unix)]
+        Command::Maintenance { json, .. } => ("maintenance", *json),
         Command::Status { json, .. } => ("status", *json),
         Command::Diff { json, .. } => ("diff", *json),
         Command::Show { json, .. } => ("show", *json),
@@ -520,9 +527,28 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             dry_run,
             keep_last,
             keep_days,
+            pack,
             porcelain,
             json,
-        } => run_gc(dry_run, keep_last, keep_days, porcelain, json),
+        } => run_gc(dry_run, keep_last, keep_days, pack, porcelain, json),
+        #[cfg(unix)]
+        Command::Repack {
+            all,
+            prune_loose,
+            dry_run,
+            window,
+            depth,
+            json,
+        } => run_repack(all, prune_loose, dry_run, window, depth, json),
+        #[cfg(unix)]
+        Command::Maintenance {
+            no_repack,
+            no_pack_sidecar,
+            verify,
+            no_verify,
+            dry_run,
+            json,
+        } => run_maintenance(no_repack, no_pack_sidecar, verify, no_verify, dry_run, json),
         #[cfg(unix)]
         Command::Status {
             nul,

@@ -320,7 +320,9 @@ fn recovery_store_initializes_format_5_and_serves_loose_and_packed_transparently
 
     let id_small = store.put_content(&small).unwrap();
     let id_a = store.put_content(&large_a).unwrap();
-    let id_b = store.put_content_from_reader(Cursor::new(&large_b), 1024 * 1024).unwrap();
+    let id_b = store
+        .put_content_from_reader(Cursor::new(&large_b), 1024 * 1024)
+        .unwrap();
 
     let pack_outcome = store.pack_loose_cas(DEFAULT_PACK_THRESHOLD_BYTES).unwrap();
     assert_eq!(pack_outcome.records_packed, 2);
@@ -329,9 +331,30 @@ fn recovery_store_initializes_format_5_and_serves_loose_and_packed_transparently
     // Small payload stays loose; large payloads moved into recipes/ + packs/ and unlinked from cas/.
     let small_hex = id_small.to_hex();
     let a_hex = id_a.to_hex();
-    assert!(store.root().join("cas").join(&small_hex[..2]).join(&small_hex[2..]).is_file());
-    assert!(!store.root().join("cas").join(&a_hex[..2]).join(&a_hex[2..]).exists());
-    assert!(store.root().join("recipes").join(&a_hex[..2]).join(&a_hex[2..]).is_file());
+    assert!(
+        store
+            .root()
+            .join("cas")
+            .join(&small_hex[..2])
+            .join(&small_hex[2..])
+            .is_file()
+    );
+    assert!(
+        !store
+            .root()
+            .join("cas")
+            .join(&a_hex[..2])
+            .join(&a_hex[2..])
+            .exists()
+    );
+    assert!(
+        store
+            .root()
+            .join("recipes")
+            .join(&a_hex[..2])
+            .join(&a_hex[2..])
+            .is_file()
+    );
 
     // Transparent reads & deduplicating re-puts work identically for both loose and packed.
     assert_eq!(store.read_content(id_small).unwrap(), small);
@@ -339,17 +362,28 @@ fn recovery_store_initializes_format_5_and_serves_loose_and_packed_transparently
     assert_eq!(store.read_content(id_b).unwrap(), large_b);
 
     let mut streamed = Vec::new();
-    let written = store.read_content_to_writer(id_a, &mut streamed, large_a.len()).unwrap();
+    let written = store
+        .read_content_to_writer(id_a, &mut streamed, large_a.len())
+        .unwrap();
     assert_eq!(written, large_a.len() as u64);
     assert_eq!(streamed, large_a);
 
     assert_eq!(store.put_content(&large_a).unwrap(), id_a);
     assert_eq!(
-        store.put_content_from_reader(Cursor::new(&large_b), 1024 * 1024).unwrap(),
+        store
+            .put_content_from_reader(Cursor::new(&large_b), 1024 * 1024)
+            .unwrap(),
         id_b
     );
     // Dedup must NOT recreate loose copies for already-packed payloads.
-    assert!(!store.root().join("cas").join(&a_hex[..2]).join(&a_hex[2..]).exists());
+    assert!(
+        !store
+            .root()
+            .join("cas")
+            .join(&a_hex[..2])
+            .join(&a_hex[2..])
+            .exists()
+    );
 
     // Corrupt packed chunk -> Read/read_content returns CorruptRecovery.
     let packs_dir = store.root().join("packs");
@@ -578,7 +612,11 @@ fn migrate_handles_failpoints_resumes_and_verifies_format_4_to_5() {
 
         let rec = RecoveryRepository::open(dir.path()).unwrap();
         let audit = verify::verify(&rec).unwrap();
-        assert!(audit.is_ok(), "verify issues after {failpoint:?}: {:?}", audit.issues);
+        assert!(
+            audit.is_ok(),
+            "verify issues after {failpoint:?}: {:?}",
+            audit.issues
+        );
         assert_eq!(rec.store().chain().unwrap().len(), 4);
         assert!(rec.store().read_tag("keep-v").unwrap().is_some());
 
@@ -745,7 +783,11 @@ fn sidecar_export_import_round_trips_format_5_packed_store() {
 
     let dst_rec = RecoveryRepository::open(dst_dir.path()).unwrap();
     let audit = verify::verify(&dst_rec).unwrap();
-    assert!(audit.is_ok(), "imported packed store verify: {:?}", audit.issues);
+    assert!(
+        audit.is_ok(),
+        "imported packed store verify: {:?}",
+        audit.issues
+    );
     assert_eq!(audit.packs_checked, 1);
     assert!(audit.recipes_checked >= 3);
 
@@ -758,6 +800,9 @@ fn sidecar_export_import_round_trips_format_5_packed_store() {
             .iter()
             .find(|f| f.path.as_slice() == b"big.bin")
             .unwrap();
-        assert_eq!(dst_rec.store().read_content(big.content).unwrap().len(), 512 * 1024);
+        assert_eq!(
+            dst_rec.store().read_content(big.content).unwrap().len(),
+            512 * 1024
+        );
     }
 }

@@ -17,7 +17,7 @@ Before any mutation, `git2` validates supported repository invariants and **refu
 - active executable commit hooks **unless** you opt in with `git2.runHooks = true` / `--run-hooks`, or pass `--no-verify` to skip them; unsupported signing formats (`gpg.format=x509`, literal SSH `key::` keys), a non-UTF-8 `i18n.commitEncoding`, or `INTENT_TO_ADD` (`git add -N`) index entries during `git2 commit` / annotated `git2 tag -a`;
 - pre-existing foreign `.git/*.lock` files (`index.lock`, `HEAD.lock`, `packed-refs.lock`, `shallow.lock`, or target ref `.lock`);
 - nested repositories, special files, and over-limit files during `git2 clean` (refused wholesale rather than skipped);
-- legacy format `1`, `2`, or `3` `.git/git2/` recovery stores (which are left untouched on disk), and any non-empty `pending/` during `git2 gc`.
+- Format `4` recovery stores (upgrade explicitly with `git2 sidecar migrate [--pack]`, preserving all views and operations) and legacy format `1`, `2`, or `3` `.git/git2/` recovery stores (which are left untouched on disk), and any non-empty `pending/` during `git2 gc`. Use `git2 repack` / `git2 maintenance` instead of `git gc` when you want immediate `git2 undo` to stay available (`packed-refs` untouched).
 
 Ignored files, Git config files, reflogs, file ownership/ACLs/timestamps, and empty directories are outside the recovery guarantee; ignored directories, including populated ones, are never removed by restore, undo, reset, switch, or clean. Native ref mutations **write** Git reflogs; those lines are append-only and are not captured in views. The one exception is `.git/logs/refs/stash`, captured verbatim in views so stash drops are undoable.
 

@@ -643,22 +643,22 @@ It refuses with `nothing to redo: ...` when the latest operation is not an undo,
 ## `git2 storage`
 
 ```text
-git2 storage [--porcelain]
+git2 storage [--porcelain] [--json]
 ```
 
-Read-only report of the private `.git/git2/` footprint. Under the advisory lock it prints file counts and on-disk bytes for `cas/`, `views/`, `operations/`, pending files, top-level control files, and totals, plus the retained Git-object subset and reachable/unreachable byte split. Reachability starts at recovery `HEAD`, follows the horizon-aware operation chain, includes both views of every kept operation and all CAS payloads and retained objects they reference, and honors active pending records. Retained-object bytes are a documented subset of `cas_bytes`, not an addition to totals. It never modifies the sidecar.
+Read-only report of the private `.git/git2/` footprint. Under the advisory lock it prints file counts and on-disk bytes for `cas/`, `packs/`, `recipes/`, `views/`, `operations/`, pending files, top-level control files, and totals, plus the retained Git-object subset, deduplicated logical packed bytes, and reachable/unreachable byte split. Reachability starts at recovery `HEAD`, follows the horizon-aware operation chain, includes both views of every kept operation and all CAS payloads, chunk recipes, pack chunks, and retained objects they reference, and honors active pending records. Retained-object bytes are a documented subset of CAS bytes, not an addition to totals. It never modifies the sidecar.
 
-Human output is one line per key (`cas:`, `views:`, `operations:`, `retained objects:`, `pending:`, `top-level:`, `total:`, `reachable:`, `unreachable:`). `--porcelain` emits stable `key value` lines in this order: `cas_count`, `cas_bytes`, `views_count`, `views_bytes`, `operations_count`, `operations_bytes`, `retained_objects_count`, `retained_objects_bytes`, `pending_count`, `pending_bytes`, `top_count`, `top_bytes`, `total_count`, `total_bytes`, `reachable_bytes`, `unreachable_bytes`.
+Human output prints sections (`cas:`, optional `packed cas:`, `views:`, `operations:`, `retained objects:`, `pending:`, `top-level:`, `total:`, `reachable:`, `unreachable:`). `--porcelain` emits stable `key value` lines: `cas_count`, `cas_bytes`, `views_count`, `views_bytes`, `operations_count`, `operations_bytes`, `retained_objects_count`, `retained_objects_bytes`, `pending_count`, `pending_bytes`, `top_count`, `top_bytes`, `total_count`, `total_bytes`, `reachable_bytes`, `unreachable_bytes`, `packed_cas_bytes`, `pack_count`, `recipe_count`, and `dedup_logical_bytes`.
 
 ## `git2 gc`
 
 ```text
-git2 gc [--dry-run] [--keep-last <N> | --keep-days <days>] [--porcelain]
+git2 gc [--dry-run] [--keep-last <N> | --keep-days <days>] [--pack] [--porcelain] [--json]
 ```
 
-Explicitly removes unreachable recovery records; it never prunes silently. It verifies every `cas/`, `views/`, and `operations/` record (decode, digest, and compressed CAS verification) before the first write and refuses with zero deletions on any failure. It also refuses before writing if `pending/` is non-empty (including debris), the store is not format 4, a horizon flag is invalid, or a horizon pointer names an operation outside the current chain.
+Explicitly removes unreachable recovery records; it never prunes silently. It verifies every `cas/`, `packs/`, `recipes/`, `views/`, and `operations/` record (decode, digest, and compressed/chunked CAS verification) before the first write and refuses with zero deletions on any failure. It also refuses before writing if `pending/` is non-empty (including debris), the store is not format 5, a horizon flag is invalid, or a horizon pointer names an operation outside the current chain.
 
-Without a keep flag it deletes only unreachable operations, views, and CAS payloads. `--keep-last N` keeps the N most recent operations (minimum 1); `--keep-days D` keeps the contiguous prefix from HEAD whose timestamps are within D days. The selected HEAD is always kept. The oldest kept operation is recorded durably in the additive `.git/git2/horizon` file before deletion, and `oplog`, `undo`, and `redo` stop at or refuse to cross it. `--dry-run` computes the identical plan without taking the advisory lock or touching a byte. Deletion order (horizon, operations oldest-first, views, then unreferenced content) makes interrupted runs safely resumable; `GIT2_GC_FAILPOINT=io:<after_horizon|before_delete:N|after_delete:N|after_complete>` injects errors in debug builds.
+Without a keep flag it deletes only unreachable operations, views, and CAS payloads/recipes/dead pack chunks. With `--pack`, eligible loose CAS payloads `>= 64 KiB` are chunked (`FastCDC` + `zstd`) into `.g2p`/`.g2i` packs and recipes, existing sparse packs are compacted, and verified redundant loose files are removed. `--keep-last N` keeps the N most recent operations (minimum 1); `--keep-days D` keeps the contiguous prefix from HEAD whose timestamps are within D days. The selected HEAD is always kept. The oldest kept operation is recorded durably in the additive `.git/git2/horizon` file before deletion, and `oplog`, `undo`, and `redo` stop at or refuse to cross it. `--dry-run` computes the identical plan without taking the advisory lock or touching a byte. Deletion and compaction order makes interrupted runs safely resumable; `GIT2_GC_FAILPOINT=io:<after_horizon|after_new_pack_written|before_delete:N|after_delete:N|after_old_pack_removed|after_complete>` injects errors in debug builds.
 
 Human output reports removed counts and bytes saved, before/after totals matching `git2 storage`, and `horizon: <64-hex | ->`. Porcelain keys are `dry_run`, `operations_removed`, `views_removed`, `cas_removed`, `bytes_removed`, `before_files`, `before_bytes`, `after_files`, `after_bytes`, `horizon` (`-` when none).
 
@@ -668,19 +668,38 @@ Human output reports removed counts and bytes saved, before/after totals matchin
 git2 verify [--json]
 ```
 
-Runs a strictly read-only integrity audit of the private `.git/git2/` recovery store without acquiring or creating `.git/git2/lock` and without modifying or pruning any record. It validates top-level control files, decodes and SHA-256-verifies every operation and view, streams and verifies every CAS payload (detecting single-bit flips, truncation, and trailing bytes), checks `HEAD` and `horizon` reachability with parent-cycle detection, audits active `pending/active` or `pending/delegated` records and `.git/git2/tags/*` checkpoint pointers, checks retained Git object closures, flags dangling view/CAS references on unreachable records, and emits warnings (rather than failure) for corrupt rebuildable `statcache` files or temporary debris. Exits `0` with a summary on a clean store and exits `5` (`EXIT_CORRUPT`) on any integrity error (`ok: false` with `issues` in `--json` mode).
+Runs a strictly read-only integrity audit of the private `.git/git2/` recovery store without acquiring or creating `.git/git2/lock` and without modifying or pruning any record. It validates top-level control files, decodes and SHA-256-verifies every operation and view, verifies every `.g2p`/`.g2i` pack pair and chunk recipe, streams and verifies every CAS payload (detecting single-bit flips, truncation, and trailing bytes), checks `HEAD` and `horizon` reachability with parent-cycle detection, audits active `pending/active` or `pending/delegated` records and `.git/git2/tags/*` checkpoint pointers, checks retained Git object closures, flags dangling view/CAS/chunk references on unreachable records, and emits warnings (rather than failure) for corrupt rebuildable `statcache` files or temporary debris. Exits `0` with a summary on a clean store and exits `5` (`EXIT_CORRUPT`) on any integrity error (`ok: false` with `issues` in `--json` mode).
 
 ## `git2 sidecar`
 
 ```text
 git2 sidecar export <archive>
 git2 sidecar import <archive>
+git2 sidecar migrate [--pack] [--dry-run] [--json]
 ```
 
-Archives and restores a worktree's `.git/git2/` sidecar in a verified, SHA-256-checksummed binary archive (`git2-sidecar-archive\0\x01`).
+Archives, restores, and upgrades a worktree's `.git/git2/` sidecar:
 
-- `export <archive>`: acquires the advisory lock, refuses active `pending/` records or existing `<archive>` paths, runs a full `git2 verify` audit first, and streams allowlisted sidecar files (`format`, `policy`, `HEAD`, optional `horizon`, `operations/`, `views/`, `cas/`) to `<archive>` without replacing an existing file.
+- `export <archive>`: acquires the advisory lock, refuses active `pending/` records or existing `<archive>` paths, runs a full `git2 verify` audit first, and streams allowlisted sidecar files (`format`, `policy`, `HEAD`, optional `horizon`, `tags/*`, `operations/`, `views/`, `cas/`, `packs/`, `recipes/`) to `<archive>` without replacing an existing file.
 - `import <archive>`: requires an unadopted repository (`<git_dir>/git2` absent), verifies the archive header, repository object format, path allowlist, per-record size bounds, and full archive SHA-256 inside a private staging directory, runs full `verify_store` validation, and atomically publishes `<git_dir>/git2` with `NOREPLACE` (leaving `<git_dir>` completely clean on any refusal). Use `export` before `git worktree remove` to preserve a linked worktree's recovery history.
+- `migrate [--pack] [--dry-run] [--json]`: upgrades a Format `4\n` recovery store cleanly to Format `5\n` (no-op when already at Format `5\n`, refusing Formats `1`–`3`). It verifies the entire Format 4 store before creating `packs/` and `recipes/`, records a durable `pending/migrate` journal marker, optionally packs loose CAS payloads `>= 64 KiB` (`--pack`) while preserving all loose copies until `format` flips atomically to `5\n`, and only then unlinks verified redundant loose copies and clears `pending/migrate`. `--dry-run` verifies and reports planned savings without touching disk.
+
+## `git2 repack`
+
+```text
+git2 repack [-a|--all] [-d|--prune-loose] [--dry-run] [--window <N>] [--depth <N>] [--json]
+```
+
+Packs native Git objects under `<common_dir>/objects/pack/` into canonical Git `.pack` v2 + `.idx` v2 files (SHA-1 and SHA-256, `OFS_DELTA` sliding-window compression) cleanly offline (`PATH=""`). Unlike `git gc`, `git2 repack` **never** packs or rewrites `packed-refs` or loose refs, so `git2 undo` continues to work immediately afterward without triggering `external-git`. New packfiles are verified in full before any redundant loose object or superseded pack is pruned (`-d`).
+
+## `git2 maintenance`
+
+```text
+git2 maintenance [--no-repack] [--no-pack-sidecar] [--verify | --no-verify] [--dry-run] [--json]
+```
+
+Runs undo-safe repository maintenance in one command: native `git2 repack -a -d` (unless `--no-repack`), Format 5 sidecar CAS packing & pack compaction (unless `--no-pack-sidecar`), and full post-maintenance `git2 verify` integrity verification (unless `--no-verify`).
+
 
 ## `git2 debug hash-object`
 

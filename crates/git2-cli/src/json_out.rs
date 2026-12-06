@@ -7,9 +7,11 @@ use git2_core::diff::DiffStatReport;
 use git2_core::gc::{self, Deletion, StorageReport};
 use git2_core::history::{HistoryOutcome, HistoryStatus};
 use git2_core::json::{JsonValue, SCHEMA_VERSION};
+use git2_core::migrate::MigrateOutcome;
 use git2_core::oplog::{ChangeSummary, OplogEntry};
 use git2_core::recovery::{ContentId, FileKind};
 use git2_core::redo::RedoOutcome;
+use git2_core::repack::{MaintenanceReport, RepackReport};
 use git2_core::repository::ExternalImport;
 use git2_core::restore_path::PathRestoreOutcome;
 use git2_core::restore_view_path::ViewPathRestoreOutcome;
@@ -155,6 +157,13 @@ pub(crate) fn storage_json(report: &StorageReport) -> JsonValue {
             "unreachable_bytes",
             JsonValue::Uint(report.unreachable_bytes),
         ),
+        ("packed_cas_bytes", JsonValue::Uint(report.packed_cas_bytes)),
+        ("pack_count", JsonValue::Uint(report.pack_count)),
+        ("recipe_count", JsonValue::Uint(report.recipe_count)),
+        (
+            "dedup_logical_bytes",
+            JsonValue::Uint(report.dedup_logical_bytes),
+        ),
     ])
 }
 
@@ -293,6 +302,14 @@ pub(crate) fn verify_json(report: &VerifyReport) -> JsonValue {
             JsonValue::Uint(report.views_checked as u64),
         ),
         ("cas_checked", JsonValue::Uint(report.cas_checked as u64)),
+        (
+            "packs_checked",
+            JsonValue::Uint(report.packs_checked as u64),
+        ),
+        (
+            "recipes_checked",
+            JsonValue::Uint(report.recipes_checked as u64),
+        ),
         (
             "retained_objects_checked",
             JsonValue::Uint(report.retained_objects_checked as u64),
@@ -879,4 +896,95 @@ fn opt_str(value: Option<&str>) -> JsonValue {
 
 fn opt_str_owned(value: Option<String>) -> JsonValue {
     value.map_or(JsonValue::Null, JsonValue::String)
+}
+
+pub(crate) fn migrate_json(outcome: &MigrateOutcome, dry_run: bool) -> JsonValue {
+    JsonValue::obj([
+        ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+        ("command", JsonValue::string("sidecar")),
+        ("subcommand", JsonValue::string("migrate")),
+        ("ok", JsonValue::Bool(true)),
+        ("dry_run", JsonValue::Bool(dry_run)),
+        (
+            "from_format",
+            JsonValue::Uint(u64::from(outcome.from_format)),
+        ),
+        ("to_format", JsonValue::Uint(u64::from(outcome.to_format))),
+        (
+            "already_migrated",
+            JsonValue::Bool(outcome.already_migrated),
+        ),
+        (
+            "packed_records",
+            JsonValue::Uint(outcome.packed_records as u64),
+        ),
+        ("bytes_before", JsonValue::Uint(outcome.bytes_before)),
+        ("bytes_after", JsonValue::Uint(outcome.bytes_after)),
+    ])
+}
+
+pub(crate) fn repack_json(report: &RepackReport, dry_run: bool) -> JsonValue {
+    JsonValue::obj([
+        ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+        ("command", JsonValue::string("repack")),
+        ("ok", JsonValue::Bool(true)),
+        ("dry_run", JsonValue::Bool(dry_run)),
+        (
+            "pack_id",
+            opt_str_owned(report.pack_id.as_ref().map(ToString::to_string)),
+        ),
+        (
+            "objects_packed",
+            JsonValue::Uint(report.objects_packed as u64),
+        ),
+        (
+            "delta_objects",
+            JsonValue::Uint(report.delta_objects as u64),
+        ),
+        ("loose_pruned", JsonValue::Uint(report.loose_pruned as u64)),
+        (
+            "old_packs_pruned",
+            JsonValue::Uint(report.old_packs_pruned as u64),
+        ),
+        ("bytes_written", JsonValue::Uint(report.bytes_written)),
+    ])
+}
+
+pub(crate) fn maintenance_json(report: &MaintenanceReport, dry_run: bool) -> JsonValue {
+    let repack_val = report.repack.as_ref().map_or(JsonValue::Null, |r| {
+        JsonValue::obj([
+            (
+                "pack_id",
+                opt_str_owned(r.pack_id.as_ref().map(ToString::to_string)),
+            ),
+            ("objects_packed", JsonValue::Uint(r.objects_packed as u64)),
+            ("delta_objects", JsonValue::Uint(r.delta_objects as u64)),
+            ("loose_pruned", JsonValue::Uint(r.loose_pruned as u64)),
+            (
+                "old_packs_pruned",
+                JsonValue::Uint(r.old_packs_pruned as u64),
+            ),
+            ("bytes_written", JsonValue::Uint(r.bytes_written)),
+        ])
+    });
+    JsonValue::obj([
+        ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+        ("command", JsonValue::string("maintenance")),
+        ("ok", JsonValue::Bool(true)),
+        ("dry_run", JsonValue::Bool(dry_run)),
+        ("repack", repack_val),
+        (
+            "sidecar_packed_records",
+            JsonValue::Uint(report.sidecar_packed_records as u64),
+        ),
+        (
+            "sidecar_bytes_before",
+            JsonValue::Uint(report.sidecar_bytes_before),
+        ),
+        (
+            "sidecar_bytes_after",
+            JsonValue::Uint(report.sidecar_bytes_after),
+        ),
+        ("verified", JsonValue::Bool(report.verified)),
+    ])
 }

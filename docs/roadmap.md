@@ -351,15 +351,15 @@ Eliminate common real-world repository refusals in [compatibility.md](compatibil
 
 ### Milestone 28 — Packed Sidecar Storage, Format Migration & Undo-Safe `.git/` Maintenance
 
-**Status: Future**
+**Status: Delivered**
 
 - **Commands & features:**
-  - **Packed/delta sidecar storage:** cross-version delta or content-defined-chunk (CDC) + zstd packing for `.git/git2/cas/` so repeated edits to large files do not store full redundant copies over months of daily use, while keeping content-addressed SHA-256 verification and bounded-memory streaming intact.
-  - **Explicit, verified format migration (`git2 sidecar migrate`):** if packed sidecars increment the sidecar marker to format `5\n`, ship an atomic, verified, non-destructive `format 4 -> 5` migrator (preserving rollback safety on interruption) plus TLA+ and `cargo-fuzz` updates for the new pack format.
-  - **Undo-safe `.git/` repository maintenance:** native `git2 repack` / `git2 maintenance` to pack loose `.git/objects/` cleanly without breaking `git2 undo` the way ordinary `git gc` repacking `packed-refs` does today.
+  - **Packed/delta sidecar storage:** FastCDC (`16 KiB`–`256 KiB`) + `zstd` packed chunk stores (`packs/*.g2p` + `.g2i` `git2-pidx\0\x01`, `recipes/<2>/<62>` `git2-recipe\0\x01`) for payloads `>= 64 KiB` alongside loose zlib CAS, with full SHA-256 verification and bounded streaming reads.
+  - **Explicit, verified format migration (`git2 sidecar migrate`):** Format `5\n` with refusal-by-default for unmigrated Format `4\n` stores (and Formats `1`–`3` untouched), crash-safe `pending/migrate` (`git2-migrate\0\x01`) preserving loose copies until `format` flips atomically, plus `SidecarMigrate.tla`, `PackedCasGc.tla`, and `fuzz_cas_pack_and_recipe` / `fuzz_git_pack_writer`.
+  - **Undo-safe `.git/` repository maintenance:** native offline (`PATH=""`) `git2 repack` (`.pack` v2 + `.idx` v2 with `OFS_DELTA` for SHA-1 & SHA-256, `packed-refs` untouched) and `git2 maintenance`, plus `git2 gc --pack`.
 - **Exit criteria:**
-  - Multi-version large-file benchmarks demonstrate substantial sidecar compression savings with unchanged SHA-256 verification, `git2 verify`/`gc` safety, and crash-tested `sidecar migrate`.
-  - Running `git2 maintenance` / `git2 repack` preserves `git2 undo` compatibility and passes `git fsck --full --strict`.
+  - Multi-version large-file benchmarks demonstrate substantial sidecar compression savings with unchanged SHA-256 verification, `git2 verify`/`gc` safety, and crash-tested `sidecar migrate`. **Met.**
+  - Running `git2 maintenance` / `git2 repack` preserves `git2 undo` compatibility and passes `git fsck --full --strict`. **Met.**
 
 ### Milestone 29 — `fsmonitor` Integration & Opt-In Auto-Checkpoint Watcher
 

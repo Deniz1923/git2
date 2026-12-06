@@ -259,7 +259,8 @@ fn audit_top_level(store: &RecoveryStore, report: &mut VerifyReport) -> Result<(
     let entries = root.entries()?;
     for (name, kind) in entries {
         match name.as_str() {
-            "cas" | "views" | "operations" | "packs" | "pending" | "pseudo" | "recipes" | "tags" => {
+            "cas" | "views" | "operations" | "packs" | "pending" | "pseudo" | "recipes"
+            | "tags" => {
                 if !kind.is_dir() {
                     push_issue(
                         report,
@@ -558,21 +559,31 @@ fn scan_cas(
             } else if let Some(id) = crate::recovery::pack::parse_pack_filename(&name, ".g2i") {
                 index_ids.insert(id);
             } else {
-                push_issue(report, "packs", format!("unexpected file {name:?} in packs/"));
+                push_issue(
+                    report,
+                    "packs",
+                    format!("unexpected file {name:?} in packs/"),
+                );
             }
         }
         for id in pack_ids.difference(&index_ids) {
             push_issue(
                 report,
                 "packs",
-                format!("packfile pack-{}.g2p is missing its .g2i index", id.to_hex()),
+                format!(
+                    "packfile pack-{}.g2p is missing its .g2i index",
+                    id.to_hex()
+                ),
             );
         }
         for id in index_ids.difference(&pack_ids) {
             push_issue(
                 report,
                 "packs",
-                format!("pack index pack-{}.g2i is missing its .g2p packfile", id.to_hex()),
+                format!(
+                    "pack index pack-{}.g2i is missing its .g2p packfile",
+                    id.to_hex()
+                ),
             );
         }
         for id in pack_ids.intersection(&index_ids) {
@@ -583,11 +594,7 @@ fn scan_cas(
                         verified_chunks.insert(entry.chunk_id, entry.raw_len);
                     }
                 }
-                Err(err) => push_issue(
-                    report,
-                    "packs",
-                    format!("pack-{}: {err}", id.to_hex()),
-                ),
+                Err(err) => push_issue(report, "packs", format!("pack-{}: {err}", id.to_hex())),
             }
         }
     }

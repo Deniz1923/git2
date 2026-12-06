@@ -6,6 +6,7 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Added
 
+- Milestone 28 (`v0.7`): Format 5 recovery sidecar (`FastCDC` + `zstd` packed chunk stores `.g2p`/`.g2i` and `git2-recipe\0\x01` recipes under `packs/`/`recipes/`), crash-recoverable `git2 sidecar migrate [--pack] [--dry-run] [--json]` (`4 -> 5`, refusing Format `4\n` on normal opens until migrated, `SidecarMigrate.tla`), packed GC compaction (`git2 gc --pack`, `PackedCasGc.tla`), `git2 verify` & `git2 sidecar export|import` packed support (`fuzz_cas_pack_and_recipe`), and native undo-safe `.pack` v2 + `.idx` v2 repacking and maintenance (`git2 repack`, `git2 maintenance`, SHA-1 & SHA-256 `OFS_DELTA`, `fuzz_git_pack_writer`) that never touch `packed-refs`.
 - Milestone 27 (`v0.7`): shallow clone support (`View` v5 `git2-view\0\x05`, graft-bounded retention, shared `shallow`/`shallow.lock`, `Action::WriteShallow` tag 14, `ShallowRetention.tla`) and `git2.runFilters` trust-policy external `clean`/`smudge`/`process` filter execution including Git LFS `pkt-line` v2 (`--run-filters` / `--no-filters`, `fuzz_shallow_and_filter_pktline`), while keeping `restore --view`/`undo`/`redo` raw-byte offline.
 - Two-crate `git2-core` and `git2-cli` workspace.
 - Byte-safe SHA-1 object identifiers and canonical object hashing.

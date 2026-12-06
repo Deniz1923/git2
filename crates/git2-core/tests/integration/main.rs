@@ -57,13 +57,13 @@ mod recovery_ux;
 #[cfg(unix)]
 mod reflog;
 #[cfg(unix)]
-mod repack_maintenance;
-#[cfg(unix)]
 mod reftable;
 #[cfg(unix)]
 mod reftable_review;
 #[cfg(unix)]
 mod reftable_worktrees;
+#[cfg(unix)]
+mod repack_maintenance;
 #[cfg(unix)]
 mod reset_undo;
 #[cfg(unix)]

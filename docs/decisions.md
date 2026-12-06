@@ -52,6 +52,9 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D044 | Submodule and interactive-rebase recovery boundaries | Accepted |
 | D045 | Recorded created paths, rescue views, and refusal-first rollback | Accepted |
 | D046 | Reftable through files-shaped views; sparse indexes expanded on read and collapsed on write | Accepted |
+| D047 | Shallow boundary capture, graft-bounded retention, and `WriteShallow` journaling | Accepted |
+| D048 | Trust policy for external filters (`git2.runFilters = auto`) and raw-byte offline recovery | Accepted |
+| D049 | Format 5 FastCDC+zstd packed CAS, crash-safe `sidecar migrate`, and undo-safe native `repack` | Accepted |
 
 ## D001 — ordinary Git remains the repository format
 
@@ -449,12 +452,23 @@ Implement `rebase -i` as delegated Git with the user's normal sequence/editor pr
 
 **Consequences:** `git-lfs` workflows work out of the box for trusted user configs while blocking repo-local code execution by default, and offline recovery (`PATH=""`) continues to restore exact pre-filter worktree bytes even without the filter binary.
 
+## D049 — Format 5 FastCDC+zstd packed CAS, `sidecar migrate`, and undo-safe native `repack`
+
+**Date:** 2026-12-06  
+**Status:** Accepted  
+
+**Context:** Large binary edits across multiple checkpoints in Format 4 loose zlib CAS duplicated near-identical blocks on disk, while running upstream `git gc` triggered `git pack-refs` and caused `git2 undo` to stop at an inferred `external-git` ref change.
+
+**Decision:** Increment the recovery store marker to `5\n` (`packs/*.g2p` + `.g2i` indexed `zstd` frames over deterministic FastCDC 16–256 KiB chunks, indexed by `recipes/<2>/<62>` `git2-recipe\0\x01`) while keeping loose zlib `cas/` files intact and readable alongside packs; refuse unmigrated Format `4\n` stores on normal opens with explicit `git2 sidecar migrate` guidance (`pending/migrate` keeps all loose copies intact until `format` flips atomically to `5\n`); add `--pack` compaction to `git2 gc`; and provide native `git2 repack` (`.pack` v2 + `.idx` v2 with `OFS_DELTA` for SHA-1 and SHA-256) and `git2 maintenance` that never rewrite `packed-refs` or loose refs.
+
+**Consequences:** Multi-version large payloads deduplicate shared chunks cleanly, Format `4 -> 5` upgrades and GC pack compaction are crash-recoverable (modeled in `SidecarMigrate.tla` and `PackedCasGc.tla`), and `git2 undo` remains usable immediately after repository repacking.
+
 ## Open decisions
 
 Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling), D042–D045 (color/pager, interactive patch mode, submodule/`rebase -i` boundaries, and created-path/rescue rollback), and D046 (reftable and sparse indexes). Remaining decisions for upcoming milestones:
 
-- **Amendment (2026-12-06):** D047–D048 resolved shallow boundaries and external filter trust policy (`v0.7` M27). Remaining decisions for upcoming milestones:
-- packed/delta sidecar storage format, verified `git2 sidecar migrate` (format `4 -> 5`), undo-safe `.git/` repacking, and `fsmonitor` / opt-in `watch` boundaries (`v0.7` M28–M29);
+- **Amendment (2026-12-06):** D047–D048 resolved shallow boundaries and external filter trust policy (`v0.7` M27). D049 resolved Format 5 packed CAS storage and undo-safe native repacking (`v0.7` M28). Remaining decisions for upcoming milestones:
+- `fsmonitor` / Linux `inotify` integration and opt-in `git2 watch` daemon boundaries (`v0.7` M29);
 - native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M30–M32);
 - isolated `git2-kernel` verified subcrate boundary (D005) for Verus/Kani (`v0.9` M34);
 - power-loss filesystem durability testing harness under strict sidecar sync rules (`v1.0` M35);

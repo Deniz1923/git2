@@ -971,12 +971,72 @@ pub(crate) enum Command {
         #[arg(long, group = "horizon", value_name = "DAYS")]
         keep_days: Option<u64>,
 
+        /// Pack loose CAS payloads >= 64 KiB and compact existing packs.
+        #[arg(long)]
+        pack: bool,
+
         /// Emit stable `key value` lines for scripts.
         #[arg(long, conflicts_with = "json")]
         porcelain: bool,
 
         /// Emit versioned RFC 8259 JSON instead of human-readable output.
         #[arg(long, conflicts_with = "porcelain")]
+        json: bool,
+    },
+
+    /// Pack native Git objects cleanly without pruning recovery refs.
+    #[cfg(unix)]
+    Repack {
+        /// Pack objects from existing packs as well as loose objects.
+        #[arg(short = 'a', long)]
+        all: bool,
+
+        /// Prune loose objects (and superseded packs with -a) after verification.
+        #[arg(short = 'd', long)]
+        prune_loose: bool,
+
+        /// Report what would be repacked without writing or deleting files.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Sliding-window size for `OFS_DELTA` base selection.
+        #[arg(long, default_value_t = 10)]
+        window: usize,
+
+        /// Maximum `OFS_DELTA` chain depth (clamped to <= 50).
+        #[arg(long, default_value_t = 50)]
+        depth: usize,
+
+        /// Emit versioned RFC 8259 JSON instead of human-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run undo-safe repository maintenance (native repack, sidecar compaction, verify).
+    #[cfg(unix)]
+    Maintenance {
+        /// Skip native Git object repacking.
+        #[arg(long)]
+        no_repack: bool,
+
+        /// Skip packing/compacting Format 5 sidecar CAS storage.
+        #[arg(long)]
+        no_pack_sidecar: bool,
+
+        /// Verify sidecar and pack integrity after maintenance (default true).
+        #[arg(long, conflicts_with = "no_verify")]
+        verify: bool,
+
+        /// Skip post-maintenance sidecar verification.
+        #[arg(long, conflicts_with = "verify")]
+        no_verify: bool,
+
+        /// Report planned maintenance work without modifying disk.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Emit versioned RFC 8259 JSON instead of human-readable output.
+        #[arg(long)]
         json: bool,
     },
 
@@ -1506,6 +1566,18 @@ pub(crate) enum SidecarCommand {
     Import {
         /// Source archive file path created by `git2 sidecar export`.
         archive: PathBuf,
+    },
+    /// Upgrade sidecar format (`4 -> 5`) cleanly and optionally pack loose CAS payloads.
+    Migrate {
+        /// Pack loose CAS payloads `>= 64 KiB` into Format 5 `.g2p`/`.g2i` packs and recipes.
+        #[arg(long)]
+        pack: bool,
+        /// Verify Format 4 store and report impact without modifying disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit versioned RFC 8259 JSON instead of human-readable output.
+        #[arg(long)]
+        json: bool,
     },
 }
 

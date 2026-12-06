@@ -109,6 +109,7 @@ pub fn migrate_sidecar(git_dir: &Path, options: MigrateOptions) -> Result<Migrat
 /// # Errors
 ///
 /// Returns an error on validation, lock contention, hook injection, or I/O failure.
+#[allow(clippy::too_many_lines)]
 pub fn migrate_sidecar_with_hook(
     git_dir: &Path,
     options: MigrateOptions,
@@ -375,7 +376,9 @@ fn cleanup_verified_packed_loose_cas(store: &RecoveryStore) -> Result<usize> {
             let recipe_bytes = recipe_dir.read(&name, MAX_RECIPE_BYTES)?;
             let _ = ChunkRecipe::decode(&recipe_bytes)?;
             // Verify full packed reconstruction + SHA-256 before unlinking the loose copy.
-            let _ = store.open_packed_reader(id, MAX_CAS_BYTES)?.copy_to(io::sink())?;
+            let _ = store
+                .open_packed_reader(id, MAX_CAS_BYTES)?
+                .copy_to(io::sink())?;
             cas_dir.remove_if_exists(&name)?;
             cleaned += 1;
         }
@@ -386,10 +389,7 @@ fn cleanup_verified_packed_loose_cas(store: &RecoveryStore) -> Result<usize> {
     Ok(cleaned)
 }
 
-fn remove_namespace_tree(
-    root: &crate::recovery::disk::Directory,
-    namespace: &str,
-) -> Result<()> {
+fn remove_namespace_tree(root: &crate::recovery::disk::Directory, namespace: &str) -> Result<()> {
     if !root.exists(namespace)? {
         return Ok(());
     }

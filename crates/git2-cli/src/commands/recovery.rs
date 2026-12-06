@@ -5,11 +5,13 @@ use std::io::{self, Write};
 
 use anyhow::Context;
 use git2_core::gc::{self, Options as GcOptions};
+use git2_core::migrate::{self, MigrateOptions};
 use git2_core::oplog::{self, OplogOptions};
 use git2_core::patch::{self, PatchRestoreOptions};
 use git2_core::pathspec::Pathspec;
 use git2_core::recovery::{ContentId, RecoveryStore};
 use git2_core::redo::{self, RedoOutcome};
+use git2_core::repack::{self, MaintenanceOptions, RepackOptions};
 use git2_core::repository::{AdoptOptions, Adoption, LocalRepository};
 use git2_core::restore;
 use git2_core::restore_path::{self, PathRestoreOptions, PathRestoreOutcome};
@@ -662,11 +664,24 @@ pub(crate) fn run_storage(porcelain: bool, json: bool) -> anyhow::Result<()> {
         println!("total_bytes {}", report.total_bytes);
         println!("reachable_bytes {}", report.reachable_bytes);
         println!("unreachable_bytes {}", report.unreachable_bytes);
+        println!("packed_cas_bytes {}", report.packed_cas_bytes);
+        println!("pack_count {}", report.pack_count);
+        println!("recipe_count {}", report.recipe_count);
+        println!("dedup_logical_bytes {}", report.dedup_logical_bytes);
     } else {
         println!(
             "cas: {} files, {} bytes",
             report.cas_count, report.cas_bytes
         );
+        if report.pack_count > 0 || report.recipe_count > 0 {
+            println!(
+                "packed cas: {} packs, {} recipes, {} bytes ({} logical bytes)",
+                report.pack_count,
+                report.recipe_count,
+                report.packed_cas_bytes,
+                report.dedup_logical_bytes
+            );
+        }
         println!(
             "views: {} files, {} bytes",
             report.views_count, report.views_bytes
@@ -710,10 +725,12 @@ pub(crate) fn run_storage(porcelain: bool, json: bool) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools)]
 pub(crate) fn run_gc(
     dry_run: bool,
     keep_last: Option<usize>,
     keep_days: Option<u64>,
+    pack: bool,
     porcelain: bool,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -727,28 +744,39 @@ pub(crate) fn run_gc(
         keep_last,
         keep_days,
     };
-    let (before, deletions, horizon) = if dry_run {
+    let (before, deletions, horizon, after_actual) = if dry_run {
         let plan = gc::plan(store, options).context("garbage collection refused")?;
-        (plan.before, plan.deletions, plan.horizon)
+        (plan.before, plan.deletions, plan.horizon, None)
     } else {
         let hook = gc_failpoint_hook();
-        let outcome = gc::apply_with_hook(store, options, hook)
+        let outcome = gc::apply_packed_with_hook(store, options, pack, hook)
             .context("garbage collection refused or interrupted")?;
-        (outcome.before, outcome.deletions, outcome.horizon)
+        (
+            outcome.before,
+            outcome.deletions,
+            outcome.horizon,
+            Some(outcome.after),
+        )
     };
     let operations = gc::count_namespace(&deletions, "operations");
     let views = gc::count_namespace(&deletions, "views");
     let content = gc::count_namespace(&deletions, "cas");
     let bytes: u64 = deletions.iter().fold(0, |total, item| total + item.bytes);
     let horizon_added = horizon.is_some() && !had_horizon;
-    let after_count = before
-        .total_count
-        .saturating_sub(u64::try_from(deletions.len())?)
-        .saturating_add(u64::from(horizon_added));
-    let after_bytes = before
-        .total_bytes
-        .saturating_sub(bytes)
-        .saturating_add(if horizon_added { 65 } else { 0 });
+    let (after_count, after_bytes) = if let Some(after) = after_actual {
+        (after.total_count, after.total_bytes)
+    } else {
+        (
+            before
+                .total_count
+                .saturating_sub(u64::try_from(deletions.len())?)
+                .saturating_add(u64::from(horizon_added)),
+            before
+                .total_bytes
+                .saturating_sub(bytes)
+                .saturating_add(if horizon_added { 65 } else { 0 }),
+        )
+    };
     if json {
         json_out::print_json(&json_out::gc_json(
             dry_run,
@@ -838,10 +866,12 @@ pub(crate) fn run_verify(json: bool) -> anyhow::Result<()> {
         PendingAudit::Corrupt => "corrupt".to_owned(),
     };
     println!(
-        "verified recovery store ({format_label}): {} operations, {} views, {} CAS payloads ({} retained objects), chain {}, pending: {pending_label}",
+        "verified recovery store ({format_label}): {} operations, {} views, {} CAS payloads ({} packs, {} recipes, {} retained objects), chain {}, pending: {pending_label}",
         report.operations_checked,
         report.views_checked,
         report.cas_checked,
+        report.packs_checked,
+        report.recipes_checked,
         report.retained_objects_checked,
         report.chain_length,
     );
@@ -886,6 +916,152 @@ pub(crate) fn run_sidecar(args: &SidecarArgs) -> anyhow::Result<()> {
                 archive.display()
             );
         }
+        SidecarCommand::Migrate {
+            pack,
+            dry_run,
+            json,
+        } => {
+            let repository = LocalRepository::discover_read_only(".")
+                .context("could not open this supported Git repository")?;
+            let outcome = migrate::migrate_sidecar(
+                repository.git_dir(),
+                MigrateOptions {
+                    dry_run: *dry_run,
+                    pack_existing: *pack,
+                },
+            )
+            .context("could not migrate recovery sidecar")?;
+            if *json {
+                json_out::print_json(&json_out::migrate_json(&outcome, *dry_run));
+                return Ok(());
+            }
+            if outcome.already_migrated {
+                println!(
+                    "sidecar already at format {} ({} packed records, {} bytes)",
+                    outcome.to_format, outcome.packed_records, outcome.bytes_after
+                );
+            } else if *dry_run {
+                println!(
+                    "dry-run: sidecar format {} -> {} (would pack {} records, {} -> {} bytes)",
+                    outcome.from_format,
+                    outcome.to_format,
+                    outcome.packed_records,
+                    outcome.bytes_before,
+                    outcome.bytes_after
+                );
+            } else {
+                println!(
+                    "migrated sidecar format {} -> {} ({} packed records, {} -> {} bytes)",
+                    outcome.from_format,
+                    outcome.to_format,
+                    outcome.packed_records,
+                    outcome.bytes_before,
+                    outcome.bytes_after
+                );
+            }
+        }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn run_repack(
+    all: bool,
+    prune_loose: bool,
+    dry_run: bool,
+    window: usize,
+    depth: usize,
+    json: bool,
+) -> anyhow::Result<()> {
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let report = repack::repack(
+        &repository,
+        &RepackOptions {
+            all,
+            prune_loose,
+            dry_run,
+            window,
+            depth,
+        },
+    )
+    .context("native repack failed")?;
+    if json {
+        json_out::print_json(&json_out::repack_json(&report, dry_run));
+        return Ok(());
+    }
+    let pack_label = report
+        .pack_id
+        .as_ref()
+        .map_or_else(|| "none".to_owned(), ToString::to_string);
+    if dry_run {
+        println!(
+            "repack dry-run: would pack {} objects ({} deltas) across {} loose and {} existing packs",
+            report.objects_packed,
+            report.delta_objects,
+            report.loose_pruned,
+            report.old_packs_pruned
+        );
+    } else {
+        println!(
+            "repacked {} objects ({} deltas, pack {pack_label}, {} bytes; pruned {} loose, {} old packs)",
+            report.objects_packed,
+            report.delta_objects,
+            report.bytes_written,
+            report.loose_pruned,
+            report.old_packs_pruned
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn run_maintenance(
+    no_repack: bool,
+    no_pack_sidecar: bool,
+    verify: bool,
+    no_verify: bool,
+    dry_run: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let repository =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let report = repack::run_maintenance(
+        &repository,
+        &MaintenanceOptions {
+            repack_git: !no_repack,
+            pack_sidecar: !no_pack_sidecar,
+            verify_sidecar: verify || !no_verify,
+            dry_run,
+        },
+    )
+    .context("maintenance failed")?;
+    if json {
+        json_out::print_json(&json_out::maintenance_json(&report, dry_run));
+        return Ok(());
+    }
+    let verb = if dry_run {
+        "maintenance dry-run"
+    } else {
+        "maintenance"
+    };
+    let repack_summary = report.repack.as_ref().map_or_else(
+        || "repack skipped".to_owned(),
+        |r| {
+            format!(
+                "{} git objects ({} deltas, {} loose pruned)",
+                r.objects_packed, r.delta_objects, r.loose_pruned
+            )
+        },
+    );
+    println!(
+        "{verb}: {repack_summary}; sidecar packed {} records ({} -> {} bytes); verified: {}",
+        report.sidecar_packed_records,
+        report.sidecar_bytes_before,
+        report.sidecar_bytes_after,
+        report.verified
+    );
     Ok(())
 }
