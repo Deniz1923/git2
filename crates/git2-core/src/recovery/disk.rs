@@ -52,7 +52,7 @@ impl Directory {
         check_permissions(&io_result(fstat(&*self.0))?, true, "git2")
     }
 
-    pub(super) fn create_child(&self, name: &str, exclusive: bool) -> Result<Self> {
+    pub(crate) fn create_child(&self, name: &str, exclusive: bool) -> Result<Self> {
         let created = match mkdirat(&*self.0, name, DIR_MODE) {
             Ok(()) => true,
             Err(Errno::EXIST) if !exclusive => false,

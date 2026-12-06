@@ -120,6 +120,22 @@ pub(crate) fn verify_store(
     store: &RecoveryStore,
     expected_format: Option<ObjectFormat>,
 ) -> Result<VerifyReport> {
+    verify_store_inner(store, expected_format, false)
+}
+
+/// Audit a Format 4 or Format 5 store before/during `git2 sidecar migrate`.
+pub(crate) fn verify_store_for_migration(
+    store: &RecoveryStore,
+    expected_format: Option<ObjectFormat>,
+) -> Result<VerifyReport> {
+    verify_store_inner(store, expected_format, true)
+}
+
+fn verify_store_inner(
+    store: &RecoveryStore,
+    expected_format: Option<ObjectFormat>,
+    allow_migrate_marker: bool,
+) -> Result<VerifyReport> {
     let mut report = VerifyReport {
         object_format: expected_format,
         head: None,
@@ -170,6 +186,7 @@ pub(crate) fn verify_store(
         &cas,
         &mut reachable_views,
         &mut reachable_cas,
+        allow_migrate_marker,
         &mut report,
     )?;
 
@@ -502,6 +519,19 @@ fn scan_cas(
             Err(err) => push_issue(report, CAS, format!("CAS payload {id}: {err}")),
         }
     }
+    if store.root_dir().exists("recipes")? {
+        for id in scan_namespace_ids(store, "recipes", report)? {
+            match store
+                .open_packed_reader(id, MAX_CAS_BYTES)
+                .and_then(|reader| reader.copy_to(std::io::sink()))
+            {
+                Ok(len) => {
+                    cas.insert(id, len);
+                }
+                Err(err) => push_issue(report, "recipes", format!("packed CAS recipe {id}: {err}")),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -696,6 +726,7 @@ fn audit_pending(
     cas: &BTreeMap<ContentId, u64>,
     reachable_views: &mut BTreeSet<ContentId>,
     reachable_cas: &mut BTreeSet<ContentId>,
+    allow_migrate_marker: bool,
     report: &mut VerifyReport,
 ) -> Result<()> {
     let dir = match store.pending_dir() {
@@ -725,6 +756,16 @@ fn audit_pending(
             "active" => has_active = true,
             "plan" => has_plan = true,
             "delegated" => has_delegated = true,
+            "migrate" => {
+                if !allow_migrate_marker {
+                    push_issue(
+                        report,
+                        "pending",
+                        "incomplete sidecar migration marker pending/migrate; run `git2 sidecar migrate`",
+                    );
+                    report.pending = PendingAudit::Corrupt;
+                }
+            }
             other if other.starts_with("stage_") => {}
             other if other.starts_with(TEMP_PREFIX) => {
                 report

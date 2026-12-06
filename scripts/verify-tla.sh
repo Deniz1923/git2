@@ -42,6 +42,7 @@ run_tlc() {
   run_tlc ReftableStack.tla ReftableStack.cfg
   run_tlc SparseTreeRetention.tla SparseTreeRetention.cfg
   run_tlc ShallowRetention.tla ShallowRetention.cfg
+  run_tlc SidecarMigrate.tla SidecarMigrate.cfg
 )
 
 TRACE_TMP="$(mktemp -d)"

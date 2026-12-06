@@ -30,7 +30,7 @@ use crate::repository::{
 };
 use crate::retention::MAX_OBJECT_BYTES;
 use crate::store::{BoundedReader, ObjectStore};
-use crate::{Error, Result};
+use crate::{Error, PendingDetails, Result};
 
 mod codec;
 mod delegated;
@@ -439,6 +439,15 @@ pub(crate) fn run_locked_with_hook(
             "a pending transaction exists; reconcile it with `recover` first".to_owned(),
         ));
     }
+    if store.pending_dir()?.exists("migrate")? {
+        return Err(Error::PendingTransaction(Box::new(PendingDetails {
+            message: "an interrupted sidecar migration marker exists; run `git2 sidecar migrate` to finish cleanup".to_owned(),
+            tx_id: None,
+            phase: None,
+            before_view: None,
+            conflict_state: false,
+        })));
+    }
     let observed_head = store.head()?;
     if observed_head != plan.expected_head {
         return Err(Error::UnsupportedRepository(format!(
@@ -627,6 +636,15 @@ pub fn recover_with_hook(
     if !pending_dir.exists(ACTIVE_RECORD)? {
         if pending_dir.exists(DELEGATED_RECORD)? {
             return recover_delegated(repo, store, &pending_dir, &mut hook);
+        }
+        if pending_dir.exists("migrate")? {
+            return Err(Error::PendingTransaction(Box::new(PendingDetails {
+                message: "an interrupted sidecar migration marker exists; run `git2 sidecar migrate` to finish cleanup".to_owned(),
+                tx_id: None,
+                phase: None,
+                before_view: None,
+                conflict_state: false,
+            })));
         }
         cleanup_orphan_pending(store, &pending_dir)?;
         return Ok(RecoveryOutcome::Clean);

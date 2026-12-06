@@ -1,13 +1,23 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Cursor, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
 
 use git2_core::Error;
+use git2_core::migrate::{
+    MigrateFailpoint, MigrateOptions, migrate_sidecar, migrate_sidecar_with_hook,
+    rollback_migration,
+};
 use git2_core::recovery::{CapturePolicy, ContentId, RecoveryStore};
 use git2_core::recovery_pack_support::{
     CDC_MAX_SIZE, CDC_MIN_SIZE, ChunkRecipe, DEFAULT_PACK_THRESHOLD_BYTES, FastCdc, PackCatalog,
     PackIndex, open_packed_reader_at, write_pack_at,
 };
+use git2_core::repository::{AdoptOptions, LocalRepository};
+use git2_core::transaction::RecoveryRepository;
+use git2_core::verify;
 
 use crate::Rng;
 
@@ -418,5 +428,211 @@ fn packed_cas_512mib_streaming_stays_under_rss_budget() {
             delta_kb < 64 * 1024,
             "512 MiB packed CAS pack+stream grew RSS by {delta_kb} KiB (before={before_rss_kb}, after={after_rss_kb})"
         );
+    }
+}
+
+fn init_git_repo_with_large_versions(versions: usize) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "migrate test")
+            .env("GIT_AUTHOR_EMAIL", "migrate@example.invalid")
+            .env("GIT_COMMITTER_NAME", "migrate test")
+            .env("GIT_COMMITTER_EMAIL", "migrate@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "--quiet", "-b", "main"]);
+    git(&["config", "user.name", "Migrate Test"]);
+    git(&["config", "user.email", "migrate@example.invalid"]);
+
+    let mut payload = pseudo_random_bytes(0xface_b00c, 512 * 1024);
+    fs::write(dir.path().join("small.txt"), b"hello small\n").unwrap();
+    fs::write(dir.path().join("big.bin"), &payload).unwrap();
+    git(&["add", "small.txt", "big.bin"]);
+    git(&["commit", "--quiet", "-m", "v0"]);
+
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    for i in 1..versions {
+        payload[i * 1024] ^= 0x33;
+        fs::write(dir.path().join("big.bin"), &payload).unwrap();
+        repo.checkpoint_with_options(Some(format!("tag-v{i}").as_bytes()), None, false)
+            .unwrap();
+    }
+    let rec = RecoveryRepository::open(dir.path()).unwrap();
+    let head_view = rec.store().current_view().unwrap();
+    rec.store().write_tag("keep-v", head_view, false).unwrap();
+    dir
+}
+
+/// Downgrade a newly adopted Format 5 store without packs/recipes back into a clean Format 4
+/// store so migration tests exercise real Format 4 -> 5 transitions.
+fn convert_clean_store_to_format_4(git_dir: &Path) {
+    let sidecar = git_dir.join("git2");
+    fs::remove_dir_all(sidecar.join("packs")).unwrap();
+    fs::remove_dir_all(sidecar.join("recipes")).unwrap();
+    fs::write(sidecar.join("format"), b"4\n").unwrap();
+    fs::set_permissions(sidecar.join("format"), fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn migrate_handles_failpoints_resumes_and_verifies_format_4_to_5() {
+    for failpoint in [
+        MigrateFailpoint::AfterVerifyFormat4,
+        MigrateFailpoint::AfterCreateDirs,
+        MigrateFailpoint::AfterPackCas,
+        MigrateFailpoint::AfterWriteFormat5,
+        MigrateFailpoint::AfterCleanupMarker,
+    ] {
+        let dir = init_git_repo_with_large_versions(4);
+        let git_dir = dir.path().join(".git");
+        convert_clean_store_to_format_4(&git_dir);
+
+        // Format 4 store is refused by normal open() until migrated.
+        assert!(matches!(
+            RecoveryStore::open(&git_dir),
+            Err(Error::UnsupportedRepository(msg)) if msg.contains("git2 sidecar migrate")
+        ));
+
+        // Dry run checks without modifying disk or creating lock/packs/recipes.
+        let _ = fs::remove_file(git_dir.join("git2/lock"));
+        let dry = migrate_sidecar(
+            &git_dir,
+            MigrateOptions {
+                dry_run: true,
+                pack_existing: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(dry.from_format, 4);
+        assert_eq!(dry.to_format, 5);
+        assert!(!dry.already_migrated);
+        assert!(dry.packed_records >= 4);
+        assert!(!git_dir.join("git2/lock").exists());
+        assert!(!git_dir.join("git2/packs").exists());
+        assert_eq!(fs::read(git_dir.join("git2/format")).unwrap(), b"4\n");
+
+        // Inject crash at failpoint.
+        let err = migrate_sidecar_with_hook(
+            &git_dir,
+            MigrateOptions {
+                dry_run: false,
+                pack_existing: true,
+            },
+            |fp| {
+                if fp == failpoint {
+                    Err(Error::UnsupportedRepository("simulated crash".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated crash"));
+
+        // Before AfterWriteFormat5, format must remain 4\n and rollback_migration succeeds.
+        if matches!(
+            failpoint,
+            MigrateFailpoint::AfterVerifyFormat4
+                | MigrateFailpoint::AfterCreateDirs
+                | MigrateFailpoint::AfterPackCas
+        ) {
+            assert_eq!(fs::read(git_dir.join("git2/format")).unwrap(), b"4\n");
+            assert!(git_dir.join("git2/pending/migrate").exists());
+        } else {
+            assert_eq!(fs::read(git_dir.join("git2/format")).unwrap(), b"5\n");
+        }
+
+        // Re-running migrate_sidecar resumes cleanly and finishes Format 5 migration.
+        let outcome = migrate_sidecar(
+            &git_dir,
+            MigrateOptions {
+                dry_run: false,
+                pack_existing: true,
+            },
+        )
+        .unwrap();
+        if failpoint == MigrateFailpoint::AfterCleanupMarker {
+            assert_eq!(outcome.from_format, 5);
+            assert_eq!(outcome.to_format, 5);
+            assert!(outcome.already_migrated);
+        } else {
+            assert_eq!(outcome.from_format, 4);
+            assert_eq!(outcome.to_format, 5);
+            assert!(!outcome.already_migrated);
+            assert!(outcome.packed_records >= 4);
+        }
+        assert!(!git_dir.join("git2/pending/migrate").exists());
+        assert_eq!(fs::read(git_dir.join("git2/format")).unwrap(), b"5\n");
+
+        let rec = RecoveryRepository::open(dir.path()).unwrap();
+        let audit = verify::verify(&rec).unwrap();
+        assert!(audit.is_ok(), "verify issues after {failpoint:?}: {:?}", audit.issues);
+        assert_eq!(rec.store().chain().unwrap().len(), 4);
+        assert!(rec.store().read_tag("keep-v").unwrap().is_some());
+
+        // Re-running migrate on Format 5 is an idempotent no-op.
+        let repeat = migrate_sidecar(&git_dir, MigrateOptions::default()).unwrap();
+        assert!(repeat.already_migrated);
+        assert_eq!(repeat.from_format, 5);
+        assert_eq!(repeat.to_format, 5);
+    }
+}
+
+#[test]
+fn migrate_refuses_pending_and_legacy_and_supports_pre_flip_rollback() {
+    let dir = init_git_repo_with_large_versions(2);
+    let git_dir = dir.path().join(".git");
+    convert_clean_store_to_format_4(&git_dir);
+
+    // Active pending transaction refuses migration.
+    let active = git_dir.join("git2/pending/active");
+    fs::write(&active, b"pending").unwrap();
+    fs::set_permissions(&active, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(matches!(
+        migrate_sidecar(&git_dir, MigrateOptions::default()),
+        Err(Error::PendingTransaction(_))
+    ));
+    fs::remove_file(&active).unwrap();
+
+    // Crash at AfterPackCas then roll back cleanly to untouched Format 4.
+    let _ = migrate_sidecar_with_hook(
+        &git_dir,
+        MigrateOptions {
+            dry_run: false,
+            pack_existing: true,
+        },
+        |fp| {
+            if fp == MigrateFailpoint::AfterPackCas {
+                Err(Error::UnsupportedRepository("stop".to_owned()))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(rollback_migration(&git_dir).unwrap());
+    assert_eq!(fs::read(git_dir.join("git2/format")).unwrap(), b"4\n");
+    assert!(!git_dir.join("git2/packs").exists());
+    assert!(!git_dir.join("git2/recipes").exists());
+    assert!(!git_dir.join("git2/pending/migrate").exists());
+
+    // Legacy formats 1-3 remain refused.
+    for marker in [b"1\n", b"2\n", b"3\n"] {
+        fs::write(git_dir.join("git2/format"), marker).unwrap();
+        assert!(matches!(
+            migrate_sidecar(&git_dir, MigrateOptions::default()),
+            Err(Error::UnsupportedRepository(_))
+        ));
     }
 }

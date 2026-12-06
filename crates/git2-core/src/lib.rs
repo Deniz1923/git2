@@ -45,6 +45,8 @@ pub mod json;
 pub mod log;
 mod log_graph;
 #[cfg(unix)]
+pub mod migrate;
+#[cfg(unix)]
 pub mod mv;
 #[cfg(unix)]
 pub mod network;
