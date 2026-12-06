@@ -525,3 +525,54 @@ fn shallow_gc_preserves_graft_bounded_objects_and_passes_verify() {
     assert!(verify::verify(&recovery).unwrap().is_ok());
     git(&clone, &["fsck", "--full", "--strict"]);
 }
+
+#[test]
+fn shallow_revision_set_parent_selectors_and_noncanonical_shallow_restore_work() {
+    // 1) HEAD^! and HEAD^@ on a depth=1 shallow graft commit must not try to read absent parents.
+    let dir = make_shallow_clone(1, false, false);
+    let clone = dir.path().join("clone");
+    let repo = LocalRepository::discover(&clone).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    for spec in ["HEAD^!", "HEAD^@"] {
+        let query = git2_core::log::LogQuery {
+            revisions: vec![spec.to_owned()],
+            format: git2_core::log::LogFormat::Oneline,
+            ..git2_core::log::LogQuery::default()
+        };
+        let rendered =
+            String::from_utf8(git2_core::log::run_to_vec(&repo, &clone, &query).unwrap()).unwrap();
+        let expected = git(&clone, &["log", "--oneline", spec]);
+        assert_eq!(rendered.trim(), expected.trim(), "log mismatch for {spec}");
+    }
+
+    // 2) 0-byte <common_dir>/shallow (after real unshallow) and unsorted <common_dir>/shallow
+    // must still match CAS in Action::WriteShallow without spurious divergence errors.
+    let dir2 = make_shallow_clone(1, false, false);
+    let clone2 = dir2.path().join("clone");
+    let shallow_path2 = clone2.join(".git/shallow");
+    let orig_shallow = fs::read(&shallow_path2).unwrap();
+    let repo2 = LocalRepository::discover(&clone2).unwrap();
+    let adopted = repo2.adopt(AdoptOptions::default()).unwrap();
+
+    // Unshallow so parent objects exist locally, leave a 0-byte shallow file, import, then restore.
+    git(&clone2, &["fetch", "--quiet", "--unshallow"]);
+    let oid_head = git(&clone2, &["rev-parse", "HEAD"]);
+    let oid_parent = git(&clone2, &["rev-parse", "HEAD~1"]);
+    fs::write(&shallow_path2, b"").unwrap();
+    repo2.import_external_changes().unwrap();
+    git2_core::restore::apply(&repo2, adopted.view_id).unwrap();
+    assert_eq!(fs::read(&shallow_path2).unwrap(), orig_shallow);
+
+    // Also verify unsorted <common_dir>/shallow with 2 grafts still restores back cleanly.
+    // Ensure unsorted order relative to ascending hex
+    let (first, second) = if oid_head > oid_parent {
+        (oid_head, oid_parent)
+    } else {
+        (oid_parent, oid_head)
+    };
+    fs::write(&shallow_path2, format!("{first}\n{second}\n")).unwrap();
+    repo2.import_external_changes().unwrap();
+    git2_core::restore::apply(&repo2, adopted.view_id).unwrap();
+    assert_eq!(fs::read(&shallow_path2).unwrap(), orig_shallow);
+}

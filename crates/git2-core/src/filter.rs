@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -70,14 +71,34 @@ impl FilterPolicy {
 
     /// Resolve the repository's configured `git2.runFilters` policy (defaulting to [`Self::Auto`]).
     ///
+    /// Repo-local (`.git/config` / worktree) overrides enabling `true` are ignored for security
+    /// so untrusted repositories cannot auto-enable filter execution; use `--run-filters` or
+    /// global/system/CLI configuration (`git config --global git2.runFilters true`).
+    ///
     /// # Errors
     ///
     /// Returns [`Error::UnsupportedRepository`] if the configured value is invalid.
     pub fn from_repo_config(repo: &LocalRepository) -> Result<Self> {
-        match repo.inner.config_snapshot().string("git2.runFilters") {
-            Some(value) => Self::parse(value.as_ref()),
-            None => Ok(Self::Auto),
+        let config = repo.inner.config_snapshot();
+        let Some(sections) = config.sections_by_name("git2") else {
+            return Ok(Self::Auto);
+        };
+        let mut resolved = Self::Auto;
+        for section in sections {
+            let Some(val) = section.body().value("runFilters") else {
+                continue;
+            };
+            let parsed = Self::parse(val.as_ref())?;
+            let is_local = matches!(
+                section.meta().source,
+                gix::config::Source::Local | gix::config::Source::Worktree
+            );
+            if is_local && parsed == Self::AllowAll {
+                continue;
+            }
+            resolved = parsed;
         }
+        Ok(resolved)
     }
 }
 
@@ -521,7 +542,7 @@ impl ExternalExecutor<'_> {
             }
             FilterPolicy::Auto if driver.defined_in_repo_config => {
                 return Err(Error::UnsupportedRepository(format!(
-                    "refusing repository-local {} filter {:?} for {} under `git2.runFilters=auto`; pass `--run-filters` or set `git config git2.runFilters true` if you trust this repository",
+                    "refusing repository-local {} filter {:?} for {} under `git2.runFilters=auto`; pass `--run-filters` or set `git config --global git2.runFilters true` if you trust this driver",
                     self.direction.label(),
                     driver.name,
                     escape_path_bytes(path)
@@ -666,6 +687,34 @@ fn configure_git_child_env(cmd: &mut Command, repo: &LocalRepository) {
     }
 }
 
+fn kill_child_group(child: &mut Child) {
+    if let Ok(raw_pid) = i32::try_from(child.id())
+        && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+}
+
+fn drain_stderr_bounded(mut reader: impl io::Read) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut scratch = [0_u8; 4096];
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < MAX_STDERR_BYTES {
+                    let take = (MAX_STDERR_BYTES - kept.len()).min(n);
+                    kept.extend_from_slice(&scratch[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    kept
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_oneshot_filter(
     repo: &LocalRepository,
@@ -682,6 +731,7 @@ fn run_oneshot_filter(
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(&command)
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -715,13 +765,7 @@ fn run_oneshot_filter(
             let _ = done_tx.send(());
             Ok(buf)
         });
-        let err_reader = scope.spawn(move || -> Vec<u8> {
-            let mut buf = Vec::new();
-            let _ = child_stderr
-                .take(MAX_STDERR_BYTES as u64)
-                .read_to_end(&mut buf);
-            buf
-        });
+        let err_reader = scope.spawn(move || drain_stderr_bounded(child_stderr));
 
         let mut timed_out = false;
         let status: ExitStatus = loop {
@@ -731,7 +775,7 @@ fn run_oneshot_filter(
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 timed_out = true;
-                let _ = child.kill();
+                kill_child_group(&mut child);
                 break child.wait()?;
             }
             let _ = done_rx.recv_timeout(remaining.min(Duration::from_millis(5)));
@@ -791,6 +835,7 @@ struct ProcessFilterClient {
     stdin_handle: Option<JoinHandle<()>>,
     stdout_rx: Option<mpsc::Receiver<io::Result<Vec<u8>>>>,
     stdout_handle: Option<JoinHandle<()>>,
+    stderr_handle: Option<JoinHandle<Vec<u8>>>,
     buf: VecDeque<u8>,
     can_clean: bool,
     can_smudge: bool,
@@ -809,6 +854,7 @@ impl ProcessFilterClient {
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
             .arg(OsStr::from_bytes(command))
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -819,7 +865,9 @@ impl ProcessFilterClient {
         })?;
         let mut child_stdin = child.stdin.take().expect("piped stdin");
         let mut child_stdout = child.stdout.take().expect("piped stdout");
-        let _child_stderr = child.stderr.take();
+        let child_stderr = child.stderr.take().expect("piped stderr");
+
+        let stderr_handle = std::thread::spawn(move || drain_stderr_bounded(child_stderr));
 
         let (stdin_tx, stdin_req_rx) = mpsc::channel::<WriteRequest>();
         let stdin_handle = std::thread::spawn(move || {
@@ -862,6 +910,7 @@ impl ProcessFilterClient {
             stdin_handle: Some(stdin_handle),
             stdout_rx: Some(stdout_rx),
             stdout_handle: Some(stdout_handle),
+            stderr_handle: Some(stderr_handle),
             buf: VecDeque::new(),
             can_clean: false,
             can_smudge: false,
@@ -880,7 +929,7 @@ impl ProcessFilterClient {
         drop(self.stdin_tx.take());
         if let Some(mut child) = self.child.take() {
             if force_kill {
-                let _ = child.kill();
+                kill_child_group(&mut child);
                 let _ = child.wait();
             } else {
                 let wait_deadline = Instant::now() + Duration::from_millis(500);
@@ -891,7 +940,7 @@ impl ProcessFilterClient {
                             std::thread::sleep(Duration::from_millis(2));
                         }
                         _ => {
-                            let _ = child.kill();
+                            kill_child_group(&mut child);
                             let _ = child.wait();
                             break;
                         }
@@ -904,6 +953,9 @@ impl ProcessFilterClient {
             let _ = handle.join();
         }
         if let Some(handle) = self.stdout_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_handle.take() {
             let _ = handle.join();
         }
     }

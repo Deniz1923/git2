@@ -788,3 +788,23 @@ fn real_git_lfs_roundtrip() {
     );
     git(&repo_dir, &["fsck", "--full", "--strict"]);
 }
+
+#[test]
+fn auto_policy_ignores_repo_local_run_filters_true() {
+    let dir = tempfile::tempdir().unwrap();
+    init_base_repo(dir.path());
+    let sentinel = dir.path().parent().unwrap().join("pwn_ran");
+    let clean_cmd = format!("touch {}; cat", sentinel.display());
+    git(dir.path(), &["config", "filter.evil.clean", &clean_cmd]);
+    git(dir.path(), &["config", "git2.runFilters", "true"]);
+    fs::write(dir.path().join(".gitattributes"), b"*.filt filter=evil\n").unwrap();
+    fs::write(dir.path().join("x.filt"), b"data\n").unwrap();
+
+    let repo = LocalRepository::discover(dir.path()).unwrap();
+    let err = stage::apply(&repo, dir.path(), false, &[OsString::from("x.filt")]).unwrap_err();
+    assert!(err.to_string().contains("--run-filters"), "{err}");
+    assert!(
+        !sentinel.exists(),
+        "repo-local git2.runFilters=true must NOT enable repo-local filter commands"
+    );
+}

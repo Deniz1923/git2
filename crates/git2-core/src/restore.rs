@@ -181,11 +181,15 @@ pub(crate) fn plan_prepared(
     };
     let mut actions = collect_rehydrate_actions(repo.git_dir(), target_view)?;
     append_worktree_actions(&mut actions, &plan_ctx)?;
+    let live_shallow_raw =
+        crate::shallow::read_shallow_file(repo.common_dir(), repo.object_format())?
+            .map(|(raw, _)| BString::from(raw));
     append_metadata_actions(
         &mut actions,
         &live_view,
         target_view,
         reflog_message.map(|message| (repo, message)),
+        live_shallow_raw,
     )?;
 
     let changes = MutationPlan::changes_for_actions(&actions);
@@ -943,6 +947,7 @@ pub(crate) fn append_metadata_actions(
     live_view: &View,
     target_view: &View,
     reflog: Option<(&LocalRepository, &[u8])>,
+    live_shallow_raw: Option<BString>,
 ) -> Result<()> {
     match (live_view.index, target_view.index) {
         (before, Some(after)) if before != Some(after) => actions.push(Action::WriteIndex {
@@ -1071,13 +1076,15 @@ pub(crate) fn append_metadata_actions(
             target: target_view.head.clone(),
         });
     }
-    if live_view.shallow_oids != target_view.shallow_oids {
-        let encode = |oids: &[crate::object::GitOid]| {
-            (!oids.is_empty()).then(|| BString::from(crate::shallow::format_shallow_bytes(oids)))
-        };
+    let encode = |oids: &[crate::object::GitOid]| {
+        (!oids.is_empty()).then(|| BString::from(crate::shallow::format_shallow_bytes(oids)))
+    };
+    let expected_before = live_shallow_raw.or_else(|| encode(&live_view.shallow_oids));
+    let target = encode(&target_view.shallow_oids);
+    if expected_before != target {
         actions.push(Action::WriteShallow {
-            expected_before: encode(&live_view.shallow_oids),
-            target: encode(&target_view.shallow_oids),
+            expected_before,
+            target,
         });
     }
     Ok(())

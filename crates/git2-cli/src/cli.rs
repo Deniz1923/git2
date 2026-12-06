@@ -18,11 +18,11 @@ pub(crate) struct HookCliFlags {
 #[derive(Clone, Copy, Default, Args)]
 pub(crate) struct FilterCliFlags {
     /// Allow repository-local external clean/smudge/process filters for this command.
-    #[arg(long = "run-filters", conflicts_with = "no_filters")]
+    #[arg(long = "run-filters", global = true, conflicts_with = "no_filters")]
     pub(crate) run_filters: bool,
 
     /// Disable external clean/smudge/process filters (skips optional, refuses required).
-    #[arg(long = "no-filters", conflicts_with = "run_filters")]
+    #[arg(long = "no-filters", global = true, conflicts_with = "run_filters")]
     pub(crate) no_filters: bool,
 }
 

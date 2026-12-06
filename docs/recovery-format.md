@@ -191,7 +191,7 @@ In source notation the magic is `b"git2-view\0\x02"`. SHA-256 views instead star
 ### Layout
 
 ```text
-magic:                  11 bytes (v2; v3 adds one format byte)
+magic:                  11 bytes (v2/v3/v4/v5; v3 adds 1B format; v4/v5 add format + ref_storage)
 head:                   bytes
 ref_count:              u64
 refs[ref_count]:

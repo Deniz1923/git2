@@ -195,7 +195,7 @@ git2 diff [--staged | --cached] [--stat[=<width>]] [--name-only | --name-status 
           [-U<n>] [--word-diff[=plain|porcelain|color|none]] [--word-diff-regex <re>]
           [--minimal | --histogram | --diff-algorithm <alg>] [-s|--no-patch]
           [--submodule[=short|log|diff]] [--color[=<when>] | --no-color] [--json]
-          [<commit> [<commit>]] [--] [<path>...]
+          [--run-filters | --no-filters] [<commit> [<commit>]] [--] [<path>...]
 git2 diff --view <id|prefix> [<id|prefix>] [<format flags>] [--] [<path>...]
 ```
 
@@ -225,7 +225,7 @@ git2 show [<object>] [<format flags>] [--color[=<when>] | --no-color]
 git2 show --view <id|prefix|tag> [<path>] [--json]
 ```
 
-Prints a read-only inspection of the object named by `<object>` (default `HEAD`), or—with `--view <id|prefix>`—inspects a saved recovery view directly from `.git/git2/`. With `--view` and no `<path>`, it prints the view's `HEAD`, index ID, refs, captured file list (`<mode> <12-hex-cas> <path>`), and retained-object count; with `--view <id|prefix> <path>`, it streams the verified raw captured file bytes (or symlink target) to standard output, refusing directories and missing paths. Without `--view`, a commit prints the canonical header (including `Merge:` for merges), author and date, four-space-indented message, then a patch. Merge commits print Git's dense combined diff by default; `-m` prints a separate patch against each parent, `--first-parent` compares only the first parent, `--cc` forces the combined form, and `-s`/`--no-patch` suppresses it. An annotated tag prints its own header, tagger/date, and message before the peeled target; trees list immediate entry names with a trailing `/` for subtrees; blobs print raw bytes.
+Prints a read-only inspection of the object named by `<object>` (default `HEAD`), or—with `--view <id|prefix>`—inspects a saved recovery view directly from `.git/git2/`. With `--view` and no `<path>`, it prints the view's `HEAD`, index ID, refs, captured file list (`<mode> <12-hex-cas> <path>`), retained-object count, and (for shallow clones) shallow graft OIDs (`"shallow_oids"` in `--json`); with `--view <id|prefix> <path>`, it streams the verified raw captured file bytes (or symlink target) to standard output, refusing directories and missing paths. Without `--view`, a commit prints the canonical header (including `Merge:` for merges), author and date, four-space-indented message, then a patch. Merge commits print Git's dense combined diff by default; `-m` prints a separate patch against each parent, `--first-parent` compares only the first parent, `--cc` forces the combined form, and `-s`/`--no-patch` suppresses it. An annotated tag prints its own header, tagger/date, and message before the peeled target; trees list immediate entry names with a trailing `/` for subtrees; blobs print raw bytes.
 
 Commit formatting accepts `--oneline`, `--format <format>` (`%H`, `%h`, `%s`, `%an`, `%ae`, `%ad`, `%n`, `%%`), and the full diff formatting/rename/copy/word-diff flags documented under [`git2 diff`](#git2-diff), including `--stat`, `--name-only`, `--name-status`, `--numstat`, `--raw`, `--summary`, `--shortstat`, `-M`, `-C`, `-U`, `--word-diff`, and `--color`/`--no-color`. `--json` is accepted only with `--view`. On a terminal, `show` pages by default unless `--no-pager`, `pager.show`, or `GIT_PAGER` disables it.
 
@@ -246,8 +246,8 @@ With `--op`, requires an adopted repository and resolves the operation by full I
 
 ```text
 git2 restore --view <id|prefix|tag> [--dry-run] [-- <path>...]
-git2 restore [--staged] [--worktree] [-s|--source <rev>] [--dry-run] [--] <path>...
-git2 restore [-p|--patch] [-s|--source <rev>] [--] <path>...
+git2 restore [--staged] [--worktree] [-s|--source <rev>] [--run-filters | --no-filters] [--dry-run] [--] <path>...
+git2 restore [-p|--patch] [-s|--source <rev>] [--run-filters | --no-filters] [--] <path>...
 ```
 
 `--view` selects either whole-view recovery (when `<path>...` is omitted) or surgical worktree recovery of specific captured paths from `<id|prefix>` (when `-- <path>...` is given); `--view` is mutually exclusive with `--staged`, `--worktree`, and `--source`. The non-`--view` path form restores CWD-relative pathspecs from the index, `HEAD`, or a revision.
@@ -318,10 +318,10 @@ Default output keeps the immutable record line and adds the summary line (plus `
 
 ```text
 <64-char-operation-id> <unix-seconds> <kind> <64-char-before-view> -> <64-char-after-view>
-  summary: files +A added (...), ~M modified (...), -R removed (...); index changed|unchanged; refs +A added (...), ~U updated (...), -D deleted (...); HEAD moved|unchanged
+  summary: files +A added (...), ~M modified (...), -R removed (...); index changed|unchanged; refs +A added (...), ~U updated (...), -D deleted (...); HEAD moved|unchanged[; shallow changed]
 ```
 
-Path lists are byte-sorted, escaped with Git C-style quoting, and truncated to the first five names followed by `... and N more`. The compact `--oneline` summary is `files+A/~M/-R,index:changed|same,refs+A/~U/-D,head:moved|same`; kinds containing spaces still occupy more than four whitespace fields. Summaries read each entry's before/after views, so a missing or corrupt referenced view now refuses the command.
+Path lists are byte-sorted, escaped with Git C-style quoting, and truncated to the first five names followed by `... and N more`. The compact `--oneline` summary is `files+A/~M/-R,index:changed|same,refs+A/~U/-D,head:moved|same[,shallow:changed]`; kinds containing spaces still occupy more than four whitespace fields. Summaries read each entry's before/after views, so a missing or corrupt referenced view now refuses the command.
 
 Kinds currently include:
 
@@ -372,7 +372,7 @@ Behavior:
 ## `git2 rm`
 
 ```text
-git2 rm [-r] [-f|--force] [--cached] [-n|--dry-run] [-q|--quiet] [--ignore-unmatch] [--] <pathspec>...
+git2 rm [-r] [-f|--force] [--cached] [-n|--dry-run] [-q|--quiet] [--ignore-unmatch] [--run-filters | --no-filters] [--] <pathspec>...
 ```
 
 Requires an adopted repository and removes tracked files from the index, and from the worktree unless `--cached`, inside the 4-phase pending journal as one undoable `git2:rm` operation. Paths use the shared [pathspec syntax](#pathspec-syntax).
@@ -418,7 +418,7 @@ Refusals before any mutation include unadopted repositories, pending transaction
 ## `git2 stash`
 
 ```text
-git2 stash [push [-u|--include-untracked] [-m <msg>]] | list | show [-p] [<stash>] | apply [--index] [<stash>] | pop [--index] [<stash>] | drop [<stash>]
+git2 stash [--run-filters | --no-filters] [push [-u|--include-untracked] [-m <msg>]] | list | show [-p] [<stash>] | apply [--index] [<stash>] | pop [--index] [<stash>] | drop [<stash>]
 ```
 
 Saves staged, unstaged, and (with `-u`) non-ignored untracked changes as Git-compatible stash commits (`I`, optional `U`, and `W` parents), updates `refs/stash` and its reflog, and resets the index/worktree to `HEAD`. `-m <msg>` produces the `On <branch>: <msg>` worktree-commit message instead of `WIP on <branch>`; `-u` and `-m` also work on bare `git2 stash` (the default push). All mutations run in one undoable journaled transaction (`git2:stash-push`, `git2:stash-apply`, `git2:stash-pop`, `git2:stash-drop`), and `git2 undo` restores refs, index, worktree, and the stash list byte-for-byte.
@@ -531,9 +531,9 @@ Behavior:
 ## `git2 switch`
 
 ```text
-git2 switch [--run-hooks] <branch>
-git2 switch [--run-hooks] (-c <new-branch> | -C <new-branch>) [<start-point>]
-git2 switch [--run-hooks] (-d|--detach) [<commit>]
+git2 switch [--run-hooks] [--run-filters | --no-filters] <branch>
+git2 switch [--run-hooks] [--run-filters | --no-filters] (-c <new-branch> | -C <new-branch>) [<start-point>]
+git2 switch [--run-hooks] [--run-filters | --no-filters] (-d|--detach) [<commit>]
 ```
 
 Requires an adopted repository and switches branches or detaches `HEAD` transactionally via 2-tree checkout (`source_tree` → `target_tree`) with dirty-worktree overwrite protection.
@@ -550,7 +550,7 @@ Behavior:
 ## `git2 checkout`
 
 ```text
-git2 checkout [ARG]...
+git2 checkout [--run-filters | --no-filters] [ARG]...
 ```
 
 A strict, unambiguous compatibility shim that never guesses between a branch and a path. It forwards only these forms:
@@ -592,7 +592,7 @@ Behavior:
 ## `git2 reset`
 
 ```text
-git2 reset [--soft | --mixed | --hard] [<commit>]
+git2 reset [--soft | --mixed | --hard] [--run-filters | --no-filters] [<commit>]
 ```
 
 Requires an adopted repository and moves `HEAD` (or its current local branch ref when symbolic) to `<commit>`, leaving `ORIG_HEAD` unchanged. It appends `reset: moving to <rev as typed>` to `logs/HEAD` on every invocation (even a no-op) and to the current branch's reflog when its OID actually moves.

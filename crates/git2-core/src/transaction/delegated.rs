@@ -691,9 +691,11 @@ pub(super) fn rollback_delegated(
         crate::submodule::remove_created_submodule(repo.workdir(), path)?;
     }
     // Conflict state can prevent discovery, but ref checks must precede any rollback writes.
-    let shallow_oids = crate::shallow::read_shallow_file(repo.common_dir(), record.object_format)?
-        .map(|(_, oids)| oids)
-        .unwrap_or_default();
+    let shallow_file = crate::shallow::read_shallow_file(repo.common_dir(), record.object_format)?;
+    let live_shallow_raw = shallow_file
+        .as_ref()
+        .map(|(raw, _)| BString::from(raw.as_slice()));
+    let shallow_oids = shallow_file.map(|(_, oids)| oids).unwrap_or_default();
     let live_metadata = crate::recovery::View {
         object_format: record.object_format,
         ref_storage: repo.ref_storage(),
@@ -710,6 +712,7 @@ pub(super) fn rollback_delegated(
         &live_metadata,
         &before_view,
         None,
+        live_shallow_raw,
     )?;
     super::ensure_no_other_worktree_branch(
         &repo.layout(),

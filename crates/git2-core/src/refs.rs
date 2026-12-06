@@ -559,8 +559,13 @@ fn push_unique(out: &mut Vec<GitOid>, repo: &LocalRepository, id: gix::ObjectId)
 }
 
 fn gix_commit_parents(repo: &LocalRepository, id: gix::ObjectId) -> Result<Vec<gix::ObjectId>> {
-    let commit = peel_gix_object_to_commit(repo, id)?;
-    let commit = repo.inner.find_commit(commit).map_err(|error| {
+    let commit_id = peel_gix_object_to_commit(repo, id)?;
+    let shallow = repo.shallow_set()?;
+    let oid = GitOid::from_raw(commit_id.as_slice(), repo.object_format())?;
+    if shallow.contains(&oid) {
+        return Ok(Vec::new());
+    }
+    let commit = repo.inner.find_commit(commit_id).map_err(|error| {
         Error::UnsupportedRepository(format!("cannot read commit {id}: {error}"))
     })?;
     Ok(commit.parent_ids().map(gix::Id::detach).collect())

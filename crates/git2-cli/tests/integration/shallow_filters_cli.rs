@@ -186,6 +186,12 @@ fn external_filter_cli_flags_and_offline_undo_with_empty_path() {
         "HELLO CLI FILTER\n"
     );
 
+    // Subcommand-trailing `--run-filters` works on `git2 stash push/pop --run-filters`
+    fs::write(repo.join("msg.up"), b"stashed change\n").unwrap();
+    git2_ok(&repo, &["stash", "push", "--run-filters"]);
+    git2_ok(&repo, &["stash", "pop", "--run-filters"]);
+    assert_eq!(fs::read(repo.join("msg.up")).unwrap(), b"stashed change\n");
+
     // Smudge via `reset --hard --run-filters` after clobbering worktree
     fs::write(repo.join("msg.up"), b"dirty\n").unwrap();
     git2_ok(&repo, &["reset", "--hard", "--run-filters", "HEAD"]);
