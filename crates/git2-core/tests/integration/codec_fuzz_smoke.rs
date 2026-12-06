@@ -2,9 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use git2_core::fuzz_targets::{
-    fuzz_delegated_record, fuzz_git_objects_and_index, fuzz_json_codec, fuzz_mutation_plan,
-    fuzz_operation_decode, fuzz_pending_record, fuzz_policy_parse, fuzz_reftable,
-    fuzz_shallow_and_filter_pktline, fuzz_sidecar_archive, fuzz_sparse_index, fuzz_view_decode,
+    fuzz_cas_pack_and_recipe, fuzz_delegated_record, fuzz_git_objects_and_index, fuzz_json_codec,
+    fuzz_mutation_plan, fuzz_operation_decode, fuzz_pending_record, fuzz_policy_parse,
+    fuzz_reftable, fuzz_shallow_and_filter_pktline, fuzz_sidecar_archive, fuzz_sparse_index,
+    fuzz_view_decode,
 };
 
 struct XorShift64(u64);
@@ -240,6 +241,7 @@ fn fuzz_smoke_all_codec_targets() {
     let sparse_indexes = corpus_files("fuzz_sparse_index");
     let reftable_seeds = corpus_files("fuzz_reftable");
     let shallow_pktline_seeds = corpus_files("fuzz_shallow_and_filter_pktline");
+    let mut cas_pack_seeds = corpus_files("fuzz_cas_pack_and_recipe");
 
     git_objects
         .push(b"commit 10\x00tree 0000000000000000000000000000000000000000\n\nmsg\n".to_vec());
@@ -269,4 +271,26 @@ fn fuzz_smoke_all_codec_targets() {
     mutate_and_run(&sparse_indexes, fuzz_sparse_index);
     mutate_and_run(&reftable_seeds, fuzz_reftable);
     mutate_and_run(&shallow_pktline_seeds, fuzz_shallow_and_filter_pktline);
+    {
+        use git2_core::recovery::ContentId;
+        use git2_core::recovery_pack_support::{ChunkRecipe, write_pack_at};
+        let pack_dir = tempfile::tempdir().unwrap();
+        let c1 = b"golden pack chunk one\n";
+        let c2 = vec![b'A'; 4096];
+        let pack_id = write_pack_at(pack_dir.path(), &[c1.as_slice(), c2.as_slice()])
+            .unwrap()
+            .unwrap();
+        let hex = pack_id.to_hex();
+        cas_pack_seeds.push(fs::read(pack_dir.path().join(format!("pack-{hex}.g2p"))).unwrap());
+        cas_pack_seeds.push(fs::read(pack_dir.path().join(format!("pack-{hex}.g2i"))).unwrap());
+        let recipe = ChunkRecipe {
+            total_size: (c1.len() + c2.len()) as u64,
+            chunks: vec![
+                (ContentId::for_bytes(c1), c1.len() as u32),
+                (ContentId::for_bytes(&c2), c2.len() as u32),
+            ],
+        };
+        cas_pack_seeds.push(recipe.encode().unwrap());
+    }
+    mutate_and_run(&cas_pack_seeds, fuzz_cas_pack_and_recipe);
 }

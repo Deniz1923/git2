@@ -25,6 +25,7 @@ mod cas;
 pub(crate) mod cdc;
 mod codec;
 pub(crate) mod disk;
+pub(crate) mod pack;
 
 pub(crate) use self::cas::CasReader;
 use self::cas::{

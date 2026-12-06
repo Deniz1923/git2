@@ -148,3 +148,25 @@ pub fn fuzz_shallow_and_filter_pktline(data: &[u8]) {
     #[cfg(not(unix))]
     let _ = data;
 }
+
+/// Fuzz target 12: decode and round-trip Format 5 recipes, `.g2i` pack indexes, and `.g2p` packs.
+pub fn fuzz_cas_pack_and_recipe(data: &[u8]) {
+    #[cfg(unix)]
+    {
+        if let Ok(recipe) = crate::recovery::pack::ChunkRecipe::decode(data) {
+            let encoded = recipe.encode().expect("decoded ChunkRecipe must encode");
+            let reparsed = crate::recovery::pack::ChunkRecipe::decode(&encoded)
+                .expect("re-encoded ChunkRecipe must decode");
+            assert_eq!(reparsed, recipe);
+        }
+        if let Ok(index) = crate::recovery::pack::PackIndex::decode(data) {
+            let encoded = index.encode().expect("decoded PackIndex must encode");
+            let reparsed = crate::recovery::pack::PackIndex::decode(&encoded)
+                .expect("re-encoded PackIndex must decode");
+            assert_eq!(reparsed, index);
+        }
+        let _ = crate::recovery::pack::decode_pack_bytes_for_fuzz(data);
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+}

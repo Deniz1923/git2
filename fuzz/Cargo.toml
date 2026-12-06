@@ -94,3 +94,10 @@ path = "fuzz_targets/fuzz_shallow_and_filter_pktline.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_cas_pack_and_recipe"
+path = "fuzz_targets/fuzz_cas_pack_and_recipe.rs"
+test = false
+doc = false
+bench = false

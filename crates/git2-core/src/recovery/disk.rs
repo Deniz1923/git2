@@ -205,10 +205,19 @@ impl Directory {
     /// The returned guard removes the temporary file on drop unless it is explicitly
     /// published or removed.
     pub(crate) fn create_temp(&self) -> Result<TempFile<'_>> {
+        self.create_temp_with_flags(OFlags::WRONLY)
+    }
+
+    /// Create a unique, create-only read-write temporary file for multi-pass streaming writes.
+    pub(crate) fn create_temp_rw(&self) -> Result<TempFile<'_>> {
+        self.create_temp_with_flags(OFlags::RDWR)
+    }
+
+    fn create_temp_with_flags(&self, flags: OFlags) -> Result<TempFile<'_>> {
         loop {
             let number = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let name = format!("tmp_git2_{}_{number}", std::process::id());
-            match self.create_file(&name, OFlags::WRONLY) {
+            match self.create_file(&name, flags) {
                 Ok(file) => {
                     return Ok(TempFile {
                         dir: self,
@@ -254,7 +263,7 @@ impl Directory {
         Ok(published)
     }
 
-    pub(super) fn write_immutable(&self, name: &str, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn write_immutable(&self, name: &str, bytes: &[u8]) -> Result<()> {
         if self.exists(name)? {
             self.verify_existing(name, bytes)?;
         } else {

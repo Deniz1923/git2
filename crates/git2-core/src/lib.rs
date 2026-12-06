@@ -71,6 +71,11 @@ pub mod recovery;
 #[doc(hidden)]
 pub mod recovery_pack_support {
     pub use crate::recovery::cdc::{CDC_AVG_SIZE, CDC_MAX_SIZE, CDC_MIN_SIZE, FastCdc};
+    pub use crate::recovery::pack::{
+        ChunkRecipe, DEFAULT_PACK_THRESHOLD_BYTES, MAX_CHUNKS_PER_RECIPE, PackCatalog, PackIndex,
+        PackIndexEntry, PackLocation, PackLooseOutcome, PackedCasReader, open_packed_reader_at,
+        write_pack_at,
+    };
 }
 #[cfg(unix)]
 pub mod redo;
