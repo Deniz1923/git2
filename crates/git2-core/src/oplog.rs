@@ -193,6 +193,7 @@ pub fn kind_label(kind: &OperationKind) -> String {
         OperationKind::Git2(command) => {
             format!("git2:{}", String::from_utf8_lossy(command.as_ref()))
         }
+        OperationKind::Watch => "git2:watch".to_owned(),
     }
 }
 

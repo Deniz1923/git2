@@ -14,11 +14,12 @@ use std::time::Duration;
 
 use bstr::{BStr, BString};
 use git2_core::fsmonitor::{self, FsMonitorDelta, SOURCE_CORE_HOOK};
-use git2_core::recovery::{FileKind, RecoveryStore};
+use git2_core::recovery::{FileKind, Operation, OperationKind, RecoveryStore};
 use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::stage;
 use git2_core::statcache::StatCache;
 use git2_core::status::StatusOptions;
+use git2_core::watch::{InotifyDelta, InotifyTree};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -454,4 +455,81 @@ fn status_fast_path_matches_git_status_porcelain_z() {
         .unwrap()
         .stdout;
     assert_eq!(dirty_git2, dirty_git);
+}
+
+#[test]
+fn operation_kind_watch_round_trips_and_try_lock_optional_nonblocking() {
+    let repo_dir = init_repo();
+    let repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    let adopted = repo.adopt(AdoptOptions::default()).unwrap();
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+
+    // OperationKind::Watch codec tag 4 round-trips cleanly.
+    let op = Operation {
+        parent: Some(adopted.operation_id),
+        before: adopted.view_id,
+        after: adopted.view_id,
+        kind: OperationKind::Watch,
+        timestamp_seconds: 1_700_000_000,
+        message: None,
+    };
+    let encoded = op.encode().unwrap();
+    assert_eq!(Operation::decode(&encoded).unwrap(), op);
+
+    // try_lock_optional returns Ok(None) while another RecoveryLock is held and Ok(Some) when free.
+    let held_lock = store.try_lock().unwrap();
+    assert!(store.try_lock_optional().unwrap().is_none());
+    drop(held_lock);
+    assert!(store.try_lock_optional().unwrap().is_some());
+}
+
+#[test]
+fn inotify_tree_captures_events_subdirs_and_overflow_epoch_reset() {
+    let repo_dir = init_repo();
+    let repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    let mut tree = InotifyTree::open(repo.workdir(), repo.git_dir()).unwrap();
+    let tok0 = tree.current_token();
+    assert!(tok0.starts_with("1:"));
+
+    // Create, modify, rename, and nested subdirectory creation with child file.
+    fs::write(repo_dir.path().join("created.txt"), b"one\n").unwrap();
+    fs::rename(
+        repo_dir.path().join("created.txt"),
+        repo_dir.path().join("renamed.txt"),
+    )
+    .unwrap();
+    fs::create_dir_all(repo_dir.path().join("sub/deep")).unwrap();
+    fs::write(repo_dir.path().join("sub/deep/leaf.txt"), b"leaf\n").unwrap();
+
+    // Drain briefly in a small bounded loop until all kernel events arrive.
+    let mut observed = false;
+    for _ in 0..20 {
+        if tree.drain_events().unwrap() {
+            observed = true;
+        }
+        if let InotifyDelta::Changed { paths, .. } = tree.query_since(Some(&tok0))
+            && paths.iter().any(|p| p == "sub/deep/leaf.txt")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(observed);
+    match tree.query_since(Some(&tok0)) {
+        InotifyDelta::Changed { token, paths } => {
+            assert!(paths.iter().any(|p| p == "created.txt"));
+            assert!(paths.iter().any(|p| p == "renamed.txt"));
+            assert!(paths.iter().any(|p| p == "sub/deep/leaf.txt"));
+            assert!(!paths.iter().any(|p| p.starts_with(b".git/objects")));
+
+            // Simulated IN_Q_OVERFLOW bumps epoch and forces FULL on stale tokens.
+            tree.mark_overflow();
+            assert_eq!(tree.epoch(), 2);
+            assert!(matches!(
+                tree.query_since(Some(&token)),
+                InotifyDelta::Full { token: new_tok } if new_tok.starts_with("2:")
+            ));
+        }
+        InotifyDelta::Full { .. } => panic!("expected Changed delta for valid ring window"),
+    }
 }

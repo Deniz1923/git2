@@ -363,6 +363,25 @@ impl RecoveryStore {
         Ok(RecoveryLock { file })
     }
 
+    /// Attempt to acquire the advisory recovery lock without blocking or treating lock
+    /// contention as an error.
+    ///
+    /// Returns `Ok(None)` on `EWOULDBLOCK`/`WouldBlock`, making it safe for background
+    /// monitors such as `git2 watch` to defer cleanly whenever an interactive command is active.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the lock descriptor cannot be opened or locking fails with an I/O
+    /// error other than `WouldBlock`.
+    pub fn try_lock_optional(&self) -> Result<Option<RecoveryLock>> {
+        let file = self.directory.open_lock()?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(RecoveryLock { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(cause)) => Err(cause.into()),
+        }
+    }
+
     /// Store content once and return its identifier.
     ///
     /// # Errors

@@ -732,6 +732,7 @@ pub enum OperationKind {
     Adopt,
     ExternalGit,
     Git2(BString),
+    Watch,
 }
 
 /// An immutable transition between two recovery views.
@@ -784,7 +785,7 @@ impl Operation {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let command: Option<&[u8]> = match &self.kind {
             OperationKind::Git2(command) => Some(command.as_ref()),
-            OperationKind::Adopt | OperationKind::ExternalGit => None,
+            OperationKind::Adopt | OperationKind::ExternalGit | OperationKind::Watch => None,
         };
         let magic = if let Some(message) = &self.message {
             validate_operation_message(message.as_ref()).map_err(|error| match error {
@@ -829,6 +830,7 @@ impl Operation {
                 output.push(3);
                 write_bytes(&mut output, command.as_ref());
             }
+            OperationKind::Watch => output.push(4),
         }
         if let Some(message) = &self.message {
             write_bytes(&mut output, message.as_ref());
@@ -880,6 +882,7 @@ impl Operation {
             1 => OperationKind::Adopt,
             2 => OperationKind::ExternalGit,
             3 => OperationKind::Git2(read_bytes(&mut input)?),
+            4 => OperationKind::Watch,
             code => {
                 return Err(Error::CorruptRecovery(format!(
                     "unknown operation kind {code}"

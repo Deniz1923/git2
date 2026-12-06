@@ -426,7 +426,7 @@ fn select_eligible_operation(
                     operation.before
                 )));
             }
-            OperationKind::Git2(_) => {
+            OperationKind::Git2(_) | OperationKind::Watch => {
                 let expected_after = store.read_view(operation.after)?;
                 if !views_semantically_equal(
                     store,
