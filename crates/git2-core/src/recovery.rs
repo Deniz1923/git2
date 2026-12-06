@@ -1,17 +1,19 @@
 //! Versioned, owner-private, content-addressed storage for recovery views.
 //!
-//! The database under `.git/git2` is format `4\n`: a private `format` marker, a
+//! The database under `.git/git2` is format `5\n`: a private `format` marker, a
 //! versioned `policy` record, an advisory `lock`, immutable zlib-compressed
-//! SHA-256 content under `cas` plus immutable records under `operations` and
-//! `views`, a `pending` directory for the mutation journal, and one atomically
-//! replaced `HEAD` pointer. Every filesystem access is descriptor-relative and
-//! never follows symlinks, and effective ownership and permission bits are
-//! verified along the way. Legacy format 1, 2, and 3 databases are refused
-//! byte-for-byte untouched rather than migrated or reinterpreted.
+//! SHA-256 content under `cas` and/or FastCDC+zstd packs under `packs/`+`recipes/`,
+//! immutable records under `operations` and `views`, a `pending` directory for
+//! the mutation journal, and one atomically replaced `HEAD` pointer. Every
+//! filesystem access is descriptor-relative and never follows symlinks, and
+//! effective ownership and permission bits are verified along the way. Legacy
+//! format 1, 2, and 3 databases are refused byte-for-byte untouched, and format 4
+//! databases are refused untouched with guidance to run `git2 sidecar migrate`.
 
 use std::fs::File;
-use std::io::{self, Read, Take, Write};
+use std::io::{self, Cursor, Read, Take, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bstr::BString;
 use flate2::{Compression, write::ZlibEncoder};
@@ -30,7 +32,7 @@ pub(crate) mod pack;
 pub(crate) use self::cas::CasReader;
 use self::cas::{
     CAS_STREAM_CHUNK, CAS_ZLIB_OVERHEAD, compress_cas, read_cas_entry, stream_record_too_large,
-    verify_cas_equal,
+    verify_cas_equal, verify_readers_equal,
 };
 pub(crate) use self::codec::validate_operation_message;
 pub use self::codec::{
@@ -46,9 +48,15 @@ pub(crate) use self::codec::{
     write_count,
 };
 use self::disk::Directory;
+use self::pack::{
+    ChunkRecipe, MAX_RECIPE_BYTES, PackCatalog, PackLooseOutcome, PackedCasReader,
+    pack_loose_cas_entries,
+};
 
 /// The on-disk format marker this version writes and reads.
-const FORMAT: &[u8] = b"4\n";
+const FORMAT: &[u8] = b"5\n";
+/// Previous format 4 marker, refused untouched with migration guidance.
+const FORMAT_4: &[u8] = b"4\n";
 /// Optional additive pointer to the oldest operation retained by `git2 gc`.
 ///
 /// Format 3 readers that do not know about this file keep working on stores
@@ -119,7 +127,7 @@ impl Drop for RecoveryLock {
 }
 
 impl RecoveryStore {
-    /// Create a brand-new format 4 recovery database under `git_dir`.
+    /// Create a brand-new format 5 recovery database under `git_dir`.
     ///
     /// Creation is exclusive: any pre-existing `git2` entry is refused without
     /// modifying a byte, and a legacy format 1, 2, or 3 store earns the same
@@ -145,7 +153,7 @@ impl RecoveryStore {
             }
             Err(error) => return Err(error),
         };
-        for namespace in ["cas", "operations", "pending", "views"] {
+        for namespace in ["cas", "operations", "packs", "pending", "recipes", "views"] {
             directory.create_child(namespace, true)?;
         }
         directory.write_immutable("policy", &policy_record(policy))?;
@@ -166,13 +174,14 @@ impl RecoveryStore {
         Directory::open_git_dir(git_dir.as_ref())?.exists("git2")
     }
 
-    /// Open an existing format 4 recovery database.
+    /// Open an existing format 5 recovery database.
     ///
     /// Opening first reads only the format marker with relaxed permission checks,
     /// so a legacy format 1, 2, or 3 store earns format-specific preservation advice
-    /// even when its old directories and files carry ordinary 0755/0644 modes. For
-    /// format 4, open validates the store and its top-level entries. Fanout
-    /// directories and records are checked when accessed.
+    /// even when its old directories and files carry ordinary 0755/0644 modes, and a
+    /// format 4 store directs the caller to `git2 sidecar migrate`. For format 5,
+    /// open validates the store and its top-level entries. Fanout directories and
+    /// records are checked when accessed.
     ///
     /// # Errors
     ///
@@ -193,6 +202,50 @@ impl RecoveryStore {
         Self::open_validated(store_dir.to_path_buf(), directory)
     }
 
+    /// Open a format 4 or format 5 store strictly for `git2 sidecar migrate` or rollback.
+    pub(crate) fn open_for_migration(git_dir: &Path) -> Result<(Self, Vec<u8>)> {
+        let handle = Directory::open_git_dir(git_dir)?;
+        let directory = handle.open_child("git2", false)?;
+        let actual = required_entry(
+            directory.read_with_permissions("format", 32, false),
+            "format",
+        )?;
+        if matches!(actual.as_slice(), b"1\n" | b"2\n" | b"3\n") {
+            let legacy = actual[0] as char;
+            let why = if actual == b"3\n" {
+                " Format 3 views can contain another worktree's private refs in linked-worktree repositories."
+            } else {
+                ""
+            };
+            return Err(Error::UnsupportedRepository(format!(
+                "git2 recovery format {legacy} is not supported; the store was left untouched.{why} \
+                 Archive the entire .git/git2 directory separately before adopting again"
+            )));
+        }
+        if actual != FORMAT_4 && actual != FORMAT {
+            return Err(Error::UnsupportedRepository(format!(
+                "unsupported git2 recovery format {:?}; the store was left untouched",
+                BString::from(actual)
+            )));
+        }
+        directory.require_private()?;
+        for namespace in ["cas", "operations", "pending", "views"] {
+            required_entry(directory.open_child(namespace, true), namespace)?;
+        }
+        if actual == FORMAT {
+            for namespace in ["packs", "recipes"] {
+                required_entry(directory.open_child(namespace, true), namespace)?;
+            }
+        }
+        let store = Self {
+            root: git_dir.join("git2"),
+            directory,
+            expected_format: None,
+        };
+        store.policy()?;
+        Ok((store, actual))
+    }
+
     fn open_validated(root: PathBuf, directory: Directory) -> Result<Self> {
         let actual = required_entry(
             directory.read_with_permissions("format", 32, false),
@@ -210,6 +263,13 @@ impl RecoveryStore {
                  Archive the entire .git/git2 directory separately before adopting again"
             )));
         }
+        if actual == FORMAT_4 {
+            return Err(Error::UnsupportedRepository(
+                "git2 recovery format 4 requires migration; the store was left untouched. \
+                 Run 'git2 sidecar migrate' to upgrade format 4 -> 5"
+                    .to_owned(),
+            ));
+        }
         if actual != FORMAT {
             return Err(Error::UnsupportedRepository(format!(
                 "unsupported git2 recovery format {:?}; the store was left untouched",
@@ -223,7 +283,7 @@ impl RecoveryStore {
                 "the recovery format marker changed while opening".to_owned(),
             ));
         }
-        for namespace in ["cas", "operations", "pending", "views"] {
+        for namespace in ["cas", "operations", "packs", "pending", "recipes", "views"] {
             required_entry(directory.open_child(namespace, true), namespace)?;
         }
         let store = Self {
@@ -258,6 +318,31 @@ impl RecoveryStore {
 
 pub(crate) fn parse_policy_for_fuzz(bytes: &[u8]) -> Result<CapturePolicy> {
     parse_policy(bytes)
+}
+
+/// Streaming, SHA-256-verified CAS reader over either a loose `cas/` entry or a
+/// Format 5 packed `recipes/` + `packs/` entry.
+pub(crate) enum ContentReader {
+    Loose(CasReader<Take<File>>),
+    Packed(PackedCasReader),
+}
+
+impl ContentReader {
+    pub(crate) fn copy_to<W: Write>(self, writer: W) -> Result<u64> {
+        match self {
+            Self::Loose(reader) => reader.copy_to(writer),
+            Self::Packed(reader) => reader.copy_to(writer),
+        }
+    }
+}
+
+impl Read for ContentReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Loose(reader) => reader.read(buf),
+            Self::Packed(reader) => reader.read(buf),
+        }
+    }
 }
 
 impl RecoveryStore {
@@ -303,6 +388,12 @@ impl RecoveryStore {
             }
             return Ok(id);
         }
+        if self.has_recipe(id)? {
+            let mut existing = self.open_packed_reader(id, bytes.len())?;
+            let mut provided = Cursor::new(bytes);
+            verify_readers_equal(&mut existing, &mut provided, &name)?;
+            return Ok(id);
+        }
 
         let compressed = compress_cas(bytes)?;
         if !dir.publish_new(&name, &compressed)? {
@@ -327,22 +418,78 @@ impl RecoveryStore {
     }
 
     pub(crate) fn read_content_bounded(&self, id: ContentId, limit: usize) -> Result<Vec<u8>> {
+        let limit = limit.min(MAX_CAS_BYTES);
+        if let Some(dir) = self.open_fanout_if_exists("cas", id)? {
+            let name = record_name(id);
+            if dir.exists(&name)? {
+                return read_cas_entry(&dir, &name, id, limit);
+            }
+        }
+        if self.has_recipe(id)? {
+            let mut out = Vec::new();
+            self.open_packed_reader(id, limit)?.copy_to(&mut out)?;
+            return Ok(out);
+        }
         let dir = self.fanout_directory("cas", id, false)?;
         read_cas_entry(&dir, &record_name(id), id, limit)
     }
 
-    /// Report whether a CAS record exists on disk without decompressing its payload.
+    /// Report whether a CAS record exists on disk (loose or packed) without decompressing its payload.
     pub(crate) fn has_content(&self, id: ContentId) -> Result<bool> {
+        let name = record_name(id);
+        if let Some(dir) = self.open_fanout_if_exists("cas", id)?
+            && dir.exists(&name)?
+        {
+            return Ok(true);
+        }
+        self.has_recipe(id)
+    }
+
+    /// Report whether a Format 5 recipe record exists under `recipes/<2>/<62>`.
+    pub(crate) fn has_recipe(&self, id: ContentId) -> Result<bool> {
+        let Some(dir) = self.open_fanout_if_exists("recipes", id)? else {
+            return Ok(false);
+        };
+        dir.exists(&record_name(id))
+    }
+
+    fn open_fanout_if_exists(&self, namespace: &str, id: ContentId) -> Result<Option<Directory>> {
         let hex = id.to_hex();
-        let cas = self.directory.open_child("cas", true)?;
-        let dir = match cas.open_child(&hex[..2], true) {
+        let parent = match self.directory.open_child(namespace, true) {
             Ok(dir) => dir,
             Err(Error::Io(cause)) if cause.kind() == io::ErrorKind::NotFound => {
-                return Ok(false);
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
-        dir.exists(&hex[2..])
+        match parent.open_child(&hex[..2], true) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(Error::Io(cause)) if cause.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn open_packed_reader(
+        &self,
+        id: ContentId,
+        limit: usize,
+    ) -> Result<PackedCasReader> {
+        let recipe_dir = self.fanout_directory("recipes", id, false)?;
+        let recipe_bytes = recipe_dir.read(&record_name(id), MAX_RECIPE_BYTES)?;
+        let recipe = ChunkRecipe::decode(&recipe_bytes)?;
+        let packs_dir = self.directory.open_child("packs", true)?;
+        let catalog = Arc::new(PackCatalog::open(&packs_dir)?);
+        PackedCasReader::new(packs_dir, catalog, recipe, id, limit)
+    }
+
+    /// Pack eligible loose `cas/` records (`>= min_payload_bytes`) into FastCDC+zstd
+    /// packfiles (`packs/`) + `recipes/` and remove redundant loose copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading, chunking, compressing, or verifying any CAS payload fails.
+    pub fn pack_loose_cas(&self, min_payload_bytes: u64) -> Result<PackLooseOutcome> {
+        pack_loose_cas_entries(&self.directory, min_payload_bytes, true)
     }
 
     /// Read the rebuildable stat cache, ignoring any corrupt or unknown-version record.
@@ -713,6 +860,14 @@ impl RecoveryStore {
                 verify_cas_equal(&dir, &name, &cas, temp.name(), limit, id)?;
                 return Ok(id);
             }
+            if self.has_recipe(id)? {
+                let mut existing = self.open_packed_reader(id, limit)?;
+                let temp_file = cas.open_regular_read(temp.name())?;
+                let temp_len = temp_file.metadata()?.len();
+                let mut right = CasReader::new(temp_file.take(temp_len), limit, temp_len, id);
+                verify_readers_equal(&mut existing, &mut right, &name)?;
+                return Ok(id);
+            }
             if cas.link_temp_new(temp.name(), dir.as_fd(), &name)? {
                 dir.sync()?;
             } else {
@@ -753,26 +908,46 @@ impl RecoveryStore {
         self.content_reader(id, limit)?.copy_to(io::sink())
     }
 
-    /// Open a bounded streaming reader over a CAS record.
+    /// Open a bounded streaming reader over a loose or packed CAS record.
     pub(crate) fn content_reader(
         &self,
         id: ContentId,
         limit: usize,
-    ) -> Result<CasReader<Take<File>>> {
+    ) -> Result<ContentReader> {
         let limit = limit.min(MAX_CAS_BYTES);
+        let name = record_name(id);
+        if let Some(dir) = self.open_fanout_if_exists("cas", id)?
+            && dir.exists(&name)?
+        {
+            let file = dir.open_regular_read(&name)?;
+            let compressed_len = file.metadata()?.len();
+            let compressed_limit = (limit as u64).saturating_add(CAS_ZLIB_OVERHEAD as u64);
+            if compressed_len > compressed_limit {
+                return Err(stream_record_too_large(id, compressed_limit));
+            }
+            return Ok(ContentReader::Loose(CasReader::new(
+                file.take(compressed_len),
+                limit,
+                compressed_len,
+                id,
+            )));
+        }
+        if self.has_recipe(id)? {
+            return Ok(ContentReader::Packed(self.open_packed_reader(id, limit)?));
+        }
         let dir = self.fanout_directory("cas", id, false)?;
-        let file = dir.open_regular_read(&record_name(id))?;
+        let file = dir.open_regular_read(&name)?;
         let compressed_len = file.metadata()?.len();
         let compressed_limit = (limit as u64).saturating_add(CAS_ZLIB_OVERHEAD as u64);
         if compressed_len > compressed_limit {
             return Err(stream_record_too_large(id, compressed_limit));
         }
-        Ok(CasReader::new(
+        Ok(ContentReader::Loose(CasReader::new(
             file.take(compressed_len),
             limit,
             compressed_len,
             id,
-        ))
+        )))
     }
 
     /// Write or update a named checkpoint tag pointing at `view_id`.
@@ -1152,7 +1327,7 @@ mod tests {
             std::fs::read_dir(git_dir.path().join("git2"))
                 .unwrap()
                 .count(),
-            6
+            8
         );
     }
 

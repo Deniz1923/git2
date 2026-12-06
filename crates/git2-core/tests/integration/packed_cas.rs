@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read};
 
 use git2_core::Error;
-use git2_core::recovery::ContentId;
+use git2_core::recovery::{CapturePolicy, ContentId, RecoveryStore};
 use git2_core::recovery_pack_support::{
-    CDC_MAX_SIZE, CDC_MIN_SIZE, ChunkRecipe, FastCdc, PackCatalog, PackIndex, open_packed_reader_at,
-    write_pack_at,
+    CDC_MAX_SIZE, CDC_MIN_SIZE, ChunkRecipe, DEFAULT_PACK_THRESHOLD_BYTES, FastCdc, PackCatalog,
+    PackIndex, open_packed_reader_at, write_pack_at,
 };
 
 use crate::Rng;
@@ -294,4 +294,129 @@ fn pack_rejects_zstd_bomb_without_oversized_allocation() {
         err.to_string().contains("decompressed to 17 bytes"),
         "expected bounded bomb rejection at 17 bytes, got: {err}"
     );
+}
+
+#[test]
+fn recovery_store_initializes_format_5_and_serves_loose_and_packed_transparently() {
+    let git_dir = tempfile::tempdir().unwrap();
+    let store = RecoveryStore::initialize(git_dir.path(), CapturePolicy::default()).unwrap();
+    assert_eq!(fs::read(store.root().join("format")).unwrap(), b"5\n");
+    assert!(store.root().join("packs").is_dir());
+    assert!(store.root().join("recipes").is_dir());
+
+    let small = b"small loose payload".to_vec();
+    let large_a = pseudo_random_bytes(0xa11c_e001, 512 * 1024);
+    let mut large_b = large_a.clone();
+    large_b[12_345] ^= 0x55;
+
+    let id_small = store.put_content(&small).unwrap();
+    let id_a = store.put_content(&large_a).unwrap();
+    let id_b = store.put_content_from_reader(Cursor::new(&large_b), 1024 * 1024).unwrap();
+
+    let pack_outcome = store.pack_loose_cas(DEFAULT_PACK_THRESHOLD_BYTES).unwrap();
+    assert_eq!(pack_outcome.records_packed, 2);
+    assert!(pack_outcome.chunks_reused > 0);
+
+    // Small payload stays loose; large payloads moved into recipes/ + packs/ and unlinked from cas/.
+    let small_hex = id_small.to_hex();
+    let a_hex = id_a.to_hex();
+    assert!(store.root().join("cas").join(&small_hex[..2]).join(&small_hex[2..]).is_file());
+    assert!(!store.root().join("cas").join(&a_hex[..2]).join(&a_hex[2..]).exists());
+    assert!(store.root().join("recipes").join(&a_hex[..2]).join(&a_hex[2..]).is_file());
+
+    // Transparent reads & deduplicating re-puts work identically for both loose and packed.
+    assert_eq!(store.read_content(id_small).unwrap(), small);
+    assert_eq!(store.read_content(id_a).unwrap(), large_a);
+    assert_eq!(store.read_content(id_b).unwrap(), large_b);
+
+    let mut streamed = Vec::new();
+    let written = store.read_content_to_writer(id_a, &mut streamed, large_a.len()).unwrap();
+    assert_eq!(written, large_a.len() as u64);
+    assert_eq!(streamed, large_a);
+
+    assert_eq!(store.put_content(&large_a).unwrap(), id_a);
+    assert_eq!(
+        store.put_content_from_reader(Cursor::new(&large_b), 1024 * 1024).unwrap(),
+        id_b
+    );
+    // Dedup must NOT recreate loose copies for already-packed payloads.
+    assert!(!store.root().join("cas").join(&a_hex[..2]).join(&a_hex[2..]).exists());
+
+    // Corrupt packed chunk -> Read/read_content returns CorruptRecovery.
+    let packs_dir = store.root().join("packs");
+    let g2p = fs::read_dir(&packs_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("g2p"))
+        .unwrap();
+    let mut g2p_bytes = fs::read(&g2p).unwrap();
+    let mid = g2p_bytes.len() / 2;
+    g2p_bytes[mid] ^= 0xff;
+    fs::write(&g2p, g2p_bytes).unwrap();
+    assert!(matches!(
+        store.read_content(id_a),
+        Err(Error::CorruptRecovery(_))
+    ));
+}
+
+#[test]
+fn packed_cas_512mib_streaming_stays_under_rss_budget() {
+    let git_dir = tempfile::tempdir().unwrap();
+    let store = RecoveryStore::initialize(git_dir.path(), CapturePolicy::default()).unwrap();
+
+    struct RepeatedReader {
+        remaining: usize,
+        pattern: Vec<u8>,
+    }
+    impl Read for RepeatedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.remaining);
+            let mut offset = 0;
+            while offset < n {
+                let take = (n - offset).min(self.pattern.len());
+                buf[offset..offset + take].copy_from_slice(&self.pattern[..take]);
+                offset += take;
+            }
+            self.remaining -= n;
+            Ok(n)
+        }
+    }
+
+    let total_bytes = 512 * 1024 * 1024_usize;
+    let id = store
+        .put_content_from_reader(
+            RepeatedReader {
+                remaining: total_bytes,
+                pattern: vec![0x42_u8; 64 * 1024],
+            },
+            total_bytes,
+        )
+        .unwrap();
+    let read_rss_kb = || -> Option<u64> {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|val| val.split_whitespace().next())
+            .and_then(|num| num.parse::<u64>().ok())
+    };
+    let before_rss_kb = read_rss_kb().unwrap_or(0);
+    let packed = store.pack_loose_cas(DEFAULT_PACK_THRESHOLD_BYTES).unwrap();
+    assert_eq!(packed.records_packed, 1);
+
+    let streamed_len = store
+        .read_content_to_writer(id, io::sink(), total_bytes)
+        .unwrap();
+    assert_eq!(streamed_len, total_bytes as u64);
+
+    if let Some(after_rss_kb) = read_rss_kb() {
+        let delta_kb = after_rss_kb.saturating_sub(before_rss_kb);
+        assert!(
+            delta_kb < 64 * 1024,
+            "512 MiB packed CAS pack+stream grew RSS by {delta_kb} KiB (before={before_rss_kb}, after={after_rss_kb})"
+        );
+    }
 }

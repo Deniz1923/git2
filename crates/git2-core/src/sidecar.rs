@@ -244,7 +244,7 @@ pub fn import(repo: &LocalRepository, archive_path: &Path) -> Result<ImportOutco
     let git_dir_fd = open_dir_nofollow(repo.git_dir())?;
     let staging = create_staging_dir(&git_dir_fd, repo.git_dir())?;
     let staging_fd = open_dir_nofollow(&staging.path)?;
-    for namespace in ["cas", "operations", "pending", "views"] {
+    for namespace in ["cas", "operations", "packs", "pending", "recipes", "views"] {
         io_result(mkdirat(&staging_fd, namespace, DIR_MODE))?;
     }
 
@@ -275,7 +275,7 @@ pub fn import(repo: &LocalRepository, archive_path: &Path) -> Result<ImportOutco
             open_child_dir(&ns_fd, fanout)?.sync_all()?;
         }
     }
-    for ns in ["cas", "operations", "pending", "views"] {
+    for ns in ["cas", "operations", "packs", "pending", "recipes", "views"] {
         open_child_dir(&staging_fd, ns)?.sync_all()?;
     }
     if staged_tags {

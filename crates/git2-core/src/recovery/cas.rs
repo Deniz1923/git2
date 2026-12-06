@@ -216,14 +216,23 @@ pub(super) fn verify_cas_equal(
     }
     let mut left = CasReader::new(existing_file.take(existing_len), limit, existing_len, id);
     let mut right = CasReader::new(temp_file.take(temp_len), limit, temp_len, id);
+    verify_readers_equal(&mut left, &mut right, name)
+}
+
+/// Compare two verified streaming readers in lockstep without retaining payloads in memory.
+pub(super) fn verify_readers_equal<L: Read, R: Read>(
+    left: &mut L,
+    right: &mut R,
+    name: &str,
+) -> Result<()> {
     let mut left_buf = vec![0_u8; CAS_STREAM_CHUNK];
     let mut right_buf = vec![0_u8; CAS_STREAM_CHUNK];
     loop {
         // One decoder call can produce a different number of bytes for the same
-        // content depending on the compression level used on disk, so fill each
-        // comparison buffer to capacity before comparing fixed-size windows.
-        let left_read = fill_chunk(&mut left, &mut left_buf)?;
-        let right_read = fill_chunk(&mut right, &mut right_buf)?;
+        // content depending on the compression level or chunking used on disk, so fill
+        // each comparison buffer to capacity before comparing fixed-size windows.
+        let left_read = fill_chunk_read(left, &mut left_buf)?;
+        let right_read = fill_chunk_read(right, &mut right_buf)?;
         if left_read != right_read || left_buf[..left_read] != right_buf[..right_read] {
             return Err(Error::CorruptRecovery(format!(
                 "immutable record {name} has unexpected content"
@@ -235,11 +244,11 @@ pub(super) fn verify_cas_equal(
     }
 }
 
-/// Fill `buf` from `reader` across as many decoder steps as needed, or until stream end.
-fn fill_chunk<R: Read>(reader: &mut CasReader<R>, buf: &mut [u8]) -> Result<usize> {
+/// Fill `buf` from `reader` across as many `read()` calls as needed, or until EOF.
+fn fill_chunk_read<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
-        let read = reader.read_chunk(&mut buf[filled..])?;
+        let read = reader.read(&mut buf[filled..])?;
         if read == 0 {
             break;
         }

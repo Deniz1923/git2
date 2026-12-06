@@ -111,6 +111,31 @@ fn v3_is_refused_without_a_byte_changed() {
 }
 
 #[test]
+fn v4_is_refused_untouched_with_migrate_guidance() {
+    let git_dir = tempfile::tempdir().unwrap();
+    let root = git_dir.path().join("git2");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    for (name, bytes) in [("format", b"4\n".as_slice()), ("HEAD", b"v4 sentinel")] {
+        let path = root.join(name);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let Err(Error::UnsupportedRepository(message)) = RecoveryStore::open(git_dir.path()) else {
+        panic!("a version 4 store must be refused with migration guidance");
+    };
+    assert!(
+        message.contains("git2 sidecar migrate"),
+        "expected migration hint, got: {message}"
+    );
+    assert!(RecoveryStore::initialize(git_dir.path(), CapturePolicy::default()).is_err());
+    assert_eq!(fs::read(root.join("format")).unwrap(), b"4\n");
+    assert_eq!(fs::read(root.join("HEAD")).unwrap(), b"v4 sentinel");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+}
+
+#[test]
 fn cas_compresses_payloads_and_rejects_truncation_and_trailing_bytes() {
     let git_dir = tempfile::tempdir().unwrap();
     let store = initialize(git_dir.path());
