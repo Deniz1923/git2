@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use bstr::{BString, ByteSlice};
+use bstr::{BStr, BString, ByteSlice};
 
 use crate::object::GitOid;
 use crate::pathspec::Pathspec;
@@ -573,6 +573,16 @@ impl LocalRepository {
             .iter()
             .map(|entry| entry.path(&index_state).to_vec())
             .collect();
+        if let Some(fast) = self.try_fsmonitor_status_lines(
+            options,
+            &patterns,
+            collapse_ignored,
+            &index_state,
+            &tracked_paths,
+            &skipped,
+        )? {
+            return Ok(fast);
+        }
         let index_file = gix::index::File::from_state(index_state, self.inner.index_path());
         let platform = self
             .inner
@@ -674,6 +684,218 @@ impl LocalRepository {
             &tracked_paths,
             collapse_ignored && options.ignored.collapses(),
         )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn try_fsmonitor_status_lines(
+        &self,
+        options: StatusOptions,
+        patterns: &[BString],
+        collapse_ignored: bool,
+        index: &gix::index::State,
+        tracked_paths: &BTreeSet<Vec<u8>>,
+        skipped: &BTreeSet<Vec<u8>>,
+    ) -> Result<Option<RepositoryStatus>> {
+        if !patterns.is_empty()
+            || options.ignored != IgnoreMode::No
+            || collapse_ignored && options.ignored.collapses()
+            || !skipped.is_empty()
+            || self.inner.config_snapshot().boolean("git2.fsmonitor") == Some(false)
+            || self.inner.config_snapshot().boolean("core.filemode") == Some(false)
+        {
+            return Ok(None);
+        }
+        for entry in index.entries() {
+            if entry.stage_raw() != 0
+                || entry.mode == gix::index::entry::Mode::COMMIT
+                || entry.flags.contains(gix::index::entry::Flags::INTENT_TO_ADD)
+            {
+                return Ok(None);
+            }
+        }
+        if !crate::recovery::RecoveryStore::exists(self.git_dir())? {
+            return Ok(None);
+        }
+        let Ok(store) = crate::recovery::RecoveryStore::open(self.git_dir()) else {
+            return Ok(None);
+        };
+        let Some(cache) = store.read_stat_cache() else {
+            return Ok(None);
+        };
+        let (Some(src), Some(tok), Some(cached_view_id)) = (
+            cache.fsmonitor_source(),
+            cache.fsmonitor_token(),
+            cache.view_id(),
+        ) else {
+            return Ok(None);
+        };
+        if store.current_view().ok() != Some(cached_view_id) {
+            return Ok(None);
+        }
+        let Ok(base_view) = store.read_view(cached_view_id) else {
+            return Ok(None);
+        };
+        let live_index_id = self
+            .meta_root()?
+            .read_file_raw(b"index", MAX_CAS_BYTES as u64)?
+            .as_deref()
+            .map(crate::recovery::ContentId::for_bytes);
+        if base_view.index != live_index_id {
+            return Ok(None);
+        }
+
+        let crate::fsmonitor::FsMonitorDelta::Changed {
+            source,
+            changed_paths,
+            ..
+        } = crate::fsmonitor::query_fsmonitor_with_source(self, Some(src), Some(tok))
+        else {
+            return Ok(None);
+        };
+        if source.as_bstr() != src {
+            return Ok(None);
+        }
+
+        let root = crate::paths::CheckedRoot::open(self.workdir())?;
+        let has_glob = |p: &[u8]| p.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b':' | b'\\'));
+        for path in &changed_paths {
+            let bytes = path.as_slice();
+            if crate::fsmonitor::is_fsmonitor_metadata_path(bytes)
+                || has_glob(bytes)
+                || (!tracked_paths.contains(bytes) && bytes.contains(&b'/'))
+            {
+                return Ok(None);
+            }
+            match root.entry_kind(bytes) {
+                Ok(Some(
+                    crate::paths::PathEntryKind::Directory | crate::paths::PathEntryKind::Symlink,
+                ))
+                | Err(_) => return Ok(None),
+                Ok(None | Some(_)) => {}
+            }
+        }
+
+        let mut check_paths: BTreeSet<BString> = BTreeSet::new();
+        for p in &changed_paths {
+            check_paths.insert(p.clone());
+        }
+        for file in &base_view.files {
+            if file.kind == crate::recovery::FileKind::Symlink {
+                return Ok(None);
+            }
+            if !tracked_paths.contains(file.path.as_slice()) {
+                if file.path.contains(&b'/') || has_glob(file.path.as_slice()) {
+                    return Ok(None);
+                }
+                if options.untracked != UntrackedMode::No {
+                    check_paths.insert(file.path.clone());
+                }
+            }
+        }
+        for entry in index.entries() {
+            let path = entry.path(index);
+            if check_paths.contains(BStr::new(path)) {
+                continue;
+            }
+            let Some(stat_entry) = cache.get_entry(path) else {
+                if has_glob(path) {
+                    return Ok(None);
+                }
+                check_paths.insert(BString::from(path));
+                continue;
+            };
+            if !stat_matches_index_entry(stat_entry.stat, entry, cache.written_at_sec()) {
+                if has_glob(path) {
+                    return Ok(None);
+                }
+                check_paths.insert(BString::from(path));
+            }
+        }
+
+        let mut entries = BTreeMap::<Vec<u8>, StatusEntry>::new();
+        if !check_paths.is_empty() {
+            let dirwalk = self
+                .inner
+                .dirwalk_options()
+                .map_err(|error| Error::Gix(error.to_string()))?
+                .emit_untracked(match options.untracked {
+                    UntrackedMode::Normal => gix::dir::walk::EmissionMode::CollapseDirectory,
+                    UntrackedMode::No | UntrackedMode::All => {
+                        gix::dir::walk::EmissionMode::Matching
+                    }
+                });
+            let mut worktree = WorktreeEntries::default();
+            let mut progress = gix::progress::Discard;
+            let should_interrupt = std::sync::atomic::AtomicBool::new(false);
+            let check_vec: Vec<BString> = check_paths.into_iter().collect();
+            self.inner
+                .index_worktree_status(
+                    index,
+                    check_vec,
+                    &mut worktree,
+                    gix::status::plumbing::index_as_worktree::traits::FastEq,
+                    ReftableSubmodules {
+                        workdir: self.workdir().to_owned(),
+                        format: self.object_format(),
+                    },
+                    &mut progress,
+                    &should_interrupt,
+                    gix::status::index_worktree::Options {
+                        sorting: None,
+                        dirwalk_options: (options.untracked != UntrackedMode::No).then_some(dirwalk),
+                        rewrites: None,
+                        thread_limit: Some(1),
+                    },
+                )
+                .map_err(|error| Error::Gix(error.to_string()))?;
+            for (summary, path, ignored) in worktree.items {
+                if ignored {
+                    continue;
+                }
+                if options.untracked == UntrackedMode::No
+                    && summary == Some(gix::status::index_worktree::iter::Summary::Added)
+                    && !tracked_paths.contains(&path)
+                {
+                    continue;
+                }
+                apply_index_worktree_change(&mut entries, summary, path);
+            }
+        }
+
+        let head_tree = match self.inner.head_commit() {
+            Ok(commit) => Some(commit.tree_id().map_err(|e| Error::Gix(e.to_string()))?),
+            Err(_) => None,
+        };
+        if let Some(tree) = head_tree {
+            let renames = if options.find_renames {
+                gix::status::tree_index::TrackRenames::Given(gix::diff::Rewrites {
+                    percentage: Some(options.rename_threshold.unwrap_or(0.5)),
+                    ..gix::diff::Rewrites::default()
+                })
+            } else {
+                gix::status::tree_index::TrackRenames::Disabled
+            };
+            self.inner
+                .tree_index_status(&tree, index, None, renames, |change, _, _| {
+                    apply_tree_index_change(&mut entries, &change);
+                    Ok::<_, std::convert::Infallible>(std::ops::ControlFlow::Continue(()))
+                })
+                .map_err(|error| Error::Gix(error.to_string()))?;
+        } else {
+            for entry in index.entries() {
+                if entry.stage_raw() != 0 {
+                    continue;
+                }
+                let path = entry.path(index).to_vec();
+                entry_for(&mut entries, path).staged = Some(StatusCode::Added);
+            }
+        }
+
+        Ok(Some(self.finalize_status_entries(
+            entries,
+            tracked_paths,
+            false,
+        )?))
     }
 
     fn finalize_status_entries(
@@ -3491,6 +3713,29 @@ fn apply_index_worktree_change(
         gix::status::index_worktree::iter::Summary::Conflict => StatusCode::Unmerged,
     };
     entry_for(entries, path).worktree = Some(code);
+}
+
+fn stat_matches_index_entry(
+    stat: crate::paths::FileStat,
+    entry: &gix::index::Entry,
+    cache_written_at_sec: i64,
+) -> bool {
+    if stat.mtime_sec < 0 || stat.mtime_sec >= cache_written_at_sec || entry.stat.mtime.secs == 0 {
+        return false;
+    }
+    let exec_matches = match entry.mode {
+        gix::index::entry::Mode::FILE => (stat.mode & 0o100) == 0,
+        gix::index::entry::Mode::FILE_EXECUTABLE => (stat.mode & 0o100) != 0,
+        _ => false,
+    };
+    exec_matches
+        && u32::try_from(stat.size).ok() == Some(entry.stat.size)
+        && u32::try_from(stat.mtime_sec).ok() == Some(entry.stat.mtime.secs)
+        && u32::try_from(stat.mtime_nsec).ok() == Some(entry.stat.mtime.nsecs)
+        && u32::try_from(stat.ctime_sec).ok() == Some(entry.stat.ctime.secs)
+        && u32::try_from(stat.ctime_nsec).ok() == Some(entry.stat.ctime.nsecs)
+        && u32::try_from(stat.dev).ok() == Some(entry.stat.dev)
+        && u32::try_from(stat.ino).ok() == Some(entry.stat.ino)
 }
 
 fn apply_tree_index_change(

@@ -8,6 +8,7 @@
 //! Any missing monitor, permission mismatch, timeout, overflow, `"/"` trivial response, or malformed payload
 //! fails closed to [`FsMonitorDelta::FullScan`] so repository correctness never depends on a monitor.
 
+use std::cell::Cell;
 use std::ffi::OsStr;
 use std::io::{self, Write as _};
 use std::net::Shutdown;
@@ -17,7 +18,6 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -37,22 +37,51 @@ pub const SOURCE_GIT_DAEMON: &str = "git-fsmonitor-daemon";
 /// Source tag stored in `statcache` v2 for a trusted `core.fsmonitor` v2 hook.
 pub const SOURCE_CORE_HOOK: &str = "core-fsmonitor-hook";
 
-static CAPTURE_READ_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ACCELERATED_CAPTURE_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
-/// Return the number of worktree regular files read/hashed from disk since [`reset_capture_read_count`].
+/// Return the number of worktree regular files read/hashed from disk on the current thread
+/// since [`reset_capture_read_count`].
 #[must_use]
-pub fn capture_read_count() -> usize {
-    CAPTURE_READ_COUNT.load(Ordering::Relaxed)
+pub fn capture_read_count() -> u64 {
+    crate::paths::capture_read_count()
 }
 
-/// Reset the worktree capture file-read counter (used by differential performance tests).
+/// Reset the current thread's worktree capture file-read counter.
 pub fn reset_capture_read_count() {
-    CAPTURE_READ_COUNT.store(0, Ordering::Relaxed);
+    crate::paths::reset_capture_read_count();
 }
 
-/// Increment the worktree capture file-read counter by one.
-pub(crate) fn record_capture_read() {
-    CAPTURE_READ_COUNT.fetch_add(1, Ordering::Relaxed);
+/// Return how many times `try_capture_accelerated` succeeded on the current thread since
+/// [`reset_accelerated_capture_count`].
+#[must_use]
+pub fn accelerated_capture_count() -> usize {
+    ACCELERATED_CAPTURE_COUNT.with(Cell::get)
+}
+
+/// Reset the current thread's accelerated-capture counter.
+pub fn reset_accelerated_capture_count() {
+    ACCELERATED_CAPTURE_COUNT.with(|count| count.set(0));
+}
+
+pub(crate) fn record_accelerated_capture() {
+    ACCELERATED_CAPTURE_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+/// Returns `true` when `path` affects ignore/attribute/submodule/Git-index metadata
+/// and must trigger a full scan rather than an incremental `fsmonitor` delta.
+#[must_use]
+pub(crate) fn is_fsmonitor_metadata_path(path: &[u8]) -> bool {
+    path == b".gitignore"
+        || path.ends_with(b"/.gitignore")
+        || path == b".gitattributes"
+        || path.ends_with(b"/.gitattributes")
+        || path == b".gitmodules"
+        || path == b".git/info/exclude"
+        || path == b".git/index"
+        || path == b".git"
+        || path.starts_with(b".git/")
 }
 
 /// Delta returned by querying the active `fsmonitor` backend before a scan or capture.

@@ -37,6 +37,7 @@ pub(crate) struct StatEntry {
 
 /// Version 2 incremental scan & `fsmonitor` state cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::similar_names)]
 pub struct StatCache {
     written_at_sec: i64,
     written_at_nsec: u32,
@@ -50,10 +51,10 @@ impl StatCache {
     /// Construct an empty v2 stat cache stamped at the current wall-clock time.
     #[must_use]
     pub fn new() -> Self {
-        let (written_at_sec, written_at_nsec) = current_timestamp();
+        let (sec, subsec_nsec) = current_timestamp();
         Self {
-            written_at_sec,
-            written_at_nsec,
+            written_at_sec: sec,
+            written_at_nsec: subsec_nsec,
             fsmonitor_source: None,
             fsmonitor_token: None,
             view_id: None,
@@ -61,6 +62,7 @@ impl StatCache {
         }
     }
 
+    #[allow(clippy::similar_names)]
     #[must_use]
     pub fn with_timestamp(written_at_sec: i64, written_at_nsec: u32) -> Self {
         Self {
@@ -150,10 +152,6 @@ impl StatCache {
         self.entries.get(BStr::new(path))
     }
 
-    pub(crate) fn iter_entries(&self) -> impl Iterator<Item = (&BStr, &StatEntry)> {
-        self.entries.iter().map(|(k, v)| (k.as_ref(), v))
-    }
-
     pub(crate) fn insert(&mut self, path: &BString, stat: FileStat, content: ContentId) {
         if path.len() > MAX_PATH_BYTES || self.entries.len() >= MAX_STAT_CACHE_ENTRIES {
             return;
@@ -238,7 +236,7 @@ impl StatCache {
             return Err(corrupt("unsupported statcache version"));
         }
         let written_at_sec = read_i64(&mut input)?;
-        let written_at_nsec = read_u32(&mut input)?;
+        let subsec_nanos = read_u32(&mut input)?;
         let fsmonitor_source = decode_opt_bytes(&mut input)?;
         let fsmonitor_token = decode_opt_bytes(&mut input)?;
         let view_id = decode_opt_content_id(&mut input)?;
@@ -291,7 +289,7 @@ impl StatCache {
 
         Ok(Self {
             written_at_sec,
-            written_at_nsec,
+            written_at_nsec: subsec_nanos,
             fsmonitor_source,
             fsmonitor_token,
             view_id,

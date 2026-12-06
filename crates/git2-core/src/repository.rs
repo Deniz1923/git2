@@ -12,6 +12,7 @@ use bstr::{BStr, BString, ByteSlice};
 use sha1::{Digest, Sha1};
 
 use crate::consistency::{self, EntryFingerprint};
+use crate::fsmonitor::{self, FsMonitorDelta};
 use crate::object::{GitOid, ObjectFormat, ObjectKind, Tree, TreeMode};
 use crate::paths::{CheckedRoot, EntryCapture, PathEntryKind};
 use crate::recovery::{
@@ -30,6 +31,8 @@ type CaptureIndex = (
     Option<gix::index::State>,
     Option<gix::index::State>,
 );
+
+type AcceleratedFiles = (Vec<FileDraft>, StatCache, Vec<(BString, EntryFingerprint)>);
 
 /// Safety limits persisted when adopting an existing repository.
 pub type AdoptOptions = CapturePolicy;
@@ -1371,6 +1374,7 @@ impl LocalRepository {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn capture_draft_once(
         &self,
         options: AdoptOptions,
@@ -1395,27 +1399,86 @@ impl LocalRepository {
                 tracked_paths.insert(entry.path(index).to_vec());
             }
         }
-        let untracked = self.untracked_paths(expanded_index)?;
-        let mut paths = tracked_paths.clone();
-        paths.extend(untracked.iter().cloned());
+        let use_cache = sink.store().is_some()
+            && self.inner.config_snapshot().boolean("git2.statCache") != Some(false);
+        let cache = use_cache
+            .then(|| sink.store().and_then(RecoveryStore::read_stat_cache))
+            .flatten();
+        // Always query fsmonitor before scanning/capturing so edits made during capture
+        // are never missed by the next delta token.
+        let pre_delta = if use_cache {
+            Some(fsmonitor::query_fsmonitor_with_source(
+                self,
+                cache.as_ref().and_then(StatCache::fsmonitor_source),
+                cache.as_ref().and_then(StatCache::fsmonitor_token),
+            ))
+        } else {
+            None
+        };
 
-        let (files, stat_cache, entry_fingerprints) = self.capture_files(
-            &paths,
-            &tracked_paths,
-            options,
-            sink,
-            tolerate_symlink_missing,
-        )?;
-        after_capture();
-        if untracked != self.untracked_paths(expanded_index)?
-            || !consistency::fingerprints_match(
-                &self.workdir,
-                &entry_fingerprints,
-                options.max_file_bytes,
-            )?
+        let (files, stat_cache) = if let (
+            true,
+            Some(prev_cache),
+            Some(FsMonitorDelta::Changed {
+                source,
+                new_token,
+                changed_paths,
+            }),
+            Some(store),
+        ) = (use_cache, cache.as_ref(), pre_delta.as_ref(), sink.store())
+            && let Some((accel_files, mut accel_cache, accel_fingerprints)) = self
+                .try_capture_accelerated(
+                    prev_cache,
+                    source,
+                    changed_paths,
+                    &tracked_paths,
+                    index_bytes.as_deref(),
+                    expanded_index,
+                    options,
+                    sink,
+                    store,
+                    tolerate_symlink_missing,
+                )?
         {
-            return Ok(None);
-        }
+            after_capture();
+            if !consistency::fingerprints_match(
+                &self.workdir,
+                &accel_fingerprints,
+                options.max_file_bytes,
+            )? {
+                return Ok(None);
+            }
+            let post_delta = fsmonitor::query_fsmonitor_with_source(
+                self,
+                Some(source.as_bstr()),
+                Some(new_token.as_bstr()),
+            );
+            let final_token = match post_delta {
+                FsMonitorDelta::Changed {
+                    source: post_src,
+                    new_token: post_tok,
+                    changed_paths: post_changed,
+                } if post_src == *source && post_changed.is_empty() => post_tok,
+                _ => return Ok(None),
+            };
+            accel_cache.set_fsmonitor_state(Some(source.clone()), Some(final_token));
+            fsmonitor::record_accelerated_capture();
+            (accel_files, Some(accel_cache))
+        } else {
+            let Some((full_files, full_cache)) = self.capture_full_scan_once(
+                expanded_index,
+                &tracked_paths,
+                options,
+                sink,
+                after_capture,
+                tolerate_symlink_missing,
+                pre_delta.as_ref(),
+            )?
+            else {
+                return Ok(None);
+            };
+            (full_files, full_cache)
+        };
 
         check_view_size_for_shallow(
             head.len(),
@@ -1438,6 +1501,349 @@ impl LocalRepository {
             ref_storage: self.ref_storage,
             shallow_oids,
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_full_scan_once(
+        &self,
+        expanded_index: Option<&gix::index::State>,
+        tracked_paths: &BTreeSet<Vec<u8>>,
+        options: AdoptOptions,
+        sink: CaptureSink<'_>,
+        after_capture: impl FnOnce(),
+        tolerate_symlink_missing: bool,
+        pre_delta: Option<&FsMonitorDelta>,
+    ) -> Result<Option<(Vec<FileDraft>, Option<StatCache>)>> {
+        let untracked = self.untracked_paths(expanded_index)?;
+        let mut paths = tracked_paths.clone();
+        paths.extend(untracked.iter().cloned());
+
+        let (files, mut stat_cache, entry_fingerprints) = self.capture_files(
+            &paths,
+            tracked_paths,
+            options,
+            sink,
+            tolerate_symlink_missing,
+        )?;
+        after_capture();
+        if untracked != self.untracked_paths(expanded_index)?
+            || !consistency::fingerprints_match(
+                &self.workdir,
+                &entry_fingerprints,
+                options.max_file_bytes,
+            )?
+        {
+            return Ok(None);
+        }
+        if let (
+            Some(cache),
+            Some(
+                FsMonitorDelta::FullScan {
+                    source: Some(src),
+                    new_token: Some(tok),
+                }
+                | FsMonitorDelta::Changed {
+                    source: src,
+                    new_token: tok,
+                    ..
+                },
+            ),
+        ) = (&mut stat_cache, pre_delta)
+        {
+            cache.set_fsmonitor_state(Some(src.clone()), Some(tok.clone()));
+        }
+        Ok(Some((files, stat_cache)))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn try_capture_accelerated(
+        &self,
+        prev_cache: &StatCache,
+        source: &BString,
+        changed_paths: &[BString],
+        tracked_paths: &BTreeSet<Vec<u8>>,
+        index_bytes: Option<&[u8]>,
+        expanded_index: Option<&gix::index::State>,
+        options: AdoptOptions,
+        sink: CaptureSink<'_>,
+        store: &RecoveryStore,
+        tolerate_symlink_missing: bool,
+    ) -> Result<Option<AcceleratedFiles>> {
+        if prev_cache.fsmonitor_source() != Some(source.as_bstr()) {
+            return Ok(None);
+        }
+        let Some(cached_view_id) = prev_cache.view_id() else {
+            return Ok(None);
+        };
+        if store.current_view().ok() != Some(cached_view_id) {
+            return Ok(None);
+        }
+        let Ok(base_view) = store.read_view(cached_view_id) else {
+            return Ok(None);
+        };
+        let live_index_id = index_bytes.map(ContentId::for_bytes);
+        if base_view.index != live_index_id {
+            return Ok(None);
+        }
+        for path in changed_paths {
+            if fsmonitor::is_fsmonitor_metadata_path(path.as_slice()) {
+                return Ok(None);
+            }
+        }
+
+        let changed_set: BTreeSet<&[u8]> = changed_paths.iter().map(|p| p.as_slice()).collect();
+        let mut base_files_map: BTreeMap<&[u8], &FileRecord> = BTreeMap::new();
+        let mut recheck_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
+        for p in changed_paths {
+            recheck_paths.insert(p.to_vec());
+        }
+        for tracked in tracked_paths {
+            if !base_view.files.iter().any(|f| f.path.as_slice() == tracked.as_slice()) {
+                recheck_paths.insert(tracked.clone());
+            }
+        }
+
+        let mut merged_files: BTreeMap<BString, FileDraft> = BTreeMap::new();
+        let mut refreshed = StatCache::new();
+        let mut recheck_fingerprints = Vec::new();
+
+        for file in &base_view.files {
+            base_files_map.insert(file.path.as_slice(), file);
+            if file.kind == FileKind::Symlink {
+                recheck_paths.insert(file.path.to_vec());
+                continue;
+            }
+            if changed_set.contains(file.path.as_slice()) {
+                continue;
+            }
+            let Some(stat_entry) = prev_cache.get_entry(file.path.as_slice()) else {
+                recheck_paths.insert(file.path.to_vec());
+                continue;
+            };
+            if stat_entry.content != file.content
+                || stat_entry.stat.mtime_sec >= prev_cache.written_at_sec()
+            {
+                recheck_paths.insert(file.path.to_vec());
+                continue;
+            }
+            if !store.has_content(file.content).unwrap_or(false) {
+                return Ok(None);
+            }
+            refreshed.insert(&file.path, stat_entry.stat, file.content);
+            merged_files.insert(
+                file.path.clone(),
+                FileDraft {
+                    path: file.path.clone(),
+                    kind: file.kind,
+                    content: file.content,
+                    bytes: None,
+                    length: stat_entry.stat.size,
+                },
+            );
+        }
+
+        if recheck_paths.is_empty() {
+            return Ok(Some((
+                merged_files.into_values().collect(),
+                refreshed,
+                recheck_fingerprints,
+            )));
+        }
+
+        let root = CheckedRoot::open(&self.workdir)?;
+        let gitlinks = crate::restore::gitlink_set(expanded_index);
+        for path in &recheck_paths {
+            if !tracked_paths.contains(path)
+                && !base_files_map.contains_key(path.as_slice())
+                && gitlinks.iter().any(|g| {
+                    path.as_slice() == g.as_slice()
+                        || (path.len() > g.len()
+                            && path.starts_with(g.as_slice())
+                            && path[g.len()] == b'/')
+                })
+            {
+                return Ok(None);
+            }
+            let draft_path = BString::from(path.as_slice());
+            if let Ok(Some(PathEntryKind::Directory)) = root.entry_kind(path) {
+                return Ok(None);
+            }
+            let capture = match root.classify_entry(path, options.max_file_bytes) {
+                Ok(capture) => capture,
+                Err(Error::Io(error))
+                    if tracked_paths.contains(path)
+                        && error.kind() == std::io::ErrorKind::NotADirectory =>
+                {
+                    None
+                }
+                Err(Error::UnsupportedRepository(message))
+                    if tolerate_symlink_missing
+                        && tracked_paths.contains(path)
+                        && message.contains("crosses a symlink") =>
+                {
+                    None
+                }
+                Err(Error::UnsupportedRepository(_))
+                    if tracked_paths.contains(path)
+                        && matches!(root.entry_kind(path)?, Some(PathEntryKind::Directory)) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(capture) = capture else {
+                if !tracked_paths.contains(path)
+                    && !base_files_map.contains_key(path.as_slice())
+                {
+                    // Absent untracked path: ensure we record Missing fingerprint only if needed.
+                    recheck_fingerprints.push((draft_path, EntryFingerprint::Missing));
+                } else {
+                    recheck_fingerprints.push((draft_path, EntryFingerprint::Missing));
+                }
+                continue;
+            };
+            let fingerprint = EntryFingerprint::from_capture(&capture);
+            match capture {
+                EntryCapture::Symlink(target) => {
+                    if changed_set.contains(path.as_slice()) {
+                        return Ok(None);
+                    }
+                    let content = ContentId::for_bytes(&target);
+                    let length = target.len() as u64;
+                    merged_files.insert(
+                        draft_path.clone(),
+                        FileDraft {
+                            path: draft_path.clone(),
+                            kind: FileKind::Symlink,
+                            content,
+                            bytes: Some(target),
+                            length,
+                        },
+                    );
+                    recheck_fingerprints.push((draft_path, fingerprint));
+                }
+                EntryCapture::Regular(stamp) => {
+                    if !tracked_paths.contains(path)
+                        && !base_files_map.contains_key(path.as_slice())
+                    {
+                        match self.is_untracked_ignored_fast(&root, path, options.max_file_bytes) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(_) => return Ok(None),
+                        }
+                    }
+                    let content = match sink {
+                        CaptureSink::Validate => ContentId::for_bytes(b""),
+                        CaptureSink::Hash => {
+                            root.hash_regular(path, &stamp, options.max_file_bytes)?
+                        }
+                        CaptureSink::EnsureContent(store) => {
+                            let id = root.hash_regular(path, &stamp, options.max_file_bytes)?;
+                            if !store.has_content(id)? {
+                                root.capture_regular_into_cas(
+                                    path,
+                                    &stamp,
+                                    options.max_file_bytes,
+                                    store,
+                                )?;
+                            }
+                            id
+                        }
+                        CaptureSink::Store(store) => root.capture_regular_into_cas(
+                            path,
+                            &stamp,
+                            options.max_file_bytes,
+                            store,
+                        )?,
+                    };
+                    refreshed.insert(&draft_path, stamp.stat, content);
+                    merged_files.insert(
+                        draft_path.clone(),
+                        FileDraft {
+                            path: draft_path.clone(),
+                            kind: stamp.kind,
+                            content,
+                            bytes: None,
+                            length: stamp.stat.size,
+                        },
+                    );
+                    recheck_fingerprints.push((draft_path, fingerprint));
+                }
+            }
+        }
+
+        Ok(Some((
+            merged_files.into_values().collect(),
+            refreshed,
+            recheck_fingerprints,
+        )))
+    }
+
+    fn is_untracked_ignored_fast(
+        &self,
+        root: &CheckedRoot,
+        path: &[u8],
+        max_file_bytes: u64,
+    ) -> Result<bool> {
+        let excludes_file = self.inner.config_snapshot().path("core.excludesFile").and_then(|p| {
+            p.interpolate(gix::config::path::interpolate::Context::default())
+                .ok()
+                .map(std::borrow::Cow::into_owned)
+        });
+        let mut buf = Vec::new();
+        let mut search = gix::ignore::Search::from_git_dir(
+            &self.git_dir,
+            excludes_file,
+            &mut buf,
+            gix::ignore::search::Ignore::default(),
+        )?;
+        let case = if self.ignore_case() {
+            gix::ignore::glob::pattern::Case::Fold
+        } else {
+            gix::ignore::glob::pattern::Case::Sensitive
+        };
+        let mut dirs: Vec<&[u8]> = vec![b""];
+        for (idx, &b) in path.iter().enumerate() {
+            if b == b'/' {
+                dirs.push(&path[..idx]);
+            }
+        }
+        for dir in dirs {
+            let rel_gitignore = if dir.is_empty() {
+                Vec::from(b".gitignore".as_slice())
+            } else {
+                let mut v = Vec::with_capacity(dir.len() + 11);
+                v.extend_from_slice(dir);
+                v.extend_from_slice(b"/.gitignore");
+                v
+            };
+            if let Some(kind) = root.entry_kind(&rel_gitignore)? {
+                if !matches!(kind, PathEntryKind::Regular | PathEntryKind::Executable) {
+                    return Err(Error::UnsupportedRepository("non-regular gitignore".to_owned()));
+                }
+                if let Some(captured) = root.read_entry(&rel_gitignore, max_file_bytes)? {
+                    let source = self.workdir.join(OsStr::from_bytes(&rel_gitignore));
+                    search.add_patterns_buffer(
+                        &captured.bytes,
+                        source,
+                        Some(&self.workdir),
+                        gix::ignore::search::Ignore::default(),
+                    );
+                }
+            }
+        }
+        for (idx, &b) in path.iter().enumerate() {
+            if b == b'/'
+                && search
+                    .pattern_matching_relative_path(BStr::new(&path[..idx]), Some(true), case)
+                    .is_some_and(|m| !m.pattern.is_negative())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(search
+            .pattern_matching_relative_path(BStr::new(path), Some(false), case)
+            .is_some_and(|m| !m.pattern.is_negative()))
     }
 
     /// Classify and hash all eligible worktree paths, consulting and refreshing the stat cache.
@@ -1563,12 +1969,10 @@ impl LocalRepository {
     fn persist_draft(
         &self,
         store: &RecoveryStore,
-        draft: ViewDraft,
+        mut draft: ViewDraft,
         known_cas: &BTreeSet<ContentId>,
     ) -> Result<PersistedDraft> {
-        if let Some(cache) = &draft.stat_cache {
-            store.write_stat_cache(cache)?;
-        }
+        let stat_cache = draft.stat_cache.take();
         let objects = ObjectStore::from_repository(self.inner.clone())?;
         let shallow_set: BTreeSet<GitOid> = draft.shallow_oids.iter().copied().collect();
         let retained = retention::retain_roots_with_known(
@@ -1588,7 +1992,12 @@ impl LocalRepository {
             draft.ref_storage,
             draft.shallow_oids.len(),
         )?;
-        persist_draft(store, draft, retained, known_cas)
+        let persisted = persist_draft(store, draft, retained, known_cas)?;
+        if let Some(mut cache) = stat_cache {
+            cache.set_view_id(Some(persisted.view_id));
+            store.write_stat_cache(&cache)?;
+        }
+        Ok(persisted)
     }
 
     /// Enumerate non-ignored untracked worktree paths with a checked directory walk.

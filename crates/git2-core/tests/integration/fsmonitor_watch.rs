@@ -1,14 +1,24 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use bstr::{BStr, BString};
 use git2_core::fsmonitor::{self, FsMonitorDelta, SOURCE_CORE_HOOK};
-use git2_core::recovery::RecoveryStore;
+use git2_core::recovery::{FileKind, RecoveryStore};
 use git2_core::repository::{AdoptOptions, LocalRepository};
+use git2_core::stage;
 use git2_core::statcache::StatCache;
+use git2_core::status::StatusOptions;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -179,4 +189,269 @@ fn trusted_core_fsmonitor_hook_handles_trivial_and_non_utf8_paths() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+}
+
+struct MockWatchServer {
+    batches: Arc<Mutex<Vec<Vec<Vec<u8>>>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockWatchServer {
+    fn start(git_dir: &Path) -> Self {
+        let sock_path = git_dir.join("git2/watch.sock");
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let batches: Arc<Mutex<Vec<Vec<Vec<u8>>>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let batches_bg = Arc::clone(&batches);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let _ = reader.read_line(&mut line);
+                        let trimmed = line.trim();
+                        let guard = batches_bg.lock().unwrap();
+                        let latest = guard.len();
+                        let mut reply = Vec::new();
+                        if let Some(tok) = trimmed.strip_prefix("QUERY v")
+                            && let Ok(since) = tok.parse::<usize>()
+                            && since <= latest
+                        {
+                            reply.extend_from_slice(format!("DELTA v{latest}\0").as_bytes());
+                            for batch in &guard[since..] {
+                                for p in batch {
+                                    reply.extend_from_slice(p);
+                                    reply.push(0);
+                                }
+                            }
+                        } else {
+                            reply.extend_from_slice(format!("FULL v{latest}\0").as_bytes());
+                        }
+                        let _ = stream.write_all(&reply);
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            batches,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn push_changed(&self, paths: &[&[u8]]) {
+        self.batches
+            .lock()
+            .unwrap()
+            .push(paths.iter().map(|p| p.to_vec()).collect());
+    }
+}
+
+impl Drop for MockWatchServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn accelerated_capture_matches_full_scan_across_edits_deletes_chmod_symlinks() {
+    let repo_dir = init_repo();
+    fs::write(repo_dir.path().join("keep.txt"), b"keep\n").unwrap();
+    fs::write(repo_dir.path().join("del.txt"), b"delete me\n").unwrap();
+    git(repo_dir.path(), &["add", "keep.txt", "del.txt"]);
+    git(repo_dir.path(), &["commit", "-m", "setup"]);
+
+    let repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    let server = MockWatchServer::start(repo.git_dir());
+
+    // Sleep past 1s coarse timestamp window and warm v2 statcache token.
+    std::thread::sleep(Duration::from_millis(1100));
+    fs::write(repo_dir.path().join("tracked.txt"), b"warm1\n").unwrap();
+    server.push_changed(&[b"tracked.txt"]);
+    let warm = repo.checkpoint().unwrap();
+    assert!(warm.changed);
+
+    // Wait past 1s so warm1 entry is non-racy.
+    std::thread::sleep(Duration::from_millis(1100));
+
+    // Edit, delete, chmod +x, untracked add via accelerated path.
+    fs::write(repo_dir.path().join("tracked.txt"), b"edited fast\n").unwrap();
+    fs::remove_file(repo_dir.path().join("del.txt")).unwrap();
+    fs::set_permissions(repo_dir.path().join("keep.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(repo_dir.path().join("new_untracked.txt"), b"hello untracked\n").unwrap();
+    server.push_changed(&[b"tracked.txt", b"del.txt", b"keep.txt", b"new_untracked.txt"]);
+
+    fsmonitor::reset_accelerated_capture_count();
+    let accel_c1 = repo.checkpoint().unwrap();
+    assert_eq!(fsmonitor::accelerated_capture_count(), 1);
+    assert!(accel_c1.changed);
+
+    // Force a 100% cold full scan (remove statcache + disable fsmonitor) and verify exact View ContentId parity.
+    fs::remove_file(repo.git_dir().join("git2/statcache")).unwrap();
+    git(repo_dir.path(), &["config", "git2.fsmonitor", "false"]);
+    let cold_repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    let full_c1 = cold_repo.checkpoint().unwrap();
+    assert_eq!(accel_c1.view_id, full_c1.view_id);
+    assert!(!full_c1.changed);
+
+    // Re-enable fsmonitor, re-warm, then test symlink addition triggers fallback with exact parity.
+    git(repo_dir.path(), &["config", "--unset", "git2.fsmonitor"]);
+    let repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    let _ = repo.checkpoint().unwrap();
+
+    symlink("tracked.txt", repo_dir.path().join("sym.lnk")).unwrap();
+    server.push_changed(&[b"sym.lnk"]);
+    fsmonitor::reset_accelerated_capture_count();
+    let accel_c2 = repo.checkpoint().unwrap();
+    assert_eq!(fsmonitor::accelerated_capture_count(), 0);
+    let view = RecoveryStore::open(repo.git_dir())
+        .unwrap()
+        .read_view(accel_c2.view_id)
+        .unwrap();
+    assert!(
+        view.files
+            .iter()
+            .any(|f| f.path == "sym.lnk" && f.kind == FileKind::Symlink)
+    );
+}
+
+#[test]
+fn gitignore_change_triggers_full_scan_fallback() {
+    let repo_dir = init_repo();
+    let repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    let server = MockWatchServer::start(repo.git_dir());
+
+    std::thread::sleep(Duration::from_millis(1100));
+    let _ = repo.checkpoint().unwrap();
+    fs::write(repo_dir.path().join(".gitignore"), b"*.ignored\n").unwrap();
+    fs::write(repo_dir.path().join("secret.ignored"), b"do not capture\n").unwrap();
+    server.push_changed(&[b".gitignore", b"secret.ignored"]);
+
+    fsmonitor::reset_accelerated_capture_count();
+    let ckpt = repo.checkpoint().unwrap();
+    assert_eq!(fsmonitor::accelerated_capture_count(), 0);
+
+    let view = RecoveryStore::open(repo.git_dir())
+        .unwrap()
+        .read_view(ckpt.view_id)
+        .unwrap();
+    assert!(!view.files.iter().any(|f| f.path == "secret.ignored"));
+    assert!(view.files.iter().any(|f| f.path == ".gitignore"));
+}
+
+#[test]
+fn accelerated_capture_reads_only_changed_file_across_thousand_files() {
+    let repo_dir = init_repo();
+    for i in 0..1000_usize {
+        fs::write(
+            repo_dir.path().join(format!("file_{i:04}.txt")),
+            format!("payload {i}\n"),
+        )
+        .unwrap();
+    }
+    git(repo_dir.path(), &["add", "."]);
+    git(repo_dir.path(), &["commit", "-m", "thousand files"]);
+
+    let repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    let server = MockWatchServer::start(repo.git_dir());
+
+    // Wait >1s so all 1000 files have mtime_sec < written_at_sec, then seed fsmonitor token "v0".
+    std::thread::sleep(Duration::from_millis(1100));
+    let seed = repo.checkpoint().unwrap();
+    assert!(!seed.changed);
+
+    fs::write(repo_dir.path().join("file_0500.txt"), b"edited 500\n").unwrap();
+    server.push_changed(&[b"file_0500.txt"]);
+
+    fsmonitor::reset_accelerated_capture_count();
+    fsmonitor::reset_capture_read_count();
+    let ckpt = repo.checkpoint().unwrap();
+    assert!(ckpt.changed);
+    assert_eq!(fsmonitor::accelerated_capture_count(), 1);
+    assert!(
+        fsmonitor::capture_read_count() <= 2,
+        "expected only 1 file hashed/captured, read count was {}",
+        fsmonitor::capture_read_count()
+    );
+}
+
+#[test]
+fn status_fast_path_matches_git_status_porcelain_z() {
+    let repo_dir = init_repo();
+    for i in 0..20 {
+        fs::write(repo_dir.path().join(format!("item_{i}.txt")), format!("item {i}\n")).unwrap();
+    }
+    git(repo_dir.path(), &["add", "."]);
+    git(repo_dir.path(), &["commit", "-m", "items"]);
+
+    let repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+    let server = MockWatchServer::start(repo.git_dir());
+
+    std::thread::sleep(Duration::from_millis(1100));
+    // Trigger one warm checkpoint after 1s so index & statcache stats match and are non-racy.
+    let warm = repo.checkpoint().unwrap();
+    assert!(!warm.changed);
+
+    // 1. Clean status check.
+    let clean_git2 = repo
+        .status_with_options(StatusOptions::default())
+        .unwrap()
+        .porcelain_v1(true);
+    let clean_git = Command::new("git")
+        .args(["status", "--porcelain=v1", "-z"])
+        .current_dir(repo_dir.path())
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(clean_git2, clean_git);
+
+    // 2. Modified, deleted, untracked, and staged file parity.
+    fs::write(repo_dir.path().join("item_3.txt"), b"modified\n").unwrap();
+    fs::remove_file(repo_dir.path().join("item_7.txt")).unwrap();
+    fs::write(repo_dir.path().join("brand_new.txt"), b"new\n").unwrap();
+    fs::write(repo_dir.path().join("staged.txt"), b"staged\n").unwrap();
+    server.push_changed(&[b"item_3.txt", b"item_7.txt", b"brand_new.txt", b"staged.txt"]);
+    let _ = stage::apply(
+        &repo,
+        repo_dir.path(),
+        false,
+        &[std::ffi::OsString::from("staged.txt")],
+    )
+    .unwrap();
+    fs::write(repo_dir.path().join("item_4.txt"), b"modified after add\n").unwrap();
+    server.push_changed(&[b"item_4.txt"]);
+
+    let dirty_git2 = repo
+        .status_with_options(StatusOptions::default())
+        .unwrap()
+        .porcelain_v1(true);
+    let dirty_git = Command::new("git")
+        .args(["status", "--porcelain=v1", "-z"])
+        .current_dir(repo_dir.path())
+        .output()
+        .unwrap()
+        .stdout;
+    assert_eq!(dirty_git2, dirty_git);
 }
