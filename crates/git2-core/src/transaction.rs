@@ -398,7 +398,8 @@ pub fn pending_content_ids(store: &RecoveryStore) -> Result<Vec<ContentId>> {
             | Action::WriteRef { .. }
             | Action::RemoveRef { .. }
             | Action::WritePackedRefs { .. }
-            | Action::WriteHead { .. } => {}
+            | Action::WriteHead { .. }
+            | Action::WriteShallow { .. } => {}
         }
     }
     Ok(ids)
@@ -463,7 +464,7 @@ pub(crate) fn run_locked_with_hook(
     }
     let mut known_cas = known_cas_for_view(&before_view);
     known_cas.extend(known_cas_for_view(&target_view));
-    validate_plan_inputs(store, &plan.actions)?;
+    validate_plan_inputs(store, repo.object_format(), &plan.actions)?;
     ensure_no_other_worktree_branch(
         &repo.layout(),
         repo.object_format(),
@@ -969,7 +970,11 @@ pub(crate) fn ensure_no_other_worktree_branch(
     Ok(())
 }
 
-fn validate_plan_inputs(store: &RecoveryStore, actions: &[Action]) -> Result<()> {
+fn validate_plan_inputs(
+    store: &RecoveryStore,
+    format: ObjectFormat,
+    actions: &[Action],
+) -> Result<()> {
     for action in actions {
         match action {
             Action::RehydrateObject { oid, content } => {
@@ -1000,6 +1005,17 @@ fn validate_plan_inputs(store: &RecoveryStore, actions: &[Action]) -> Result<()>
                 validate_ref_name(name.as_slice())?;
             }
             Action::WritePackedRefs { .. } | Action::WriteHead { .. } => {}
+            Action::WriteShallow {
+                expected_before,
+                target,
+            } => {
+                if let Some(before) = expected_before {
+                    crate::shallow::parse_shallow_bytes(before.as_slice(), format)?;
+                }
+                if let Some(after) = target {
+                    crate::shallow::parse_shallow_bytes(after.as_slice(), format)?;
+                }
+            }
             Action::AppendReflog {
                 path,
                 line,
@@ -1212,6 +1228,16 @@ fn metadata_spec(store: &RecoveryStore, action: &Action) -> Result<Option<Metada
             create_parents: false,
             expected_before: Some(expected_before.to_vec()),
             target: Some(target.to_vec()),
+        },
+        Action::WriteShallow {
+            expected_before,
+            target,
+        } => MetadataActionSpec {
+            rel_path: BString::from(b"shallow".to_vec()),
+            lock_rel_path: BString::from(b"shallow.lock".to_vec()),
+            create_parents: false,
+            expected_before: expected_before.as_ref().map(|b| b.to_vec()),
+            target: target.as_ref().map(|b| b.to_vec()),
         },
         _ => return Ok(None),
     };
@@ -1854,7 +1880,8 @@ fn apply_unlocked_action(
         | Action::WriteRef { .. }
         | Action::RemoveRef { .. }
         | Action::WritePackedRefs { .. }
-        | Action::WriteHead { .. } => unreachable!("handled by locked metadata path"),
+        | Action::WriteHead { .. }
+        | Action::WriteShallow { .. } => unreachable!("handled by locked metadata path"),
     }
 }
 
@@ -2313,6 +2340,12 @@ mod tests {
             },
             Action::RemoveReflog {
                 path: BString::from(b"logs/refs/heads/gone".to_vec()),
+            },
+            Action::WriteShallow {
+                expected_before: Some(BString::from(
+                    b"0000000000000000000000000000000000000000\n".to_vec(),
+                )),
+                target: None,
             },
         ];
         let encoded_plan = encode_plan(&actions, ObjectFormat::Sha1).unwrap();

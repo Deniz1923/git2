@@ -68,6 +68,8 @@ pub struct ChangeSummary {
     pub refs_deleted: Vec<BString>,
     /// Whether the raw `HEAD` bytes differ.
     pub head_moved: bool,
+    /// Whether the `.git/shallow` boundary list differs.
+    pub shallow_changed: bool,
 }
 
 impl ChangeSummary {
@@ -151,13 +153,14 @@ impl ChangeSummary {
             refs_updated,
             refs_deleted,
             head_moved: before_view.head != after_view.head,
+            shallow_changed: before_view.shallow_oids != after_view.shallow_oids,
         }
     }
 
     /// Compact single-token-per-scope summary used by `--oneline`.
     #[must_use]
     pub fn oneline(&self) -> String {
-        format!(
+        let mut out = format!(
             "files+{}/~{}/-{},index:{},refs+{}/~{}/-{},head:{}",
             self.files_added.len(),
             self.files_modified.len(),
@@ -167,7 +170,11 @@ impl ChangeSummary {
             self.refs_updated.len(),
             self.refs_deleted.len(),
             changed_word(self.head_moved, "moved", "same")
-        )
+        );
+        if self.shallow_changed {
+            out.push_str(",shallow:changed");
+        }
+        out
     }
 }
 
@@ -478,7 +485,7 @@ pub(crate) fn escape_message_bytes(bytes: &[u8]) -> String {
 /// Format the additional human-readable summary line printed after each default record.
 #[must_use]
 pub fn format_summary_line(summary: &ChangeSummary) -> String {
-    format!(
+    let mut out = format!(
         "  summary: files +{} added{}, ~{} modified{}, -{} removed{}; index {}; \
          refs +{} added{}, ~{} updated{}, -{} deleted{}; HEAD {}",
         summary.files_added.len(),
@@ -495,7 +502,11 @@ pub fn format_summary_line(summary: &ChangeSummary) -> String {
         summary.refs_deleted.len(),
         format_names(&summary.refs_deleted),
         changed_word(summary.head_moved, "moved", "unchanged")
-    )
+    );
+    if summary.shallow_changed {
+        out.push_str("; shallow changed");
+    }
+    out
 }
 
 /// Parse `--since` as Unix seconds, `YYYY-MM-DD`, or `YYYY-MM-DDTHH:MM:SSZ` (UTC).

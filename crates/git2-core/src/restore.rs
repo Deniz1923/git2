@@ -243,6 +243,7 @@ pub(crate) fn ensure_no_foreign_locks(git_meta: &CheckedRoot, actions: &[Action]
             }
             Action::WritePackedRefs { .. } => Some(BString::from(b"packed-refs.lock".to_vec())),
             Action::WriteHead { .. } => Some(BString::from(b"HEAD.lock".to_vec())),
+            Action::WriteShallow { .. } => Some(BString::from(b"shallow.lock".to_vec())),
             _ => None,
         };
         if let Some(lock_rel) = lock_path {
@@ -1068,6 +1069,15 @@ pub(crate) fn append_metadata_actions(
         actions.push(Action::WriteHead {
             expected_before: live_view.head.clone(),
             target: target_view.head.clone(),
+        });
+    }
+    if live_view.shallow_oids != target_view.shallow_oids {
+        let encode = |oids: &[crate::object::GitOid]| {
+            (!oids.is_empty()).then(|| BString::from(crate::shallow::format_shallow_bytes(oids)))
+        };
+        actions.push(Action::WriteShallow {
+            expected_before: encode(&live_view.shallow_oids),
+            target: encode(&target_view.shallow_oids),
         });
     }
     Ok(())

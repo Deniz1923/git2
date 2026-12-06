@@ -143,7 +143,11 @@ pub struct CheckedRoot {
 /// directory. Refs outside Git's three per-worktree prefixes, their reflogs, and `packed-refs`
 /// are shared; everything else defaults to the per-worktree git directory.
 pub(crate) fn metadata_is_shared(path: &[u8]) -> bool {
-    if path == b"packed-refs" || path == b"packed-refs.lock" {
+    if path == b"packed-refs"
+        || path == b"packed-refs.lock"
+        || path == b"shallow"
+        || path == b"shallow.lock"
+    {
         return true;
     }
     // The `refs` container itself is shared; individual paths below it are routed by prefix.

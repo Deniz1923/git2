@@ -41,6 +41,7 @@ run_tlc() {
   run_tlc LockConcurrency.tla LockConcurrency.cfg
   run_tlc ReftableStack.tla ReftableStack.cfg
   run_tlc SparseTreeRetention.tla SparseTreeRetention.cfg
+  run_tlc ShallowRetention.tla ShallowRetention.cfg
 )
 
 TRACE_TMP="$(mktemp -d)"

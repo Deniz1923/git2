@@ -420,6 +420,18 @@ fn serialize_action(action: &Action) -> String {
             hex_encode(expected_before.as_ref()),
             hex_encode(target.as_ref())
         ),
+        Action::WriteShallow {
+            expected_before,
+            target,
+        } => {
+            let before = expected_before
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |b| hex_encode(b.as_ref()));
+            let after = target
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |b| hex_encode(b.as_ref()));
+            format!("write-shallow|{before}|{after}")
+        }
     }
 }
 
@@ -499,6 +511,18 @@ fn read_plan_fixture(file: &Path) -> MutationPlan {
             "write-head" => Action::WriteHead {
                 expected_before: BString::from(hex_decode(parts[1])),
                 target: BString::from(hex_decode(parts[2])),
+            },
+            "write-shallow" => Action::WriteShallow {
+                expected_before: if parts[1] == "none" {
+                    None
+                } else {
+                    Some(BString::from(hex_decode(parts[1])))
+                },
+                target: if parts[2] == "none" {
+                    None
+                } else {
+                    Some(BString::from(hex_decode(parts[2])))
+                },
             },
             other => panic!("unknown action {other}"),
         };

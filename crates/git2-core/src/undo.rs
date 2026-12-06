@@ -550,12 +550,15 @@ fn diverged_scopes(
     if left.files != right.files {
         scopes.push("worktree");
     }
+    if left.shallow_oids != right.shallow_oids {
+        scopes.push("shallow");
+    }
     Ok(scopes)
 }
 
 /// Compare two views semantically, allowing raw index stat-cache differences while
-/// requiring identical `HEAD`, refs, captured files, and staged index entry tuples
-/// (path, stage, mode, OID, and semantic flags).
+/// requiring identical `HEAD`, refs, captured files, shallow grafts, and staged index
+/// entry tuples (path, stage, mode, OID, and semantic flags).
 pub(crate) fn views_semantically_equal(
     store: &RecoveryStore,
     left_id: ContentId,
@@ -568,7 +571,11 @@ pub(crate) fn views_semantically_equal(
     if left_id == right_id {
         return Ok(true);
     }
-    if left.head != right.head || left.refs != right.refs || left.files != right.files {
+    if left.head != right.head
+        || left.refs != right.refs
+        || left.files != right.files
+        || left.shallow_oids != right.shallow_oids
+    {
         return Ok(false);
     }
     match (left.index, right.index) {

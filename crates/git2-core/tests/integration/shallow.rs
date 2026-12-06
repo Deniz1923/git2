@@ -335,3 +335,191 @@ fn shallow_depth3_non_graft_parent_missing_is_refused_and_tampered_view_detected
     tampered.shallow_oids.clear();
     assert!(git2_core::retention::verify(&store1, &tampered).is_err());
 }
+
+#[test]
+fn undo_after_git_fetch_unshallow_restores_shallow_file_and_redo_removes_it() {
+    let dir = make_shallow_clone(1, false, false);
+    let clone = dir.path().join("clone");
+    let repo = LocalRepository::discover(&clone).unwrap();
+    let adopted = repo.adopt(AdoptOptions::default()).unwrap();
+    let shallow_path = clone.join(".git/shallow");
+    assert!(shallow_path.exists());
+    let orig_shallow = fs::read(&shallow_path).unwrap();
+
+    // Unshallow externally via ordinary git fetch --unshallow, then import the
+    // external transition and restore back to the shallow view so undo/redo
+    // exercise Action::WriteShallow in both directions.
+    git(&clone, &["fetch", "--quiet", "--unshallow"]);
+    assert!(!shallow_path.exists());
+    repo.import_external_changes().unwrap();
+
+    git2_core::restore::apply(&repo, adopted.view_id).unwrap();
+    assert!(
+        shallow_path.exists(),
+        "restore to shallow view after --unshallow must restore .git/shallow"
+    );
+    assert_eq!(fs::read(&shallow_path).unwrap(), orig_shallow);
+
+    // Undo restores the imported pre-restore (unshallowed) view, removing .git/shallow
+    let _undone = git2_core::undo::apply(&repo).unwrap();
+    assert!(
+        !shallow_path.exists(),
+        "undo after restoring shallow view must remove .git/shallow again"
+    );
+
+    // Redo restores .git/shallow again
+    let _redone = git2_core::redo::apply(&repo).unwrap();
+    assert!(
+        shallow_path.exists(),
+        "redo must restore .git/shallow again"
+    );
+    assert_eq!(fs::read(&shallow_path).unwrap(), orig_shallow);
+    let recovery = git2_core::transaction::RecoveryRepository::open(&clone).unwrap();
+    git(&clone, &["fsck", "--full", "--strict"]);
+    assert!(verify::verify(&recovery).unwrap().is_ok());
+}
+
+#[test]
+fn shallow_linked_worktree_captures_and_restores_common_shallow_safely() {
+    let dir = make_shallow_clone(1, false, false);
+    let clone = dir.path().join("clone");
+    let wt = dir.path().join("wt");
+    git(
+        &clone,
+        &["worktree", "add", "--quiet", wt.to_str().unwrap()],
+    );
+
+    let wt_repo = LocalRepository::discover(&wt).unwrap();
+    let adopted = wt_repo.adopt(AdoptOptions::default()).unwrap();
+    let shallow_path = clone.join(".git/shallow");
+    let orig_shallow = fs::read(&shallow_path).unwrap();
+
+    // External unshallow from main repo
+    git(&clone, &["fetch", "--quiet", "--unshallow"]);
+    assert!(!shallow_path.exists());
+
+    // Restoring the linked worktree's adopted view restores <common_dir>/shallow!
+    let wt_recovery = git2_core::transaction::RecoveryRepository::open(&wt).unwrap();
+    git2_core::restore::apply(&wt_repo, adopted.view_id).unwrap();
+    assert_eq!(fs::read(&shallow_path).unwrap(), orig_shallow);
+    assert!(verify::verify(&wt_recovery).unwrap().is_ok());
+    git(&wt, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn shallow_write_failpoint_crash_recover_and_rollback_matrix() {
+    use git2_core::transaction::{Action, Failpoint};
+
+    for fp_kind in 0..7 {
+        // Test resume (`recover`) and `rollback` (except AfterHeadSelection which is already committed)
+        for do_rollback in [false, true] {
+            if do_rollback && fp_kind == 6 {
+                continue;
+            }
+            let dir = make_shallow_clone(1, false, false);
+            let clone = dir.path().join("clone");
+            let repo = LocalRepository::discover(&clone).unwrap();
+            let adopted = repo.adopt(AdoptOptions::default()).unwrap();
+            let shallow_path = clone.join(".git/shallow");
+            let orig_shallow = fs::read(&shallow_path).unwrap();
+
+            // Unshallow externally, then import external state so we can restore back to shallow
+            git(&clone, &["fetch", "--quiet", "--unshallow"]);
+            assert!(!shallow_path.exists());
+            repo.import_external_changes().unwrap();
+
+            let plan = git2_core::restore::plan(&repo, adopted.view_id).unwrap();
+            let shallow_idx = plan
+                .actions
+                .iter()
+                .position(|a| matches!(a, Action::WriteShallow { .. }))
+                .expect("plan must contain WriteShallow");
+            let fp = match fp_kind {
+                0 => Failpoint::AfterPrepare,
+                1 => Failpoint::BeforeLockPublish(shallow_idx),
+                2 => Failpoint::AfterLockPublish(shallow_idx),
+                3 => Failpoint::AfterAction(shallow_idx),
+                4 => Failpoint::BeforeFinalize,
+                5 => Failpoint::AfterOperationWrite,
+                6 => Failpoint::AfterHeadSelection,
+                _ => unreachable!(),
+            };
+
+            let err = git2_core::restore::apply_with_hook(&repo, adopted.view_id, |seen| {
+                if seen == fp {
+                    return Err(git2_core::Error::UnsupportedRepository(
+                        "injected failpoint".to_owned(),
+                    ));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("injected failpoint"));
+
+            let recovery = git2_core::transaction::RecoveryRepository::open(&clone).unwrap();
+            if do_rollback {
+                git2_core::transaction::rollback(&recovery).unwrap();
+                assert!(
+                    !shallow_path.exists(),
+                    "rollback at {fp:?} must keep unshallow state"
+                );
+            } else {
+                let outcome = git2_core::transaction::recover(&recovery).unwrap();
+                if matches!(fp, Failpoint::AfterPrepare) {
+                    assert!(
+                        matches!(
+                            outcome,
+                            git2_core::transaction::RecoveryOutcome::Aborted { .. }
+                        ),
+                        "recover at AfterPrepare must abort cleanly"
+                    );
+                    assert!(!shallow_path.exists());
+                } else {
+                    assert!(
+                        matches!(
+                            outcome,
+                            git2_core::transaction::RecoveryOutcome::Finalized { .. }
+                        ),
+                        "recover at {fp:?} must finalize forward"
+                    );
+                    assert_eq!(
+                        fs::read(&shallow_path).unwrap(),
+                        orig_shallow,
+                        "recover at {fp:?} must restore .git/shallow"
+                    );
+                }
+            }
+            assert!(verify::verify(&recovery).unwrap().is_ok());
+            git(&clone, &["fsck", "--full", "--strict"]);
+        }
+    }
+}
+
+#[test]
+fn shallow_gc_preserves_graft_bounded_objects_and_passes_verify() {
+    let dir = make_shallow_clone(1, false, false);
+    let clone = dir.path().join("clone");
+    let repo = LocalRepository::discover(&clone).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    for i in 1..=4 {
+        fs::write(clone.join("f.txt"), format!("step-{i}\n")).unwrap();
+        stage::apply(&repo, &clone, false, &[std::ffi::OsString::from("f.txt")]).unwrap();
+        commit::apply(&repo, &format!("local-{i}")).unwrap();
+    }
+
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+    let report = git2_core::gc::apply(
+        &store,
+        git2_core::gc::Options {
+            keep_last: Some(2),
+            keep_days: None,
+        },
+    )
+    .unwrap();
+    assert!(!report.deletions.is_empty());
+
+    let recovery = git2_core::transaction::RecoveryRepository::open(&clone).unwrap();
+    assert!(verify::verify(&recovery).unwrap().is_ok());
+    git(&clone, &["fsck", "--full", "--strict"]);
+}

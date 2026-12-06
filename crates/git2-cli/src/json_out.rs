@@ -412,6 +412,11 @@ pub(crate) fn show_view_metadata_json(report: &ViewMetadataReport) -> JsonValue 
         .iter()
         .map(|t| JsonValue::string(t.as_str()))
         .collect();
+    let shallow_oids = report
+        .shallow_oids
+        .iter()
+        .map(|oid| JsonValue::string(oid.to_string()))
+        .collect();
     JsonValue::obj([
         ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
         ("command", JsonValue::string("show")),
@@ -430,6 +435,7 @@ pub(crate) fn show_view_metadata_json(report: &ViewMetadataReport) -> JsonValue 
             "retained_objects_count",
             JsonValue::Uint(report.retained_objects_count as u64),
         ),
+        ("shallow_oids", JsonValue::Array(shallow_oids)),
         ("tags", JsonValue::Array(tags)),
     ])
 }
@@ -780,6 +786,7 @@ fn summary_json(summary: &ChangeSummary) -> JsonValue {
         ("refs_updated", bytes_array(&summary.refs_updated)),
         ("refs_deleted", bytes_array(&summary.refs_deleted)),
         ("head_moved", JsonValue::Bool(summary.head_moved)),
+        ("shallow_changed", JsonValue::Bool(summary.shallow_changed)),
     ])
 }
 
@@ -853,6 +860,7 @@ const fn change_scope_label(scope: ChangeScope) -> &'static str {
         ChangeScope::Ref => "ref",
         ChangeScope::PackedRefs => "packed_refs",
         ChangeScope::Head => "head",
+        ChangeScope::Shallow => "shallow",
     }
 }
 

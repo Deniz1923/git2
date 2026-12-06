@@ -18,7 +18,7 @@ use crate::diff::{
     self, DiffAlgorithm, DiffFormat, DiffStatReport, RenderOptions, RewriteMode, Side, SideFile,
     SubmoduleMode, WordDiffMode,
 };
-use crate::object::{ObjectFormat, ObjectKind, hash_object_in};
+use crate::object::{GitOid, ObjectFormat, ObjectKind, hash_object_in};
 use crate::oplog::escape_message_bytes;
 use crate::paths::CheckedRoot;
 use crate::pathspec::{Pathspec, looks_like_pathspec, resolve_literal_args};
@@ -141,6 +141,7 @@ pub struct ViewMetadataReport {
     pub refs: Vec<(BString, BString)>,
     pub files: Vec<ViewFileEntry>,
     pub retained_objects_count: usize,
+    pub shallow_oids: Vec<GitOid>,
     pub tags: Vec<String>,
 }
 
@@ -217,6 +218,7 @@ pub fn inspect_view_metadata(
         refs: view.refs,
         files,
         retained_objects_count: view.retained_objects.len(),
+        shallow_oids: view.shallow_oids,
         tags,
     })
 }
@@ -335,6 +337,12 @@ pub fn show_view_metadata(store: &RecoveryStore, view_id: ContentId) -> Result<V
         );
     }
     let _ = writeln!(out, "retained objects: {}", view.retained_objects.len());
+    if !view.shallow_oids.is_empty() {
+        let _ = writeln!(out, "shallow grafts ({}):", view.shallow_oids.len());
+        for oid in &view.shallow_oids {
+            let _ = writeln!(out, "  {oid}");
+        }
+    }
     Ok(out.into_bytes())
 }
 

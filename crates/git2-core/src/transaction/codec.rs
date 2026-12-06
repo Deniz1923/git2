@@ -109,6 +109,11 @@ pub enum Action {
     RemoveReflog {
         path: BString,
     },
+    /// Replace or remove `.git/shallow` atomically with byte CAS verification.
+    WriteShallow {
+        expected_before: Option<BString>,
+        target: Option<BString>,
+    },
 }
 
 /// Target scope of a single planned change.
@@ -121,6 +126,7 @@ pub enum ChangeScope {
     Ref,
     PackedRefs,
     Head,
+    Shallow,
 }
 
 /// Effect kind of a single planned change.
@@ -185,6 +191,7 @@ pub fn format_change_line(change: &Change) -> String {
         ChangeScope::Ref => "ref",
         ChangeScope::PackedRefs => "packed-refs",
         ChangeScope::Head => "head",
+        ChangeScope::Shallow => "shallow",
     };
     format!(
         "{kind} {scope} {}",
@@ -300,6 +307,18 @@ impl MutationPlan {
                     scope: ChangeScope::Head,
                     kind: ChangeKind::Replace,
                     path: BString::from("HEAD"),
+                }),
+                Action::WriteShallow {
+                    expected_before,
+                    target,
+                } => Some(Change {
+                    scope: ChangeScope::Shallow,
+                    kind: match (expected_before.is_some(), target.is_some()) {
+                        (false, true) => ChangeKind::Add,
+                        (true, false) => ChangeKind::Remove,
+                        _ => ChangeKind::Replace,
+                    },
+                    path: BString::from("shallow"),
                 }),
             })
             .collect()
@@ -1220,6 +1239,20 @@ fn encoded_action_size(action: &Action, format: ObjectFormat) -> Result<usize> {
             size = add_sizes(size, size_of::<u64>())?;
             size = add_sizes(size, checked_field(path.len(), "reflog path")?)?;
         }
+        Action::WriteShallow {
+            expected_before,
+            target,
+        } => {
+            size = add_sizes(size, 2)?;
+            if let Some(before) = expected_before {
+                size = add_sizes(size, size_of::<u64>())?;
+                size = add_sizes(size, checked_field(before.len(), "expected shallow")?)?;
+            }
+            if let Some(after) = target {
+                size = add_sizes(size, size_of::<u64>())?;
+                size = add_sizes(size, checked_field(after.len(), "target shallow")?)?;
+            }
+        }
     }
     Ok(size)
 }
@@ -1332,6 +1365,14 @@ fn encode_action(out: &mut Vec<u8>, action: &Action, format: ObjectFormat) {
         Action::RemoveReflog { path } => {
             out.push(13);
             write_bytes(out, path.as_ref());
+        }
+        Action::WriteShallow {
+            expected_before,
+            target,
+        } => {
+            out.push(14);
+            encode_opt_bytes(out, expected_before.as_ref());
+            encode_opt_bytes(out, target.as_ref());
         }
     }
 }
@@ -1461,6 +1502,10 @@ fn decode_action(input: &mut &[u8], format: ObjectFormat) -> Result<Action> {
         }),
         13 => Ok(Action::RemoveReflog {
             path: read_bytes(input)?,
+        }),
+        14 => Ok(Action::WriteShallow {
+            expected_before: decode_opt_bytes(input, "expected shallow")?,
+            target: decode_opt_bytes(input, "target shallow")?,
         }),
         code => Err(Error::CorruptRecovery(format!(
             "unknown transaction action code {code}"
