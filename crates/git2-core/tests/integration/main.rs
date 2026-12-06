@@ -39,6 +39,8 @@ mod mv;
 mod network;
 mod object_interop;
 #[cfg(unix)]
+mod packed_cas;
+#[cfg(unix)]
 mod patch_mode;
 #[cfg(unix)]
 mod patch_stash_review;

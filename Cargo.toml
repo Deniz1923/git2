@@ -13,14 +13,16 @@ bstr = "1.12.1"
 clap = { version = "4.6.1", features = ["derive"] }
 clap_complete = "4.6.12"
 clap_mangen = "0.3.4"
+crc32fast = "1.5.0"
 flate2 = { version = "1.1.2", default-features = false, features = ["rust_backend"] }
 gix = { version = "0.84.0", default-features = false, features = ["attributes", "basic", "blob-diff", "merge", "revision", "revparse-regex", "sha1", "sha256", "status", "worktree-mutation"] }
 gix-pack = { version = "0.71.0", default-features = false, features = ["sha256", "pack-cache-lru-dynamic"] }
 regex = "1.13.2"
-rustix = { version = "1.1.4", features = ["fs", "process", "stdio", "termios"] }
+rustix = { version = "1.1.4", features = ["fs", "process", "stdio", "termios", "event", "net"] }
 sha1 = "0.10.6"
 sha2 = "0.10.9"
 thiserror = "2.0.18"
+zstd = "0.13"
 
 [workspace.package]
 edition = "2024"
@@ -48,4 +50,6 @@ opt-level = 3
 [profile.dev.package.adler2]
 opt-level = 3
 [profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.zstd-sys]
 opt-level = 3

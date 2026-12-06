@@ -68,6 +68,11 @@ pub mod range_diff;
 #[cfg(unix)]
 pub mod recovery;
 #[cfg(unix)]
+#[doc(hidden)]
+pub mod recovery_pack_support {
+    pub use crate::recovery::cdc::{CDC_AVG_SIZE, CDC_MAX_SIZE, CDC_MIN_SIZE, FastCdc};
+}
+#[cfg(unix)]
 pub mod redo;
 #[cfg(unix)]
 pub(crate) mod reftable;

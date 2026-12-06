@@ -22,6 +22,7 @@ use crate::statcache::{MAX_STAT_CACHE_BYTES, StatCache};
 use crate::{Error, Result};
 
 mod cas;
+pub(crate) mod cdc;
 mod codec;
 pub(crate) mod disk;
 
