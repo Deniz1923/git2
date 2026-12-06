@@ -1352,6 +1352,7 @@ pub(crate) fn persist_target_view(
         retained_objects,
         object_format: objects.object_format(),
         ref_storage,
+        shallow_oids: Vec::new(),
     };
     store.put_view(&view)
 }

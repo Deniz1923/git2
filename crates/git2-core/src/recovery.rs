@@ -39,9 +39,9 @@ pub use self::codec::{
 use self::codec::{DIGEST_HEX_LEN, POLICY_MAGIC, parse_policy, policy_record, verify_id};
 pub(crate) use self::codec::{
     DIGEST_LEN, MAX_CAS_BYTES, MAX_FIELD_BYTES, MAX_OPERATION_BYTES, MAX_VIEW_BYTES, add_sizes,
-    check_count, check_view_size, check_view_size_for, checked_field, read_bytes, read_content_id,
-    read_count, read_fixed, read_fixed_bytes, read_u64, take_byte, take_exact, write_bytes,
-    write_count,
+    check_count, check_view_size, check_view_size_for_shallow, checked_field, read_bytes,
+    read_content_id, read_count, read_fixed, read_fixed_bytes, read_u64, take_byte, take_exact,
+    write_bytes, write_count,
 };
 use self::disk::Directory;
 
@@ -924,6 +924,7 @@ mod tests {
             retained_objects: Vec::new(),
             object_format: ObjectFormat::Sha1,
             ref_storage: crate::recovery::RefStorage::Files,
+            shallow_oids: Vec::new(),
         }
     }
 

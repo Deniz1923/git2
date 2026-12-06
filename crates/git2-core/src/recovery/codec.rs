@@ -25,6 +25,8 @@ pub(super) const VIEW_MAGIC: &[u8] = b"git2-view\0\x02";
 pub(super) const VIEW_MAGIC_V3: &[u8] = b"git2-view\0\x03";
 /// The versioned view header that also records which reference backend the view came from.
 pub(super) const VIEW_MAGIC_V4: &[u8] = b"git2-view\0\x04";
+/// The versioned view header that records shallow boundary graft OIDs.
+pub(super) const VIEW_MAGIC_V5: &[u8] = b"git2-view\0\x05";
 
 /// The on-disk reference backend a repository uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,20 +347,24 @@ pub struct View {
     pub object_format: ObjectFormat,
     /// Reference backend the view was captured from; restoring across backends is refused.
     pub ref_storage: RefStorage,
+    /// Strictly ascending shallow graft commit IDs from `<common_dir>/shallow` (empty if unshallow).
+    pub shallow_oids: Vec<GitOid>,
 }
 
-/// Read a view header and return its object format, reference storage, and remaining body bytes.
+/// Read a view header and return its object format, reference storage, whether shallow
+/// grafts follow, and remaining body bytes.
 ///
 /// Format 2 records are SHA-1 only and carry no format byte. Format 3 records carry an explicit
 /// object-format byte so a SHA-1 record can never be reinterpreted as a SHA-256 view (or vice
 /// versa). Format 4 records add the reference backend; files-backed views keep using formats
-/// 2 and 3 so existing bytes are unchanged. Unknown versions are refused.
-fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, RefStorage, &[u8])> {
+/// 2 and 3 so existing bytes are unchanged. Format 5 records add shallow graft OIDs (always
+/// non-empty) across any object format and reference backend. Unknown versions are refused.
+fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, RefStorage, bool, &[u8])> {
     let mut input = bytes;
     let magic = take_exact(&mut input, 11)
         .ok_or_else(|| Error::CorruptRecovery("view header is truncated".to_owned()))?;
     if magic == VIEW_MAGIC {
-        return Ok((ObjectFormat::Sha1, RefStorage::Files, input));
+        return Ok((ObjectFormat::Sha1, RefStorage::Files, false, input));
     }
     if magic == VIEW_MAGIC_V4 {
         let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
@@ -368,7 +374,12 @@ fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, RefStorage, &[u8])> {
                 "non-canonical view header: files-backed views use versions 2 and 3".to_owned(),
             ));
         }
-        return Ok((format, storage, input));
+        return Ok((format, storage, false, input));
+    }
+    if magic == VIEW_MAGIC_V5 {
+        let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
+        let storage = RefStorage::from_code(take_byte(&mut input)?)?;
+        return Ok((format, storage, true, input));
     }
     if magic != VIEW_MAGIC_V3 {
         return Err(Error::CorruptRecovery("invalid view header".to_owned()));
@@ -379,7 +390,7 @@ fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, RefStorage, &[u8])> {
             "view header declares {format} with an incompatible record version"
         )));
     }
-    Ok((format, RefStorage::Files, input))
+    Ok((format, RefStorage::Files, false, input))
 }
 
 impl View {
@@ -392,20 +403,36 @@ impl View {
     /// # Errors
     ///
     /// Returns [`Error::CorruptRecovery`] if any field or the whole record exceeds the
-    /// encoded-size bounds, or if the retained-object map is not strictly sorted.
+    /// encoded-size bounds, or if the shallow or retained-object lists are not strictly sorted.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let size = self.encoded_size()?;
         let mut output = Vec::with_capacity(size);
-        match (self.ref_storage, self.object_format) {
-            (RefStorage::Files, ObjectFormat::Sha1) => output.extend_from_slice(VIEW_MAGIC),
-            (RefStorage::Files, ObjectFormat::Sha256) => {
-                output.extend_from_slice(VIEW_MAGIC_V3);
-                output.push(self.object_format.code());
+        if self.shallow_oids.is_empty() {
+            match (self.ref_storage, self.object_format) {
+                (RefStorage::Files, ObjectFormat::Sha1) => output.extend_from_slice(VIEW_MAGIC),
+                (RefStorage::Files, ObjectFormat::Sha256) => {
+                    output.extend_from_slice(VIEW_MAGIC_V3);
+                    output.push(self.object_format.code());
+                }
+                (RefStorage::Reftable, format) => {
+                    output.extend_from_slice(VIEW_MAGIC_V4);
+                    output.push(format.code());
+                    output.push(self.ref_storage.code());
+                }
             }
-            (RefStorage::Reftable, format) => {
-                output.extend_from_slice(VIEW_MAGIC_V4);
-                output.push(format.code());
-                output.push(self.ref_storage.code());
+        } else {
+            output.extend_from_slice(VIEW_MAGIC_V5);
+            output.push(self.object_format.code());
+            output.push(self.ref_storage.code());
+            write_count(&mut output, self.shallow_oids.len());
+            for oid in &self.shallow_oids {
+                if oid.format() != self.object_format {
+                    return Err(Error::CorruptRecovery(format!(
+                        "shallow object id {oid} format differs from view format {}",
+                        self.object_format
+                    )));
+                }
+                output.extend_from_slice(oid.as_slice());
             }
         }
         write_bytes(&mut output, self.head.as_ref());
@@ -452,8 +479,8 @@ impl View {
                 bytes.len()
             )));
         }
-        let (format, storage, mut input) = read_view_header(bytes)?;
-        Self::decode_body(&mut input, format, storage)
+        let (format, storage, has_shallow, mut input) = read_view_header(bytes)?;
+        Self::decode_body(&mut input, format, storage, has_shallow)
     }
 
     /// Decode a view and refuse a record whose object format differs from `expected`.
@@ -462,7 +489,7 @@ impl View {
     ///
     /// Returns [`Error::CorruptRecovery`] for malformed records or a cross-format mismatch.
     pub fn decode_for(bytes: &[u8], expected: ObjectFormat) -> Result<Self> {
-        let (format, _, _) = read_view_header(bytes)?;
+        let (format, _, _, _) = read_view_header(bytes)?;
         if format != expected {
             return Err(Error::CorruptRecovery(format!(
                 "view uses the {format} object format but the repository uses {expected}"
@@ -475,7 +502,13 @@ impl View {
         input: &mut &[u8],
         format: ObjectFormat,
         ref_storage: RefStorage,
+        has_shallow: bool,
     ) -> Result<Self> {
+        let shallow_oids = if has_shallow {
+            decode_shallow_oids(input, format)?
+        } else {
+            Vec::new()
+        };
         let head = read_bytes(input)?;
         let reference_count = read_count(input)?;
         check_count(
@@ -545,11 +578,26 @@ impl View {
             retained_objects,
             object_format: format,
             ref_storage,
+            shallow_oids,
         })
     }
 
     /// Compute the exact encoded size, checking every bound first.
     fn encoded_size(&self) -> Result<usize> {
+        for adjacent in self.shallow_oids.windows(2) {
+            if adjacent[0] >= adjacent[1] {
+                return Err(Error::CorruptRecovery(
+                    "shallow object ids must strictly increase".to_owned(),
+                ));
+            }
+        }
+        for oid in &self.shallow_oids {
+            if oid.is_zero() || oid.format() != self.object_format {
+                return Err(Error::CorruptRecovery(
+                    "shallow object id is invalid for view format".to_owned(),
+                ));
+            }
+        }
         for adjacent in self.retained_objects.windows(2) {
             if adjacent[0].oid >= adjacent[1].oid {
                 return Err(Error::CorruptRecovery(
@@ -557,7 +605,7 @@ impl View {
                 ));
             }
         }
-        check_view_size_for(
+        check_view_size_for_shallow(
             self.head.len(),
             &self.refs,
             self.index.is_some(),
@@ -565,12 +613,45 @@ impl View {
             self.retained_objects.len(),
             self.object_format,
             self.ref_storage,
+            self.shallow_oids.len(),
         )
     }
 }
 
-/// Check view bounds with an explicit Git object format and reference backend.
-pub(crate) fn check_view_size_for(
+fn decode_shallow_oids(input: &mut &[u8], format: ObjectFormat) -> Result<Vec<GitOid>> {
+    let shallow_count = read_count(input)?;
+    if shallow_count == 0 {
+        return Err(Error::CorruptRecovery(
+            "non-canonical v5 view has zero shallow OIDs".to_owned(),
+        ));
+    }
+    check_count(shallow_count, format.raw_len(), input.len(), "shallow OID")?;
+    let mut oids = Vec::with_capacity(shallow_count);
+    let mut previous: Option<GitOid> = None;
+    for _ in 0..shallow_count {
+        let oid = GitOid::from_raw(
+            read_fixed_bytes(input, format.raw_len(), "shallow object id")?,
+            format,
+        )?;
+        if oid.is_zero() {
+            return Err(Error::CorruptRecovery(
+                "shallow object id cannot be zero".to_owned(),
+            ));
+        }
+        if previous.is_some_and(|value| value >= oid) {
+            return Err(Error::CorruptRecovery(
+                "shallow object ids must strictly increase".to_owned(),
+            ));
+        }
+        previous = Some(oid);
+        oids.push(oid);
+    }
+    Ok(oids)
+}
+
+/// Check view bounds including optional shallow graft OIDs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_view_size_for_shallow(
     head_len: usize,
     refs: &[(BString, BString)],
     has_index: bool,
@@ -578,13 +659,24 @@ pub(crate) fn check_view_size_for(
     retained_count: usize,
     format: ObjectFormat,
     ref_storage: RefStorage,
+    shallow_count: usize,
 ) -> Result<usize> {
     let retained_bytes = SHA1_OID_LEN + DIGEST_LEN + (format.raw_len() - SHA1_OID_LEN);
-    // Reftable views use the v4 header (object-format plus reference-storage bytes); files
-    // views keep the v2/v3 headers byte-for-byte.
-    let header_len = match ref_storage {
-        RefStorage::Files => VIEW_MAGIC.len() + usize::from(format == ObjectFormat::Sha256),
-        RefStorage::Reftable => VIEW_MAGIC.len() + 2,
+    // Reftable views use the v4 header (object-format plus reference-storage bytes); shallow
+    // views use the v5 header plus shallow count and OIDs; files non-shallow views keep v2/v3.
+    let header_len = if shallow_count > 0 {
+        let shallow_bytes = shallow_count
+            .checked_mul(format.raw_len())
+            .and_then(|bytes| bytes.checked_add(size_of::<u64>()))
+            .ok_or_else(|| {
+                Error::CorruptRecovery("shallow object list exceeds the encodable size".to_owned())
+            })?;
+        VIEW_MAGIC.len() + 2 + shallow_bytes
+    } else {
+        match ref_storage {
+            RefStorage::Files => VIEW_MAGIC.len() + usize::from(format == ObjectFormat::Sha256),
+            RefStorage::Reftable => VIEW_MAGIC.len() + 2,
+        }
     };
     check_view_size_impl(
         head_len,

@@ -14,9 +14,7 @@ use gix::index::entry::Flags;
 
 use crate::paths::{CheckedRoot, checked_split};
 use crate::pathspec::Pathspec;
-use crate::recovery::{
-    ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View, check_view_size_for,
-};
+use crate::recovery::{ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View};
 use crate::repository::LocalRepository;
 use crate::restore::{
     self, MAX_SYMLINK_TARGET_BYTES, at_or_under, decode_view_index_readonly,
@@ -222,7 +220,7 @@ fn prepare(
     }
 
     let files: Vec<FileRecord> = target_files.into_values().collect();
-    check_view_size_for(
+    crate::recovery::check_view_size_for_shallow(
         live_view.head.len(),
         &live_view.refs,
         live_view.index.is_some(),
@@ -230,6 +228,7 @@ fn prepare(
         live_view.retained_objects.len(),
         repo.object_format(),
         live_view.ref_storage,
+        live_view.shallow_oids.len(),
     )?;
 
     let view = View {
@@ -240,6 +239,7 @@ fn prepare(
         retained_objects: live_view.retained_objects,
         object_format: repo.object_format(),
         ref_storage: live_view.ref_storage,
+        shallow_oids: live_view.shallow_oids,
     };
     Ok(PreparedViewPath {
         live_view_id,

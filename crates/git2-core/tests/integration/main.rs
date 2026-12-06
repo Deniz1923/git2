@@ -73,6 +73,8 @@ mod scan_concurrency;
 #[cfg(unix)]
 mod sha256;
 #[cfg(unix)]
+mod shallow;
+#[cfg(unix)]
 mod signing;
 #[cfg(unix)]
 mod sparse_index;

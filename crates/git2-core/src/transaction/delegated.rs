@@ -699,6 +699,7 @@ pub(super) fn rollback_delegated(
         index: None,
         files: Vec::new(),
         retained_objects: Vec::new(),
+        shallow_oids: Vec::new(),
     };
     let mut metadata_actions = Vec::new();
     crate::restore::append_metadata_actions(

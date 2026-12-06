@@ -452,6 +452,7 @@ fn build_plan(
             retained_objects: live_view.retained_objects.clone(),
             object_format: live_view.object_format,
             ref_storage: live_view.ref_storage,
+            shallow_oids: live_view.shallow_oids.clone(),
         };
         ContentId::for_bytes(&view.encode()?)
     };

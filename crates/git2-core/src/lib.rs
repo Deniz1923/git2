@@ -100,6 +100,8 @@ pub mod retention;
 #[cfg(unix)]
 pub mod rm;
 #[cfg(unix)]
+pub mod shallow;
+#[cfg(unix)]
 pub mod show;
 #[cfg(unix)]
 pub mod sidecar;

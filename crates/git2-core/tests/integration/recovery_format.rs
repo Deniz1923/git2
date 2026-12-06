@@ -31,6 +31,7 @@ fn sample_view() -> View {
         object_format: ObjectFormat::Sha1,
         ref_storage: git2_core::recovery::RefStorage::Files,
         retained_objects: Vec::new(),
+        shallow_oids: Vec::new(),
     }
 }
 

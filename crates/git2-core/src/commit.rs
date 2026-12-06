@@ -1310,6 +1310,7 @@ pub(crate) fn persist_commit_view(
         retained_objects,
         object_format: objects.object_format(),
         ref_storage: live_view.ref_storage,
+        shallow_oids: live_view.shallow_oids.clone(),
     };
     store.put_view(&view)
 }

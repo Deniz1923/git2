@@ -79,6 +79,7 @@ fn view_for(content: ContentId, retained: Option<(GitOid, ContentId)>) -> View {
         retained_objects: retained
             .map(|(oid, content)| vec![RetainedObject { oid, content }])
             .unwrap_or_default(),
+        shallow_oids: Vec::new(),
     }
 }
 

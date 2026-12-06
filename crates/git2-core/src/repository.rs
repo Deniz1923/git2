@@ -695,6 +695,7 @@ impl LocalRepository {
             retained_objects: Vec::new(),
             object_format: self.format,
             ref_storage: self.ref_storage,
+            shallow_oids: Vec::new(),
         })
     }
 
@@ -2029,6 +2030,7 @@ fn build_candidate_view(
         retained_objects,
         object_format: draft.format,
         ref_storage: draft.ref_storage,
+        shallow_oids: Vec::new(),
     };
     (view, file_count, content_bytes)
 }
@@ -2065,6 +2067,7 @@ fn draft_to_view(
         retained_objects,
         object_format: draft.format,
         ref_storage: draft.ref_storage,
+        shallow_oids: Vec::new(),
     };
     Ok((view, file_count, content_bytes))
 }
