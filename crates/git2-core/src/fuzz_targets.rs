@@ -170,3 +170,11 @@ pub fn fuzz_cas_pack_and_recipe(data: &[u8]) {
     #[cfg(not(unix))]
     let _ = data;
 }
+
+/// Fuzz target 13: exercise Git delta round-trip and `.pack` header/varint decoders.
+pub fn fuzz_git_pack_writer(data: &[u8]) {
+    #[cfg(unix)]
+    crate::repack::fuzz_pack_writer_inputs(data);
+    #[cfg(not(unix))]
+    let _ = data;
+}

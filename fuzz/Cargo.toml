@@ -101,3 +101,10 @@ path = "fuzz_targets/fuzz_cas_pack_and_recipe.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_git_pack_writer"
+path = "fuzz_targets/fuzz_git_pack_writer.rs"
+test = false
+doc = false
+bench = false

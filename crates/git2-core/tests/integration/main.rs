@@ -57,6 +57,8 @@ mod recovery_ux;
 #[cfg(unix)]
 mod reflog;
 #[cfg(unix)]
+mod repack_maintenance;
+#[cfg(unix)]
 mod reftable;
 #[cfg(unix)]
 mod reftable_review;

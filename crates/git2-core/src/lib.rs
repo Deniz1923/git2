@@ -100,6 +100,8 @@ pub(crate) mod refs;
 #[cfg(unix)]
 pub mod remote;
 #[cfg(unix)]
+pub mod repack;
+#[cfg(unix)]
 pub mod repository;
 #[cfg(unix)]
 pub mod reset;
