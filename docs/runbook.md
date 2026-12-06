@@ -9,13 +9,13 @@
 
 Before any mutation, `git2` validates supported repository invariants and **refuses before touching Git state or creating pending records** when it sees:
 
-- bare repositories, symlinked or unrecognized `.git` entries, shallow clones, partial/promisor clones, alternate object stores, or mixed-hash repositories (`extensions.compatObjectFormat`);
+- bare repositories, symlinked or unrecognized `.git` entries, partial/promisor clones, alternate object stores, or mixed-hash repositories (`extensions.compatObjectFormat`);
 - split indexes, non-cone sparse indexes, resolve-undo (`REUC`) index extensions, unresolved merge conflicts, or in-progress `MERGE_HEAD` / `rebase-*` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `sequencer`. A `BISECT_*` session is supported: `git2 bisect` snapshots it and native commands keep running;
 - a branch checked out in another worktree that the planned mutation would move or delete;
 - nested or uninitialized submodules under the worktree; index/tree gitlinks themselves are supported as opaque pinned pointers, and sparse checkouts with a regular index work in cone and non-cone mode. `git2 submodule add`/`update` additionally refuse an existing worktree target or module directory (`--force` reuses the module directory), `ext::` URLs, and dirty targeted submodules before running Git;
-- active external `filter=` clean/smudge/process drivers (`git2 add`, `git2 reset --hard`) or non-UTF-8 `working-tree-encoding`;
+- repository-local external `filter=` clean/smudge/process drivers under default `git2.runFilters = auto` (pass `--run-filters` or set `git2.runFilters = true`), or non-UTF-8 `working-tree-encoding`;
 - active executable commit hooks **unless** you opt in with `git2.runHooks = true` / `--run-hooks`, or pass `--no-verify` to skip them; unsupported signing formats (`gpg.format=x509`, literal SSH `key::` keys), a non-UTF-8 `i18n.commitEncoding`, or `INTENT_TO_ADD` (`git add -N`) index entries during `git2 commit` / annotated `git2 tag -a`;
-- pre-existing foreign `.git/*.lock` files (`index.lock`, `HEAD.lock`, `packed-refs.lock`, or target ref `.lock`);
+- pre-existing foreign `.git/*.lock` files (`index.lock`, `HEAD.lock`, `packed-refs.lock`, `shallow.lock`, or target ref `.lock`);
 - nested repositories, special files, and over-limit files during `git2 clean` (refused wholesale rather than skipped);
 - legacy format `1`, `2`, or `3` `.git/git2/` recovery stores (which are left untouched on disk), and any non-empty `pending/` during `git2 gc`.
 

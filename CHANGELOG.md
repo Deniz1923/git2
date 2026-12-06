@@ -6,6 +6,7 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Added
 
+- Milestone 27 (`v0.7`): shallow clone support (`View` v5 `git2-view\0\x05`, graft-bounded retention, shared `shallow`/`shallow.lock`, `Action::WriteShallow` tag 14, `ShallowRetention.tla`) and `git2.runFilters` trust-policy external `clean`/`smudge`/`process` filter execution including Git LFS `pkt-line` v2 (`--run-filters` / `--no-filters`, `fuzz_shallow_and_filter_pktline`), while keeping `restore --view`/`undo`/`redo` raw-byte offline.
 - Two-crate `git2-core` and `git2-cli` workspace.
 - Byte-safe SHA-1 object identifiers and canonical object hashing.
 - Loose-object verified reads and atomic writes.

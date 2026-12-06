@@ -36,8 +36,8 @@ use git2_core::view_inspect::{self, ViewDiffOptions, ViewRenderOptions};
 use super::recovery::{run_restore, run_restore_source_only};
 use super::{CliHandledError, ensure_no_pending, ensure_no_pending_read_only};
 use crate::cli::{
-    BranchArgs, CheckoutArgs, DiffCliArgs, HookCliFlags, RenameThreshold, RestoreArgs, StashArgs,
-    StashCommand, SwitchArgs, TagArgs,
+    BranchArgs, CheckoutArgs, DiffCliArgs, FilterCliFlags, HookCliFlags, RenameThreshold,
+    RestoreArgs, StashArgs, StashCommand, SwitchArgs, TagArgs,
 };
 use crate::failpoints::test_failpoint_hook;
 use crate::json_out;
@@ -230,12 +230,13 @@ fn status_renames_enabled(repository: &git2_core::repository::ReadOnlyRepository
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(crate) fn run_diff(
     staged: bool,
     view: Option<&str>,
     format: &DiffCliArgs,
     json: bool,
+    filters: FilterCliFlags,
     args: &[OsString],
     paths: &[OsString],
 ) -> anyhow::Result<()> {
@@ -307,8 +308,9 @@ pub(crate) fn run_diff(
             .write_all(&output)
             .context("could not write diff to standard output");
     }
-    let repository = LocalRepository::discover_read_only(".")
+    let mut repository = LocalRepository::discover_read_only(".")
         .context("could not open this supported Git repository")?;
+    repository.set_filter_policy(filters.policy_override());
     let (commits, paths) = repository
         .resolve_diff_args(&cwd, args, paths, separator)
         .context("could not resolve diff arguments")?;
@@ -484,7 +486,13 @@ pub(crate) fn run_show(
 }
 
 #[cfg(unix)]
-pub(crate) fn run_reset(soft: bool, _mixed: bool, hard: bool, commit: &str) -> anyhow::Result<()> {
+pub(crate) fn run_reset(
+    soft: bool,
+    _mixed: bool,
+    hard: bool,
+    commit: &str,
+    filters: FilterCliFlags,
+) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let mode = if soft {
         ResetMode::Soft
@@ -493,8 +501,9 @@ pub(crate) fn run_reset(soft: bool, _mixed: bool, hard: bool, commit: &str) -> a
     } else {
         ResetMode::Mixed
     };
-    let repository =
+    let mut repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    repository.set_filter_policy(filters.policy_override());
     let outcome = run_reset_apply(&repository, mode, commit)
         .with_context(|| format!("could not reset ({}) to {commit}", mode.as_str()))?;
     println!(
@@ -508,13 +517,19 @@ pub(crate) fn run_reset(soft: bool, _mixed: bool, hard: bool, commit: &str) -> a
 }
 
 #[cfg(unix)]
-pub(crate) fn run_add(all: bool, patch: bool, paths: &[OsString]) -> anyhow::Result<()> {
+pub(crate) fn run_add(
+    all: bool,
+    patch: bool,
+    filters: FilterCliFlags,
+    paths: &[OsString],
+) -> anyhow::Result<()> {
     if patch {
         ensure_no_pending()?;
         let cwd =
             std::env::current_dir().context("could not determine current working directory")?;
-        let repository = LocalRepository::discover(".")
+        let mut repository = LocalRepository::discover(".")
             .context("could not open this supported Git repository")?;
+        repository.set_filter_policy(filters.policy_override());
         return run_add_patch(&repository, &cwd, paths);
     }
     ensure_no_pending_read_only()?;
@@ -526,8 +541,9 @@ pub(crate) fn run_add(all: bool, patch: bool, paths: &[OsString]) -> anyhow::Res
     }
     ensure_no_pending()?;
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
-    let repository =
+    let mut repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    repository.set_filter_policy(filters.policy_override());
     let outcome =
         run_add_apply(&repository, &cwd, all, paths).context("could not stage changes")?;
     println!(
@@ -669,7 +685,7 @@ pub(crate) fn patch_palette(repository: &LocalRepository) -> Option<git2_core::c
 }
 
 #[cfg(unix)]
-#[allow(clippy::fn_params_excessive_bools)]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 pub(crate) fn run_rm(
     recursive: bool,
     force: bool,
@@ -677,6 +693,7 @@ pub(crate) fn run_rm(
     dry_run: bool,
     quiet: bool,
     ignore_unmatch: bool,
+    filters: FilterCliFlags,
     paths: &[OsString],
 ) -> anyhow::Result<()> {
     ensure_no_pending_read_only()?;
@@ -697,8 +714,9 @@ pub(crate) fn run_rm(
     }
     ensure_no_pending()?;
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
-    let repository =
+    let mut repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    repository.set_filter_policy(filters.policy_override());
     let options = RmOptions {
         recursive,
         force,
@@ -926,8 +944,9 @@ fn write_renaming_line(out: &mut impl Write, moved: &git2_core::mv::MvMove) -> s
 #[cfg(unix)]
 pub(crate) fn run_stash(args: StashArgs) -> anyhow::Result<()> {
     ensure_no_pending()?;
-    let repository =
+    let mut repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    repository.set_filter_policy(args.filters.policy_override());
     match args.command {
         None | Some(StashCommand::Push { .. }) => {
             let (include_untracked, message) = match &args.command {
@@ -1719,8 +1738,9 @@ pub(crate) fn run_switch(args: SwitchArgs) -> anyhow::Result<()> {
         SwitchTarget::Branch(name)
     };
 
-    let repository =
+    let mut repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    repository.set_filter_policy(args.filters.policy_override());
     let options = HookOptions::resolve(&repository, args.run_hooks, false)
         .context("could not resolve hook policy")?;
     let outcome = run_switch_apply(&repository, &target, options).context("could not switch")?;
@@ -1767,13 +1787,37 @@ pub(crate) fn run_checkout(args: &CheckoutArgs) -> anyhow::Result<()> {
     let mut tokens = args.args.clone();
     let Some((split, separator_was_parsed)) = checkout_separator(&tokens) else {
         strip_quiet(&mut tokens);
-        return run_checkout_arguments(&tokens);
+        let filters = extract_checkout_filters(&mut tokens)?;
+        return run_checkout_arguments(&tokens, filters);
     };
     if separator_was_parsed && tokens.get(split).is_some_and(|token| token == "--") {
         tokens.remove(split);
     }
     let paths = tokens.split_off(split);
-    forward_checkout_paths(&tokens, &paths)
+    let filters = extract_checkout_filters(&mut tokens)?;
+    forward_checkout_paths(&tokens, &paths, filters)
+}
+
+#[cfg(unix)]
+fn extract_checkout_filters(tokens: &mut Vec<OsString>) -> anyhow::Result<FilterCliFlags> {
+    let mut flags = FilterCliFlags::default();
+    tokens.retain(|token| {
+        if token == OsStr::new("--run-filters") {
+            flags.run_filters = true;
+            false
+        } else if token == OsStr::new("--no-filters") {
+            flags.no_filters = true;
+            false
+        } else {
+            true
+        }
+    });
+    if flags.run_filters && flags.no_filters {
+        return Err(checkout_refusal(
+            "cannot combine `--run-filters` with `--no-filters`",
+        ));
+    }
+    Ok(flags)
 }
 
 /// Locate the `--` barrier in the argument list clap produced and in the raw process arguments.
@@ -1796,7 +1840,11 @@ fn checkout_separator(tokens: &[OsString]) -> Option<(usize, bool)> {
 }
 
 #[cfg(unix)]
-fn forward_checkout_paths(head: &[OsString], paths: &[OsString]) -> anyhow::Result<()> {
+fn forward_checkout_paths(
+    head: &[OsString],
+    paths: &[OsString],
+    filters: FilterCliFlags,
+) -> anyhow::Result<()> {
     if paths.is_empty() {
         return Err(checkout_refusal(
             "usage: git2 checkout [<tree-ish>] -- <pathspec>... (nothing specified)",
@@ -1813,6 +1861,7 @@ fn forward_checkout_paths(head: &[OsString], paths: &[OsString]) -> anyhow::Resu
             source: None,
             dry_run: false,
             json: false,
+            filters,
             paths: paths.to_vec(),
         }),
         [source] => {
@@ -1832,6 +1881,7 @@ fn forward_checkout_paths(head: &[OsString], paths: &[OsString]) -> anyhow::Resu
                 source: Some(source.to_owned()),
                 dry_run: false,
                 json: false,
+                filters,
                 paths: paths.to_vec(),
             })
         }
@@ -1843,14 +1893,14 @@ fn forward_checkout_paths(head: &[OsString], paths: &[OsString]) -> anyhow::Resu
 
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
-fn run_checkout_arguments(tokens: &[OsString]) -> anyhow::Result<()> {
+fn run_checkout_arguments(tokens: &[OsString], filters: FilterCliFlags) -> anyhow::Result<()> {
     if tokens.is_empty() {
         return Err(checkout_refusal(
             "usage: git2 checkout (<branch> | - | <commit-ish> | -b <new> [<start>] | -B <new> [<start>] | --detach [<commit>] | [<tree-ish>] -- <path>...)",
         ));
     }
     if tokens.len() == 1 && tokens[0] == OsStr::new("-") {
-        return checkout_previous();
+        return checkout_previous(filters);
     }
 
     let mut create: Option<(String, bool)> = None;
@@ -1920,6 +1970,7 @@ fn run_checkout_arguments(tokens: &[OsString]) -> anyhow::Result<()> {
         };
         return run_switch(SwitchArgs {
             run_hooks: false,
+            filters,
             create,
             force_create,
             detach: false,
@@ -1944,6 +1995,7 @@ fn run_checkout_arguments(tokens: &[OsString]) -> anyhow::Result<()> {
             .transpose()?;
         return run_switch(SwitchArgs {
             run_hooks: false,
+            filters,
             create: None,
             force_create: None,
             detach: true,
@@ -1951,7 +2003,7 @@ fn run_checkout_arguments(tokens: &[OsString]) -> anyhow::Result<()> {
         });
     }
     match positional.as_slice() {
-        [target] => checkout_single(target),
+        [target] => checkout_single(target, filters),
         [] => Err(checkout_refusal(
             "usage: git2 checkout (<branch> | <commit-ish> | [<tree-ish>] -- <path>...)",
         )),
@@ -1962,7 +2014,7 @@ fn run_checkout_arguments(tokens: &[OsString]) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
+fn checkout_single(target: &OsStr, filters: FilterCliFlags) -> anyhow::Result<()> {
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
@@ -1998,6 +2050,7 @@ fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
     if branch {
         return run_switch(SwitchArgs {
             run_hooks: false,
+            filters,
             create: None,
             force_create: None,
             detach: false,
@@ -2012,6 +2065,7 @@ fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
     {
         return run_switch(SwitchArgs {
             run_hooks: false,
+            filters,
             create: None,
             force_create: None,
             detach: false,
@@ -2025,6 +2079,7 @@ fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
     {
         return run_switch(SwitchArgs {
             run_hooks: false,
+            filters,
             create: None,
             force_create: None,
             detach: false,
@@ -2050,6 +2105,7 @@ fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
 
     run_switch(SwitchArgs {
         run_hooks: false,
+        filters,
         create: None,
         force_create: None,
         detach: true,
@@ -2058,7 +2114,7 @@ fn checkout_single(target: &OsStr) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-fn checkout_previous() -> anyhow::Result<()> {
+fn checkout_previous(filters: FilterCliFlags) -> anyhow::Result<()> {
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     match checkout_core::previous_branch_name(&repository)
@@ -2067,6 +2123,7 @@ fn checkout_previous() -> anyhow::Result<()> {
         Some(name) if checkout_core::local_branch_exists(&repository, &name)? => {
             run_switch(SwitchArgs {
                 run_hooks: false,
+                filters,
                 create: None,
                 force_create: None,
                 detach: false,
@@ -2075,6 +2132,7 @@ fn checkout_previous() -> anyhow::Result<()> {
         }
         _ => run_switch(SwitchArgs {
             run_hooks: false,
+            filters,
             create: None,
             force_create: None,
             detach: true,

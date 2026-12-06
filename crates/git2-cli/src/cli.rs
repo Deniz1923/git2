@@ -14,6 +14,31 @@ pub(crate) struct HookCliFlags {
     pub(crate) no_verify: bool,
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Default, Args)]
+pub(crate) struct FilterCliFlags {
+    /// Allow repository-local external clean/smudge/process filters for this command.
+    #[arg(long = "run-filters", conflicts_with = "no_filters")]
+    pub(crate) run_filters: bool,
+
+    /// Disable external clean/smudge/process filters (skips optional, refuses required).
+    #[arg(long = "no-filters", conflicts_with = "run_filters")]
+    pub(crate) no_filters: bool,
+}
+
+#[cfg(unix)]
+impl FilterCliFlags {
+    pub(crate) const fn policy_override(self) -> Option<git2_core::filter::FilterPolicy> {
+        if self.run_filters {
+            Some(git2_core::filter::FilterPolicy::AllowAll)
+        } else if self.no_filters {
+            Some(git2_core::filter::FilterPolicy::DenyAll)
+        } else {
+            None
+        }
+    }
+}
+
 /// A learning-first Git-compatible client with local recovery.
 #[derive(Parser)]
 #[command(name = "git2", version, about)]
@@ -667,6 +692,9 @@ pub(crate) enum Command {
         #[arg(short = 'p', long)]
         patch: bool,
 
+        #[command(flatten)]
+        filters: FilterCliFlags,
+
         /// Git pathspecs relative to the current directory (use `--` for leading `-`).
         #[arg(value_name = "PATHSPEC")]
         paths: Vec<OsString>,
@@ -698,6 +726,9 @@ pub(crate) enum Command {
         /// Succeed even when a pathspec matches no tracked path.
         #[arg(long)]
         ignore_unmatch: bool,
+
+        #[command(flatten)]
+        filters: FilterCliFlags,
 
         /// Git pathspecs relative to the current directory (use `--` for leading `-`).
         #[arg(value_name = "PATHSPEC")]
@@ -852,6 +883,9 @@ pub(crate) enum Command {
         /// Commit target (`HEAD`, local branch, full commit ID, and optional `~N`).
         #[arg(default_value = "HEAD")]
         commit: String,
+
+        #[command(flatten)]
+        filters: FilterCliFlags,
     },
 
     /// Undo the latest eligible completed git2 mutation (or undo an undo to redo).
@@ -1058,6 +1092,9 @@ pub(crate) enum Command {
         /// Emit versioned RFC 8259 JSON diffstat (`--stat` is required).
         #[arg(long, requires = "stat")]
         json: bool,
+
+        #[command(flatten)]
+        filters: FilterCliFlags,
 
         /// Commit revisions, target view, or pathspecs; disambiguation applies without `--`.
         #[arg(value_name = "ARG")]
@@ -1398,6 +1435,9 @@ pub(crate) struct StashArgs {
     #[arg(short = 'm', long = "message", value_name = "MESSAGE")]
     pub(crate) message: Option<String>,
 
+    #[command(flatten)]
+    pub(crate) filters: FilterCliFlags,
+
     #[command(subcommand)]
     pub(crate) command: Option<StashCommand>,
 }
@@ -1679,6 +1719,9 @@ pub(crate) struct RestoreArgs {
     #[arg(long)]
     pub(crate) json: bool,
 
+    #[command(flatten)]
+    pub(crate) filters: FilterCliFlags,
+
     /// Git pathspecs relative to the current directory (use `--` for leading `-`).
     #[arg(value_name = "PATHSPEC")]
     pub(crate) paths: Vec<OsString>,
@@ -1690,6 +1733,9 @@ pub(crate) struct SwitchArgs {
     /// Run opt-in client hooks such as `post-checkout` (also enabled by `git2.runHooks = true`).
     #[arg(long)]
     pub(crate) run_hooks: bool,
+
+    #[command(flatten)]
+    pub(crate) filters: FilterCliFlags,
 
     /// Create a new branch at `<start-point>` (or `HEAD`) and switch to it.
     #[arg(short = 'c', long, value_name = "NEW_BRANCH", conflicts_with_all = ["force_create", "detach"])]

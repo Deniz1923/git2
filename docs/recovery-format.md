@@ -186,7 +186,7 @@ Every SHA-1 view starts with these 11 bytes:
  g  i  t  2  -  v  i  e  w NUL v2
 ```
 
-In source notation the magic is `b"git2-view\0\x02"`. SHA-256 views instead start with the 11 bytes `b"git2-view\0\x03"` (v3) followed by one format byte `0x02` (`0x01` = SHA-1, `0x02` = SHA-256; only `0x02` is valid for v3). The rest of the v3 body is identical to v2 except that each retained Git object ID is 32 bytes instead of 20. A view of a reftable repository starts with `b"git2-view\0\x04"` (v4) followed by the format byte and one ref-storage byte (`0x00` = files, `0x01` = reftable); its body is the v2/v3 body with oids of the declared width. Its refs are files-shaped records synthesized from the reftable stack (no `packed-refs` record). Files-backend views keep v2/v3 byte-for-byte. Readers accept v2, v3, and v4, refuse unknown versions and an incompatible format byte, and refuse a view whose format differs from the repository's. A v3 view bound to SHA-1 or a v2 view bound to SHA-256 is corruption (`corrupt git2 recovery data: view uses the <format> object format but the repository uses <expected>`).
+In source notation the magic is `b"git2-view\0\x02"`. SHA-256 views instead start with the 11 bytes `b"git2-view\0\x03"` (v3) followed by one format byte `0x02` (`0x01` = SHA-1, `0x02` = SHA-256; only `0x02` is valid for v3). The rest of the v3 body is identical to v2 except that each retained Git object ID is 32 bytes instead of 20. A view of a reftable repository starts with `b"git2-view\0\x04"` (v4) followed by the format byte and one ref-storage byte (`0x00` = files, `0x01` = reftable); its body is the v2/v3 body with oids of the declared width. Its refs are files-shaped records synthesized from the reftable stack (no `packed-refs` record). Shallow repositories with a non-empty `<common_dir>/shallow` boundary list use `b"git2-view\0\x05"` (v5), carrying the same header byte layout as v4 (`object_format` + `ref_storage`) plus `shallow_count: u64` and strictly increasing `shallow_oids[shallow_count]` at the end of the body. Unshallow files-backend views keep v2/v3 byte-for-byte (and unshallow reftable views keep v4 byte-for-byte). Readers accept v2, v3, v4, and v5, refuse unknown versions and an incompatible format byte, and refuse a view whose format differs from the repository's. A v3 view bound to SHA-1 or a v2 view bound to SHA-256 is corruption (`corrupt git2 recovery data: view uses the <format> object format but the repository uses <expected>`).
 
 ### Layout
 
@@ -206,8 +206,10 @@ files[file_count]:
   content_id:           32 bytes
 retained_object_count:   u64
 retained_objects[retained_object_count]:
-  oid:                   20 bytes (SHA-1 v2) or 32 bytes (SHA-256 v3), raw Git OID
+  oid:                   20 bytes (SHA-1) or 32 bytes (SHA-256), raw Git OID
   content_id:            32 bytes
+shallow_count:           u64, only when magic is v5 (\x05)
+shallow_oids[shallow_count]:  20 or 32 bytes each, strictly increasing raw Git OIDs
 end of record
 ```
 
@@ -242,7 +244,7 @@ Roots are derived from the *saved* metadata only, not from live refs:
 - valid cache-tree entries (`TREE` extensions that carry an entry count);
 - every new OID (the second field) of each entry in the captured `logs/refs/stash` reflog.
 
-Traversal follows tag → target, commit → tree and parents, and tree → subtrees and blobs. Gitlink (`160000`) index and tree entries are opaque: they pin a commit ID but retain no object and are never followed into the submodule's object store. The view maps each Git object ID (20-byte SHA-1 in v2, 32-byte SHA-256 in v3) to the SHA-256 CAS ID of its canonical bytes. A missing required object, a kind mismatch, or an over-limit object refuses the capture before the new view is published. Indexes with resolve-undo (`REUC`) records are refused. Each retained object payload is bounded to 128 MiB, the map to 1,000,000 distinct Git objects, packed delta chains to depth 64 with a 128 MiB aggregate inflated-instruction budget, and the encoded whole view to 64 MiB. Retention reads only local loose and indexed pack files without applying replacement refs. It does not write public refs or objects, and it does not touch Git's index or worktree. A failed capture may leave unreferenced private CAS data (or an incomplete store on first adoption), but it does not select a partial view.
+- Traversal follows tag → target, commit → tree and (when the commit is not in `shallow_oids`) parents, and tree → subtrees and blobs. Shallow graft commits themselves, their root trees, and reachable non-graft ancestors are required; missing ancestors strictly behind shallow grafts are expected and ignored. Gitlink (`160000`) index and tree entries are opaque: they pin a commit ID but retain no object and are never followed into the submodule's object store. The view maps each Git object ID (20-byte SHA-1 in v2, 32-byte SHA-256 in v3) to the SHA-256 CAS ID of its canonical bytes. A missing required object, a kind mismatch, or an over-limit object refuses the capture before the new view is published. Indexes with resolve-undo (`REUC`) records are refused. Each retained object payload is bounded to 128 MiB, the map to 1,000,000 distinct Git objects, packed delta chains to depth 64 with a 128 MiB aggregate inflated-instruction budget, and the encoded whole view to 64 MiB. Retention reads only local loose and indexed pack files without applying replacement refs. It does not write public refs or objects, and it does not touch Git's index or worktree. A failed capture may leave unreferenced private CAS data (or an incomplete store on first adoption), but it does not select a partial view.
 
 ### Captured absence
 
@@ -392,7 +394,7 @@ Without a keep flag, only unreachable records are deleted and no horizon is writ
 
 The transaction layer (`crates/git2-core/src/transaction.rs`) drives two pending-state formats under `.git/git2/pending/`:
 
-- a constrained 4-phase state machine (`Prepared -> Applying -> Finalizing -> Committed`) over 13 fixed primitive checked actions (`pending/active` + `pending/plan`) for local mutations;
+- a constrained 4-phase state machine (`Prepared -> Applying -> Finalizing -> Committed`) over 14 fixed primitive checked actions (`pending/active` + `pending/plan`) for local mutations;
 - a delegated subprocess journal (`PendingPhase::Delegated = 5`, `pending/delegated`) for `git`-delegated network, remote-tracking, history, patch, worktree, submodule, and bisect mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`, `merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `apply`, `am`, `worktree add/remove/prune`, `submodule add`/`update`, `bisect`).
 
 Version map for the three record kinds:
@@ -460,6 +462,7 @@ Action tags:
 | `11` | `WriteHead` | `expected_before: bytes`, `target: bytes` |
 | `12` | `AppendReflog` | `path: bytes`, `line: bytes`, `move_marker: u8` (`0`=none, `1`=source follows), `move_source: bytes` only when marker = `1` |
 | `13` | `RemoveReflog` | `path: bytes` |
+| `14` | `WriteShallow` | `expected_before: u8 marker + optional bytes`, `target: u8 marker + optional bytes` |
 
 Every `mode` holds exact Unix permission bits (`0..=0o7777`), or `0xffffffff` when the default mode applies. It is a write hint used by `mv`, not part of an entry's identity. Plans written with the earlier `\x01`/`\x02` headers are refused.
 
@@ -523,7 +526,7 @@ Delegated recovery and rollback behavior:
 ### Lock ownership, temp debris, and recovery procedure
 
 1. **Pre-write durability:** The runner acquires `.git/git2/lock`, checks for any active pending record (`pending/active` or `pending/delegated`), verifies `expected_head`, captures live state (publishing `external-git` if live state matches `before_view` and differs from `current_view`), writes `pending/plan`, and writes `pending/active` (`Prepared`) before touching any Git or worktree entry.
-2. **Staged-inode Git lock attribution:** Lock-based Git metadata actions (`WriteIndex`, `RemoveIndex`, `WriteRef`, `RemoveRef`, `WritePackedRefs`, `WriteHead`) first create `pending/stage_<16hex>_<index>` (`O_CREAT | O_EXCL`), record its `(st_dev, st_ino)` in `pending/active` (`Applying`), and then hard-link (`linkat`, never replacing) to `<target>.lock`. On collision (`EEXIST`) or during recovery/rollback, git2 verifies `(st_dev, st_ino)` matches `pending/active`; any unknown lock is refused byte-for-byte untouched.
+2. **Staged-inode Git lock attribution:** Lock-based Git metadata actions (`WriteIndex`, `RemoveIndex`, `WriteRef`, `RemoveRef`, `WritePackedRefs`, `WriteHead`, `WriteShallow`) first create `pending/stage_<16hex>_<index>` (`O_CREAT | O_EXCL`), record its `(st_dev, st_ino)` in `pending/active` (`Applying`), and then hard-link (`linkat`, never replacing) to `<target>.lock`. On collision (`EEXIST`) or during recovery/rollback, git2 verifies `(st_dev, st_ino)` matches `pending/active`; any unknown lock is refused byte-for-byte untouched.
 3. **Worktree temp debris:** Checked atomic worktree entry writes create `.git2-tmp-<16hex>-<index>` in the target's validated parent directory (`O_NOFOLLOW`, `fsync` + `renameat` + parent `fsync`). Recovery and rollback unlink any leftover `.git2-tmp-*` sibling before proceeding.
 4. **Idempotent reconciliation (`recover`) and rollback (`rollback`):**
    - Neither `pending/active` nor `pending/delegated`: clean up any orphan `pending/plan` or `stage_*` debris and return `Clean`.

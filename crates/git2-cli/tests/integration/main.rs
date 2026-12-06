@@ -81,6 +81,8 @@ mod scan_concurrency_cli;
 #[cfg(unix)]
 mod sha256_cli;
 #[cfg(unix)]
+mod shallow_filters_cli;
+#[cfg(unix)]
 mod show_branch_submodule_cli;
 #[cfg(unix)]
 mod signing_cli;

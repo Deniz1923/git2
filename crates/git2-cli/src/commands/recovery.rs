@@ -150,8 +150,11 @@ pub(crate) fn run_restore_source_only(args: &RestoreArgs) -> anyhow::Result<()> 
 #[cfg(unix)]
 fn run_restore_impl(args: &RestoreArgs, source_only: bool) -> anyhow::Result<()> {
     ensure_no_pending()?;
-    let repository =
+    let mut repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    if args.view.is_none() {
+        repository.set_filter_policy(args.filters.policy_override());
+    }
     if args.patch {
         let cwd =
             std::env::current_dir().context("could not determine current working directory")?;

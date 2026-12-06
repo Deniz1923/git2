@@ -48,6 +48,8 @@ fn git_with_global(path: &Path, args: &[&str], global_config: &Path) -> String {
 
 fn init_base_repo(dir: &Path) {
     git(dir, &["init", "--quiet", "-b", "main"]);
+    git(dir, &["config", "user.name", "git2 test"]);
+    git(dir, &["config", "user.email", "git2@example.invalid"]);
     fs::write(dir.join("base.txt"), b"base\n").unwrap();
     git(dir, &["add", "base.txt"]);
     git(dir, &["commit", "-q", "-m", "initial"]);
@@ -565,6 +567,8 @@ fn process_filter_oversized_smudge_output_aborts_before_applying() {
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
     git(&repo_dir, &["init", "--quiet", "-b", "main"]);
+    git(&repo_dir, &["config", "user.name", "git2 test"]);
+    git(&repo_dir, &["config", "user.email", "git2@example.invalid"]);
     fs::write(repo_dir.join("base.txt"), b"base\n").unwrap();
     git(&repo_dir, &["add", "base.txt"]);
     git(&repo_dir, &["commit", "-q", "-m", "initial"]);
@@ -747,6 +751,8 @@ fn real_git_lfs_roundtrip() {
     let repo_dir = tmp.path().join("repo");
     fs::create_dir(&repo_dir).unwrap();
     git(&repo_dir, &["init", "--quiet", "-b", "main"]);
+    git(&repo_dir, &["config", "user.name", "git2 test"]);
+    git(&repo_dir, &["config", "user.email", "git2@example.invalid"]);
     fs::write(repo_dir.join("base.txt"), b"base\n").unwrap();
     git(&repo_dir, &["add", "base.txt"]);
     git(&repo_dir, &["commit", "-q", "-m", "initial"]);

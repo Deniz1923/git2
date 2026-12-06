@@ -433,11 +433,27 @@ Implement `rebase -i` as delegated Git with the user's normal sequence/editor pr
 
 **Consequences:** The rest of git2 is unchanged and both features share the existing proofs. Non-cone sparse indexes stay unsupported. **Amendment (2026-12-05):** linked worktrees of reftable repositories are supported: per-worktree refs (HEAD, `refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`) live in `.git/worktrees/<id>/reftable/`, capture merges both stacks with the files-backend prefix rule, writes, locks, and compaction are per stack, and an action touching both stacks appends to the worktree stack first and converges through the journal on crash. Git's cache-tree extension is not written, so Git rebuilds it.
 
+## D047 — shallow boundaries in view v5, graft-bounded retention, and `WriteShallow`
+
+**Context:** M27 adds shallow clone support. In a shallow clone (`.git/shallow` in `$GIT_COMMON_DIR`), graft commits list historical parent OIDs whose ancestors are intentionally absent from the local object store. Unshallowing or deepening externally adds or removes `.git/shallow`, so `restore --view`, `undo`, and `redo` must manage shallow state atomically without breaking unshallow views or hash stability.
+
+**Decision:** Keep v2/v3/v4 view encodings byte-identical when `shallow_oids` is empty, and add additive view version `b"git2-view\0\x05"` (v5) carrying strictly sorted canonical `shallow_oids` whenever `<common_dir>/shallow` is non-empty. Bound reachability traversal (`retention.rs`) at shallow grafts: graft commits themselves and their root trees remain required, while parent edges out of a graft commit are not traversed. Add shared metadata routing for `shallow`/`shallow.lock` in `paths.rs`, transactional `Action::WriteShallow` (plan tag `14`) with staged-inode locking on `<common_dir>/shallow.lock`, and model graft-bounded collection safety in `spec/tla/ShallowRetention.tla`.
+
+**Consequences:** Shallow clones adopt, commit, switch, reset, gc, verify, and undo/redo across deepen/unshallow transitions without needing absent remote history, while existing non-shallow view IDs remain unchanged.
+
+## D048 — `git2.runFilters = auto` trust policy and offline raw-byte recovery
+
+**Context:** External `clean`/`smudge`/`filter.<name>.process` drivers (notably Git LFS) execute arbitrary shell commands configured via Git config. Allowing repository-local `.git/config` filter commands to execute silently on `git2 add` or `git2 checkout` risks code execution in untrusted clones (CVE-style config poisoning), whereas blocking globally configured user tools (such as `git lfs install` in `~/.gitconfig`) breaks normal workflows. Furthermore, `undo`, `redo`, and `restore --view` must remain 100% offline even when filter binaries are later removed.
+
+**Decision:** Introduce `git2.runFilters = auto | true | false` (default `auto`) plus CLI `--run-filters` / `--no-filters` flags. Inspect config provenance via `gix_config` section sources: commands defined in global/system/env/CLI config run out of the box under `auto`; commands originating from `Source::Local` or `Source::Worktree` refuse before spawning any process unless explicitly opted in (`--run-filters` or `git2.runFilters = true`). Support POSIX `%f`-quoted one-shot `clean`/`smudge` commands and persistent `pkt-line` v2 `process` filters (`git-filter-client` / `version=2`) with timeouts and size caps. Never invoke external filters during recovery capture, `restore --view`, `undo`, or `redo` — capture and restore exact raw worktree bytes and index pointers offline.
+
+**Consequences:** `git-lfs` workflows work out of the box for trusted user configs while blocking repo-local code execution by default, and offline recovery (`PATH=""`) continues to restore exact pre-filter worktree bytes even without the filter binary.
+
 ## Open decisions
 
 Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling), D042–D045 (color/pager, interactive patch mode, submodule/`rebase -i` boundaries, and created-path/rescue rollback), and D046 (reftable and sparse indexes). Remaining decisions for upcoming milestones:
 
-- additive format-4 recovery-view representation for shallow boundaries and external clean/smudge filters / Git LFS (`v0.7` M27);
+- **Amendment (2026-12-06):** D047–D048 resolved shallow boundaries and external filter trust policy (`v0.7` M27). Remaining decisions for upcoming milestones:
 - packed/delta sidecar storage format, verified `git2 sidecar migrate` (format `4 -> 5`), undo-safe `.git/` repacking, and `fsmonitor` / opt-in `watch` boundaries (`v0.7` M28–M29);
 - native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M30–M32);
 - isolated `git2-kernel` verified subcrate boundary (D005) for Verus/Kani (`v0.9` M34);

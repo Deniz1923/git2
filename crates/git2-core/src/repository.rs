@@ -1665,6 +1665,11 @@ impl LocalRepository {
 }
 
 impl ReadOnlyRepository {
+    /// Override the configured `git2.runFilters` policy for this read-only handle.
+    pub fn set_filter_policy(&mut self, policy: Option<crate::filter::FilterPolicy>) {
+        self.repo.set_filter_policy(policy);
+    }
+
     /// Capture the live worktree files without requiring an uninterrupted operation.
     pub(crate) fn capture_live_files_readonly(
         &self,

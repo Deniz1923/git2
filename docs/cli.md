@@ -349,8 +349,8 @@ An unchanged `checkpoint` does not append a new operation, so repeated identical
 ## `git2 add`
 
 ```text
-git2 add [--all] [--] [<path>...]
-git2 add [-p|--patch] [--] [<path>...]
+git2 add [--all] [--run-filters | --no-filters] [--] [<path>...]
+git2 add [-p|--patch] [--run-filters | --no-filters] [--] [<path>...]
 ```
 
 Requires an adopted repository and stages changes to `.git/index` transactionally (writing newly staged loose blobs before updating `index` via `.git/index.lock` and appending one `git2:add` operation).
@@ -361,7 +361,7 @@ Behavior:
 - refuses a positive pathspec that matched nothing with Git's `pathspec '<x>' did not match any files`; exclude-only pathspecs select everything not excluded;
 - stages new, modified, and deleted entries (including directory trees and directory deletions), or pass `-A` / `--all` across the repository;
 - applies built-in `.gitattributes` / `core.autocrlf` / `core.eol` text-to-Git conversions via `gix`, preserves executable bits and raw symlink targets without filtering;
-- refuses active external `filter=` clean/process drivers, non-UTF-8 `working-tree-encoding`, ignored explicit targets (no `--force` in v0.1), nested `.git` directories, special entries, and pre-existing foreign `.git/index.lock` files without touching Git state;
+- runs trusted global/system/CLI `filter=` clean and `pkt-line` v2 `process` drivers (including `git-lfs`) under `git2.runFilters = auto` (refusing repo-local drivers unless `--run-filters` / `git2.runFilters = true` is set, or skipping optional / refusing required drivers with `--no-filters`), and refuses non-UTF-8 `working-tree-encoding`, ignored explicit targets, nested `.git` directories, special entries, and pre-existing foreign `.git/index.lock` files without touching Git state;
 - a pathspec naming a populated submodule stages its current `HEAD` as a gitlink (`160000`), like `git add <sub>`; `--all` stages gitlink bumps and never stages deletions for skip-worktree files, and paths outside the sparse-checkout cone are refused.
 - `-p`/`--patch` displays each file's unified diff and asks per hunk or per file-mode change. It supports `y`/`n`/`q`/`a`/`d`, `s` to split a hunk, `e` to edit the hunk in `$GIT_EDITOR`/`core.editor`, `p`/`P` to reprint, and `?` for help. Selected hunks are staged in one index transaction after a complete pre-operation capture; a quit with no selection writes nothing. CRLF conversion, byte-unsafe paths, and the pathspec rules above apply.
 

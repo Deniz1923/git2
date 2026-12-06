@@ -400,7 +400,12 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         #[cfg(unix)]
         Command::Checkpoint(args) => run_checkpoint(&args),
         #[cfg(unix)]
-        Command::Add { all, patch, paths } => run_add(all, patch, &paths),
+        Command::Add {
+            all,
+            patch,
+            filters,
+            paths,
+        } => run_add(all, patch, filters, &paths),
         #[cfg(unix)]
         Command::Rm {
             recursive,
@@ -409,6 +414,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             dry_run,
             quiet,
             ignore_unmatch,
+            filters,
             paths,
         } => run_rm(
             recursive,
@@ -417,6 +423,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             dry_run,
             quiet,
             ignore_unmatch,
+            filters,
             &paths,
         ),
         #[cfg(unix)]
@@ -488,7 +495,8 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             mixed,
             hard,
             commit,
-        } => run_reset(soft, mixed, hard, &commit),
+            filters,
+        } => run_reset(soft, mixed, hard, &commit, filters),
         #[cfg(unix)]
         Command::Undo { dry_run, json } => run_undo(dry_run, json),
         #[cfg(unix)]
@@ -550,9 +558,18 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             format,
             cc: _,
             json,
+            filters,
             args,
             paths,
-        } => run_diff(staged, view.as_deref(), &format, json, &args, &paths),
+        } => run_diff(
+            staged,
+            view.as_deref(),
+            &format,
+            json,
+            filters,
+            &args,
+            &paths,
+        ),
         #[cfg(unix)]
         Command::Show {
             view,

@@ -208,6 +208,8 @@ fn make_shallow_clone(depth: usize, sha256: bool, reftable: bool) -> tempfile::T
     let clone_str = clone.to_string_lossy().into_owned();
     clone_args.push(&clone_str);
     git(dir.path(), &clone_args);
+    git(&clone, &["config", "user.name", "git2 test"]);
+    git(&clone, &["config", "user.email", "git2@example.invalid"]);
     dir
 }
 

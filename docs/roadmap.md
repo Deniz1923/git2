@@ -341,13 +341,13 @@ Eliminate common real-world repository refusals in [compatibility.md](compatibil
 
 ### Milestone 27 — Shallow Clones & Safe External Filters / Git LFS
 
-**Status: Future**
+**Status: Delivered (2026-12-06)**
 
 - **Deliverables:**
-  - **Shallow clones (`.git/shallow`):** capture shallow boundary metadata explicitly via additive format-4 view records, bound Git object retention cleanly at shallow grafts instead of failing on missing parent history, and restore shallow state faithfully.
-  - **External clean/smudge filters & Git LFS:** explicit, opt-in or policy-bounded support for `filter=` clean/smudge/process drivers (including `git-lfs`), capturing raw worktree bytes and index pointers cleanly so `undo`/`restore --view` never corrupts LFS pointers or drops local large-file edits.
+  - **Shallow clones (`.git/shallow`):** capture shallow boundary metadata explicitly via additive view `v5` records (`git2-view\0\x05` when non-empty), bound Git object retention cleanly at shallow grafts instead of failing on missing parent history, and restore shallow state transactionally via `Action::WriteShallow` (`shallow.lock`) and `ShallowRetention.tla`. **Delivered.**
+  - **External clean/smudge filters & Git LFS:** policy-controlled `filter=` clean/smudge and long-running `pkt-line` v2 `process` drivers (including `git-lfs`) under `git2.runFilters = auto|true|false` (`--run-filters` / `--no-filters`), while keeping recovery capture, `restore --view`, `undo`, and `redo` strictly raw-byte offline (`PATH=""`). **Delivered** (`filter.rs`, `fuzz_shallow_and_filter_pktline`).
 - **Exit criteria:**
-  - Shallow clones and Git LFS / custom-filter test repositories pass round-trip capture, `add`/`commit`/`switch`/`reset`, `undo`/`redo`, `gc`, and crash-recovery checks without leaking recovery metadata or breaking `git fsck`.
+  - Shallow clones and Git LFS / custom-filter test repositories pass round-trip capture, `add`/`commit`/`switch`/`reset`, `undo`/`redo`, `gc`, and crash-recovery checks without leaking recovery metadata or breaking `git fsck`. **Met.**
 
 ### Milestone 28 — Packed Sidecar Storage, Format Migration & Undo-Safe `.git/` Maintenance
 
