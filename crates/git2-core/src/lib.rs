@@ -31,6 +31,8 @@ pub mod diff;
 pub mod editor;
 #[cfg(unix)]
 pub mod filter;
+#[cfg(unix)]
+pub mod fsmonitor;
 #[doc(hidden)]
 pub mod fuzz_targets;
 pub mod gc;

@@ -22,6 +22,8 @@ mod editor;
 #[cfg(unix)]
 mod filters_lfs;
 #[cfg(unix)]
+mod fsmonitor_watch;
+#[cfg(unix)]
 mod history;
 #[cfg(unix)]
 mod hooks;
