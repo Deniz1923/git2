@@ -269,7 +269,8 @@ fn audit_top_level(store: &RecoveryStore, report: &mut VerifyReport) -> Result<(
                     );
                 }
             }
-            "format" | "policy" | "HEAD" | "horizon" | "lock" | "statcache" => {
+            "format" | "policy" | "HEAD" | "horizon" | "lock" | "statcache" | "watch.pid"
+            | "watch.lock" => {
                 if !kind.is_file() {
                     push_issue(
                         report,
@@ -291,6 +292,15 @@ fn audit_top_level(store: &RecoveryStore, report: &mut VerifyReport) -> Result<(
                             ));
                         }
                     }
+                }
+            }
+            "watch.sock" => {
+                if kind != rustix::fs::FileType::Socket {
+                    push_issue(
+                        report,
+                        "top-level",
+                        "expected watch.sock to be a Unix domain socket".to_owned(),
+                    );
                 }
             }
             other if other.starts_with(TEMP_PREFIX) => {

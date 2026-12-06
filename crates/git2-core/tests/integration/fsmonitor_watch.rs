@@ -14,12 +14,16 @@ use std::time::Duration;
 
 use bstr::{BStr, BString};
 use git2_core::fsmonitor::{self, FsMonitorDelta, SOURCE_CORE_HOOK};
+use git2_core::oplog::{self, OplogOptions};
 use git2_core::recovery::{FileKind, Operation, OperationKind, RecoveryStore};
 use git2_core::repository::{AdoptOptions, LocalRepository};
-use git2_core::stage;
 use git2_core::statcache::StatCache;
 use git2_core::status::StatusOptions;
-use git2_core::watch::{InotifyDelta, InotifyTree};
+use git2_core::transaction::RecoveryRepository;
+use git2_core::watch::{
+    InotifyDelta, InotifyTree, WatchOptions, run_watch_until, watch_status, watch_stop,
+};
+use git2_core::{commit, gc, sidecar, stage, verify};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -532,4 +536,203 @@ fn inotify_tree_captures_events_subdirs_and_overflow_epoch_reset() {
         }
         InotifyDelta::Full { .. } => panic!("expected Changed delta for valid ring window"),
     }
+}
+
+fn wait_for_watch_running(repo_dir: &Path) {
+    for _ in 0..100 {
+        if let Ok(st) = watch_status(repo_dir)
+            && st.running
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("watch daemon did not become ready in time");
+}
+
+#[test]
+fn watch_daemon_debounces_burst_and_allows_verify_gc_sidecar_while_live() {
+    let repo_dir = init_repo();
+    let repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    let dir_bg = repo_dir.path().to_path_buf();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        run_watch_until(
+            &dir_bg,
+            WatchOptions {
+                debounce_ms: 100,
+                max_checkpoints_per_min: 12,
+                no_checkpoint: false,
+            },
+            &stop_bg,
+        )
+    });
+
+    wait_for_watch_running(repo_dir.path());
+    let sock_meta = fs::symlink_metadata(repo.git_dir().join("git2/watch.sock")).unwrap();
+    assert_eq!(sock_meta.permissions().mode() & 0o777, 0o600);
+    assert!(repo.git_dir().join("git2/watch.pid").is_file());
+
+    // 10 rapid edits inside the debounce window coalesce into 1 git2:watch checkpoint.
+    for i in 0..10 {
+        fs::write(repo_dir.path().join("tracked.txt"), format!("burst {i}\n")).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut checkpoints = 0;
+    for _ in 0..100 {
+        let st = watch_status(repo_dir.path()).unwrap();
+        if st.checkpoints_recorded >= 1 {
+            checkpoints = st.checkpoints_recorded;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(checkpoints, 1);
+
+    // Filter oplog by `watch`.
+    let store = RecoveryStore::open(repo.git_dir()).unwrap();
+    let entries = oplog::read(
+        &store,
+        &OplogOptions {
+            kind: Some(oplog::kind_filter("watch")),
+            ..OplogOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].operation.kind, OperationKind::Watch);
+    assert_eq!(entries[0].kind, "git2:watch");
+
+    // verify, storage, gc, and sidecar export work cleanly while watch.sock + watch.pid are live.
+    let rec_repo = RecoveryRepository::open(repo_dir.path()).unwrap();
+    let v_report = verify::verify(&rec_repo).unwrap();
+    assert!(
+        v_report.is_ok(),
+        "verify issues with active watcher: {:?}",
+        v_report.issues
+    );
+    let _ = gc::apply(&store, gc::Options::default()).unwrap();
+    let archive_path = repo_dir.path().join("../live-watch-sidecar.git2a");
+    let _ = sidecar::export(&rec_repo, &archive_path).unwrap();
+    let _ = fs::remove_file(&archive_path);
+
+    // Stop cleanly and verify transient socket + pid files are unlinked.
+    assert!(watch_stop(repo_dir.path()).unwrap());
+    let summary = handle.join().unwrap().unwrap();
+    assert_eq!(summary.checkpoints_recorded, 1);
+    assert!(!repo.git_dir().join("git2/watch.sock").exists());
+    assert!(!repo.git_dir().join("git2/watch.pid").exists());
+}
+
+#[test]
+fn watch_daemon_recovers_stale_socket_and_enforces_rate_limit() {
+    let repo_dir = init_repo();
+    let repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    // Plant a dead/stale listener socket + pid file.
+    let sock_path = repo.git_dir().join("git2/watch.sock");
+    let pid_path = repo.git_dir().join("git2/watch.pid");
+    let stale_listener = UnixListener::bind(&sock_path).unwrap();
+    drop(stale_listener);
+    fs::write(&pid_path, b"999999\n").unwrap();
+
+    let dir_bg = repo_dir.path().to_path_buf();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        run_watch_until(
+            &dir_bg,
+            WatchOptions {
+                debounce_ms: 25,
+                max_checkpoints_per_min: 1,
+                no_checkpoint: false,
+            },
+            &stop_bg,
+        )
+    });
+
+    wait_for_watch_running(repo_dir.path());
+
+    // First edit consumes the 1/min checkpoint budget.
+    fs::write(repo_dir.path().join("tracked.txt"), b"first allowed\n").unwrap();
+    for _ in 0..80 {
+        if watch_status(repo_dir.path()).unwrap().checkpoints_recorded >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        watch_status(repo_dir.path()).unwrap().checkpoints_recorded,
+        1
+    );
+
+    // Second edit within the same minute must be rate-limited.
+    fs::write(repo_dir.path().join("tracked.txt"), b"second throttled\n").unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        watch_status(repo_dir.path()).unwrap().checkpoints_recorded,
+        1
+    );
+
+    assert!(watch_stop(repo_dir.path()).unwrap());
+    let _ = handle.join().unwrap().unwrap();
+}
+
+#[test]
+fn watch_daemon_concurrent_with_fifty_interactive_ops_has_zero_contention() {
+    let repo_dir = init_repo();
+    let repo = LocalRepository::discover(repo_dir.path()).unwrap();
+    repo.adopt(AdoptOptions::default()).unwrap();
+
+    let dir_bg = repo_dir.path().to_path_buf();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        run_watch_until(
+            &dir_bg,
+            WatchOptions {
+                debounce_ms: 20,
+                max_checkpoints_per_min: 120,
+                no_checkpoint: false,
+            },
+            &stop_bg,
+        )
+    });
+
+    wait_for_watch_running(repo_dir.path());
+
+    // Run 50 interactive mutating git2 operations sequentially while the daemon actively polls & queries.
+    for i in 0..50 {
+        let fname = format!("op_{}.txt", i % 5);
+        fs::write(repo_dir.path().join(&fname), format!("iteration {i}\n")).unwrap();
+        let fresh = LocalRepository::discover(repo_dir.path()).unwrap();
+        stage::apply(
+            &fresh,
+            repo_dir.path(),
+            false,
+            &[std::ffi::OsString::from(&fname)],
+        )
+        .unwrap_or_else(|e| panic!("interactive stage iter {i} failed: {e}"));
+        if i % 5 == 4 {
+            commit::apply(&fresh, &format!("commit {i}"))
+                .unwrap_or_else(|e| panic!("interactive commit iter {i} failed: {e}"));
+        } else {
+            fresh
+                .checkpoint()
+                .unwrap_or_else(|e| panic!("interactive checkpoint iter {i} failed: {e}"));
+        }
+    }
+
+    assert!(watch_stop(repo_dir.path()).unwrap());
+    let _ = handle.join().unwrap().unwrap();
+
+    let rec_repo = RecoveryRepository::open(repo_dir.path()).unwrap();
+    let report = verify::verify(&rec_repo).unwrap();
+    assert!(report.is_ok(), "verify failed after stress: {:?}", report.issues);
+    git(repo_dir.path(), &["fsck", "--full", "--strict"]);
 }

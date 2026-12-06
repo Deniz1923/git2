@@ -842,6 +842,14 @@ impl LocalRepository {
         self.record_view_locked(store, lock, OperationKind::ExternalGit)
     }
 
+    pub(crate) fn record_watch_checkpoint_locked(
+        &self,
+        store: &RecoveryStore,
+        lock: &RecoveryLock,
+    ) -> Result<ExternalImport> {
+        self.record_view_locked(store, lock, OperationKind::Watch)
+    }
+
     /// Record an explicit checkpoint in an adopted repository.
     ///
     /// # Errors

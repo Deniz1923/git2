@@ -352,15 +352,44 @@ impl RecoveryStore {
     ///
     /// Returns an error immediately if another git2 process holds the lock.
     pub fn try_lock(&self) -> Result<RecoveryLock> {
-        let file = self.directory.open_lock()?;
-        file.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "recovery lock is held by another git2 process",
-            ),
-            std::fs::TryLockError::Error(cause) => cause,
-        })?;
-        Ok(RecoveryLock { file })
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let file = self.directory.open_lock()?;
+            match file.try_lock() {
+                Ok(()) => return Ok(RecoveryLock { file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if self.watch_lock_is_active() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "recovery lock is held by another git2 process",
+                    )
+                    .into());
+                }
+                Err(std::fs::TryLockError::Error(cause)) => return Err(cause.into()),
+            }
+        }
+    }
+
+    fn watch_lock_is_active(&self) -> bool {
+        if !self.directory.exists("watch.lock").unwrap_or(false) {
+            return false;
+        }
+        let Ok(file) = self.directory.open_named_lock("watch.lock") else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    }
+
+    pub(crate) fn try_lock_watch_activity(&self) -> Result<Option<RecoveryLock>> {
+        let file = self.directory.open_named_lock("watch.lock")?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(RecoveryLock { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(cause)) => Err(cause.into()),
+        }
     }
 
     /// Attempt to acquire the advisory recovery lock without blocking or treating lock

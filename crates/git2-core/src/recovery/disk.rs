@@ -137,15 +137,18 @@ impl Directory {
     }
 
     pub(super) fn open_lock(&self) -> Result<File> {
-        const NAME: &str = "lock";
-        match self.create_file(NAME, OFlags::RDWR) {
+        self.open_named_lock("lock")
+    }
+
+    pub(super) fn open_named_lock(&self, name: &str) -> Result<File> {
+        match self.create_file(name, OFlags::RDWR) {
             Ok(file) => {
                 file.sync_all()?;
                 self.0.sync_all()?;
                 Ok(file)
             }
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
-                self.open_regular(NAME, OFlags::RDWR, true)
+                self.open_regular(name, OFlags::RDWR, true)
             }
             Err(error) => Err(error),
         }

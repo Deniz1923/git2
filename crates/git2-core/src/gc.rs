@@ -730,6 +730,9 @@ fn scan_fanout(
 fn scan_files(directory: &crate::recovery::disk::Directory) -> Result<Vec<(String, u64)>> {
     let mut files = Vec::new();
     for (name, kind) in directory.entries()? {
+        if matches!(name.as_str(), "watch.pid" | "watch.sock" | "watch.lock") {
+            continue;
+        }
         if kind.is_file() {
             files.push((name.clone(), directory.file_size(&name)?));
         }
