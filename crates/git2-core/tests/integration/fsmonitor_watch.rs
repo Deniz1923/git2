@@ -141,7 +141,7 @@ fn trusted_core_fsmonitor_hook_handles_trivial_and_non_utf8_paths() {
         let hook_script = repo_dir.path().join("trusted-fsmon.sh");
         fs::write(
             &hook_script,
-            b"#!/bin/sh\nif [ -z \"$2\" ]; then\n  printf 't1\\0/\\0'\nelse\n  printf 't2\\0alpha\\xff.bin\\0'\nfi\n",
+            b"#!/bin/sh\nif [ -z \"$2\" ]; then\n  printf 't1\\0/\\0'\nelse\n  printf 't2\\0alpha\\377.bin\\0'\nfi\n",
         )
         .unwrap();
         fs::set_permissions(&hook_script, fs::Permissions::from_mode(0o755)).unwrap();

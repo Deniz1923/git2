@@ -426,6 +426,26 @@ impl Read for RepeatedReader {
 
 #[test]
 fn packed_cas_512mib_streaming_stays_under_rss_budget() {
+    if std::env::var_os("GIT2_TEST_RSS_CHILD").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new(exe)
+            .args([
+                "--exact",
+                "packed_cas::packed_cas_512mib_streaming_stays_under_rss_budget",
+                "--nocapture",
+            ])
+            .env("GIT2_TEST_RSS_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "isolated RSS child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        return;
+    }
+
     let git_dir = tempfile::tempdir().unwrap();
     let store = RecoveryStore::initialize(git_dir.path(), CapturePolicy::default()).unwrap();
 
@@ -439,15 +459,14 @@ fn packed_cas_512mib_streaming_stays_under_rss_budget() {
             total_bytes,
         )
         .unwrap();
-    let read_rss_kb = || -> Option<u64> {
+    let read_hwm_kb = || -> Option<u64> {
         let status = fs::read_to_string("/proc/self/status").ok()?;
         status
             .lines()
-            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .find_map(|line| line.strip_prefix("VmHWM:"))
             .and_then(|val| val.split_whitespace().next())
             .and_then(|num| num.parse::<u64>().ok())
     };
-    let before_rss_kb = read_rss_kb().unwrap_or(0);
     let packed = store.pack_loose_cas(DEFAULT_PACK_THRESHOLD_BYTES).unwrap();
     assert_eq!(packed.records_packed, 1);
 
@@ -456,11 +475,10 @@ fn packed_cas_512mib_streaming_stays_under_rss_budget() {
         .unwrap();
     assert_eq!(streamed_len, total_bytes as u64);
 
-    if let Some(after_rss_kb) = read_rss_kb() {
-        let delta_kb = after_rss_kb.saturating_sub(before_rss_kb);
+    if let Some(peak_kb) = read_hwm_kb() {
         assert!(
-            delta_kb < 64 * 1024,
-            "512 MiB packed CAS pack+stream grew RSS by {delta_kb} KiB (before={before_rss_kb}, after={after_rss_kb})"
+            peak_kb < 64 * 1024,
+            "512 MiB packed CAS pack+stream reached peak RSS {peak_kb} KiB (budget < 65536 KiB)"
         );
     }
 }

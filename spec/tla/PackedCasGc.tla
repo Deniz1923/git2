@@ -13,7 +13,7 @@
      - Crashes at any phase resume safely without losing C_shared, C_live, or C_tag.
 *)
 
-EXTENDS FiniteSets
+EXTENDS FiniteSets, TLC
 
 Recipes == {"R1", "R2", "R3"}
 Chunks == {"C_dead", "C_shared", "C_live", "C_tag"}
@@ -62,20 +62,21 @@ PublishHorizon ==
 
 WriteCompactedPack ==
     /\ gc_phase = "HorizonPublished"
+    /\ "P1" \in DOMAIN packs_on_disk
     /\ LET surviving == packs_on_disk["P1"] \cap LiveChunks IN
        packs_on_disk' = packs_on_disk @@ ("P_new" :> surviving)
     /\ gc_phase' = "NewPackWritten"
     /\ UNCHANGED <<live_recipes>>
 
 DeleteDeadRecipe(r) ==
-    /\ gc_phase \in {"NewPackWritten", "DeletingRecipes"}
+    /\ (gc_phase \in {"NewPackWritten", "DeletingRecipes"} \/ (gc_phase = "HorizonPublished" /\ "P_new" \in DOMAIN packs_on_disk))
     /\ r \in (live_recipes \ RetainedRecipes)
     /\ live_recipes' = live_recipes \ {r}
     /\ gc_phase' = "DeletingRecipes"
     /\ UNCHANGED <<packs_on_disk>>
 
 RemoveOldPartialPack ==
-    /\ gc_phase \in {"NewPackWritten", "DeletingRecipes"}
+    /\ (gc_phase \in {"NewPackWritten", "DeletingRecipes"} \/ (gc_phase = "HorizonPublished" /\ "P_new" \in DOMAIN packs_on_disk))
     /\ (live_recipes \ RetainedRecipes) = {}
     /\ "P1" \in DOMAIN packs_on_disk
     /\ packs_on_disk' = [p \in (DOMAIN packs_on_disk \ {"P1"}) |-> packs_on_disk[p]]
@@ -83,7 +84,7 @@ RemoveOldPartialPack ==
     /\ UNCHANGED <<live_recipes>>
 
 FinishGc ==
-    /\ gc_phase = "OldPacksRemoved"
+    /\ (gc_phase = "OldPacksRemoved" \/ (gc_phase = "HorizonPublished" /\ "P1" \notin DOMAIN packs_on_disk /\ (live_recipes \ RetainedRecipes) = {}))
     /\ gc_phase' = "Idle"
     /\ UNCHANGED <<live_recipes, packs_on_disk>>
 
