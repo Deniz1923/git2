@@ -14,7 +14,7 @@ The project uses ordinary Git repositories as its interchange format. It adds a 
 | Git object interoperability | Implemented | Byte-safe SHA-1 and SHA-256 IDs (40/64 hex), loose reads/writes, packed reads, commits, trees, and annotated tags |
 | Repository adoption | Implemented | Captures HEAD, refs, index, tracked files, and non-ignored untracked files |
 | Object retention and checkpoints | Implemented | Adoption, automatic imports, and `checkpoint` retain the current Git object closure privately |
-| Recovery storage | Implemented | Immutable SHA-256 zlib-compressed CAS (format 4), views, operations, integrity checks, and advisory lock |
+| Recovery storage | Implemented | Immutable SHA-256 loose zlib + `FastCDC`/`zstd` packed CAS (format 5), views, operations, integrity checks, and advisory lock |
 | External Git import | Implemented | `status` and `oplog` record changed state as `external-git` operations |
 | Status | Implemented | Two-column porcelain output matching Git (`git2 status -z` is byte-safe) |
 | Transaction journal & restore | Implemented | 4-phase pending journal, `restore --view [--dry-run]`, and `recover [--status \| --rollback]` |
@@ -119,7 +119,7 @@ printf 'changed\n' > hello.txt
 
 `status` or `oplog` notices the change made outside git2 and appends one `external-git` operation. Repeating the command without another state change does not append duplicate history.
 
-`checkpoint` explicitly saves the current state of an adopted repository and prints the full 64-hex recovery view ID. A changed state appends one `git2:checkpoint` operation; an unchanged state returns the same view and appends nothing. git2 does not monitor ordinary Git in the background, so a checkpoint captures the state at the moment you run it. Captures retain the Git objects currently reachable from the saved refs, HEAD, and index, and saved views can be previewed with `git2 restore --view <id> --dry-run` and applied with `git2 restore --view <id>`.
+`checkpoint` explicitly saves the current state of an adopted repository and prints the full 64-hex recovery view ID. A changed state appends one `git2:checkpoint` operation; an unchanged state returns the same view and appends nothing. By default git2 does not monitor ordinary Git in the background (unless opt-in `git2 watch` is running), so a checkpoint captures the state at the moment you run it. Captures retain the Git objects currently reachable from the saved refs, HEAD, and index, and saved views can be previewed with `git2 restore --view <id> --dry-run` and applied with `git2 restore --view <id>`.
 
 ```sh
 printf 'checked point\n' > hello.txt

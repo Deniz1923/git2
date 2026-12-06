@@ -366,7 +366,7 @@ Only allowlisted relative paths (`format`, `policy`, `HEAD`, optional `horizon`,
 
 ## Atomicity and durability
 
-Sidecar directories are created with mode `0700` and files with `0600` (a stricter process umask can remove permissions). Git2 checks ownership against the effective user and rejects group/other access to format-4 store entries. It checks file types and uses descriptor-relative opens that do not follow symlinks inside the store.
+Sidecar directories are created with mode `0700` and files with `0600` (a stricter process umask can remove permissions). Git2 checks ownership against the effective user and rejects group/other access to store entries. It checks file types and uses descriptor-relative opens that do not follow symlinks inside the store.
 
 Immutable records and mutable pointers follow this pattern:
 

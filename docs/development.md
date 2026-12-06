@@ -353,7 +353,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
 
 - **Core (`crates/git2-core/tests/integration/`):**
   - `object_interop.rs`: differential canonical blob/loose/packed reads after `git gc --prune=now`.
-  - `recovery_format.rs`: format 4 binary codecs, bounds, truncation, trailing bytes, legacy format 1–3 refusal.
+  - `recovery_format.rs`: format 5 binary codecs (plus format 4 migration and legacy format 1–3 refusal), bounds, truncation, trailing bytes.
   - `adoption.rs` & `retention.rs`: sidecar creation, policy bounds, ignore/refusal rules, external-change import, reachable Git object closure retention.
   - `status_interop.rs`: differential `status` / `-z` parity across modes, symlinks, non-UTF-8/tab/newline paths, unborn/detached `HEAD`, nested/global ignores.
   - `transaction.rs`: 4-phase pending journal, staged-inode lock attribution, foreign-lock refusal, failpoints, real child `abort()`, double crashes, and rollback.
@@ -389,7 +389,10 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `surgical_view.rs`: Operation v2 labels and `checkpoint -m`, `oplog --path`, `show --view`, `diff --view`, surgical `restore --view -- <path>` (including D/F, ignore-profile, failpoint recovery/rollback, and undo/redo), lock-free `verify`, and `sidecar export`/`import` (SHA-1, SHA-256, linked worktrees, and tamper refusals).
   - `machine_cli.rs`: `--json` payloads (`schema_version: 1`, `{utf8, hex}` bytes), `.git/git2/tags/<name>` persistence/GC pinning/verify/sidecar archiving, and `diff --view --stat` reports.
   - `protocol_traces.rs`: runtime protocol trace export and invariant verification across `PendingTransaction`, `DelegatedHistory`, `GcHorizon`, and `LockConcurrency`.
-  - `codec_fuzz_smoke.rs`: deterministic corpus, golden-record, and mutation fuzz smoke tests across all 9 codecs.
+  - `shallow.rs`, `filters_lfs.rs`: shallow boundary retention/`Action::WriteShallow`/worktree routing and external clean/smudge/`process` v2 filter policy, timeouts, and raw-byte offline undo.
+  - `packed_cas.rs`, `repack_maintenance.rs`: Format 5 `FastCDC`+`zstd` packs/recipes, crash-recoverable `sidecar migrate`, packed `gc`, bounded RSS streaming, and undo-safe native `repack`/`maintenance`.
+  - `fsmonitor_watch.rs`: `statcache` v2, fail-closed `fsmonitor` (`watch.sock`, `fsmonitor--daemon`, trusted `core.fsmonitor`), full-scan fallback, and opt-in Linux `inotify` watcher + `watch.lock` handshaking.
+  - `codec_fuzz_smoke.rs`: deterministic corpus, golden-record, and mutation fuzz smoke tests across all 14 codecs.
 - **CLI (`crates/git2-cli/tests/integration/`):**
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
   - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.
@@ -398,6 +401,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `reftable_cli.rs`, `sparse_index_cli.rs`, `conflict_review_cli.rs`, `conflict_lifecycle_cli.rs`: reftable workflows (status, commit, branch/tag/switch, reset/stash/gc/undo, delegated merge/rebase, crash recovery, compaction) and sparse-index workflows checked against Git, plus regression tests from the conflict-support review rounds.
   - `color_pager_cli.rs`, `conflict_cli.rs`, `log_rich_cli.rs`, `patch_mode_cli.rs`, `rebase_interactive_cli.rs`, `submodule_cli.rs`: byte-identical color/pager behavior and quiet pipe exits, rich `log` CLI parity, scripted `add -p`/`restore -p`, interactive rebase editor/stops/recovery, and submodule status/add/update/undo flows.
   - `stash_cli.rs`, `scan_concurrency_cli.rs`, `linked_worktrees_cli.rs`, `submodules_sparse_cli.rs`, `sha256_cli.rs`, `surgical_view_cli.rs`, `json_cli.rs`: end-to-end stash outputs/revisions/child aborts, stable checkpoint output with cache opt-out and lock refusals, linked-worktree and separate-Git-dir workflows, gitlink/sparse refusals, SHA-256 64-hex output with failpoint recovery, Milestone 20 surgical recovery/`verify`/`sidecar` workflows, and Milestone 21 `--json`/tags/structured exit codes (`0`–`6`).
+  - `shallow_filters_cli.rs`, `packed_cas_cli.rs`, `watch_cli.rs`: end-to-end shallow clone/unshallow + external filter/Git LFS CLI workflows, Format 5 `sidecar migrate`/`gc --pack`/`repack`/`maintenance` CLI flows, and `git2 watch` daemon + `fsmonitor` CLI behavior.
   - `release_readiness.rs`: `git push --mirror` privacy verification and `PATH=""` zero-runtime-`git` smoke test across all local commands (including `init`, `rm`, `mv`, `checkout`, pathspecs, `add -p`/`restore -p`, rich `log`, `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, surgical `restore --view -- <path>`, `verify`, `sidecar export`/`import`, `clean`, `stash`, `storage`, `gc`, `redo`, `oplog` filters, `status -M`, and amend).
 
 ### Testing rules
@@ -428,7 +432,7 @@ Environment-dependent tests:
 6. `cargo build --release --workspace`;
 7. `GIT2_BIN="$PWD/target/release/git2" bash scripts/demo.sh`.
 
-A parallel `tla` job downloads pinned `tla2tools.jar` `v1.7.4` (verified against its SHA-256 checksum inside `scripts/verify-tla.sh`) and runs TLC across all 6 protocol specifications (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`, `ReftableStack`, `SparseTreeRetention`) plus runtime trace validation (`PendingTransactionTrace`). A parallel `fuzz-smoke` job runs `codec_fuzz_smoke`, and `audit` runs `rustsec/audit-check@v2` against `Cargo.lock` to flag RustSec security advisories automatically.
+A parallel `tla` job downloads pinned `tla2tools.jar` `v1.7.4` (verified against its SHA-256 checksum inside `scripts/verify-tla.sh`) and runs TLC across all 9 protocol specifications (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`, `ReftableStack`, `SparseTreeRetention`, `ShallowRetention`, `SidecarMigrate`, `PackedCasGc`) plus runtime trace validation (`PendingTransactionTrace`). A parallel `fuzz-smoke` job runs `codec_fuzz_smoke`, and `audit` runs `rustsec/audit-check@v2` against `Cargo.lock` to flag RustSec security advisories automatically.
 
 The [Codec fuzzing workflow](../.github/workflows/fuzz.yml) runs daily and on manual dispatch. It uses nightly Rust and a pinned `cargo-fuzz` version to build and run each target for 30 seconds, with a five-second timeout per input.
 

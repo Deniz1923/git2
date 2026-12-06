@@ -106,7 +106,7 @@ The command refuses an already adopted repository. It also refuses unsupported r
 
 The selected size limit is stored in `.git/git2/policy`. Later checkpoints and automatic imports performed by `status` or `oplog` use that same limit.
 
-Formats 1–3 sidecars are refused, not upgraded or removed. To start a new format 4 store, first preserve the old directory separately; see the [format notes](recovery-format.md#status-and-compatibility).
+Formats 1–3 sidecars are refused, not upgraded or removed. To start a new format 5 store, first preserve the old directory separately (existing format 4 stores can be upgraded in place with `git2 sidecar migrate`); see the [format notes](recovery-format.md#status-and-compatibility).
 
 Captured baseline and checkpoint views can be previewed and applied with `git2 restore --view <id> [--dry-run]`. Eligible regular files are streamed through an incremental SHA-256 hasher and zlib encoder into create-only CAS temporaries before publication. Files above the persisted limit are refused before any sidecar bytes are written; a file that changes size, inode, or modification time during capture is refused rather than stored as torn content.
 
@@ -158,7 +158,7 @@ Behavior:
 - If the supported state changed since the last capture, it writes a new immutable view and appends one `git2:checkpoint` operation whose `before` is the previously selected view.
 - If nothing changed, it returns the same view ID as the current view and appends no operation.
 - It requires an adopted repository and refuses before creating a sidecar in an unadopted one.
-- git2 does not monitor ordinary Git in the background. A checkpoint is an explicit snapshot taken when the command runs; outside edits are otherwise imported by `status` or `oplog` as `external-git` operations.
+- By default git2 does not monitor ordinary Git in the background (unless opt-in `git2 watch` is running). A checkpoint is an explicit snapshot taken when the command runs; outside edits are otherwise imported by `status` or `oplog` as `external-git` operations.
 - The scan is stat-cached: unchanged regular/executable files are matched by size, mtime, ctime, device, inode, and mode and are not re-read; cached content IDs are reused only while still present in the CAS and not racily clean (mtime must be strictly older than the cache write time at whole-second granularity). Corrupt or unknown-version caches are ignored and rebuilt. `git2.statCache = false` disables reading the cache while a fresh cache is still maintained.
 - Every capture also takes cheap before/after fingerprints of HEAD, refs, index, and captured file stat, retrying up to three times; a capture that keeps changing refuses with `repository changed during capture; retry`. A foreign `index.lock`, `HEAD.lock`, `packed-refs.lock`, or loose-ref `.lock` at capture start refuses with `unknown Git lock <path> is present; wait for the other Git process to finish` before any view is recorded.
 
@@ -166,7 +166,7 @@ Like adoption and automatic imports, a checkpoint also retains the current Git o
 
 Scope and limits: checkpoint refuses indexes with resolve-undo (REUC) records; gitlink entries in indexes and retained trees are pinned but never followed or retained as objects. Each retained object payload is bounded to 128 MiB, the map to 1,000,000 distinct Git objects, packed delta chains to depth 64 with a 128 MiB aggregate instruction budget, and the whole view to 64 MiB. A required object that is missing or over a limit refuses the checkpoint before a new view is exposed. `.git/logs/refs/stash` is captured verbatim as a named view ref record, and every new OID in that reflog is retained as a Git-object root.
 
-Earlier formats 1–3 are refused untouched; format 4 keeps the format-3 view/operation layout and stores CAS entries zlib-compressed on disk. Saved views can be restored later with `git2 restore --view <id>`, which rehydrates missing objects from the private CAS and runs through the 4-phase pending-transaction journal.
+Earlier formats 1–3 are refused untouched, and unmigrated format 4 stores require explicit `git2 sidecar migrate`; format 5 keeps the versioned view/operation layouts and stores CAS entries as loose zlib records alongside optional `FastCDC` + `zstd` packs/recipes. Saved views can be restored later with `git2 restore --view <id>`, which rehydrates missing objects from the private CAS and runs through the 4-phase pending-transaction journal.
 
 ## `git2 status`
 

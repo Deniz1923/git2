@@ -16,7 +16,7 @@ The repository and status modules intentionally use Unix byte-path and permissio
 
 | Repository feature | Current behavior | Rationale / future gate |
 | --- | --- | --- |
-| SHA-1 objects | Supported | Current Git object implementation; format-4 sidecar reuses the format-3 record layouts |
+| SHA-1 objects | Supported | Current Git object implementation; format-5 sidecar preserves the versioned record layouts and adds packed CAS |
 | SHA-256 objects | Supported (`git init --object-format=sha256`) | 32-byte/64-hex IDs; versioned v3 view and v2 pending/plan/delegated records |
 | Mixed-hash repository (`extensions.compatObjectFormat`) | Refused before any write | Compatibility object format cannot be represented by one view format |
 | Non-bare main worktree | Supported | v0.1 target |
@@ -107,7 +107,7 @@ and the index semantics validated at discovery are validated again on the bytes 
 - Whole recovery views are bounded to 64 MiB, operations to 1 MiB, and CAS payloads to 1 GiB.
 - Each retained Git object payload is bounded to 128 MiB; packed delta chains are limited to depth 64 with a 128 MiB aggregate inflated-instruction budget. Decoding can also use two object-sized working buffers.
 - Retention keeps at most 1,000,000 distinct Git objects, further bounded by the 64 MiB whole-view limit.
-- New format 4 sidecars are owner-private and store CAS payloads zlib-compressed; formats 1–3 sidecars are refused without migration.
+- New format 5 sidecars are owner-private and store loose CAS payloads zlib-compressed alongside optional `FastCDC` + `zstd` packs; format 4 stores require explicit `git2 sidecar migrate`, and formats 1–3 sidecars are refused without migration.
 - There is no automatic garbage collection or pruning. `git2 storage` reports the footprint and `git2 gc` prunes only under an explicit `--keep-last`/`--keep-days` policy; a successful collection publishes `.git/git2/horizon`, which `oplog`/`undo`/`redo` honor.
 - Eligible regular-file capture, restore, and rehydration stream through incremental SHA-256/zlib with bounded memory (a 512 MiB file test asserts < 128 MiB resident set). Retention of Git object payloads during *capture* still materializes individual objects up to 128 MiB.
 - A file that changes size, inode, or mtime between classification and streaming capture is refused instead of being stored as torn content.

@@ -43,12 +43,12 @@ The core currently owns:
 - byte-safe raw objects, signatures, commits, trees, tree modes, and annotated tags;
 - atomic loose-object writes and verified loose-object reads;
 - packed-object reads delegated to `gix`;
-- supported-repository discovery (including linked worktrees, `.git` files, sparse checkouts with regular indexes, and opaque gitlinks) and refusal checks;
+- supported-repository discovery (including linked worktrees, `.git` files, shallow clones via `.git/shallow`, sparse checkouts with regular or cone sparse indexes, opaque gitlinks, and trusted external clean/smudge/process filters) and refusal checks;
 - snapshot capture of HEAD, refs, `.git/logs/refs/stash`, index, and eligible worktree entries;
-- SHA-256 zlib-compressed content-addressed recovery storage (format 4) with streaming 64 KiB CAS I/O;
+- SHA-256 content-addressed recovery storage (format 5) with streaming 64 KiB loose zlib CAS I/O, optional `FastCDC` + `zstd` packed CAS (`packs/` and `recipes/`), crash-recoverable `sidecar migrate`, and undo-safe native `repack`/`maintenance`;
 - Git object-closure retention and explicit `checkpoint` capture;
 - immutable views, operation records, `.git/git2/horizon`, explicit `storage` reporting, and reachability-verified `gc`;
-- advisory locking, `.git/git2/statcache` incremental scans, multi-phase concurrency checks, and external-change import;
+- advisory locking, `.git/git2/statcache` (v2) incremental scans with fail-closed `fsmonitor` acceleration (`watch.sock` / Git `fsmonitor--daemon` / trusted non-local `core.fsmonitor`), opt-in non-blocking `git2 watch` (`watch.lock`), multi-phase concurrency checks, and external-change import;
 - native reflog writes, GPG/SSH signing, opt-in client hooks, deterministic two-column status modeling (with optional `-M` rename detection), and Git-compatible ANSI color parsing/palettes;
 - process-wide `context` for `-C`/`-c`/`--git-dir`/`--work-tree`/pager choices and `GIT_DIR`/`GIT_WORK_TREE` discovery;
 - the shared gix-backed revision resolver (`refs`) and Git pathspec engine (`pathspec`);
@@ -227,16 +227,16 @@ Remaining hardening targets (TLA+ protocol specs, `Verus`/`Kani` verified safety
 
 ## Concurrency model
 
-The advisory lock under `.git/git2/lock` serializes cooperating `git2` writers. Ordinary `git` does not take this lock and uses `.git/*.lock` files instead, which `git2` detects and refuses untouched (via foreign-lock checks on capture and staged-inode attribution inside mutations). Captures use the owner-private, rebuildable `.git/git2/statcache` with whole-second racy-clean protection. They recheck `HEAD`, refs, the index, file metadata, absent tracked paths, and the eligible untracked path set. Capture retries up to three times on detected drift. Mutations re-capture the live view immediately before entering `Applying`.
+The advisory lock under `.git/git2/lock` serializes cooperating `git2` writers. Ordinary `git` does not take this lock and uses `.git/*.lock` files instead, which `git2` detects and refuses untouched (via foreign-lock checks on capture and staged-inode attribution inside mutations). Captures use the owner-private, rebuildable `.git/git2/statcache` (v2) with whole-second racy-clean protection and fail-closed `fsmonitor` acceleration (`watch.sock`, Git `fsmonitor--daemon`, or trusted non-local `core.fsmonitor`, falling back to full scans on metadata edits or drift). Opt-in background watching (`git2 watch`) coordinates via non-blocking `try_lock_optional` and kernel `flock` `watch.lock` handshaking so interactive commands never experience spurious lock contention. Captures recheck `HEAD`, refs, the index, file metadata, absent tracked paths, and the eligible untracked path set, retrying up to three times on detected drift. Mutations re-capture the live view immediately before entering `Applying`.
 
 ## Error policy
 
-The default is refusal, not best effort. Unknown formats, corrupt content, unsupported features, unsafe paths, excessive files, lock contention, and malformed objects return errors. Before 1.0, recovery-format migration is not automatic; an unsupported version is refused.
+The default is refusal, not best effort. Unknown formats, corrupt content, unsupported features, unsafe paths, excessive files, lock contention, and malformed objects return errors. Before 1.0, recovery-format migration is explicit (`git2 sidecar migrate` for format 4 -> 5), never automatic; an unsupported version is refused.
 
 ## Performance and storage
 
-Snapshots are content-addressed and zlib-compressed in `cas/` (format 4), so unchanged file and index bytes deduplicate naturally. Views and operations are small immutable records. Recovery data is never pruned automatically (ADR [D014](decisions.md#d014--no-silent-recovery-pruning)): `git2 storage` reports the footprint and reachability split, and `git2 gc [--dry-run] [--keep-last N | --keep-days D]` prunes only unreachable records after verifying every record and durably publishing `.git/git2/horizon`.
+Snapshots are content-addressed in `cas/` as loose zlib records and optionally deduplicated into `FastCDC` + `zstd` packs/recipes in `packs/` and `recipes/` (format 5, via `git2 sidecar migrate --pack`, `git2 gc --pack`, or `git2 maintenance`), so unchanged file bytes and shifted large-file blocks deduplicate cleanly. Views and operations are small immutable records. Recovery data is never pruned automatically (ADR [D014](decisions.md#d014--no-silent-recovery-pruning)): `git2 storage` reports the footprint and reachability split, and `git2 gc [--dry-run] [--keep-last N | --keep-days D] [--pack]` prunes only unreachable records after verifying every record and durably publishing `.git/git2/horizon`. Native `git2 repack` and `git2 maintenance` pack `.git/objects/` through the recovery journal so `git2 undo` restores pre-pack state cleanly.
 
 The CLI warns when an adoption captures at least 5 GiB. The default limit is 100 MiB per eligible regular file; `--max-file-mib` sets a persisted limit of up to 1024 MiB. Eligible regular-file capture, restore, and loose-object rehydration stream in 64 KiB chunks with bounded memory (< 128 MiB RSS verified on a 512 MiB file), while Git-object payload retention during capture still materializes individual objects up to 128 MiB.
 
-Future storage and performance milestones add cross-version packed/delta CAS storage and undo-safe `.git/` repacking (M28), `fsmonitor` fast scanning (M29), and streaming Git-object capture retention (M35).
+Future storage and performance work covers streaming Git-object capture retention (M35) and post-v0.7 milestones tracked in the [roadmap](roadmap.md).
