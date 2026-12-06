@@ -286,8 +286,8 @@ fn fuzz_smoke_all_codec_targets() {
         let recipe = ChunkRecipe {
             total_size: (c1.len() + c2.len()) as u64,
             chunks: vec![
-                (ContentId::for_bytes(c1), c1.len() as u32),
-                (ContentId::for_bytes(&c2), c2.len() as u32),
+                (ContentId::for_bytes(c1), u32::try_from(c1.len()).unwrap()),
+                (ContentId::for_bytes(&c2), u32::try_from(c2.len()).unwrap()),
             ],
         };
         cas_pack_seeds.push(recipe.encode().unwrap());

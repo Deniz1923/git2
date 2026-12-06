@@ -1,4 +1,4 @@
-//! Pure-Rust deterministic Gear-hash FastCDC content-defined chunker.
+//! Pure-Rust deterministic Gear-hash `FastCDC` content-defined chunker.
 //!
 //! Splits arbitrary byte streams into chunks bounded by [`CDC_MIN_SIZE`] (16 KiB),
 //! [`CDC_AVG_SIZE`] (64 KiB), and [`CDC_MAX_SIZE`] (256 KiB) using normalized Gear
@@ -8,11 +8,11 @@ use std::io::Read;
 
 use crate::Result;
 
-/// Minimum non-final FastCDC chunk length (16 KiB).
+/// Minimum non-final `FastCDC` chunk length (16 KiB).
 pub const CDC_MIN_SIZE: usize = 16 * 1024;
-/// Target average FastCDC chunk length (64 KiB).
+/// Target average `FastCDC` chunk length (64 KiB).
 pub const CDC_AVG_SIZE: usize = 64 * 1024;
-/// Maximum FastCDC chunk length (256 KiB).
+/// Maximum `FastCDC` chunk length (256 KiB).
 pub const CDC_MAX_SIZE: usize = 256 * 1024;
 
 /// 17-bit normalized mask used in `[CDC_MIN_SIZE, CDC_AVG_SIZE)`.
@@ -37,7 +37,7 @@ const fn generate_gear_table() -> [u64; 256] {
     table
 }
 
-/// Find the next FastCDC cut point within `window` (`1..=window.len()`).
+/// Find the next `FastCDC` cut point within `window` (`1..=window.len()`).
 ///
 /// The caller must ensure `!window.is_empty()`.
 #[must_use]
@@ -66,7 +66,7 @@ pub(crate) fn find_cut_point(window: &[u8]) -> usize {
     max_len
 }
 
-/// Streaming FastCDC chunker operating in bounded `O(CDC_MAX_SIZE)` memory.
+/// Streaming `FastCDC` chunker operating in bounded `O(CDC_MAX_SIZE)` memory.
 pub struct FastCdc<R> {
     reader: R,
     buf: Vec<u8>,
@@ -76,7 +76,7 @@ pub struct FastCdc<R> {
 }
 
 impl<R: Read> FastCdc<R> {
-    /// Create a new streaming FastCDC chunker wrapping `reader`.
+    /// Create a new streaming `FastCDC` chunker wrapping `reader`.
     pub fn new(reader: R) -> Self {
         Self {
             reader,

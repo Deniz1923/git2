@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use git2_core::Error;
+use git2_core::gc::{self, CollectionFailpoint, Options as GcOptions};
 use git2_core::migrate::{
     MigrateFailpoint, MigrateOptions, migrate_sidecar, migrate_sidecar_with_hook,
     rollback_migration,
@@ -16,6 +17,7 @@ use git2_core::recovery_pack_support::{
     PackIndex, open_packed_reader_at, write_pack_at,
 };
 use git2_core::repository::{AdoptOptions, LocalRepository};
+use git2_core::sidecar;
 use git2_core::transaction::RecoveryRepository;
 use git2_core::verify;
 
@@ -92,11 +94,9 @@ fn cdc_preserves_chunks_after_localized_insertion() {
         .iter()
         .filter(|chunk| orig_ids.contains(&ContentId::for_bytes(chunk)))
         .count();
-    let ratio = (preserved as f64) / (original_chunks.len() as f64);
     assert!(
-        ratio > 0.90,
-        "expected >90% chunk preservation after 17-byte insertion at offset 1000, got {:.2}% ({preserved}/{})",
-        ratio * 100.0,
+        preserved * 10 > original_chunks.len() * 9,
+        "expected >90% chunk preservation after 17-byte insertion at offset 1000, got {preserved}/{}",
         original_chunks.len()
     );
 }
@@ -111,7 +111,7 @@ fn pack_recipe_and_index_round_trip_and_dedup_ten_versions() {
         let mut buf = base.clone();
         let offset = (v * 350_000) % (buf.len() - 4096);
         for b in &mut buf[offset..offset + 4096] {
-            *b ^= u8::try_from((v + 1) * 17 & 0xff).unwrap();
+            *b ^= u8::try_from(((v + 1) * 17) & 0xff).unwrap();
         }
         versions.push(buf);
     }
@@ -140,14 +140,14 @@ fn pack_recipe_and_index_round_trip_and_dedup_ten_versions() {
         .unwrap()
         .expect("non-empty pack");
     let hex = pack_id.to_hex();
-    let g2p_size = fs::metadata(packs_dir.path().join(format!("pack-{hex}.g2p")))
+    let pack_bytes = fs::metadata(packs_dir.path().join(format!("pack-{hex}.g2p")))
         .unwrap()
         .len();
-    let g2i_size = fs::metadata(packs_dir.path().join(format!("pack-{hex}.g2i")))
+    let index_bytes = fs::metadata(packs_dir.path().join(format!("pack-{hex}.g2i")))
         .unwrap()
         .len();
 
-    let total_packed_bytes = g2p_size + g2i_size;
+    let total_packed_bytes = pack_bytes + index_bytes;
     assert!(
         total_packed_bytes < (base.len() as u64 * 3) / 2,
         "10 versions of 4 MiB file should pack to <1.5x single-version size, got {total_packed_bytes} bytes"
@@ -159,7 +159,7 @@ fn pack_recipe_and_index_round_trip_and_dedup_ten_versions() {
     let decoded_idx = PackIndex::decode(&idx_bytes).unwrap();
     assert_eq!(decoded_idx.encode().unwrap(), idx_bytes);
 
-    for (version, (expected_id, recipe)) in versions.iter().zip(recipes.into_iter()) {
+    for (version, (expected_id, recipe)) in versions.iter().zip(recipes) {
         let mut reader =
             open_packed_reader_at(packs_dir.path(), recipe, expected_id, version.len()).unwrap();
         let mut reconstructed = Vec::new();
@@ -198,19 +198,19 @@ fn pack_rejects_bit_flips_in_g2p_g2i_and_recipe() {
     let mut tmp = Vec::new();
     assert!(bad_cid_reader.read_to_end(&mut tmp).is_err());
 
-    let orig_g2i = fs::read(&g2i_path).unwrap();
-    let mut bad_g2i = orig_g2i.clone();
-    bad_g2i[20] ^= 0x01;
+    let orig_index = fs::read(&g2i_path).unwrap();
+    let mut bad_index = orig_index.clone();
+    bad_index[20] ^= 0x01;
     assert!(matches!(
-        PackIndex::decode(&bad_g2i),
+        PackIndex::decode(&bad_index),
         Err(Error::CorruptRecovery(_))
     ));
 
     // Flip a byte inside the compressed payload of .g2p (after the 19-byte header + 41-byte entry header).
-    let orig_g2p = fs::read(&g2p_path).unwrap();
-    let mut bad_g2p = orig_g2p.clone();
-    bad_g2p[19 + 41 + 2] ^= 0xff;
-    fs::write(&g2p_path, &bad_g2p).unwrap();
+    let orig_pack = fs::read(&g2p_path).unwrap();
+    let mut bad_pack = orig_pack.clone();
+    bad_pack[19 + 41 + 2] ^= 0xff;
+    fs::write(&g2p_path, &bad_pack).unwrap();
 
     let mut reader =
         open_packed_reader_at(packs_dir.path(), recipe.clone(), cid, payload.len()).unwrap();
@@ -223,8 +223,8 @@ fn pack_rejects_bit_flips_in_g2p_g2i_and_recipe() {
     );
 
     // Restore .g2p and corrupt .g2i offset on disk -> PackCatalog::open_dir catches checksum mismatch.
-    fs::write(&g2p_path, &orig_g2p).unwrap();
-    fs::write(&g2i_path, &bad_g2i).unwrap();
+    fs::write(&g2p_path, &orig_pack).unwrap();
+    fs::write(&g2i_path, &bad_index).unwrap();
     assert!(matches!(
         PackCatalog::open_dir(packs_dir.path()),
         Err(Error::CorruptRecovery(_))
@@ -283,7 +283,6 @@ fn pack_rejects_zstd_bomb_without_oversized_allocation() {
     let pidx_id = ContentId::for_bytes(&pidx_body);
     pidx_body.extend_from_slice(&id_bytes(pidx_id));
 
-    use std::os::unix::fs::PermissionsExt;
     let hex = pack_id.to_hex();
     let g2p_path = packs_dir.path().join(format!("pack-{hex}.g2p"));
     let g2i_path = packs_dir.path().join(format!("pack-{hex}.g2i"));
@@ -369,31 +368,32 @@ fn recovery_store_initializes_format_5_and_serves_loose_and_packed_transparently
     ));
 }
 
+struct RepeatedReader {
+    remaining: usize,
+    pattern: Vec<u8>,
+}
+
+impl Read for RepeatedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let n = buf.len().min(self.remaining);
+        let mut offset = 0;
+        while offset < n {
+            let take = (n - offset).min(self.pattern.len());
+            buf[offset..offset + take].copy_from_slice(&self.pattern[..take]);
+            offset += take;
+        }
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
 #[test]
 fn packed_cas_512mib_streaming_stays_under_rss_budget() {
     let git_dir = tempfile::tempdir().unwrap();
     let store = RecoveryStore::initialize(git_dir.path(), CapturePolicy::default()).unwrap();
-
-    struct RepeatedReader {
-        remaining: usize,
-        pattern: Vec<u8>,
-    }
-    impl Read for RepeatedReader {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.remaining == 0 {
-                return Ok(0);
-            }
-            let n = buf.len().min(self.remaining);
-            let mut offset = 0;
-            while offset < n {
-                let take = (n - offset).min(self.pattern.len());
-                buf[offset..offset + take].copy_from_slice(&self.pattern[..take]);
-                offset += take;
-            }
-            self.remaining -= n;
-            Ok(n)
-        }
-    }
 
     let total_bytes = 512 * 1024 * 1024_usize;
     let id = store
@@ -634,5 +634,130 @@ fn migrate_refuses_pending_and_legacy_and_supports_pre_flip_rollback() {
             migrate_sidecar(&git_dir, MigrateOptions::default()),
             Err(Error::UnsupportedRepository(_))
         ));
+    }
+}
+
+#[test]
+fn packed_gc_preserves_shared_chunks_compacts_packs_and_recovers_failpoints() {
+    for failpoint in [
+        None,
+        Some(CollectionFailpoint::AfterNewPackWritten),
+        Some(CollectionFailpoint::AfterOldPackRemoved),
+    ] {
+        let dir = init_git_repo_with_large_versions(3);
+        let rec = RecoveryRepository::open(dir.path()).unwrap();
+        let store = rec.store();
+
+        // Pack all 3 large versions into one packfile.
+        let packed = store.pack_loose_cas(DEFAULT_PACK_THRESHOLD_BYTES).unwrap();
+        assert!(packed.records_packed >= 3);
+
+        let before_storage = gc::storage(store).unwrap();
+        assert_eq!(before_storage.pack_count, 1);
+        assert!(before_storage.recipe_count >= 3);
+        assert!(before_storage.packed_cas_bytes > 0);
+        assert!(before_storage.dedup_logical_bytes >= 3 * 512 * 1024);
+
+        let gc_opts = GcOptions {
+            keep_last: Some(1),
+            keep_days: None,
+        };
+        if let Some(fp) = failpoint {
+            let err = gc::apply_packed_with_hook(store, gc_opts, false, |point| {
+                if point == fp {
+                    Err(Error::Io(io::Error::other("injected pack gc crash")))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("injected pack gc crash"));
+
+            // Store must still pass full verify at the crash point before resuming gc!
+            let mid_audit = verify::verify(&rec).unwrap();
+            assert!(
+                mid_audit.is_ok(),
+                "verify failed at {fp:?}: {:?}",
+                mid_audit.issues
+            );
+        }
+
+        let report = gc::apply_packed(store, gc_opts, true).unwrap();
+        assert_eq!(report.after.pack_count, 1);
+        assert!(report.after.recipe_count < before_storage.recipe_count);
+        assert!(report.after.packed_cas_bytes < before_storage.packed_cas_bytes);
+
+        let post_audit = verify::verify(&rec).unwrap();
+        assert!(
+            post_audit.is_ok(),
+            "verify failed after packed gc: {:?}",
+            post_audit.issues
+        );
+        assert_eq!(post_audit.packs_checked, 1);
+        assert!(post_audit.recipes_checked >= 1);
+
+        // The retained operation's large file must still read byte-for-byte (shared chunks survived!).
+        let head_view_id = store.current_view().unwrap();
+        let head_view = store.read_view(head_view_id).unwrap();
+        let big = head_view
+            .files
+            .iter()
+            .find(|f| f.path.as_slice() == b"big.bin")
+            .unwrap();
+        let bytes = store.read_content(big.content).unwrap();
+        assert_eq!(bytes.len(), 512 * 1024);
+    }
+}
+
+#[test]
+fn sidecar_export_import_round_trips_format_5_packed_store() {
+    let src_dir = init_git_repo_with_large_versions(3);
+    let src_rec = RecoveryRepository::open(src_dir.path()).unwrap();
+    let packed = src_rec
+        .store()
+        .pack_loose_cas(DEFAULT_PACK_THRESHOLD_BYTES)
+        .unwrap();
+    assert!(packed.records_packed >= 3);
+
+    let archive = src_dir.path().join("packed-f5.git2sidecar");
+    let exported = sidecar::export(&src_rec, &archive).unwrap();
+    assert!(exported.entry_count >= 10);
+
+    // Clone worktree/git state into a fresh repo without sidecar, then import the Format 5 archive.
+    let dst_dir = tempfile::tempdir().unwrap();
+    let clone_out = Command::new("git")
+        .args([
+            "clone",
+            "--quiet",
+            src_dir.path().to_str().unwrap(),
+            dst_dir.path().to_str().unwrap(),
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success());
+
+    let dst_repo = LocalRepository::discover(dst_dir.path()).unwrap();
+    let imported = sidecar::import(&dst_repo, &archive).unwrap();
+    assert_eq!(imported.operations, 3);
+    assert!(imported.cas >= 4);
+
+    let dst_rec = RecoveryRepository::open(dst_dir.path()).unwrap();
+    let audit = verify::verify(&dst_rec).unwrap();
+    assert!(audit.is_ok(), "imported packed store verify: {:?}", audit.issues);
+    assert_eq!(audit.packs_checked, 1);
+    assert!(audit.recipes_checked >= 3);
+
+    // Verify all historical views in the imported store can read their packed big.bin!
+    for op_id in dst_rec.store().chain().unwrap() {
+        let op = dst_rec.store().read_operation(op_id).unwrap();
+        let view = dst_rec.store().read_view(op.after).unwrap();
+        let big = view
+            .files
+            .iter()
+            .find(|f| f.path.as_slice() == b"big.bin")
+            .unwrap();
+        assert_eq!(dst_rec.store().read_content(big.content).unwrap().len(), 512 * 1024);
     }
 }

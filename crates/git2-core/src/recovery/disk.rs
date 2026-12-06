@@ -185,7 +185,7 @@ impl Directory {
         }
     }
 
-    pub(super) fn sync(&self) -> Result<()> {
+    pub(crate) fn sync(&self) -> Result<()> {
         self.0.sync_all()?;
         Ok(())
     }

@@ -83,6 +83,8 @@ pub(crate) enum EntryKind {
     Operation,
     View,
     Cas,
+    Recipe,
+    Pack,
 }
 
 impl EntryKind {
@@ -93,6 +95,8 @@ impl EntryKind {
             Self::Operation => MAX_OPERATION_BYTES,
             Self::View => MAX_VIEW_BYTES,
             Self::Cas => MAX_CAS_BYTES + CAS_ZLIB_OVERHEAD,
+            Self::Recipe => crate::recovery::pack::MAX_RECIPE_BYTES,
+            Self::Pack => MAX_CAS_BYTES.saturating_mul(2),
         }
     }
 }
@@ -423,6 +427,9 @@ fn stage_import_entries(
             let dir_fd = open_child_dir(&ns_fd, fanout)?;
             target_dir = Some(dir_fd);
             leaf
+        } else if let Some(pack_file) = rel.strip_prefix("packs/") {
+            target_dir = Some(open_child_dir(staging_fd, "packs")?);
+            pack_file
         } else if let Some(tag_name) = rel.strip_prefix("tags/") {
             if !staged_tags {
                 match mkdirat(staging_fd, "tags", DIR_MODE) {
@@ -486,8 +493,11 @@ fn collect_export_entries(root: &Path) -> Result<Vec<String>> {
             entries.push(top.to_owned());
         }
     }
-    for ns in ["cas", "operations", "views"] {
+    for ns in ["cas", "operations", "recipes", "views"] {
         let ns_dir = root.join(ns);
+        if !ns_dir.is_dir() {
+            continue;
+        }
         for fanout_entry in fs::read_dir(&ns_dir)? {
             let fanout_entry = fanout_entry?;
             let fanout_name = fanout_entry
@@ -510,6 +520,22 @@ fn collect_export_entries(root: &Path) -> Result<Vec<String>> {
                 validate_archive_entry_path(&rel)?;
                 entries.push(rel);
             }
+        }
+    }
+    let packs_dir = root.join("packs");
+    if packs_dir.is_dir() {
+        for pack_entry in fs::read_dir(&packs_dir)? {
+            let pack_entry = pack_entry?;
+            let pack_name = pack_entry
+                .file_name()
+                .into_string()
+                .map_err(|_| Error::CorruptRecovery("non-UTF-8 pack filename".to_owned()))?;
+            if pack_name.starts_with(TEMP_PREFIX) {
+                continue;
+            }
+            let rel = format!("packs/{pack_name}");
+            validate_archive_entry_path(&rel)?;
+            entries.push(rel);
         }
     }
     let tags_dir = root.join("tags");
@@ -544,6 +570,12 @@ pub(crate) fn validate_archive_entry_path(rel: &str) -> Result<EntryKind> {
     {
         return Ok(EntryKind::Pointer);
     }
+    if let Some(pack_name) = rel.strip_prefix("packs/")
+        && (crate::recovery::pack::parse_pack_filename(pack_name, ".g2p").is_some()
+            || crate::recovery::pack::parse_pack_filename(pack_name, ".g2i").is_some())
+    {
+        return Ok(EntryKind::Pack);
+    }
     if let Some((ns, fanout, leaf)) = split_three(rel)
         && is_lower_hex(fanout, 2)
         && is_lower_hex(leaf, 62)
@@ -552,6 +584,7 @@ pub(crate) fn validate_archive_entry_path(rel: &str) -> Result<EntryKind> {
             "operations" => Ok(EntryKind::Operation),
             "views" => Ok(EntryKind::View),
             "cas" => Ok(EntryKind::Cas),
+            "recipes" => Ok(EntryKind::Recipe),
             _ => Err(Error::CorruptRecovery(format!(
                 "disallowed sidecar archive path {rel:?}"
             ))),

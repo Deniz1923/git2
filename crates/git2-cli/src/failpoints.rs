@@ -23,12 +23,14 @@ pub(crate) fn gc_failpoint_hook() -> impl FnMut(gc::CollectionFailpoint) -> git2
             let raw = raw.strip_prefix("io:").unwrap_or(raw);
             let matches = match point {
                 gc::CollectionFailpoint::AfterHorizon => raw == "after_horizon",
+                gc::CollectionFailpoint::AfterNewPackWritten => raw == "after_new_pack_written",
                 gc::CollectionFailpoint::BeforeDelete(index) => {
                     raw.strip_prefix("before_delete:") == Some(index.to_string().as_str())
                 }
                 gc::CollectionFailpoint::AfterDelete(index) => {
                     raw.strip_prefix("after_delete:") == Some(index.to_string().as_str())
                 }
+                gc::CollectionFailpoint::AfterOldPackRemoved => raw == "after_old_pack_removed",
                 gc::CollectionFailpoint::AfterComplete => raw == "after_complete",
             };
             if matches {

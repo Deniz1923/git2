@@ -407,12 +407,6 @@ impl<'a> PackWriter<'a> {
         self.entries.contains_key(&chunk_id)
     }
 
-    /// Return the number of distinct chunks staged in this pack.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     /// Return `true` when zero chunks have been added.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -585,17 +579,17 @@ impl<'a> PackWriter<'a> {
             pack_id
         };
 
-        let g2p_name = pack_file_name(pack_id);
-        let g2i_name = index_file_name(pack_id);
-        if packs_dir.link_temp_new(self.temp.name(), packs_dir.as_fd(), &g2p_name)? {
+        let pack_name = pack_file_name(pack_id);
+        let index_name = index_file_name(pack_id);
+        if packs_dir.link_temp_new(self.temp.name(), packs_dir.as_fd(), &pack_name)? {
             packs_dir.sync()?;
         } else {
             // Another identical pack already exists; verify its size matches before proceeding.
-            let existing_size = packs_dir.file_size(&g2p_name)?;
+            let existing_size = packs_dir.file_size(&pack_name)?;
             let expected_size = self.offset + DIGEST_LEN as u64;
             if existing_size != expected_size {
                 return Err(Error::CorruptRecovery(format!(
-                    "existing pack {g2p_name} has unexpected length {existing_size} (expected {expected_size})"
+                    "existing pack {pack_name} has unexpected length {existing_size} (expected {expected_size})"
                 )));
             }
         }
@@ -606,7 +600,7 @@ impl<'a> PackWriter<'a> {
             entries: self.entries.into_values().collect(),
         };
         let encoded_index = index.encode()?;
-        packs_dir.write_immutable(&g2i_name, &encoded_index)?;
+        packs_dir.write_immutable(&index_name, &encoded_index)?;
         Ok(Some(pack_id))
     }
 }
@@ -648,18 +642,20 @@ impl PackCatalog {
                     "unexpected non-file entry {name:?} in packs/"
                 )));
             }
-            if name.ends_with(".g2p") {
-                let Some(hex_id) = parse_pack_filename(&name, ".g2p") else {
-                    return Err(Error::CorruptRecovery(format!(
-                        "unexpected pack filename {name:?}"
-                    )));
-                };
+            if let Some(hex_id) = parse_pack_filename(&name, ".g2p") {
                 if !packs_dir.exists(&index_file_name(hex_id))? {
                     return Err(Error::CorruptRecovery(format!(
                         "packfile {name} is missing its .g2i index"
                     )));
                 }
                 continue;
+            }
+            if parse_pack_filename(&name, ".g2p").is_none()
+                && parse_pack_filename(&name, ".g2i").is_none()
+            {
+                return Err(Error::CorruptRecovery(format!(
+                    "unexpected file {name:?} in packs/"
+                )));
             }
             let Some(expected_id) = parse_pack_filename(&name, ".g2i") else {
                 return Err(Error::CorruptRecovery(format!(
@@ -1013,7 +1009,6 @@ pub(crate) fn decode_chunk_payload(
 /// Summary of verifying one `.g2p` + `.g2i` packfile pair.
 #[derive(Debug, Clone)]
 pub(crate) struct VerifiedPack {
-    pub(crate) index: PackIndex,
     pub(crate) entries: Vec<VerifiedPackEntry>,
 }
 
@@ -1029,33 +1024,34 @@ pub(crate) struct VerifiedPackEntry {
 
 /// Fully audit one `.g2p` + `.g2i` pair: headers, trailer SHA-256s, strict sort,
 /// entry offsets, CRC32s, zstd decompression bounds, and per-chunk SHA-256s.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn verify_pack_pair(packs_dir: &Directory, pack_id: ContentId) -> Result<VerifiedPack> {
-    let g2i_name = index_file_name(pack_id);
-    let g2p_name = pack_file_name(pack_id);
-    let idx_bytes = packs_dir.read(&g2i_name, MAX_PIDX_BYTES)?;
+    let index_name = index_file_name(pack_id);
+    let pack_name = pack_file_name(pack_id);
+    let idx_bytes = packs_dir.read(&index_name, MAX_PIDX_BYTES)?;
     let index = PackIndex::decode(&idx_bytes)?;
     if index.pack_id() != pack_id {
         return Err(Error::CorruptRecovery(format!(
-            "pack index {g2i_name} declares mismatched pack_id {}",
+            "pack index {index_name} declares mismatched pack_id {}",
             index.pack_id()
         )));
     }
 
-    let mut file = packs_dir.open_regular_read(&g2p_name)?;
+    let mut file = packs_dir.open_regular_read(&pack_name)?;
     let total_len = file.metadata()?.len();
     if total_len < (PACK_HEADER_BYTES + DIGEST_LEN) as u64 {
         return Err(Error::CorruptRecovery(format!(
-            "packfile {g2p_name} is truncated ({total_len} bytes)"
+            "packfile {pack_name} is truncated ({total_len} bytes)"
         )));
     }
 
     let mut pack_hasher = Sha256::new();
     let mut header = [0_u8; PACK_HEADER_BYTES];
     file.read_exact(&mut header)?;
-    pack_hasher.update(&header);
+    pack_hasher.update(header);
     if &header[..PACK_MAGIC.len()] != PACK_MAGIC {
         return Err(Error::CorruptRecovery(format!(
-            "packfile {g2p_name} has invalid magic"
+            "packfile {pack_name} has invalid magic"
         )));
     }
     let mut count_bytes = [0_u8; 8];
@@ -1064,7 +1060,7 @@ pub(crate) fn verify_pack_pair(packs_dir: &Directory, pack_id: ContentId) -> Res
         .map_err(|_| Error::CorruptRecovery("packfile entry_count overflows".to_owned()))?;
     if entry_count != index.entries().len() {
         return Err(Error::CorruptRecovery(format!(
-            "packfile {g2p_name} entry_count {entry_count} != index count {}",
+            "packfile {pack_name} entry_count {entry_count} != index count {}",
             index.entries().len()
         )));
     }
@@ -1077,12 +1073,12 @@ pub(crate) fn verify_pack_pair(packs_dir: &Directory, pack_id: ContentId) -> Res
     for i in 0..entry_count {
         if offset + PACK_ENTRY_HEADER_BYTES as u64 + PACK_ENTRY_CRC_BYTES as u64 > body_end {
             return Err(Error::CorruptRecovery(format!(
-                "packfile {g2p_name} truncated before entry {i}"
+                "packfile {pack_name} truncated before entry {i}"
             )));
         }
         let mut hdr = [0_u8; PACK_ENTRY_HEADER_BYTES];
         file.read_exact(&mut hdr)?;
-        pack_hasher.update(&hdr);
+        pack_hasher.update(hdr);
 
         let mut hdr_slice = hdr.as_slice();
         let chunk_id = read_digest(&mut hdr_slice, "pack entry chunk_id")?;
@@ -1091,24 +1087,24 @@ pub(crate) fn verify_pack_pair(packs_dir: &Directory, pack_id: ContentId) -> Res
         let codec = take_byte(&mut hdr_slice)?;
         if raw_len == 0 || raw_len as usize > CDC_MAX_SIZE {
             return Err(Error::CorruptRecovery(format!(
-                "packfile {g2p_name} chunk {chunk_id} raw_len {raw_len} out of bounds"
+                "packfile {pack_name} chunk {chunk_id} raw_len {raw_len} out of bounds"
             )));
         }
         let max_compressed = (raw_len as usize).saturating_add(MAX_ZSTD_FRAME_OVERHEAD);
         if compressed_len == 0 || compressed_len as usize > max_compressed {
             return Err(Error::CorruptRecovery(format!(
-                "packfile {g2p_name} chunk {chunk_id} compressed_len {compressed_len} out of bounds"
+                "packfile {pack_name} chunk {chunk_id} compressed_len {compressed_len} out of bounds"
             )));
         }
         let entry_end = offset + PACK_ENTRY_HEADER_BYTES as u64 + u64::from(compressed_len) + 4;
         if entry_end > body_end {
             return Err(Error::CorruptRecovery(format!(
-                "packfile {g2p_name} entry {i} extends past trailer"
+                "packfile {pack_name} entry {i} extends past trailer"
             )));
         }
         let Some(idx_loc) = index.lookup(chunk_id) else {
             return Err(Error::CorruptRecovery(format!(
-                "packfile {g2p_name} chunk {chunk_id} is absent from {g2i_name}"
+                "packfile {pack_name} chunk {chunk_id} is absent from {index_name}"
             )));
         };
         if idx_loc.offset != offset
@@ -1116,12 +1112,12 @@ pub(crate) fn verify_pack_pair(packs_dir: &Directory, pack_id: ContentId) -> Res
             || idx_loc.compressed_len != compressed_len
         {
             return Err(Error::CorruptRecovery(format!(
-                "pack index {g2i_name} disagrees with {g2p_name} for chunk {chunk_id}"
+                "pack index {index_name} disagrees with {pack_name} for chunk {chunk_id}"
             )));
         }
         if !seen_chunks.insert(chunk_id) {
             return Err(Error::CorruptRecovery(format!(
-                "packfile {g2p_name} contains duplicate chunk {chunk_id}"
+                "packfile {pack_name} contains duplicate chunk {chunk_id}"
             )));
         }
 
@@ -1131,14 +1127,14 @@ pub(crate) fn verify_pack_pair(packs_dir: &Directory, pack_id: ContentId) -> Res
 
         let mut crc_bytes = [0_u8; PACK_ENTRY_CRC_BYTES];
         file.read_exact(&mut crc_bytes)?;
-        pack_hasher.update(&crc_bytes);
+        pack_hasher.update(crc_bytes);
 
         let mut crc = Crc32Hasher::new();
         crc.update(&hdr);
         crc.update(&payload);
         if crc.finalize() != u32::from_le_bytes(crc_bytes) {
             return Err(Error::CorruptRecovery(format!(
-                "packfile {g2p_name} chunk {chunk_id} CRC32 mismatch"
+                "packfile {pack_name} chunk {chunk_id} CRC32 mismatch"
             )));
         }
         let _ = decode_chunk_payload(chunk_id, raw_len, codec, &payload)?;
@@ -1155,7 +1151,7 @@ pub(crate) fn verify_pack_pair(packs_dir: &Directory, pack_id: ContentId) -> Res
 
     if offset != body_end {
         return Err(Error::CorruptRecovery(format!(
-            "packfile {g2p_name} has {} trailing bytes before trailer",
+            "packfile {pack_name} has {} trailing bytes before trailer",
             body_end - offset
         )));
     }
@@ -1163,12 +1159,11 @@ pub(crate) fn verify_pack_pair(packs_dir: &Directory, pack_id: ContentId) -> Res
     file.read_exact(&mut trailer)?;
     if pack_hasher.finalize().as_slice() != trailer || trailer != *pack_id.as_bytes() {
         return Err(Error::CorruptRecovery(format!(
-            "packfile {g2p_name} trailer SHA-256 mismatch"
+            "packfile {pack_name} trailer SHA-256 mismatch"
         )));
     }
 
     Ok(VerifiedPack {
-        index,
         entries: verified_entries,
     })
 }
@@ -1255,6 +1250,7 @@ pub struct PackLooseOutcome {
 ///
 /// When `unlink_loose` is `false`, loose copies are retained (used during Format 4 -> 5
 /// migration prior to flipping the format marker).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn pack_loose_cas_entries(
     root_dir: &Directory,
     min_payload_bytes: u64,
@@ -1453,6 +1449,23 @@ pub fn write_pack_at(
         writer.add_chunk(id, chunk)?;
     }
     writer.finish(&dir)
+}
+
+/// Read the raw encoded payload bytes (without decompressing) for a previously
+/// verified entry inside `pack-<pack_id>.g2p` so GC compaction can copy live
+/// chunks directly into a new pack.
+pub(crate) fn read_raw_encoded_chunk(
+    packs_dir: &Directory,
+    pack_id: ContentId,
+    entry: &VerifiedPackEntry,
+) -> Result<Vec<u8>> {
+    let mut file = packs_dir.open_regular_read(&pack_file_name(pack_id))?;
+    file.seek(SeekFrom::Start(
+        entry.offset + PACK_ENTRY_HEADER_BYTES as u64,
+    ))?;
+    let mut payload = vec![0_u8; entry.compressed_len as usize];
+    file.read_exact(&mut payload)?;
+    Ok(payload)
 }
 
 /// Format the canonical `.g2p` pack filename for `pack_id`.

@@ -43,6 +43,7 @@ run_tlc() {
   run_tlc SparseTreeRetention.tla SparseTreeRetention.cfg
   run_tlc ShallowRetention.tla ShallowRetention.cfg
   run_tlc SidecarMigrate.tla SidecarMigrate.cfg
+  run_tlc PackedCasGc.tla PackedCasGc.cfg
 )
 
 TRACE_TMP="$(mktemp -d)"

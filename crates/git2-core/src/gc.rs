@@ -10,9 +10,15 @@
 //! points at a removed one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::object::GitOid;
+use crate::recovery::pack::{
+    ChunkRecipe, DEFAULT_PACK_THRESHOLD_BYTES, MAX_RECIPE_BYTES, PackWriter, VerifiedPack,
+    index_file_name, pack_file_name, pack_loose_cas_entries, parse_pack_filename,
+    read_raw_encoded_chunk, verify_pack_pair,
+};
 use crate::recovery::{ContentId, MAX_CAS_BYTES, Operation, RecoveryStore, View};
 use crate::transaction::{self, PseudoState};
 use crate::{Error, PendingDetails, Result};
@@ -21,6 +27,8 @@ const CAS: &str = "cas";
 const VIEWS: &str = "views";
 const OPERATIONS: &str = "operations";
 const PSEUDO: &str = "pseudo";
+const RECIPES: &str = "recipes";
+const PACKS: &str = "packs";
 const TEMP_PREFIX: &str = "tmp_git2_";
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -69,6 +77,14 @@ pub struct StorageReport {
     pub pseudo_count: u64,
     /// On-disk bytes of pseudo-state snapshots under `pseudo/`.
     pub pseudo_bytes: u64,
+    /// On-disk bytes of Format 5 packed CAS storage (`packs/*.g2p`, `packs/*.g2i`, `recipes/`).
+    pub packed_cas_bytes: u64,
+    /// Number of Format 5 `.g2p`+`.g2i` packfile pairs under `packs/`.
+    pub pack_count: u64,
+    /// Number of Format 5 chunk recipes under `recipes/`.
+    pub recipe_count: u64,
+    /// Total uncompressed logical payload bytes represented by `recipes/`.
+    pub dedup_logical_bytes: u64,
     /// Number of top-level control files such as `format`, `policy`, and `HEAD`.
     pub top_count: u64,
     /// On-disk bytes of top-level control files.
@@ -151,10 +167,14 @@ pub fn count_namespace(deletions: &[Deletion], namespace: &str) -> usize {
 pub enum CollectionFailpoint {
     /// The horizon record has been published and synced.
     AfterHorizon,
+    /// A compacted packfile containing surviving chunks has been published.
+    AfterNewPackWritten,
     /// About to remove the indexed planned record.
     BeforeDelete(usize),
     /// The indexed record has been removed and its directory synced.
     AfterDelete(usize),
+    /// Superseded/dead `.g2i` and `.g2p` packfiles have been removed.
+    AfterOldPackRemoved,
     /// Every planned record has been removed and synced.
     AfterComplete,
 }
@@ -182,6 +202,13 @@ struct Entry {
 }
 
 #[derive(Debug)]
+struct PackMeta {
+    g2p_bytes: u64,
+    g2i_bytes: u64,
+    verified: VerifiedPack,
+}
+
+#[derive(Debug)]
 struct Scan {
     entries: Vec<Entry>,
     top: Vec<(String, u64)>,
@@ -190,6 +217,8 @@ struct Scan {
     operations: BTreeMap<ContentId, Operation>,
     views: BTreeMap<ContentId, View>,
     content: BTreeSet<ContentId>,
+    recipes: BTreeMap<ContentId, ChunkRecipe>,
+    packs: BTreeMap<ContentId, PackMeta>,
 }
 
 #[derive(Debug, Default)]
@@ -198,6 +227,7 @@ struct Reachable {
     operations: BTreeSet<ContentId>,
     views: BTreeSet<ContentId>,
     content: BTreeSet<ContentId>,
+    live_chunks: BTreeSet<ContentId>,
     retained_oids: BTreeSet<GitOid>,
     retained_content: BTreeSet<ContentId>,
 }
@@ -257,7 +287,17 @@ pub fn plan(store: &RecoveryStore, options: Options) -> Result<Plan> {
 /// error if a durable write or deletion fails. Verification happens before the
 /// first write, so a refusal leaves the sidecar untouched.
 pub fn apply(store: &RecoveryStore, options: Options) -> Result<Report> {
-    apply_with_hook(store, options, |_| Ok(()))
+    apply_packed_with_hook(store, options, false, |_| Ok(()))
+}
+
+/// Collect unreachable sidecar records and optionally pack eligible loose `cas/`
+/// records (`>= 64 KiB`) into Format 5 FastCDC+zstd packs.
+///
+/// # Errors
+///
+/// Returns the same errors as [`apply`].
+pub fn apply_packed(store: &RecoveryStore, options: Options, pack: bool) -> Result<Report> {
+    apply_packed_with_hook(store, options, pack, |_| Ok(()))
 }
 
 /// Collect sidecar records with deterministic interruption hooks.
@@ -273,6 +313,21 @@ pub fn apply(store: &RecoveryStore, options: Options) -> Result<Report> {
 pub fn apply_with_hook(
     store: &RecoveryStore,
     options: Options,
+    hook: impl FnMut(CollectionFailpoint) -> Result<()>,
+) -> Result<Report> {
+    apply_packed_with_hook(store, options, false, hook)
+}
+
+/// Collect sidecar records with optional Format 5 loose-CAS packing and failpoint hooks.
+///
+/// # Errors
+///
+/// Returns an error on lock contention, pending state, verification failure, hook failure,
+/// or durable I/O failure.
+pub fn apply_packed_with_hook(
+    store: &RecoveryStore,
+    options: Options,
+    pack_loose: bool,
     mut hook: impl FnMut(CollectionFailpoint) -> Result<()>,
 ) -> Result<Report> {
     let _lock = store.try_lock()?;
@@ -290,6 +345,9 @@ pub fn apply_with_hook(
         horizon_set: prepared.horizon.is_some(),
         target_namespace: prepared.horizon.map(|_| "current"),
     });
+
+    compact_live_packs(store, &prepared.packs, &prepared.live_chunks, &mut hook)?;
+
     for (index, deletion) in prepared.deletions.iter().enumerate() {
         hook(CollectionFailpoint::BeforeDelete(index))?;
         crate::trace::emit(|| crate::trace::TraceEvent::Gc {
@@ -301,6 +359,14 @@ pub fn apply_with_hook(
         remove(deletion, store)?;
         hook(CollectionFailpoint::AfterDelete(index))?;
     }
+
+    remove_superseded_packs(store, &prepared.packs, &prepared.live_chunks)?;
+    hook(CollectionFailpoint::AfterOldPackRemoved)?;
+
+    if pack_loose {
+        pack_loose_cas_entries(&store.root_dir(), DEFAULT_PACK_THRESHOLD_BYTES, true)?;
+    }
+
     hook(CollectionFailpoint::AfterComplete)?;
     crate::trace::emit(|| crate::trace::TraceEvent::Gc {
         event: "after_complete",
@@ -316,11 +382,98 @@ pub fn apply_with_hook(
     })
 }
 
+fn compact_live_packs(
+    store: &RecoveryStore,
+    packs: &BTreeMap<ContentId, PackMeta>,
+    live_chunks: &BTreeSet<ContentId>,
+    hook: &mut impl FnMut(CollectionFailpoint) -> Result<()>,
+) -> Result<()> {
+    if packs.is_empty() {
+        return Ok(());
+    }
+    let mut wholly_live_chunks = BTreeSet::new();
+    let mut partial_packs = Vec::new();
+    for (&pack_id, meta) in packs {
+        let total = meta.verified.entries.len();
+        let live_in_pack = meta
+            .verified
+            .entries
+            .iter()
+            .filter(|e| live_chunks.contains(&e.chunk_id))
+            .count();
+        if live_in_pack == total {
+            for e in &meta.verified.entries {
+                wholly_live_chunks.insert(e.chunk_id);
+            }
+        } else if live_in_pack > 0 {
+            partial_packs.push((pack_id, meta));
+        }
+    }
+    if partial_packs.is_empty() {
+        return Ok(());
+    }
+    let packs_dir = store.namespace_dir(PACKS)?;
+    let mut writer = PackWriter::start(&packs_dir)?;
+    for (pack_id, meta) in partial_packs {
+        for entry in &meta.verified.entries {
+            if !live_chunks.contains(&entry.chunk_id) || wholly_live_chunks.contains(&entry.chunk_id)
+            {
+                continue;
+            }
+            if writer.contains(entry.chunk_id) {
+                continue;
+            }
+            let raw_payload = read_raw_encoded_chunk(&packs_dir, pack_id, entry)?;
+            writer.add_raw_encoded_chunk(entry.chunk_id, entry.raw_len, entry.codec, &raw_payload)?;
+        }
+    }
+    if writer.is_empty() {
+        let _ = writer.finish(&packs_dir)?;
+    } else {
+        let _ = writer.finish(&packs_dir)?;
+        hook(CollectionFailpoint::AfterNewPackWritten)?;
+    }
+    Ok(())
+}
+
+fn remove_superseded_packs(
+    store: &RecoveryStore,
+    packs: &BTreeMap<ContentId, PackMeta>,
+    live_chunks: &BTreeSet<ContentId>,
+) -> Result<()> {
+    if packs.is_empty() {
+        return Ok(());
+    }
+    let packs_dir = store.namespace_dir(PACKS)?;
+    let mut removed_any = false;
+    for (&pack_id, meta) in packs {
+        let total = meta.verified.entries.len();
+        let live_in_pack = meta
+            .verified
+            .entries
+            .iter()
+            .filter(|e| live_chunks.contains(&e.chunk_id))
+            .count();
+        if live_in_pack < total {
+            // Remove index before packfile so readers never resolve into a half-deleted pack.
+            packs_dir.remove_if_exists(&index_file_name(pack_id))?;
+            packs_dir.remove_if_exists(&pack_file_name(pack_id))?;
+            removed_any = true;
+        }
+    }
+    if removed_any {
+        packs_dir.sync()?;
+    }
+    Ok(())
+}
+
 struct Prepared {
     existing_horizon: Option<ContentId>,
     horizon: Option<ContentId>,
     deletions: Vec<Deletion>,
     before: StorageReport,
+    packs: BTreeMap<ContentId, PackMeta>,
+    live_chunks: BTreeSet<ContentId>,
 }
 
 fn prepare(store: &RecoveryStore, options: Options) -> Result<Prepared> {
@@ -357,17 +510,25 @@ fn prepare(store: &RecoveryStore, options: Options) -> Result<Prepared> {
         horizon,
         deletions,
         before,
+        packs: scan.packs,
+        live_chunks: reachable.live_chunks,
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn scan(store: &RecoveryStore) -> Result<Scan> {
     let mut entries = Vec::new();
     let mut operations = BTreeMap::new();
     let mut views = BTreeMap::new();
     let mut content = BTreeSet::new();
+    let mut recipes = BTreeMap::new();
+    let mut packs = BTreeMap::new();
     let mut namespaces = vec![OPERATIONS, VIEWS, CAS];
     if store.root_dir().exists(PSEUDO)? {
         namespaces.push(PSEUDO);
+    }
+    if store.root_dir().exists(RECIPES)? {
+        namespaces.push(RECIPES);
     }
     for namespace in namespaces {
         let directory = store.namespace_dir(namespace)?;
@@ -385,6 +546,57 @@ fn scan(store: &RecoveryStore) -> Result<Scan> {
             }
         }
     }
+
+    if store.root_dir().exists(PACKS)? {
+        let packs_dir = store.namespace_dir(PACKS)?;
+        let mut pack_ids = BTreeSet::new();
+        let mut index_ids = BTreeSet::new();
+        for (name, kind) in packs_dir.entries()? {
+            if !kind.is_file() {
+                return Err(Error::CorruptRecovery(format!(
+                    "unexpected non-file entry {name:?} in packs/"
+                )));
+            }
+            if name.starts_with(TEMP_PREFIX) {
+                entries.push(Entry {
+                    namespace: PACKS,
+                    fanout: String::new(),
+                    name: name.clone(),
+                    bytes: packs_dir.file_size(&name)?,
+                    id: None,
+                });
+                continue;
+            }
+            if let Some(id) = parse_pack_filename(&name, ".g2p") {
+                pack_ids.insert(id);
+            } else if let Some(id) = parse_pack_filename(&name, ".g2i") {
+                index_ids.insert(id);
+            } else {
+                return Err(Error::CorruptRecovery(format!(
+                    "unexpected file {name:?} in packs/"
+                )));
+            }
+        }
+        if pack_ids != index_ids {
+            return Err(Error::CorruptRecovery(
+                "unpaired .g2p / .g2i file in packs/".to_owned(),
+            ));
+        }
+        for pack_id in pack_ids {
+            let verified = verify_pack_pair(&packs_dir, pack_id)?;
+            let pack_bytes = packs_dir.file_size(&pack_file_name(pack_id))?;
+            let index_bytes = packs_dir.file_size(&index_file_name(pack_id))?;
+            packs.insert(
+                pack_id,
+                PackMeta {
+                    g2p_bytes: pack_bytes,
+                    g2i_bytes: index_bytes,
+                    verified,
+                },
+            );
+        }
+    }
+
     for entry in &entries {
         let Some(id) = entry.id else { continue };
         match entry.namespace {
@@ -410,6 +622,19 @@ fn scan(store: &RecoveryStore) -> Result<Scan> {
                 store
                     .verify_content_bounded(id, MAX_CAS_BYTES)
                     .map_err(|error| verify_error("content", id, &error))?;
+                content.insert(id);
+            }
+            RECIPES => {
+                let recipes_dir = store.namespace_dir(RECIPES)?;
+                let fanout_dir = recipes_dir.open_child(&entry.fanout, true)?;
+                let raw = fanout_dir.read(&entry.name, MAX_RECIPE_BYTES)?;
+                let recipe = ChunkRecipe::decode(&raw)
+                    .map_err(|error| verify_error("packed recipe", id, &error))?;
+                store
+                    .open_packed_reader(id, MAX_CAS_BYTES)
+                    .and_then(|reader| reader.copy_to(io::sink()))
+                    .map_err(|error| verify_error("packed content", id, &error))?;
+                recipes.insert(id, recipe);
                 content.insert(id);
             }
             PSEUDO => {
@@ -443,6 +668,8 @@ fn scan(store: &RecoveryStore) -> Result<Scan> {
         operations,
         views,
         content,
+        recipes,
+        packs,
     })
 }
 
@@ -579,6 +806,14 @@ fn reachable_from(
             .ok_or_else(|| Error::CorruptRecovery(format!("reachable view {id} is missing")))?;
         collect_view_content(scan, view, &mut reachable)?;
     }
+    let content_ids: Vec<ContentId> = reachable.content.iter().copied().collect();
+    for id in content_ids {
+        if let Some(recipe) = scan.recipes.get(&id) {
+            for &(chunk_id, _) in &recipe.chunks {
+                reachable.live_chunks.insert(chunk_id);
+            }
+        }
+    }
     Ok(reachable)
 }
 
@@ -643,6 +878,7 @@ fn select_horizon(
     Ok(selected)
 }
 
+#[allow(clippy::too_many_lines)]
 fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
     let mut report = StorageReport {
         cas_count: 0,
@@ -659,6 +895,13 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
         tags_bytes: 0,
         pseudo_count: 0,
         pseudo_bytes: 0,
+        packed_cas_bytes: 0,
+        pack_count: u64::try_from(scan.packs.len()).unwrap_or(u64::MAX),
+        recipe_count: 0,
+        dedup_logical_bytes: scan
+            .recipes
+            .values()
+            .fold(0_u64, |acc, r| acc.saturating_add(r.total_size)),
         top_count: 0,
         top_bytes: 0,
         total_count: 0,
@@ -670,7 +913,7 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
         let is_reachable = entry.id.is_some_and(|id| match entry.namespace {
             OPERATIONS | PSEUDO => reachable.operations.contains(&id),
             VIEWS => reachable.views.contains(&id),
-            CAS => reachable.content.contains(&id),
+            CAS | RECIPES => reachable.content.contains(&id),
             _ => false,
         });
         match entry.namespace {
@@ -692,6 +935,19 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
                     report.retained_objects_bytes += entry.bytes;
                 }
             }
+            RECIPES => {
+                report.recipe_count += 1;
+                report.packed_cas_bytes += entry.bytes;
+                if entry
+                    .id
+                    .is_some_and(|id| reachable.retained_content.contains(&id))
+                {
+                    report.retained_objects_bytes += entry.bytes;
+                }
+            }
+            PACKS => {
+                report.packed_cas_bytes += entry.bytes;
+            }
             PSEUDO => {
                 report.pseudo_count += 1;
                 report.pseudo_bytes += entry.bytes;
@@ -700,6 +956,25 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
         }
         if is_reachable {
             report.reachable_bytes += entry.bytes;
+        }
+    }
+    for meta in scan.packs.values() {
+        let pack_bytes = meta.g2p_bytes.saturating_add(meta.g2i_bytes);
+        report.packed_cas_bytes = report.packed_cas_bytes.saturating_add(pack_bytes);
+        let total_chunks = meta.verified.entries.len() as u64;
+        if total_chunks > 0 {
+            let live_in_pack = meta
+                .verified
+                .entries
+                .iter()
+                .filter(|e| reachable.live_chunks.contains(&e.chunk_id))
+                .count() as u64;
+            if live_in_pack == total_chunks {
+                report.reachable_bytes = report.reachable_bytes.saturating_add(pack_bytes);
+            } else if live_in_pack > 0 {
+                let approx_live = pack_bytes.saturating_mul(live_in_pack) / total_chunks;
+                report.reachable_bytes = report.reachable_bytes.saturating_add(approx_live);
+            }
         }
     }
     for (_, bytes) in &scan.top {
@@ -717,12 +992,20 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
         report.tags_bytes += bytes;
         report.reachable_bytes += bytes;
     }
+    let pack_temp_count = scan
+        .entries
+        .iter()
+        .filter(|e| e.namespace == PACKS)
+        .count() as u64;
     report.total_count = report.cas_count
         + report.views_count
         + report.operations_count
         + report.pending_count
         + report.tags_count
         + report.pseudo_count
+        + report.recipe_count
+        + report.pack_count * 2
+        + pack_temp_count
         + report.top_count;
     report.total_bytes = report.cas_bytes
         + report.views_bytes
@@ -730,6 +1013,7 @@ fn compute_report(scan: &Scan, reachable: &Reachable) -> StorageReport {
         + report.pending_bytes
         + report.tags_bytes
         + report.pseudo_bytes
+        + report.packed_cas_bytes
         + report.top_bytes;
     report.unreachable_bytes = report.total_bytes.saturating_sub(report.reachable_bytes);
     report
@@ -773,11 +1057,17 @@ fn build_deletions(
         .entries
         .iter()
         .filter(|entry| {
-            if entry.namespace != CAS {
+            if entry.namespace != CAS && entry.namespace != RECIPES {
                 return false;
             }
             entry.id.is_none_or(|id| !reachable.content.contains(&id))
         })
+        .map(to_deletion)
+        .collect();
+    let mut pack_debris: Vec<_> = scan
+        .entries
+        .iter()
+        .filter(|entry| entry.namespace == PACKS)
         .map(to_deletion)
         .collect();
     let mut pseudo: Vec<_> = scan
@@ -793,6 +1083,7 @@ fn build_deletions(
         .collect();
     operations.append(&mut views);
     operations.append(&mut content);
+    operations.append(&mut pack_debris);
     operations.append(&mut pseudo);
     operations
 }

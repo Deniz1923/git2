@@ -70,8 +70,12 @@ pub struct VerifyReport {
     pub operations_checked: usize,
     /// Total decoded and digest-verified view files on disk.
     pub views_checked: usize,
-    /// Total stream-decompressed and digest-verified CAS files on disk.
+    /// Total stream-decompressed and digest-verified CAS files (loose + packed) on disk.
     pub cas_checked: usize,
+    /// Total verified Format 5 chunk packfile pairs (`.g2p` + `.g2i`).
+    pub packs_checked: usize,
+    /// Total verified Format 5 chunk recipes (`recipes/`).
+    pub recipes_checked: usize,
     /// Distinct retained Git object IDs verified across reachable views.
     pub retained_objects_checked: usize,
     /// Verified named checkpoint tags under `tags/`.
@@ -144,6 +148,8 @@ fn verify_store_inner(
         operations_checked: 0,
         views_checked: 0,
         cas_checked: 0,
+        packs_checked: 0,
+        recipes_checked: 0,
         retained_objects_checked: 0,
         tags_checked: 0,
         unreachable_records: 0,
@@ -505,6 +511,7 @@ fn audit_pseudo(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn scan_cas(
     store: &RecoveryStore,
     cas: &mut BTreeMap<ContentId, u64>,
@@ -519,13 +526,99 @@ fn scan_cas(
             Err(err) => push_issue(report, CAS, format!("CAS payload {id}: {err}")),
         }
     }
+
+    let mut verified_chunks: BTreeMap<ContentId, u32> = BTreeMap::new();
+    if store.root_dir().exists("packs")? {
+        let packs_dir = store.namespace_dir("packs")?;
+        let mut pack_ids = BTreeSet::new();
+        let mut index_ids = BTreeSet::new();
+        for (name, kind) in packs_dir.entries()? {
+            if name.starts_with(TEMP_PREFIX) {
+                if kind.is_file() {
+                    report.warnings.push(format!("temporary file packs/{name}"));
+                } else {
+                    push_issue(
+                        report,
+                        "packs",
+                        format!("unexpected non-file temporary entry {name:?} in packs/"),
+                    );
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                push_issue(
+                    report,
+                    "packs",
+                    format!("unexpected non-file entry {name:?} in packs/"),
+                );
+                continue;
+            }
+            if let Some(id) = crate::recovery::pack::parse_pack_filename(&name, ".g2p") {
+                pack_ids.insert(id);
+            } else if let Some(id) = crate::recovery::pack::parse_pack_filename(&name, ".g2i") {
+                index_ids.insert(id);
+            } else {
+                push_issue(report, "packs", format!("unexpected file {name:?} in packs/"));
+            }
+        }
+        for id in pack_ids.difference(&index_ids) {
+            push_issue(
+                report,
+                "packs",
+                format!("packfile pack-{}.g2p is missing its .g2i index", id.to_hex()),
+            );
+        }
+        for id in index_ids.difference(&pack_ids) {
+            push_issue(
+                report,
+                "packs",
+                format!("pack index pack-{}.g2i is missing its .g2p packfile", id.to_hex()),
+            );
+        }
+        for id in pack_ids.intersection(&index_ids) {
+            match crate::recovery::pack::verify_pack_pair(&packs_dir, *id) {
+                Ok(verified) => {
+                    report.packs_checked += 1;
+                    for entry in verified.entries {
+                        verified_chunks.insert(entry.chunk_id, entry.raw_len);
+                    }
+                }
+                Err(err) => push_issue(
+                    report,
+                    "packs",
+                    format!("pack-{}: {err}", id.to_hex()),
+                ),
+            }
+        }
+    }
+
     if store.root_dir().exists("recipes")? {
         for id in scan_namespace_ids(store, "recipes", report)? {
-            match store
-                .open_packed_reader(id, MAX_CAS_BYTES)
-                .and_then(|reader| reader.copy_to(std::io::sink()))
-            {
+            let recipe_ok = (|| -> Result<u64> {
+                let recipes_dir = store.namespace_dir("recipes")?;
+                let hex = id.to_hex();
+                let fanout = recipes_dir.open_child(&hex[..2], true)?;
+                let raw = fanout.read(&hex[2..], crate::recovery::pack::MAX_RECIPE_BYTES)?;
+                let recipe = crate::recovery::pack::ChunkRecipe::decode(&raw)?;
+                for &(chunk_id, raw_len) in &recipe.chunks {
+                    let Some(&pack_len) = verified_chunks.get(&chunk_id) else {
+                        return Err(Error::CorruptRecovery(format!(
+                            "missing packed chunk {chunk_id}"
+                        )));
+                    };
+                    if pack_len != raw_len {
+                        return Err(Error::CorruptRecovery(format!(
+                            "chunk {chunk_id} length {raw_len} != pack raw_len {pack_len}"
+                        )));
+                    }
+                }
+                store
+                    .open_packed_reader(id, MAX_CAS_BYTES)?
+                    .copy_to(std::io::sink())
+            })();
+            match recipe_ok {
                 Ok(len) => {
+                    report.recipes_checked += 1;
                     cas.insert(id, len);
                 }
                 Err(err) => push_issue(report, "recipes", format!("packed CAS recipe {id}: {err}")),
