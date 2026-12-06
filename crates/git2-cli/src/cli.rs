@@ -1040,7 +1040,33 @@ pub(crate) enum Command {
         json: bool,
     },
 
-    /// Show changes between HEAD, the index, and the working tree.
+    /// Opt-in foreground filesystem monitor and auto-checkpoint daemon.
+    #[cfg(unix)]
+    Watch {
+        /// Idle settle window in milliseconds before recording a `git2:watch` checkpoint.
+        #[arg(long, default_value_t = 500, value_name = "MS")]
+        debounce_ms: u64,
+
+        /// Maximum automatic `git2:watch` checkpoints per rolling minute.
+        #[arg(long, default_value_t = 12, value_name = "N")]
+        max_checkpoints_per_min: u32,
+
+        /// Serve `fsmonitor` queries on `.git/git2/watch.sock` without auto-checkpointing.
+        #[arg(long)]
+        no_checkpoint: bool,
+
+        /// Query live watcher status and exit.
+        #[arg(long, conflicts_with = "stop")]
+        status: bool,
+
+        /// Stop the running watcher daemon and exit.
+        #[arg(long, conflicts_with = "status")]
+        stop: bool,
+
+        /// Emit versioned RFC 8259 JSON instead of human-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     #[cfg(unix)]
     Status {
         /// Terminate records with NUL for byte-safe scripting.

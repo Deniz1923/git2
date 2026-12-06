@@ -700,6 +700,23 @@ git2 maintenance [--no-repack] [--no-pack-sidecar] [--verify | --no-verify] [--d
 
 Runs undo-safe repository maintenance in one command: native `git2 repack -a -d` (unless `--no-repack`), Format 5 sidecar CAS packing & pack compaction (unless `--no-pack-sidecar`), and full post-maintenance `git2 verify` integrity verification (unless `--no-verify`).
 
+## `git2 watch`
+
+```text
+git2 watch [--debounce-ms <MS>] [--max-checkpoints-per-min <N>] [--no-checkpoint] [--json]
+git2 watch --status [--json]
+git2 watch --stop [--json]
+```
+
+Strictly opt-in foreground Linux `inotify` daemon and owner-private `fsmonitor` server for an adopted repository:
+
+- Binds `.git/git2/watch.sock` (`0600`) and `.git/git2/watch.pid` (`0600`), verifies peer UID via `SO_PEERCRED`, serves `QUERY`, `STATUS`, and `STOP` over the socket, and cleans up stale unreferenced sockets safely on startup.
+- Records debounced (default `500 ms`), rate-limited (default `12/min`) `git2:watch` (`OperationKind::Watch`) checkpoints when idle edits occur (unless `--no-checkpoint`), yielding cleanly via `try_lock_optional()` and `.git/git2/watch.lock` handshaking so interactive `git2` commands never suffer spurious lock contention.
+- `--status`: queries live watcher state (`running`, `pid`, `epoch`, `checkpoints_recorded`, `queries_served`, `watch_count`).
+- `--stop`: sends `STOP` to the active daemon and waits for clean socket removal.
+- `--no-checkpoint`: answers `fsmonitor` `QUERY` deltas over `watch.sock` without creating background `git2:watch` operations.
+- Disable all `fsmonitor` backends per repo with `git config git2.fsmonitor false`. Use `git2 oplog --kind watch` to filter watcher snapshots.
+
 
 ## `git2 debug hash-object`
 

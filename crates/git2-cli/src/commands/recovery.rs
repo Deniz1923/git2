@@ -20,6 +20,7 @@ use git2_core::sidecar;
 use git2_core::transaction::{self, RecoveryOutcome, RecoveryRepository};
 use git2_core::undo::{self, UndoOutcome};
 use git2_core::verify::{self, PendingAudit};
+use git2_core::watch::{self, WatchOptions};
 
 use super::{CliHandledError, EXIT_CORRUPT, ensure_no_pending, phase_label, print_preview_changes};
 use crate::cli::{CheckpointArgs, OplogArgs, RestoreArgs, SidecarArgs, SidecarCommand};
@@ -1063,5 +1064,65 @@ pub(crate) fn run_maintenance(
         report.sidecar_bytes_after,
         report.verified
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn run_watch(
+    debounce_ms: u64,
+    max_checkpoints_per_min: u32,
+    no_checkpoint: bool,
+    status: bool,
+    stop: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let cwd = std::path::Path::new(".");
+    if status {
+        let st = watch::watch_status(cwd).context("could not query git2 watch status")?;
+        if json {
+            json_out::print_json(&json_out::watch_status_json(&st));
+        } else if st.running {
+            println!(
+                "git2 watch running (pid {}, epoch {}, {} checkpoints, {} queries, {} watches)",
+                st.pid.map_or_else(|| "?".to_owned(), |p| p.to_string()),
+                st.epoch,
+                st.checkpoints_recorded,
+                st.queries_served,
+                st.watch_count
+            );
+        } else {
+            println!("git2 watch is not running");
+        }
+        return Ok(());
+    }
+    if stop {
+        let stopped = watch::watch_stop(cwd).context("could not stop git2 watch daemon")?;
+        if json {
+            json_out::print_json(&json_out::watch_stop_json(stopped));
+        } else if stopped {
+            println!("stopped git2 watch daemon");
+        } else {
+            println!("no git2 watch daemon is running");
+        }
+        return Ok(());
+    }
+    let summary = watch::run_watch(
+        cwd,
+        WatchOptions {
+            debounce_ms,
+            max_checkpoints_per_min,
+            no_checkpoint,
+        },
+    )
+    .context("git2 watch daemon failed")?;
+    if json {
+        json_out::print_json(&json_out::watch_summary_json(&summary));
+    } else {
+        println!(
+            "git2 watch stopped: {} checkpoint(s), {} quer(ies), {} overflow(s)",
+            summary.checkpoints_recorded, summary.queries_served, summary.overflows
+        );
+    }
     Ok(())
 }

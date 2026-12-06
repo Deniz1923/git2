@@ -221,7 +221,10 @@ fn parse_watch_socket_response(bytes: &[u8]) -> Option<FsMonitorDelta> {
     None
 }
 
-fn query_git_daemon_ipc(repo: &LocalRepository, prev_token: Option<&BStr>) -> Option<FsMonitorDelta> {
+fn query_git_daemon_ipc(
+    repo: &LocalRepository,
+    prev_token: Option<&BStr>,
+) -> Option<FsMonitorDelta> {
     for candidate in [
         repo.git_dir().join("fsmonitor--daemon").join("ipc"),
         repo.common_dir().join("fsmonitor--daemon").join("ipc"),

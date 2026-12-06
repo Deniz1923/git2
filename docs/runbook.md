@@ -279,7 +279,14 @@ If ordinary `git` left a stale `.git/index.lock` or ref `.lock`, or edited files
   git2 restore --view agent-base -- path/to/file --json
   git2 checkpoint --delete-tag agent-base --json
   ```
-- Retire `git2` cleanly from a repository (first export or archive `.git/git2/` if you might still want past local views):
+- Opt-in filesystem monitor & idle auto-checkpointing (`git2 watch`):
+  ```sh
+  git2 watch --debounce-ms 500 --max-checkpoints-per-min 12
+  git2 watch --status [--json]
+  git2 watch --stop [--json]
+  ```
+  `git2 watch` runs in the foreground, exposes `.git/git2/watch.sock` (`0600`, `SO_PEERCRED`-verified) for fast `fsmonitor` captures/`status`, records undoable `git2:watch` checkpoints during idle gaps (`git2 oplog --kind watch`), and yields cleanly to interactive `git2` commands via non-blocking `try_lock_optional` and `watch.lock` handshaking. Disable `fsmonitor` backends per repo with `git config git2.fsmonitor false`.
+- Retire `git2` cleanly from a repository (first stop any `git2 watch` daemon with `git2 watch --stop`, and export or archive `.git/git2/` if you might still want past local views):
   ```sh
   tar -czf git2-sidecar-backup.tar.gz -C .git git2
   rm -rf .git/git2

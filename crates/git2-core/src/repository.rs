@@ -1433,7 +1433,8 @@ impl LocalRepository {
                 changed_paths,
             }),
             Some(store),
-        ) = (use_cache, cache.as_ref(), pre_delta.as_ref(), sink.store())
+        ) =
+            (use_cache, cache.as_ref(), pre_delta.as_ref(), sink.store())
             && let Some((accel_files, mut accel_cache, accel_fingerprints)) = self
                 .try_capture_accelerated(
                     prev_cache,
@@ -1446,8 +1447,7 @@ impl LocalRepository {
                     sink,
                     store,
                     tolerate_symlink_missing,
-                )?
-        {
+                )? {
             after_capture();
             if !consistency::fingerprints_match(
                 &self.workdir,
@@ -1606,7 +1606,11 @@ impl LocalRepository {
             recheck_paths.insert(p.to_vec());
         }
         for tracked in tracked_paths {
-            if !base_view.files.iter().any(|f| f.path.as_slice() == tracked.as_slice()) {
+            if !base_view
+                .files
+                .iter()
+                .any(|f| f.path.as_slice() == tracked.as_slice())
+            {
                 recheck_paths.insert(tracked.clone());
             }
         }
@@ -1700,9 +1704,7 @@ impl LocalRepository {
                 Err(error) => return Err(error),
             };
             let Some(capture) = capture else {
-                if !tracked_paths.contains(path)
-                    && !base_files_map.contains_key(path.as_slice())
-                {
+                if !tracked_paths.contains(path) && !base_files_map.contains_key(path.as_slice()) {
                     // Absent untracked path: ensure we record Missing fingerprint only if needed.
                     recheck_fingerprints.push((draft_path, EntryFingerprint::Missing));
                 } else {
@@ -1793,11 +1795,15 @@ impl LocalRepository {
         path: &[u8],
         max_file_bytes: u64,
     ) -> Result<bool> {
-        let excludes_file = self.inner.config_snapshot().path("core.excludesFile").and_then(|p| {
-            p.interpolate(gix::config::path::interpolate::Context::default())
-                .ok()
-                .map(std::borrow::Cow::into_owned)
-        });
+        let excludes_file = self
+            .inner
+            .config_snapshot()
+            .path("core.excludesFile")
+            .and_then(|p| {
+                p.interpolate(gix::config::path::interpolate::Context::default())
+                    .ok()
+                    .map(std::borrow::Cow::into_owned)
+            });
         let mut buf = Vec::new();
         let mut search = gix::ignore::Search::from_git_dir(
             &self.git_dir,
@@ -1827,7 +1833,9 @@ impl LocalRepository {
             };
             if let Some(kind) = root.entry_kind(&rel_gitignore)? {
                 if !matches!(kind, PathEntryKind::Regular | PathEntryKind::Executable) {
-                    return Err(Error::UnsupportedRepository("non-regular gitignore".to_owned()));
+                    return Err(Error::UnsupportedRepository(
+                        "non-regular gitignore".to_owned(),
+                    ));
                 }
                 if let Some(captured) = root.read_entry(&rel_gitignore, max_file_bytes)? {
                     let source = self.workdir.join(OsStr::from_bytes(&rel_gitignore));

@@ -20,6 +20,7 @@ use git2_core::transaction::{Change, ChangeKind, ChangeScope, PendingSummary, Re
 use git2_core::undo::UndoOutcome;
 use git2_core::verify::{PendingAudit, VerifyReport};
 use git2_core::view_inspect::{ViewDiffStatReport, ViewMetadataReport, ViewPathReport};
+use git2_core::watch::{WatchStatus, WatchSummary};
 
 use crate::commands::{EXIT_CORRUPT, EXIT_DIVERGED, EXIT_HORIZON, EXIT_PENDING, phase_label};
 
@@ -986,5 +987,52 @@ pub(crate) fn maintenance_json(report: &MaintenanceReport, dry_run: bool) -> Jso
             JsonValue::Uint(report.sidecar_bytes_after),
         ),
         ("verified", JsonValue::Bool(report.verified)),
+    ])
+}
+
+pub(crate) fn watch_status_json(status: &WatchStatus) -> JsonValue {
+    JsonValue::obj([
+        ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+        ("command", JsonValue::string("watch")),
+        ("subcommand", JsonValue::string("status")),
+        ("ok", JsonValue::Bool(true)),
+        ("running", JsonValue::Bool(status.running)),
+        (
+            "pid",
+            status
+                .pid
+                .map_or(JsonValue::Null, |p| JsonValue::Uint(u64::from(p))),
+        ),
+        ("epoch", JsonValue::Uint(status.epoch)),
+        (
+            "checkpoints_recorded",
+            JsonValue::Uint(status.checkpoints_recorded),
+        ),
+        ("queries_served", JsonValue::Uint(status.queries_served)),
+        ("watch_count", JsonValue::Uint(status.watch_count as u64)),
+    ])
+}
+
+pub(crate) fn watch_stop_json(stopped: bool) -> JsonValue {
+    JsonValue::obj([
+        ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+        ("command", JsonValue::string("watch")),
+        ("subcommand", JsonValue::string("stop")),
+        ("ok", JsonValue::Bool(true)),
+        ("stopped", JsonValue::Bool(stopped)),
+    ])
+}
+
+pub(crate) fn watch_summary_json(summary: &WatchSummary) -> JsonValue {
+    JsonValue::obj([
+        ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+        ("command", JsonValue::string("watch")),
+        ("ok", JsonValue::Bool(true)),
+        (
+            "checkpoints_recorded",
+            JsonValue::Uint(summary.checkpoints_recorded),
+        ),
+        ("queries_served", JsonValue::Uint(summary.queries_served)),
+        ("overflows", JsonValue::Uint(summary.overflows)),
     ])
 }

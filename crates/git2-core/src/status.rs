@@ -708,7 +708,9 @@ impl LocalRepository {
         for entry in index.entries() {
             if entry.stage_raw() != 0
                 || entry.mode == gix::index::entry::Mode::COMMIT
-                || entry.flags.contains(gix::index::entry::Flags::INTENT_TO_ADD)
+                || entry
+                    .flags
+                    .contains(gix::index::entry::Flags::INTENT_TO_ADD)
             {
                 return Ok(None);
             }
@@ -757,7 +759,10 @@ impl LocalRepository {
         }
 
         let root = crate::paths::CheckedRoot::open(self.workdir())?;
-        let has_glob = |p: &[u8]| p.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b':' | b'\\'));
+        let has_glob = |p: &[u8]| {
+            p.iter()
+                .any(|b| matches!(b, b'*' | b'?' | b'[' | b':' | b'\\'))
+        };
         for path in &changed_paths {
             let bytes = path.as_slice();
             if crate::fsmonitor::is_fsmonitor_metadata_path(bytes)
@@ -842,7 +847,8 @@ impl LocalRepository {
                     &should_interrupt,
                     gix::status::index_worktree::Options {
                         sorting: None,
-                        dirwalk_options: (options.untracked != UntrackedMode::No).then_some(dirwalk),
+                        dirwalk_options: (options.untracked != UntrackedMode::No)
+                            .then_some(dirwalk),
                         rewrites: None,
                         thread_limit: Some(1),
                     },

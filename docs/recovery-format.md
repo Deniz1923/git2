@@ -4,7 +4,7 @@
 
 The recovery sidecar format is currently version 5 (`5\n`) and is experimental. Legacy Formats 1, 2, and 3 are refused in place; Format `4\n` stores are refused on normal opens with explicit migration guidance and are upgraded cleanly in place via `git2 sidecar migrate [--pack]`. All recovery, local mutation, inspection, storage-management, verification, archiving, maintenance, and delegated commands (`init`, `adopt`, `checkpoint [-m <label>]`, `status`, `oplog [--path]`, `restore --view <id|prefix> [--dry-run] [-- <path>...]`, path-scoped `restore` and `restore -p`, `recover [--status | --rollback]`, `reset`, `undo`, `redo`, `add` and `add -p`, `rm`, `mv`, `clean`, `stash`, `commit`, `commit --amend`, `log`, `branch`, `switch`, `checkout`, `tag`, `diff [--view]`, `show [--view]`, `storage`, `gc [--pack]`, `verify`, `sidecar export|import|migrate`, `repack`, `maintenance`, `merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `apply`, `am`, `worktree`, `submodule add|update`, `bisect`, `range-diff`, the read-only plumbing passthroughs, `remote`, `clone`, `fetch`, `pull`, `push`) operate over format 5 stores. Plain `diff`/`show` (without `--view`), `completion`, `manpage`, and reading plumbing commands do not open the store.
 
-The reader refuses unknown top-level versions. Format 5 preserves the Format 4 binary view, operation, policy, pending, and loose CAS record formats intact while adding content-defined packed CAS deduplication (`packs/*.g2p` + `.g2i` using FastCDC + zstd, and `recipes/<2>/<62>` `git2-recipe\0\x01`), crash-recoverable `pending/migrate` (`git2-migrate\0\x01`), and `git2 repack` / `git2 maintenance`. Existing loose `cas/` records remain valid and readable transparently alongside `recipes/` + `packs/` (payloads `< 64 KiB` remain loose zlib CAS; `>= 64 KiB` payloads can pack on `sidecar migrate --pack`, `gc --pack`, or `maintenance`). Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. git2 does not monitor ordinary Git in the background.
+The reader refuses unknown top-level versions. Format 5 preserves the Format 4 binary view, operation, policy, pending, and loose CAS record formats intact while adding content-defined packed CAS deduplication (`packs/*.g2p` + `.g2i` using FastCDC + zstd, and `recipes/<2>/<62>` `git2-recipe\0\x01`), crash-recoverable `pending/migrate` (`git2-migrate\0\x01`), and `git2 repack` / `git2 maintenance`. Existing loose `cas/` records remain valid and readable transparently alongside `recipes/` + `packs/` (payloads `< 64 KiB` remain loose zlib CAS; `>= 64 KiB` payloads can pack on `sidecar migrate --pack`, `gc --pack`, or `maintenance`). Streamed CAS writes use zlib level 1 while legacy in-memory writes use level 6; both are valid RFC 1950 with SHA-256 over the uncompressed bytes. Background monitoring is strictly opt-in (`git2 watch`).
 
 SHA-1 stores keep every layout below byte-for-byte: view magic `git2-view\0\x02`, pending `git2-pending\0\x01`, plan `git2-plan\0\x03`, operation `git2-operation\0\x01` (or `\x02` when a label message is attached). Delegated pending records always carry an explicit object-format byte after `git2-delegated\0\x05` (`0x01` = SHA-1, `0x02` = SHA-256). SHA-256 stores use versioned records that carry an explicit object-format byte: view `git2-view\0\x03` + `0x02`, pending `git2-pending\0\x02` + `0x02`, plan `git2-plan\0\x04` + `0x02`, and operation v1/v2 records. `git2.statCache` data and the per-worktree sidecar location are additive and described in [Stat cache](#stat-cache) and [Sidecar location](#sidecar-location).
 
@@ -19,7 +19,10 @@ The format is private to one clone. It is stored below the Git directory and nev
   HEAD
   horizon        (optional; written by `git2 gc`)
   lock
-  statcache      (optional; derived, rebuildable — see below)
+  statcache      (optional; v2 derived, rebuildable — see below)
+  watch.sock     (transient 0600 Unix socket while opt-in `git2 watch` runs)
+  watch.pid      (transient 0600 PID file while opt-in `git2 watch` runs)
+  watch.lock     (transient flock handshaking file during `git2 watch` checkpoints)
   tags/<name>    (optional; named checkpoint session tags, added in M21)
   cas/<2 hex>/<62 hex>
   packs/<pack-id>.g2p        (Format 5; zstd-compressed FastCDC chunks)
@@ -65,7 +68,7 @@ Version 5 does not:
 - garbage-collect unreachable records automatically — `git2 gc` is an explicit, verified operation that publishes a horizon before deleting anything;
 - preserve ACLs, ownership, xattrs, or timestamps;
 - capture ignored files, config, hooks, or reflogs;
-- monitor ordinary Git in the background — checkpoints are explicit captures;
+- monitor ordinary Git in the background by default (watching requires explicit opt-in `git2 watch`);
 - provide compatibility with Jujutsu or another operation-log format;
 - promise cross-platform path equivalence.
 
@@ -258,12 +261,15 @@ A missing tracked worktree path is omitted from `files`; the captured raw index 
 
 `.git/git2/statcache` is a private (0600), versioned, rebuildable cache for the incremental worktree scan. It is derived data: not a view, not a reachability root, and safe to delete at any time. Corrupt, truncated, unknown-version, unsorted, or digest-mismatched files are ignored and rebuilt after the next successful capture. `git2.statCache = false` disables *reading* the cache; a fresh cache is still maintained so re-enabling works.
 
-Exact layout (all little-endian, no padding):
+Exact layout (v2, all little-endian, no padding):
 
 ```text
-magic:              16 bytes ("git2-statcache\0\x01")
+magic:              16 bytes ("git2-statcache\0\x02")
 written_at_sec:     i64
-written_at_nsec:    u64
+written_at_nsec:    u32
+fsmonitor_source:   u8 flag (0 = none, 1 = u64 len + raw bytes <= 4096)
+fsmonitor_token:    u8 flag (0 = none, 1 = u64 len + raw bytes <= 4096)
+view_id:            u8 flag (0 = none, 1 = 32-byte ContentId)
 entry_count:        u64
 entries[entry_count], strictly sorted by raw path bytes:
   path:             bytes (u64 length + raw bytes)
@@ -279,7 +285,7 @@ entries[entry_count], strictly sorted by raw path bytes:
 digest:             32 bytes (SHA-256 over all preceding bytes)
 ```
 
-Bounds: 64 MiB whole record, 1,000,000 entries, and 16 KiB per path. An entry is reused only when every stat field still matches, the cached content ID is still present in the CAS, and the file's `mtime_sec` is strictly less than `written_at_sec` (Git-style racy-clean protection at whole-second granularity — a file touched in the same second as the cache write is always re-hashed). Symlink targets are always re-read. Entries are refreshed and the cache atomically replaced after every successful content-writing capture.
+Bounds: 64 MiB whole record, 1,000,000 entries, and 16 KiB per path. Legacy v1 (`\x01`) caches are rejected and silently rebuilt to v2 on the next capture. Transient watcher runtime files (`watch.sock`, `watch.pid`, `watch.lock`) live alongside `lock` while `git2 watch` is active and are tolerated by `verify` and excluded from `gc`/`sidecar export`. An entry is reused only when every stat field still matches, the cached content ID is still present in the CAS, and the file's `mtime_sec` is strictly less than `written_at_sec` (Git-style racy-clean protection at whole-second granularity — a file touched in the same second as the cache write is always re-hashed). Symlink targets are always re-read. Entries are refreshed and the cache atomically replaced after every successful content-writing capture.
 
 ## Operation records
 
@@ -329,6 +335,7 @@ Operation kind codes:
 | `1` | Adoption baseline | None |
 | `2` | State imported from ordinary Git/external edits | None |
 | `3` | `git2` command (`checkpoint`, `restore` (view, path, and patch forms), `reset`, `add` (including `-p`), `rm`, `mv`, `clean`, `stash-push`, `stash-apply`, `stash-pop`, `stash-drop`, `commit`, `commit --amend`, `branch`, `switch`, `tag`, `undo`, `redo`, `merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `apply`, `am`, `worktree`, `submodule`, `bisect`, `fetch`, `pull`, `push`, `remote`, `pre-hook`, `hooks`; rendered by `oplog` as `git2:<command>`) | One length-prefixed command byte string |
+| `4` | Opt-in `git2 watch` background auto-checkpoint (rendered by `oplog` as `git2:watch`) | None |
 
 Timestamps are whole seconds relative to the Unix epoch. They are descriptive, not part of ordering; parent links define order. Times before the epoch are represented as negative values.
 
@@ -557,6 +564,7 @@ The `restore` planner and executor implement the modeled restoration checks:
 
 Operator recovery guidance:
 
+- **Live or stale `git2 watch` runtime files (`watch.sock`, `watch.pid`, `watch.lock`):** inspect via `git2 watch --status` and stop cleanly via `git2 watch --stop` (which also removes stale unreferenced sockets); `verify`, `gc`, and `sidecar export` tolerate active watcher runtime files cleanly.
 - **Pending transaction (`pending/active` or `pending/delegated` exists):** run `git2 recover --status` (read-only) or `git2 oplog` (read-only warning mode), then run `git2 recover` to finish cleanly or `git2 recover --rollback` to return to `before_view` if recovery `HEAD` has not yet moved (and abort any conflicted delegated pull or history operation).
 - **Unknown Git lock (`*.lock` mismatch):** inspect or stop any concurrent Git/editor process holding `.git/*.lock` before re-running `git2 recover`; git2 never deletes an unattributed lock.
 - **Diverged live state:** `undo`/`redo` refuse and name the diverging scopes with an exact `git2 restore --view <12-hex>` hint; `restore --view` remains the supported explicit escape hatch.

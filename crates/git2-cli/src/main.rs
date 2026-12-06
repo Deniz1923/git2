@@ -41,7 +41,7 @@ use self::commands::plumbing::run_plumbing;
 #[cfg(unix)]
 use self::commands::recovery::{
     run_adopt, run_checkpoint, run_gc, run_maintenance, run_oplog, run_recover, run_redo,
-    run_repack, run_restore, run_sidecar, run_storage, run_undo, run_verify,
+    run_repack, run_restore, run_sidecar, run_storage, run_undo, run_verify, run_watch,
 };
 #[cfg(unix)]
 use self::commands::{
@@ -353,6 +353,8 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Repack { json, .. } => ("repack", *json),
         #[cfg(unix)]
         Command::Maintenance { json, .. } => ("maintenance", *json),
+        #[cfg(unix)]
+        Command::Watch { json, .. } => ("watch", *json),
         Command::Status { json, .. } => ("status", *json),
         Command::Diff { json, .. } => ("diff", *json),
         Command::Show { json, .. } => ("show", *json),
@@ -549,6 +551,22 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             dry_run,
             json,
         } => run_maintenance(no_repack, no_pack_sidecar, verify, no_verify, dry_run, json),
+        #[cfg(unix)]
+        Command::Watch {
+            debounce_ms,
+            max_checkpoints_per_min,
+            no_checkpoint,
+            status,
+            stop,
+            json,
+        } => run_watch(
+            debounce_ms,
+            max_checkpoints_per_min,
+            no_checkpoint,
+            status,
+            stop,
+            json,
+        ),
         #[cfg(unix)]
         Command::Status {
             nul,

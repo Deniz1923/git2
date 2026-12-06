@@ -111,6 +111,8 @@ mod submodules_sparse_cli;
 #[cfg(unix)]
 mod surgical_view_cli;
 #[cfg(unix)]
+mod watch_cli;
+#[cfg(unix)]
 mod worktree_cli;
 
 #[cfg(unix)]

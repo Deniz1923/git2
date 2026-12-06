@@ -51,7 +51,10 @@ fn init_repo() -> TempDir {
     let dir = TempDir::new().expect("tempdir");
     git(dir.path(), &["init", "-b", "main"]);
     git(dir.path(), &["config", "user.name", "fsmonitor test"]);
-    git(dir.path(), &["config", "user.email", "fsmon@example.invalid"]);
+    git(
+        dir.path(),
+        &["config", "user.email", "fsmon@example.invalid"],
+    );
     fs::write(dir.path().join("tracked.txt"), b"initial\n").unwrap();
     git(dir.path(), &["add", "tracked.txt"]);
     git(dir.path(), &["commit", "-m", "initial"]);
@@ -184,7 +187,12 @@ fn trusted_core_fsmonitor_hook_handles_trivial_and_non_utf8_paths() {
         .env("GIT_CONFIG_GLOBAL", &cfg_path)
         .env(
             "GIT2_TEST_GLOBAL_FSMON_CFG",
-            cfg_path.as_os_str().as_bytes().iter().map(|&b| b as char).collect::<String>(),
+            cfg_path
+                .as_os_str()
+                .as_bytes()
+                .iter()
+                .map(|&b| b as char)
+                .collect::<String>(),
         )
         .output()
         .unwrap();
@@ -300,9 +308,22 @@ fn accelerated_capture_matches_full_scan_across_edits_deletes_chmod_symlinks() {
     // Edit, delete, chmod +x, untracked add via accelerated path.
     fs::write(repo_dir.path().join("tracked.txt"), b"edited fast\n").unwrap();
     fs::remove_file(repo_dir.path().join("del.txt")).unwrap();
-    fs::set_permissions(repo_dir.path().join("keep.txt"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(repo_dir.path().join("new_untracked.txt"), b"hello untracked\n").unwrap();
-    server.push_changed(&[b"tracked.txt", b"del.txt", b"keep.txt", b"new_untracked.txt"]);
+    fs::set_permissions(
+        repo_dir.path().join("keep.txt"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(
+        repo_dir.path().join("new_untracked.txt"),
+        b"hello untracked\n",
+    )
+    .unwrap();
+    server.push_changed(&[
+        b"tracked.txt",
+        b"del.txt",
+        b"keep.txt",
+        b"new_untracked.txt",
+    ]);
 
     fsmonitor::reset_accelerated_capture_count();
     let accel_c1 = repo.checkpoint().unwrap();
@@ -405,7 +426,11 @@ fn accelerated_capture_reads_only_changed_file_across_thousand_files() {
 fn status_fast_path_matches_git_status_porcelain_z() {
     let repo_dir = init_repo();
     for i in 0..20 {
-        fs::write(repo_dir.path().join(format!("item_{i}.txt")), format!("item {i}\n")).unwrap();
+        fs::write(
+            repo_dir.path().join(format!("item_{i}.txt")),
+            format!("item {i}\n"),
+        )
+        .unwrap();
     }
     git(repo_dir.path(), &["add", "."]);
     git(repo_dir.path(), &["commit", "-m", "items"]);
@@ -437,7 +462,12 @@ fn status_fast_path_matches_git_status_porcelain_z() {
     fs::remove_file(repo_dir.path().join("item_7.txt")).unwrap();
     fs::write(repo_dir.path().join("brand_new.txt"), b"new\n").unwrap();
     fs::write(repo_dir.path().join("staged.txt"), b"staged\n").unwrap();
-    server.push_changed(&[b"item_3.txt", b"item_7.txt", b"brand_new.txt", b"staged.txt"]);
+    server.push_changed(&[
+        b"item_3.txt",
+        b"item_7.txt",
+        b"brand_new.txt",
+        b"staged.txt",
+    ]);
     let _ = stage::apply(
         &repo,
         repo_dir.path(),
@@ -733,6 +763,10 @@ fn watch_daemon_concurrent_with_fifty_interactive_ops_has_zero_contention() {
 
     let rec_repo = RecoveryRepository::open(repo_dir.path()).unwrap();
     let report = verify::verify(&rec_repo).unwrap();
-    assert!(report.is_ok(), "verify failed after stress: {:?}", report.issues);
+    assert!(
+        report.is_ok(),
+        "verify failed after stress: {:?}",
+        report.issues
+    );
     git(repo_dir.path(), &["fsck", "--full", "--strict"]);
 }

@@ -55,6 +55,7 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D047 | Shallow boundary capture, graft-bounded retention, and `WriteShallow` journaling | Accepted |
 | D048 | Trust policy for external filters (`git2.runFilters = auto`) and raw-byte offline recovery | Accepted |
 | D049 | Format 5 FastCDC+zstd packed CAS, crash-safe `sidecar migrate`, and undo-safe native `repack` | Accepted |
+| D050 | `statcache` v2 `fsmonitor` acceleration (trust-gated hooks) and opt-in `git2 watch` daemon | Accepted |
 
 ## D001 — ordinary Git remains the repository format
 
@@ -463,12 +464,22 @@ Implement `rebase -i` as delegated Git with the user's normal sequence/editor pr
 
 **Consequences:** Multi-version large payloads deduplicate shared chunks cleanly, Format `4 -> 5` upgrades and GC pack compaction are crash-recoverable (modeled in `SidecarMigrate.tla` and `PackedCasGc.tla`), and `git2 undo` remains usable immediately after repository repacking.
 
+## D050 — `statcache` v2 `fsmonitor` acceleration and opt-in `git2 watch` daemon
+
+**Date:** 2026-12-06  
+**Status:** Accepted  
+
+**Context:** Large worktrees re-walked all directories on every capture and status call, and continuous coding/agent workflows benefit from optional debounced auto-checkpoints without ever imposing background processes by default, introducing lock contention, or running untrusted repo-local `core.fsmonitor` hook scripts.
+
+**Decision:** Upgrade `.git/git2/statcache` to v2 (`git2-statcache\0\x02`) storing `fsmonitor_source`, `fsmonitor_token`, and `view_id` (silently rebuilding legacy v1 caches). Query monitors fail-closed in strict priority order: (1) owner-private `<git_dir>/git2/watch.sock` (`0600`, `SO_PEERCRED`), (2) Git `fsmonitor--daemon/ipc`, and (3) trusted non-local `core.fsmonitor` v2 hooks (refusing `Source::Local | Worktree` overrides cleanly without spawning). Always query the monitor **before** scanning and re-verify after accelerated capture; fall back to full scans on ignore/attr/submodule metadata edits, directory/symlink changes, overflow, or missing CAS. Keep background watching strictly opt-in (`git2 watch`), recording `OperationKind::Watch` (tag `4`, `git2:watch`) via non-blocking `try_lock_optional` and kernel `flock` `watch.lock` handshaking so interactive commands never experience spurious lock contention.
+
+**Consequences:** 1,000+ file captures touch only changed paths with byte-for-byte identical `View` IDs, `status` fast paths preserve `git status --porcelain=v1 -z` parity, and foreground `git2 watch` integrates safely alongside interactive commands and `verify`/`gc`/`sidecar`.
+
 ## Open decisions
 
 Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling), D042–D045 (color/pager, interactive patch mode, submodule/`rebase -i` boundaries, and created-path/rescue rollback), and D046 (reftable and sparse indexes). Remaining decisions for upcoming milestones:
 
-- **Amendment (2026-12-06):** D047–D048 resolved shallow boundaries and external filter trust policy (`v0.7` M27). D049 resolved Format 5 packed CAS storage and undo-safe native repacking (`v0.7` M28). Remaining decisions for upcoming milestones:
-- `fsmonitor` / Linux `inotify` integration and opt-in `git2 watch` daemon boundaries (`v0.7` M29);
+- **Amendment (2026-12-06):** D047–D050 completed all `v0.7` decisions (shallow clones, external filter trust policy, Format 5 packed CAS + undo-safe repack, and `fsmonitor` / opt-in `git2 watch`). Remaining decisions for upcoming milestones (`v0.8`–`v1.1+`):
 - native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M30–M32);
 - isolated `git2-kernel` verified subcrate boundary (D005) for Verus/Kani (`v0.9` M34);
 - power-loss filesystem durability testing harness under strict sidecar sync rules (`v1.0` M35);

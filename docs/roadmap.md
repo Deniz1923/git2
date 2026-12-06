@@ -363,13 +363,13 @@ Eliminate common real-world repository refusals in [compatibility.md](compatibil
 
 ### Milestone 29 — `fsmonitor` Integration & Opt-In Auto-Checkpoint Watcher
 
-**Status: Future**
+**Status: Delivered**
 
 - **Commands & features:**
-  - **`fsmonitor` / `inotify` fast worktree scans:** consume Git's `fsmonitor` or Linux `inotify` events alongside `.git/git2/statcache` for near-instant `status` and capture on large repositories, falling back transparently to verified full scans on event overflow or missed notifications.
-  - **Opt-in background auto-checkpoint (`git2 watch` / config opt-in):** strictly opt-in, lock-respecting watcher with debouncing so IDE edits made between `git2` commands can be automatically captured as `git2:watch` checkpoints without interfering with interactive mutations.
+  - **`fsmonitor` / `inotify` fast worktree scans:** `statcache` v2 (`git2-statcache\0\x02`), fail-closed `fsmonitor` client (`watch.sock`, Git `fsmonitor--daemon/ipc`, and trusted non-local `core.fsmonitor` v2 hooks refusing repo-local overrides), `fsmonitor`-accelerated capture touching only changed files, and conservative `status` fast path with automatic full-scan fallback on ignore/attr/submodule metadata, directory/symlink changes, or monitor overflow.
+  - **Opt-in background auto-checkpoint (`git2 watch`):** foreground Linux `inotify` watcher & `0600` `SO_PEERCRED`-verified `watch.sock` server (`--debounce-ms`, `--max-checkpoints-per-min`, `--no-checkpoint`, `--status`, `--stop`, `--json`), recording undoable `OperationKind::Watch` (tag `4`, `git2:watch`) via non-blocking `try_lock_optional` and `watch.lock` handshaking with zero spurious lock contention.
 - **Exit criteria:**
-  - `fsmonitor`-accelerated scans match full-scan views byte-for-byte under rapid file churn and event-queue overflow tests; concurrent `git2 watch` + interactive commands never corrupt state or deadlock on `.git/git2/lock`.
+  - `fsmonitor`-accelerated scans match full-scan views byte-for-byte under rapid file churn, `.gitignore` fallbacks, and queue overflow resets; concurrent `git2 watch` + 50 interactive commands complete with zero lock contention and pass `git2 verify` and `git fsck --full --strict`. **Met.**
 
 ---
 

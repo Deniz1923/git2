@@ -167,8 +167,14 @@ impl StatCache {
         output.extend_from_slice(STAT_CACHE_MAGIC);
         output.extend_from_slice(&self.written_at_sec.to_le_bytes());
         output.extend_from_slice(&self.written_at_nsec.to_le_bytes());
-        encode_opt_bytes(&mut output, self.fsmonitor_source.as_deref().map(Vec::as_slice));
-        encode_opt_bytes(&mut output, self.fsmonitor_token.as_deref().map(Vec::as_slice));
+        encode_opt_bytes(
+            &mut output,
+            self.fsmonitor_source.as_deref().map(Vec::as_slice),
+        );
+        encode_opt_bytes(
+            &mut output,
+            self.fsmonitor_token.as_deref().map(Vec::as_slice),
+        );
         match self.view_id {
             Some(id) => {
                 output.push(1);
@@ -185,7 +191,10 @@ impl StatCache {
                 continue;
             }
             let record_bytes = 8 + path.len() + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 4 + 32;
-            if output.len().saturating_add(record_bytes).saturating_add(DIGEST_LEN)
+            if output
+                .len()
+                .saturating_add(record_bytes)
+                .saturating_add(DIGEST_LEN)
                 > MAX_STAT_CACHE_BYTES
             {
                 break;
@@ -306,7 +315,10 @@ impl Default for StatCache {
 
 fn current_timestamp() -> (i64, u32) {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => (i64::try_from(d.as_secs()).unwrap_or(i64::MAX), d.subsec_nanos()),
+        Ok(d) => (
+            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            d.subsec_nanos(),
+        ),
         Err(_) => (0, 0),
     }
 }

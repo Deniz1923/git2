@@ -43,7 +43,12 @@ pub const MAX_WATCH_EVENT_RING: usize = 64_000;
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_SOCKET_LINE_BYTES: usize = 8192;
 const POLL_SLICE: Duration = Duration::from_millis(25);
-const FOREIGN_GIT_LOCKS: &[&str] = &["index.lock", "HEAD.lock", "shallow.lock", "packed-refs.lock"];
+const FOREIGN_GIT_LOCKS: &[&str] = &[
+    "index.lock",
+    "HEAD.lock",
+    "shallow.lock",
+    "packed-refs.lock",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WatchTarget {
@@ -365,7 +370,8 @@ impl InotifyTree {
                 match add_watch(self.fd.as_fd(), &abs, flags) {
                     Ok(wd) => {
                         self.rel_to_wd.insert(rel.clone(), wd);
-                        self.wd_to_target.insert(wd, WatchTarget::Workdir(rel.clone()));
+                        self.wd_to_target
+                            .insert(wd, WatchTarget::Workdir(rel.clone()));
                     }
                     Err(Errno::NOSPC) => {
                         self.mark_overflow();
@@ -510,8 +516,7 @@ pub fn run_watch_until(
             Err(err) => return Err(Error::Io(err.into())),
         };
 
-        if tree_revents.contains(PollFlags::IN) && tree.drain_events()? && !options.no_checkpoint
-        {
+        if tree_revents.contains(PollFlags::IN) && tree.drain_events()? && !options.no_checkpoint {
             pending_since = Some(Instant::now());
         }
 
