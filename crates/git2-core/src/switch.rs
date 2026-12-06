@@ -327,6 +327,7 @@ fn build_switch_plan(
         prepared.target_files,
         prepared.cas_writes,
         live_view.ref_storage,
+        &live_view.shallow_oids,
     )?;
     Ok((actions, view_id))
 }

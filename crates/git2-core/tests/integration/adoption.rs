@@ -493,31 +493,13 @@ fn refuses_object_alternates() {
 }
 
 #[test]
-fn refuses_shallow_and_partially_cloned_repositories() {
-    // A shallow clone borrows history the same way.
+fn refuses_partially_cloned_repositories() {
     let source = repository();
-    std::fs::write(source.path().join("file.txt"), b"shallow\n").unwrap();
+    std::fs::write(source.path().join("file.txt"), b"promisor\n").unwrap();
     git(source.path(), &["add", "file.txt"]);
     commit(source.path(), "base");
     let source_path = source.path().to_str().unwrap().to_owned();
     let source_url = format!("file://{source_path}");
-    let shallow = tempfile::tempdir().unwrap();
-    git(
-        shallow.path(),
-        &[
-            "clone",
-            "--quiet",
-            "--depth",
-            "1",
-            source_url.as_str(),
-            "shallow",
-        ],
-    );
-    assert_refused_before_sidecar(
-        "shallow clone",
-        &shallow.path().join("shallow"),
-        &shallow.path().join("shallow").join(".git"),
-    );
 
     // A partial clone keeps its promise to fetch objects later.
     git(source.path(), &["config", "uploadpack.allowFilter", "true"]);

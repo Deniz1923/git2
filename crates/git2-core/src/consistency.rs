@@ -56,7 +56,12 @@ fn lock_error(path: &[u8]) -> Error {
 /// or loose-ref `.lock` file exists, and [`Error::Io`] if the Git metadata cannot be inspected.
 pub(crate) fn ensure_no_foreign_locks(git_dir: &Path) -> Result<()> {
     let root = CheckedRoot::open(git_dir)?;
-    for name in [b"index.lock".as_slice(), b"HEAD.lock", b"packed-refs.lock"] {
+    for name in [
+        b"index.lock".as_slice(),
+        b"HEAD.lock",
+        b"packed-refs.lock",
+        b"shallow.lock",
+    ] {
         if root.entry_kind(name)?.is_some() {
             return Err(lock_error(name));
         }
@@ -88,10 +93,11 @@ pub(crate) struct MetadataFingerprint {
     head: Option<Vec<u8>>,
     index: Option<FileStat>,
     refs: Vec<(BString, Vec<u8>)>,
+    shallow: Option<Vec<u8>>,
 }
 
 impl MetadataFingerprint {
-    /// Read HEAD, index stat, packed refs, and loose ref bytes from the Git directory.
+    /// Read HEAD, index stat, packed refs, loose ref bytes, and shallow bytes from the Git directory.
     ///
     /// # Errors
     ///
@@ -100,6 +106,7 @@ impl MetadataFingerprint {
         let root = CheckedRoot::open(git_dir)?;
         let head = root.read_file_raw(b"HEAD", MAX_FIELD_BYTES as u64)?;
         let index = root.stat_regular(b"index")?;
+        let shallow = root.read_file_raw(b"shallow", MAX_FIELD_BYTES as u64)?;
         let mut refs = Vec::new();
         if let Some(packed) = root.read_file_raw(b"packed-refs", MAX_FIELD_BYTES as u64)? {
             refs.push((BString::from(b"packed-refs".to_vec()), packed));
@@ -126,7 +133,12 @@ impl MetadataFingerprint {
             refs.push((BString::from(b"reftable/tables.list".to_vec()), list));
         }
         refs.sort_by(|left, right| left.0.cmp(&right.0));
-        Ok(Self { head, index, refs })
+        Ok(Self {
+            head,
+            index,
+            refs,
+            shallow,
+        })
     }
 }
 

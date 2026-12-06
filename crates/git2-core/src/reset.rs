@@ -11,7 +11,6 @@ use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tree, TreeMode};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View,
-    check_view_size,
 };
 use crate::reflog;
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
@@ -153,6 +152,7 @@ pub fn apply_with_hook(
         prepared.target_files,
         prepared.cas_writes,
         live_view.ref_storage,
+        &live_view.shallow_oids,
     )?;
 
     let changes = MutationPlan::changes_for_actions(&actions);
@@ -1314,6 +1314,7 @@ pub(crate) fn persist_target_view(
     mut files: Vec<FileRecord>,
     cas_writes: Vec<Vec<u8>>,
     ref_storage: crate::recovery::RefStorage,
+    shallow_oids: &[GitOid],
 ) -> Result<ContentId> {
     files.sort_by(|left, right| left.path.cmp(&right.path));
     for payload in cas_writes {
@@ -1329,20 +1330,28 @@ pub(crate) fn persist_target_view(
         decoded_index.as_ref(),
         objects.object_format(),
     )?;
-    check_view_size(
+    let shallow_set: BTreeSet<GitOid> = shallow_oids.iter().copied().collect();
+    crate::recovery::check_view_size_for_shallow(
         head.len(),
         &refs,
         index.is_some(),
         files.iter().map(|file| file.path.len()),
         roots.len(),
+        objects.object_format(),
+        ref_storage,
+        shallow_oids.len(),
     )?;
-    let retained_objects = retention::retain_roots_with_known(store, objects, roots, known_cas)?;
-    check_view_size(
+    let retained_objects =
+        retention::retain_roots_with_known(store, objects, roots, &shallow_set, known_cas)?;
+    crate::recovery::check_view_size_for_shallow(
         head.len(),
         &refs,
         index.is_some(),
         files.iter().map(|file| file.path.len()),
         retained_objects.len(),
+        objects.object_format(),
+        ref_storage,
+        shallow_oids.len(),
     )?;
     let view = View {
         head,
@@ -1352,7 +1361,7 @@ pub(crate) fn persist_target_view(
         retained_objects,
         object_format: objects.object_format(),
         ref_storage,
-        shallow_oids: Vec::new(),
+        shallow_oids: shallow_oids.to_vec(),
     };
     store.put_view(&view)
 }

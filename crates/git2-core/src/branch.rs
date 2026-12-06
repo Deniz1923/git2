@@ -465,7 +465,8 @@ pub fn delete_with_hook(
         let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
         let head_oid = refs::resolve_revision_oid_with_reader(repo, &mut reader, "HEAD", true)?;
         let branch_commit = refs::peel_to_commit(&mut reader, branch_oid)?;
-        if !refs::is_ancestor(&mut reader, branch_commit, head_oid)? {
+        let shallow = repo.shallow_set()?;
+        if !refs::is_ancestor(&mut reader, branch_commit, head_oid, &shallow)? {
             return Err(Error::UnsupportedRepository(format!(
                 "branch {name:?} is not fully merged into HEAD; run `git2 branch -D {name}` to force delete"
             )));

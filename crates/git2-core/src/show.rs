@@ -95,6 +95,7 @@ pub fn show_with_paths(
             "HEAD",
         ),
     };
+    let shallow = repo.shallow_set()?;
     let mut current = oid;
     for _ in 0..MAX_TAG_DEPTH {
         let raw = reader.read(current)?;
@@ -106,7 +107,10 @@ pub fn show_with_paths(
                 current = tag.object;
             }
             ObjectKind::Commit => {
-                let commit = Commit::parse(&raw.data)?;
+                let mut commit = Commit::parse(&raw.data)?;
+                if shallow.contains(&current) {
+                    commit.parents.clear();
+                }
                 if !commit_touches_paths(repo, &commit, options, &specs)? {
                     if out.ends_with(b"\n\n") {
                         out.pop();

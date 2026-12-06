@@ -13,7 +13,7 @@ use crate::object::{
     Commit, GitOid, ObjectFormat, ObjectKind, RawObject, Signature, Tree, TreeEntry, TreeMode,
 };
 use crate::paths::checked_split;
-use crate::recovery::{ContentId, MAX_CAS_BYTES, RecoveryStore, View, check_view_size};
+use crate::recovery::{ContentId, MAX_CAS_BYTES, RecoveryStore, View};
 use crate::reflog;
 use crate::repository::{LocalRepository, decode_index_in, known_cas_for_view, validate_index};
 use crate::reset::trim_newline;
@@ -1286,21 +1286,34 @@ pub(crate) fn persist_commit_view(
     pending_objects: &BTreeMap<GitOid, (RawObject, ContentId)>,
 ) -> Result<ContentId> {
     let roots = retention::roots(head.as_slice(), &refs, live_index, objects.object_format())?;
-    check_view_size(
+    let shallow_set: BTreeSet<GitOid> = live_view.shallow_oids.iter().copied().collect();
+    crate::recovery::check_view_size_for_shallow(
         head.len(),
         &refs,
         live_view.index.is_some(),
         live_view.files.iter().map(|file| file.path.len()),
         roots.len(),
+        objects.object_format(),
+        live_view.ref_storage,
+        live_view.shallow_oids.len(),
     )?;
-    let retained_objects =
-        retention::retain_roots_with_objects(store, objects, roots, pending_objects, known_cas)?;
-    check_view_size(
+    let retained_objects = retention::retain_roots_with_objects(
+        store,
+        objects,
+        roots,
+        &shallow_set,
+        pending_objects,
+        known_cas,
+    )?;
+    crate::recovery::check_view_size_for_shallow(
         head.len(),
         &refs,
         live_view.index.is_some(),
         live_view.files.iter().map(|file| file.path.len()),
         retained_objects.len(),
+        objects.object_format(),
+        live_view.ref_storage,
+        live_view.shallow_oids.len(),
     )?;
     let view = View {
         head,

@@ -12,9 +12,7 @@ use gix::index::entry::{Flags, Mode, Stat};
 use crate::object::{Commit, GitOid, ObjectFormat, ObjectKind, Tag};
 use crate::paths::CheckedRoot;
 use crate::pathspec::Pathspec;
-use crate::recovery::{
-    ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View, check_view_size,
-};
+use crate::recovery::{ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View};
 use crate::refs;
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
 use crate::reset::{flatten_tree, persist_target_view, trim_newline};
@@ -156,6 +154,7 @@ pub fn apply_with_hook(
         prepared.view.files.clone(),
         prepared.cas_writes.clone(),
         prepared.view.ref_storage,
+        &prepared.view.shallow_oids,
     )?;
     debug_assert_eq!(target, prepared.view_id()?);
 
@@ -468,13 +467,17 @@ fn prepare(
         decoded_raw.as_ref(),
         objects.object_format(),
     )?;
-    let retained_objects = retention::compute_roots_readonly(&objects, roots)?;
-    check_view_size(
+    let shallow_set: BTreeSet<GitOid> = live_view.shallow_oids.iter().copied().collect();
+    let retained_objects = retention::compute_roots_readonly(&objects, roots, &shallow_set)?;
+    crate::recovery::check_view_size_for_shallow(
         live_view.head.len(),
         &live_view.refs,
         new_index_id.is_some(),
         target_files.values().map(|file| file.path.len()),
         retained_objects.len(),
+        repo.object_format(),
+        repo.ref_storage(),
+        live_view.shallow_oids.len(),
     )?;
     let view = View {
         head: live_view.head.clone(),

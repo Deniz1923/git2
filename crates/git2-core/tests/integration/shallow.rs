@@ -1,7 +1,16 @@
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::Command;
+
 use bstr::BString;
+use git2_core::commit;
+use git2_core::log::{self, LogOptions};
 use git2_core::object::{GitOid, ObjectFormat};
-use git2_core::recovery::{ContentId, FileKind, FileRecord, RefStorage, View};
+use git2_core::recovery::{ContentId, FileKind, FileRecord, RecoveryStore, RefStorage, View};
+use git2_core::repository::{AdoptOptions, LocalRepository};
 use git2_core::shallow::{format_shallow_bytes, parse_shallow_bytes};
+use git2_core::{branch, show, stage, verify};
 
 fn sample_view(format: ObjectFormat, ref_storage: RefStorage, shallow_oids: Vec<GitOid>) -> View {
     let content = ContentId::for_bytes(b"shallow-sample");
@@ -152,4 +161,177 @@ fn view_v5_round_trip_and_canonical_rejection() {
     bad_order[21..41].copy_from_slice(oid2.as_slice());
     bad_order[41..61].copy_from_slice(oid1.as_slice());
     assert!(View::decode(&bad_order).is_err());
+}
+
+fn git(directory: &Path, arguments: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(arguments)
+        .current_dir(directory)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "git2 test")
+        .env("GIT_AUTHOR_EMAIL", "git2@example.invalid")
+        .env("GIT_COMMITTER_NAME", "git2 test")
+        .env("GIT_COMMITTER_EMAIL", "git2@example.invalid")
+        .output()
+        .expect("git must be installed");
+    assert!(
+        output.status.success(),
+        "git {arguments:?} failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn make_shallow_clone(depth: usize, sha256: bool, reftable: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let up = dir.path().join("upstream");
+    let clone = dir.path().join("clone");
+    let mut init_args = vec!["init", "--quiet", "-b", "main"];
+    if sha256 {
+        init_args.push("--object-format=sha256");
+    }
+    fs::create_dir(&up).unwrap();
+    git(&up, &init_args);
+    for (idx, msg) in ["first", "second", "third"].into_iter().enumerate() {
+        fs::write(up.join("f.txt"), format!("v{idx}\n")).unwrap();
+        git(&up, &["add", "f.txt"]);
+        git(&up, &["commit", "--quiet", "-m", msg]);
+    }
+    let url = format!("file://{}", up.display());
+    let depth_arg = format!("--depth={depth}");
+    let mut clone_args = vec!["clone", "--quiet", &depth_arg];
+    if reftable {
+        clone_args.push("--ref-format=reftable");
+    }
+    clone_args.push(&url);
+    let clone_str = clone.to_string_lossy().into_owned();
+    clone_args.push(&clone_str);
+    git(dir.path(), &clone_args);
+    dir
+}
+
+#[test]
+fn adopt_shallow_clone_succeeds_and_retains_reachable_objects_stopping_at_graft() {
+    for (sha256, reftable) in [(false, false), (true, false), (false, true)] {
+        let dir = make_shallow_clone(1, sha256, reftable);
+        let clone = dir.path().join("clone");
+        let repo = LocalRepository::discover(&clone).unwrap();
+        let expected_graft = GitOid::from_hex_for(
+            git(&clone, &["rev-parse", "HEAD"]).as_bytes(),
+            repo.object_format(),
+        )
+        .unwrap();
+
+        let adopted = repo.adopt(AdoptOptions::default()).unwrap();
+        let store = RecoveryStore::open(repo.git_dir()).unwrap();
+        let view = store.read_view(adopted.view_id).unwrap();
+        assert_eq!(view.shallow_oids, vec![expected_graft]);
+
+        // Verify passes on the shallow view
+        let recovery = git2_core::transaction::RecoveryRepository::open(&clone).unwrap();
+        let report = verify::verify(&recovery).unwrap();
+        assert!(report.is_ok(), "verify issues: {:?}", report.issues);
+
+        // Read-only commands and native mutations work cleanly on shallow graft
+        let entries = log::walk(&repo, LogOptions::default()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].oid, expected_graft);
+
+        let mut log_out = Vec::new();
+        log::run(&repo, &clone, &log::LogQuery::default(), &mut log_out).unwrap();
+        assert!(String::from_utf8_lossy(&log_out).contains("third"));
+
+        let show_out = show::show(&repo, Some("HEAD")).unwrap();
+        assert!(String::from_utf8_lossy(&show_out).contains("third"));
+
+        fs::write(clone.join("f.txt"), "local-edit\n").unwrap();
+        stage::apply(&repo, &clone, false, &[std::ffi::OsString::from("f.txt")]).unwrap();
+        commit::apply(&repo, "local on shallow").unwrap();
+
+        // Branch create & safe delete on shallow history
+        branch::create(&repo, "side", None).unwrap();
+        branch::delete(&repo, "side", false).unwrap();
+
+        // Linked worktree of shallow repo shares common shallow boundary
+        if !reftable {
+            let wt = dir.path().join("wt");
+            git(
+                &clone,
+                &["worktree", "add", "--quiet", wt.to_str().unwrap()],
+            );
+            let wt_repo = LocalRepository::discover(&wt).unwrap();
+            let wt_adopt = wt_repo.adopt(AdoptOptions::default()).unwrap();
+            let wt_store = RecoveryStore::open(wt_repo.git_dir()).unwrap();
+            assert_eq!(
+                wt_store.read_view(wt_adopt.view_id).unwrap().shallow_oids,
+                vec![expected_graft]
+            );
+        }
+    }
+}
+
+#[test]
+fn shallow_graft_commit_itself_missing_is_refused() {
+    let dir = make_shallow_clone(1, false, false);
+    let clone = dir.path().join("clone");
+    let head_hex = git(&clone, &["rev-parse", "HEAD"]);
+    // Remove all packs and the loose commit object if present, or unpack + delete
+    let obj_path = clone
+        .join(".git/objects")
+        .join(&head_hex[..2])
+        .join(&head_hex[2..]);
+    if obj_path.exists() {
+        fs::remove_file(obj_path).unwrap();
+    } else {
+        // Clone packed the single commit: remove pack directory so the graft commit is missing.
+        fs::remove_dir_all(clone.join(".git/objects/pack")).unwrap();
+    }
+    let repo = LocalRepository::discover(&clone).unwrap();
+    assert!(repo.adopt(AdoptOptions::default()).is_err());
+}
+
+#[test]
+fn shallow_depth3_non_graft_parent_missing_is_refused_and_tampered_view_detected() {
+    let dir = make_shallow_clone(3, false, false);
+    let clone = dir.path().join("clone");
+    let middle_hex = git(&clone, &["rev-parse", "HEAD~1"]);
+    let packs_dir = clone.join(".git/objects/pack");
+    let mut pack_payloads = Vec::new();
+    for entry in fs::read_dir(&packs_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().is_some_and(|e| e == "pack") {
+            pack_payloads.push(fs::read(&p).unwrap());
+        }
+    }
+    fs::remove_dir_all(&packs_dir).unwrap();
+    fs::create_dir(&packs_dir).unwrap();
+    for pack_bytes in pack_payloads {
+        let mut child = Command::new("git")
+            .args(["unpack-objects", "-q"])
+            .current_dir(&clone)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&pack_bytes).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+    let middle_obj = clone
+        .join(".git/objects")
+        .join(&middle_hex[..2])
+        .join(&middle_hex[2..]);
+    fs::remove_file(middle_obj).unwrap();
+
+    let repo = LocalRepository::discover(&clone).unwrap();
+    assert!(repo.adopt(AdoptOptions::default()).is_err());
+
+    // Tampered shallow_oids test on a valid depth=1 clone
+    let dir1 = make_shallow_clone(1, false, false);
+    let clone1 = dir1.path().join("clone");
+    let repo1 = LocalRepository::discover(&clone1).unwrap();
+    let adopted = repo1.adopt(AdoptOptions::default()).unwrap();
+    let store1 = RecoveryStore::open(repo1.git_dir()).unwrap();
+    let mut tampered = store1.read_view(adopted.view_id).unwrap();
+    tampered.shallow_oids.clear();
+    assert!(git2_core::retention::verify(&store1, &tampered).is_err());
 }

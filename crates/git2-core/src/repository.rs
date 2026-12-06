@@ -16,7 +16,7 @@ use crate::object::{GitOid, ObjectFormat, ObjectKind, Tree, TreeMode};
 use crate::paths::{CheckedRoot, EntryCapture, PathEntryKind};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_FIELD_BYTES, Operation,
-    OperationKind, RecoveryLock, RecoveryStore, RefStorage, View, check_view_size,
+    OperationKind, RecoveryLock, RecoveryStore, RefStorage, View, check_view_size_for_shallow,
     validate_operation_message,
 };
 use crate::retention::{self, Root};
@@ -484,11 +484,7 @@ impl LocalRepository {
                 "alternate object databases are not supported".to_owned(),
             ));
         }
-        if common_dir.join("shallow").exists() {
-            return Err(Error::UnsupportedRepository(
-                "shallow clones are not supported".to_owned(),
-            ));
-        }
+        crate::shallow::read_shallow_file(&common_dir, format)?;
         let config = inner.config_snapshot();
         let ref_storage = match config.string("extensions.refstorage") {
             None => RefStorage::Files,
@@ -737,6 +733,20 @@ impl LocalRepository {
     #[must_use]
     pub(crate) fn layout(&self) -> GitLayout {
         GitLayout::new(self.git_dir.clone(), self.common_dir.clone())
+    }
+
+    /// Return the sorted shallow graft OIDs from `<common_dir>/shallow` (empty if unshallow).
+    pub(crate) fn shallow_oids(&self) -> Result<Vec<GitOid>> {
+        Ok(
+            crate::shallow::read_shallow_file(&self.common_dir, self.format)?
+                .map(|(_, oids)| oids)
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Return the shallow graft OIDs as a lookup set for commit parent traversal.
+    pub(crate) fn shallow_set(&self) -> Result<BTreeSet<GitOid>> {
+        crate::shallow::read_shallow_set(&self.common_dir, self.format)
     }
 
     /// Open a checked Git-metadata root that resolves shared paths in the common directory.
@@ -1089,13 +1099,18 @@ impl LocalRepository {
         draft: &ViewDraft,
     ) -> Result<(ContentId, View, usize, u64)> {
         let objects = ObjectStore::from_repository(self.inner.clone())?;
-        let retained = retention::compute_roots_readonly(&objects, draft.roots.iter().copied())?;
-        check_view_size(
+        let shallow_set: BTreeSet<GitOid> = draft.shallow_oids.iter().copied().collect();
+        let retained =
+            retention::compute_roots_readonly(&objects, draft.roots.iter().copied(), &shallow_set)?;
+        check_view_size_for_shallow(
             draft.head.len(),
             &draft.refs,
             draft.index.is_some(),
             draft.files.iter().map(|file| file.path.len()),
             retained.len(),
+            draft.format,
+            draft.ref_storage,
+            draft.shallow_oids.len(),
         )?;
         let (view, file_count, content_bytes) = build_candidate_view(draft, retained);
         let id = ContentId::for_bytes(&view.encode()?);
@@ -1346,6 +1361,7 @@ impl LocalRepository {
     ) -> Result<Option<ViewDraft>> {
         let head = self.logical_head_bytes()?.to_vec();
         let refs = capture_refs(&self.layout(), self.ref_storage)?;
+        let shallow_oids = self.shallow_oids()?;
         let (index_bytes, index, expanded) = self.capture_index()?;
         // Validate the same semantics that discovery checked, so the raw bytes about to
         // be persisted can only carry modeled index states even if Git changed them
@@ -1382,12 +1398,15 @@ impl LocalRepository {
             return Ok(None);
         }
 
-        check_view_size(
+        check_view_size_for_shallow(
             head.len(),
             &refs,
             index_bytes.is_some(),
             files.iter().map(|file| file.path.len()),
             0,
+            self.format,
+            self.ref_storage,
+            shallow_oids.len(),
         )?;
         Ok(Some(ViewDraft {
             head: head.into(),
@@ -1398,6 +1417,7 @@ impl LocalRepository {
             stat_cache,
             format: self.format,
             ref_storage: self.ref_storage,
+            shallow_oids,
         }))
     }
 
@@ -1531,18 +1551,23 @@ impl LocalRepository {
             store.write_stat_cache(cache)?;
         }
         let objects = ObjectStore::from_repository(self.inner.clone())?;
+        let shallow_set: BTreeSet<GitOid> = draft.shallow_oids.iter().copied().collect();
         let retained = retention::retain_roots_with_known(
             store,
             &objects,
             draft.roots.iter().copied(),
+            &shallow_set,
             known_cas,
         )?;
-        check_view_size(
+        check_view_size_for_shallow(
             draft.head.len(),
             &draft.refs,
             draft.index.is_some(),
             draft.files.iter().map(|file| file.path.len()),
             retained.len(),
+            draft.format,
+            draft.ref_storage,
+            draft.shallow_oids.len(),
         )?;
         persist_draft(store, draft, retained, known_cas)
     }
@@ -1937,6 +1962,8 @@ struct ViewDraft {
     format: ObjectFormat,
     /// Reference backend of the captured repository.
     ref_storage: RefStorage,
+    /// Sorted shallow graft commit IDs.
+    shallow_oids: Vec<GitOid>,
 }
 
 /// How regular-file content is handled while building a view draft.
@@ -2030,7 +2057,7 @@ fn build_candidate_view(
         retained_objects,
         object_format: draft.format,
         ref_storage: draft.ref_storage,
-        shallow_oids: Vec::new(),
+        shallow_oids: draft.shallow_oids.clone(),
     };
     (view, file_count, content_bytes)
 }
@@ -2067,7 +2094,7 @@ fn draft_to_view(
         retained_objects,
         object_format: draft.format,
         ref_storage: draft.ref_storage,
-        shallow_oids: Vec::new(),
+        shallow_oids: draft.shallow_oids,
     };
     Ok((view, file_count, content_bytes))
 }

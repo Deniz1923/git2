@@ -442,6 +442,7 @@ fn build_plan(
             target_files.into_values().collect(),
             cas_writes,
             live_view.ref_storage,
+            &live_view.shallow_oids,
         )?
     } else {
         let view = View {

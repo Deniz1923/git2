@@ -33,6 +33,7 @@ pub fn retain(
         store,
         objects,
         roots.iter().copied().map(|id| Root(id, None)),
+        &BTreeSet::new(),
     )
 }
 
@@ -40,17 +41,21 @@ pub(crate) fn retain_roots(
     store: &RecoveryStore,
     objects: &ObjectStore,
     roots: impl IntoIterator<Item = Root>,
+    shallow: &BTreeSet<GitOid>,
 ) -> Result<Vec<RetainedObject>> {
-    walk_objects(objects, roots, None, None, |bytes| store.put_content(bytes))
+    walk_objects(objects, roots, shallow, None, None, |bytes| {
+        store.put_content(bytes)
+    })
 }
 
 pub(crate) fn retain_roots_with_known(
     store: &RecoveryStore,
     objects: &ObjectStore,
     roots: impl IntoIterator<Item = Root>,
+    shallow: &BTreeSet<GitOid>,
     known_cas: &BTreeSet<ContentId>,
 ) -> Result<Vec<RetainedObject>> {
-    walk_objects(objects, roots, None, None, |bytes| {
+    walk_objects(objects, roots, shallow, None, None, |bytes| {
         persist_cas_with_known(store, bytes, known_cas)
     })
 }
@@ -59,10 +64,11 @@ pub(crate) fn retain_roots_with_blobs(
     store: &RecoveryStore,
     objects: &ObjectStore,
     roots: impl IntoIterator<Item = Root>,
+    shallow: &BTreeSet<GitOid>,
     staged_blobs: &BTreeMap<GitOid, ContentId>,
     known_cas: &BTreeSet<ContentId>,
 ) -> Result<Vec<RetainedObject>> {
-    walk_objects(objects, roots, Some(staged_blobs), None, |bytes| {
+    walk_objects(objects, roots, shallow, Some(staged_blobs), None, |bytes| {
         persist_cas_with_known(store, bytes, known_cas)
     })
 }
@@ -71,12 +77,18 @@ pub(crate) fn retain_roots_with_objects(
     store: &RecoveryStore,
     objects: &ObjectStore,
     roots: impl IntoIterator<Item = Root>,
+    shallow: &BTreeSet<GitOid>,
     pending_objects: &BTreeMap<GitOid, (RawObject, ContentId)>,
     known_cas: &BTreeSet<ContentId>,
 ) -> Result<Vec<RetainedObject>> {
-    walk_objects(objects, roots, None, Some(pending_objects), |bytes| {
-        persist_cas_with_known(store, bytes, known_cas)
-    })
+    walk_objects(
+        objects,
+        roots,
+        shallow,
+        None,
+        Some(pending_objects),
+        |bytes| persist_cas_with_known(store, bytes, known_cas),
+    )
 }
 
 pub(crate) fn persist_cas_with_known(
@@ -94,8 +106,9 @@ pub(crate) fn persist_cas_with_known(
 pub(crate) fn compute_roots_readonly(
     objects: &ObjectStore,
     roots: impl IntoIterator<Item = Root>,
+    shallow: &BTreeSet<GitOid>,
 ) -> Result<Vec<RetainedObject>> {
-    walk_objects(objects, roots, None, None, |bytes| {
+    walk_objects(objects, roots, shallow, None, None, |bytes| {
         Ok(ContentId::for_bytes(bytes))
     })
 }
@@ -103,12 +116,13 @@ pub(crate) fn compute_roots_readonly(
 fn walk_objects(
     objects: &ObjectStore,
     roots: impl IntoIterator<Item = Root>,
+    shallow: &BTreeSet<GitOid>,
     staged_blobs: Option<&BTreeMap<GitOid, ContentId>>,
     pending_objects: Option<&BTreeMap<GitOid, (RawObject, ContentId)>>,
     mut persist: impl FnMut(&[u8]) -> Result<ContentId>,
 ) -> Result<Vec<RetainedObject>> {
     let mut reader = objects.bounded_reader(MAX_OBJECT_BYTES)?;
-    walk(objects.object_format(), roots, |id, graph| {
+    walk(objects.object_format(), roots, shallow, |id, graph| {
         if let Some(pending) = pending_objects
             && let Some((raw, content)) = pending.get(&id)
         {
@@ -138,7 +152,8 @@ pub fn verify(store: &RecoveryStore, view: &View) -> Result<()> {
     let index = view.index.map(|id| store.read_content(id)).transpose()?;
     let index = index.as_deref().map(decode_index).transpose()?;
     let roots = roots(&view.head, &view.refs, index.as_ref(), format)?;
-    let retained = walk(format, roots, |id, graph| {
+    let shallow: BTreeSet<GitOid> = view.shallow_oids.iter().copied().collect();
+    let retained = walk(format, roots, &shallow, |id, graph| {
         let position = view
             .retained_objects
             .binary_search_by_key(&id, |entry| entry.oid)
@@ -168,7 +183,7 @@ pub(crate) fn roots(
     index: Option<&gix::index::State>,
     format: ObjectFormat,
 ) -> Result<Vec<Root>> {
-    let mut roots = Graph::new(format);
+    let mut roots = Graph::new(format, BTreeSet::new());
     let mut packed = BTreeMap::new();
     let mut loose = BTreeMap::new();
     let mut has_packed_refs = false;
@@ -344,6 +359,7 @@ fn metadata_error(error: impl std::fmt::Display) -> Error {
 
 struct Graph {
     format: ObjectFormat,
+    shallow: BTreeSet<GitOid>,
     pending: Vec<Root>,
     objects: BTreeMap<GitOid, Node>,
 }
@@ -354,9 +370,10 @@ struct Node {
 }
 
 impl Graph {
-    fn new(format: ObjectFormat) -> Self {
+    fn new(format: ObjectFormat, shallow: BTreeSet<GitOid>) -> Self {
         Self {
             format,
+            shallow,
             pending: Vec::new(),
             objects: BTreeMap::new(),
         }
@@ -395,14 +412,15 @@ impl Graph {
         let node = self.objects.get_mut(&id).expect("queued object has a node");
         check_kind(id, node.kind, kind)?;
         node.kind = Some(kind);
-        self.children(kind, bytes)
+        self.children(id, kind, bytes)
     }
 
-    fn children(&mut self, kind: ObjectKind, bytes: &[u8]) -> Result<()> {
+    fn children(&mut self, commit_id: GitOid, kind: ObjectKind, bytes: &[u8]) -> Result<()> {
         use gix::objs::{commit::ref_iter::Token, tree::EntryKind};
         let parse_error = |error: gix::objs::decode::Error| Error::CorruptObject(error.to_string());
         match kind {
             ObjectKind::Commit => {
+                let is_shallow = self.shallow.contains(&commit_id);
                 let mut found_tree = false;
                 let mut found_committer = false;
                 for token in gix::objs::CommitRefIter::from_bytes(bytes, self.format.to_gix()) {
@@ -411,7 +429,12 @@ impl Graph {
                             found_tree = true;
                             (id, ObjectKind::Tree)
                         }
-                        Token::Parent { id } => (id, ObjectKind::Commit),
+                        Token::Parent { id } => {
+                            if is_shallow {
+                                continue;
+                            }
+                            (id, ObjectKind::Commit)
+                        }
                         Token::Committer { .. } => {
                             found_committer = true;
                             continue;
@@ -477,9 +500,10 @@ fn check_kind(id: GitOid, expected: Option<ObjectKind>, actual: ObjectKind) -> R
 fn walk(
     format: ObjectFormat,
     roots: impl IntoIterator<Item = Root>,
+    shallow: &BTreeSet<GitOid>,
     mut read: impl FnMut(GitOid, &mut Graph) -> Result<(ObjectKind, ContentId)>,
 ) -> Result<Vec<RetainedObject>> {
-    let mut graph = Graph::new(format);
+    let mut graph = Graph::new(format, shallow.clone());
     for root in roots {
         graph.require(root)?;
     }

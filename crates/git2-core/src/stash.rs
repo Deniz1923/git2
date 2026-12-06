@@ -607,6 +607,7 @@ pub fn push_with_hook(
         Some(&target_index_raw),
         target_files,
         live_view.ref_storage,
+        &live_view.shallow_oids,
     )?;
     let target_view = store.read_view(target_view_id)?;
     verify_target_view(&store, &target_view, policy)?;
@@ -903,19 +904,30 @@ fn build_target_view(
     index: Option<&gix::index::State>,
     files: Vec<FileRecord>,
     ref_storage: crate::recovery::RefStorage,
+    shallow_oids: &[GitOid],
 ) -> Result<ContentId> {
     let roots = retention::roots(head.as_slice(), &refs, index, objects.object_format())?;
-    let retained =
-        retention::retain_roots_with_objects(store, objects, roots, pending_objects, known_cas)?;
+    let shallow_set: BTreeSet<GitOid> = shallow_oids.iter().copied().collect();
+    let retained = retention::retain_roots_with_objects(
+        store,
+        objects,
+        roots,
+        &shallow_set,
+        pending_objects,
+        known_cas,
+    )?;
     let index_id = index_bytes
         .map(|bytes| retention::persist_cas_with_known(store, bytes, known_cas))
         .transpose()?;
-    crate::recovery::check_view_size(
+    crate::recovery::check_view_size_for_shallow(
         head.len(),
         &refs,
         index_id.is_some(),
         files.iter().map(|file| file.path.len()),
         retained.len(),
+        objects.object_format(),
+        ref_storage,
+        shallow_oids.len(),
     )?;
     let view = View {
         head,
@@ -925,7 +937,7 @@ fn build_target_view(
         retained_objects: retained,
         object_format: objects.object_format(),
         ref_storage,
-        shallow_oids: Vec::new(),
+        shallow_oids: shallow_oids.to_vec(),
     };
     store.put_view(&view)
 }
@@ -1325,6 +1337,7 @@ pub fn apply_with_hook(
         Some(&target_index_raw),
         target_files,
         live_view.ref_storage,
+        &live_view.shallow_oids,
     )?;
     let target_view = store.read_view(target_view_id)?;
     verify_target_view(&store, &target_view, policy)?;
@@ -1529,6 +1542,7 @@ pub fn drop_with_hook(
         target_index.as_ref(),
         live_view.files.clone(),
         live_view.ref_storage,
+        &live_view.shallow_oids,
     )?;
     let target_view = store.read_view(target_view_id)?;
     verify_target_view(&store, &target_view, policy)?;

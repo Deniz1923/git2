@@ -148,6 +148,7 @@ pub fn walk(repo: &LocalRepository, options: LogOptions) -> Result<Vec<LogEntry>
         return Ok(Vec::new());
     }
 
+    let shallow = repo.shallow_set()?;
     let mut seen = BTreeSet::new();
     let mut entries = Vec::new();
     while let Some(oid) = current {
@@ -166,7 +167,10 @@ pub fn walk(repo: &LocalRepository, options: LogOptions) -> Result<Vec<LogEntry>
                 raw.kind
             )));
         }
-        let commit = Commit::parse(&raw.data)?;
+        let mut commit = Commit::parse(&raw.data)?;
+        if shallow.contains(&oid) {
+            commit.parents.clear();
+        }
         current = commit.parents.first().copied();
         entries.push(LogEntry {
             oid,
@@ -523,9 +527,10 @@ pub fn run<W: Write>(
         return Ok(());
     }
 
+    let shallow = repo.shallow_set()?;
     let decorate_mode = resolve_decorate(repo, query)?;
     let decorations = Decorations::collect(repo, &mut reader, decorate_mode)?;
-    let excludes = query_excludes(repo, &mut reader, query)?;
+    let excludes = query_excludes(repo, &mut reader, query, &shallow)?;
     let (diff_options, attributes) = prepare_diff_session(repo, query)?;
     let mut engine = Engine {
         repo,
@@ -538,6 +543,7 @@ pub fn run<W: Write>(
         cache: BoundedCache::new(MAX_LOG_CACHE_ENTRIES, MAX_LOG_CACHE_BYTES),
         graph_parents: None,
         mailmap: Mailmap::load(repo)?,
+        shallow,
     };
 
     if query.needs_full_order() {
@@ -619,6 +625,7 @@ fn run_reflog_walk<W: Write>(
     if sources.is_empty() || query.max_count == Some(0) {
         return Ok(());
     }
+    let shallow = repo.shallow_set()?;
     let decorate_mode = resolve_decorate(repo, query)?;
     let decorations = Decorations::collect(repo, &mut reader, decorate_mode)?;
     let (diff_options, attributes) = prepare_diff_session(repo, query)?;
@@ -633,6 +640,7 @@ fn run_reflog_walk<W: Write>(
         cache: BoundedCache::new(MAX_LOG_CACHE_ENTRIES, MAX_LOG_CACHE_BYTES),
         graph_parents: None,
         mailmap: Mailmap::load(repo)?,
+        shallow,
     };
     let mut sources = sources;
     let mut skipped = 0_usize;
@@ -1207,6 +1215,7 @@ struct Engine<'a> {
     cache: BoundedCache<GitOid, CacheEntry>,
     graph_parents: Option<HashMap<GitOid, Vec<GitOid>>>,
     mailmap: Mailmap,
+    shallow: BTreeSet<GitOid>,
 }
 
 fn prepare_diff_session<'opt, 'repo>(
@@ -1261,7 +1270,10 @@ impl Engine<'_> {
                 raw.kind
             )));
         }
-        let commit = Commit::parse(&raw.data)?;
+        let mut commit = Commit::parse(&raw.data)?;
+        if self.shallow.contains(&oid) {
+            commit.parents.clear();
+        }
         Ok(commit)
     }
 
@@ -1962,6 +1974,7 @@ fn query_excludes(
     repo: &LocalRepository,
     reader: &mut BoundedReader,
     query: &LogQuery,
+    shallow: &BTreeSet<GitOid>,
 ) -> Result<HashSet<GitOid>> {
     let revisions: Vec<&str> = query.revisions.iter().map(String::as_str).collect();
     let set = refs::resolve_revision_set(repo, &revisions)?;
@@ -1981,11 +1994,12 @@ fn query_excludes(
                 raw.kind
             )));
         }
-        let parents = Commit::parse(&raw.data)?.parents;
+        let commit = Commit::parse(&raw.data)?;
+        let parents = crate::shallow::effective_parents(oid, &commit, shallow);
         if query.first_parent {
-            stack.extend(parents.into_iter().take(1));
+            stack.extend(parents.iter().copied().take(1));
         } else {
-            stack.extend(parents);
+            stack.extend(parents.iter().copied());
         }
     }
     Ok(excludes)

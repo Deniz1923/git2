@@ -689,25 +689,6 @@ pub(crate) fn check_view_size_for_shallow(
     )
 }
 
-/// Check view bounds even before content IDs have been computed.
-pub(crate) fn check_view_size(
-    head_len: usize,
-    refs: &[(BString, BString)],
-    has_index: bool,
-    path_lengths: impl Iterator<Item = usize>,
-    retained_count: usize,
-) -> Result<usize> {
-    check_view_size_impl(
-        head_len,
-        refs,
-        has_index,
-        path_lengths,
-        retained_count,
-        RETAINED_OBJECT_BYTES,
-        VIEW_MAGIC.len(),
-    )
-}
-
 fn check_view_size_impl(
     head_len: usize,
     refs: &[(BString, BString)],

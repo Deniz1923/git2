@@ -15,9 +15,7 @@ use gix::prelude::Find;
 use crate::object::{GitOid, ObjectKind, RawObject, hash_object_in};
 use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::pathspec::{Pathspec, looks_like_pathspec, resolve_literal_args};
-use crate::recovery::{
-    CapturePolicy, ContentId, FileKind, FileRecord, RecoveryStore, View, check_view_size,
-};
+use crate::recovery::{CapturePolicy, ContentId, FileKind, FileRecord, RecoveryStore, View};
 use crate::repository::{LocalRepository, decode_index, known_cas_for_view, validate_index};
 use crate::restore::{
     IgnoreProfile, MAX_SYMLINK_TARGET_BYTES, ancestor_dir_set, decode_view_index_readonly,
@@ -1161,21 +1159,34 @@ pub(crate) fn persist_view_with_blobs(
         decoded_index,
         objects.object_format(),
     )?;
-    check_view_size(
+    let shallow_set: BTreeSet<GitOid> = live_view.shallow_oids.iter().copied().collect();
+    crate::recovery::check_view_size_for_shallow(
         live_view.head.len(),
         &live_view.refs,
         index_id.is_some(),
         files.iter().map(|file| file.path.len()),
         roots.len(),
+        objects.object_format(),
+        live_view.ref_storage,
+        live_view.shallow_oids.len(),
     )?;
-    let retained_objects =
-        retention::retain_roots_with_blobs(store, objects, roots, &staged_cas_map, &known)?;
-    check_view_size(
+    let retained_objects = retention::retain_roots_with_blobs(
+        store,
+        objects,
+        roots,
+        &shallow_set,
+        &staged_cas_map,
+        &known,
+    )?;
+    crate::recovery::check_view_size_for_shallow(
         live_view.head.len(),
         &live_view.refs,
         index_id.is_some(),
         files.iter().map(|file| file.path.len()),
         retained_objects.len(),
+        objects.object_format(),
+        live_view.ref_storage,
+        live_view.shallow_oids.len(),
     )?;
     let view = View {
         head: live_view.head.clone(),

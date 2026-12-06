@@ -5,9 +5,10 @@
 //! retention stops cleanly at shallow grafts and transactional restores can recreate
 //! `<common_dir>/shallow` byte-for-byte.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::object::{GitOid, ObjectFormat};
+use crate::object::{Commit, GitOid, ObjectFormat};
 use crate::paths::CheckedRoot;
 use crate::recovery::MAX_FIELD_BYTES;
 use crate::{Error, Result};
@@ -91,4 +92,33 @@ pub fn read_shallow_file(
     };
     let oids = parse_shallow_bytes(&bytes, format)?;
     Ok(Some((bytes, oids)))
+}
+
+/// Read `<common_dir>/shallow` into a `BTreeSet` for fast graft lookup (empty if absent).
+///
+/// # Errors
+///
+/// Returns an error if `<common_dir>/shallow` is unsafe or malformed.
+pub(crate) fn read_shallow_set(
+    common_dir: &Path,
+    format: ObjectFormat,
+) -> Result<BTreeSet<GitOid>> {
+    let Some((_, oids)) = read_shallow_file(common_dir, format)? else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(oids.into_iter().collect())
+}
+
+/// Return the effective parents of `commit`, stopping at any OID present in `shallow`.
+#[must_use]
+pub(crate) fn effective_parents<'a>(
+    oid: GitOid,
+    commit: &'a Commit,
+    shallow: &BTreeSet<GitOid>,
+) -> &'a [GitOid] {
+    if shallow.contains(&oid) {
+        &[]
+    } else {
+        &commit.parents
+    }
 }

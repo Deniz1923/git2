@@ -429,6 +429,7 @@ fn prepare_rm(
             target_files.into_values().collect(),
             cas_writes,
             live_view.ref_storage,
+            &live_view.shallow_oids,
         )?;
         return Ok(PreparedRm {
             entries: selected

@@ -2080,6 +2080,7 @@ impl LocalRepository {
     }
 
     fn ancestors(&self, start: GitOid) -> Result<BTreeSet<GitOid>> {
+        let shallow = self.shallow_set()?;
         let objects = crate::store::ObjectStore::open(self.git_dir())?;
         let mut reader = objects.bounded_reader(crate::retention::MAX_OBJECT_BYTES)?;
         let mut seen = BTreeSet::new();
@@ -2092,7 +2093,11 @@ impl LocalRepository {
                 continue;
             };
             if let Ok(commit) = crate::object::Commit::parse(&object.data) {
-                stack.extend(commit.parents);
+                stack.extend(
+                    crate::shallow::effective_parents(oid, &commit, &shallow)
+                        .iter()
+                        .copied(),
+                );
             }
         }
         Ok(seen)

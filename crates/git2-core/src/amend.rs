@@ -256,7 +256,11 @@ fn build_amended_commit(
             head_object.kind
         )));
     }
-    let original = Commit::parse(&head_object.data)?;
+    let shallow = repo.shallow_set()?;
+    let mut original = Commit::parse(&head_object.data)?;
+    if shallow.contains(&head_oid) {
+        original.parents.clear();
+    }
     let author_value = raw_author_value(&head_object.data)?;
 
     let baseline_tree = match original.parents.first() {

@@ -1039,6 +1039,7 @@ pub(crate) fn is_ancestor(
     reader: &mut BoundedReader,
     ancestor: GitOid,
     descendant: GitOid,
+    shallow: &BTreeSet<GitOid>,
 ) -> Result<bool> {
     if ancestor == descendant {
         return Ok(true);
@@ -1057,7 +1058,7 @@ pub(crate) fn is_ancestor(
             )));
         }
         let commit = Commit::parse(&obj.data)?;
-        for parent in commit.parents {
+        for &parent in crate::shallow::effective_parents(oid, &commit, shallow) {
             if parent == ancestor {
                 return Ok(true);
             }
