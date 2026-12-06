@@ -329,6 +329,7 @@ pub struct LocalRepository {
     workdir: PathBuf,
     format: ObjectFormat,
     ref_storage: RefStorage,
+    filter_policy_override: Option<crate::filter::FilterPolicy>,
 }
 
 /// A repository handle restricted to read-only commands.
@@ -572,9 +573,27 @@ impl LocalRepository {
                 workdir,
                 format,
                 ref_storage,
+                filter_policy_override: None,
             },
             unmerged,
         ))
+    }
+
+    /// Override the configured `git2.runFilters` policy for this repository handle.
+    pub fn set_filter_policy(&mut self, policy: Option<crate::filter::FilterPolicy>) {
+        self.filter_policy_override = policy;
+    }
+
+    /// Resolve the effective [`crate::filter::FilterPolicy`] from any explicit override or `git2.runFilters`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the repository configures an unrecognized `git2.runFilters` value.
+    pub fn effective_filter_policy(&self) -> Result<crate::filter::FilterPolicy> {
+        match self.filter_policy_override {
+            Some(policy) => Ok(policy),
+            None => crate::filter::FilterPolicy::from_repo_config(self),
+        }
     }
 
     /// Return this repository's Git object format.

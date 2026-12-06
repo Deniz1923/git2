@@ -20,6 +20,8 @@ mod diff_show;
 #[cfg(unix)]
 mod editor;
 #[cfg(unix)]
+mod filters_lfs;
+#[cfg(unix)]
 mod history;
 #[cfg(unix)]
 mod hooks;

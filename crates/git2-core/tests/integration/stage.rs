@@ -319,13 +319,12 @@ fn add_gitattributes_crlf_conversion_and_external_filter_refusal() {
     )
     .unwrap_err();
     assert!(
-        err.to_string()
-            .contains("external filters are not supported"),
-        "expected external filter refusal, got: {err}"
+        err.to_string().contains("git2.runFilters"),
+        "expected external filter trust policy refusal, got: {err}"
     );
     assert!(
         !marker.exists(),
-        "git2 must never execute external filter clean commands"
+        "git2 must never execute untrusted local filter clean commands under auto policy"
     );
     assert_eq!(
         fs::read(dir_git2.path().join(".git/index")).unwrap(),

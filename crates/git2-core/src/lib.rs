@@ -29,6 +29,8 @@ pub mod delegate;
 pub mod diff;
 #[cfg(unix)]
 pub mod editor;
+#[cfg(unix)]
+pub mod filter;
 #[doc(hidden)]
 pub mod fuzz_targets;
 pub mod gc;

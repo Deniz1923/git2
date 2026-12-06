@@ -739,10 +739,9 @@ fn reset_supports_symbolic_branch_ref_packed_branch_and_eol_checkout() {
     let smudge_repo = LocalRepository::discover(smudge_dir.path()).unwrap();
     smudge_repo.adopt(AdoptOptions::default()).unwrap();
     let err = reset::apply(&smudge_repo, ResetMode::Hard, "HEAD").unwrap_err();
+    assert!(err.to_string().contains("git2.runFilters"), "{err}");
     assert!(
-        err.to_string()
-            .contains("external filters are not supported"),
-        "{err}"
+        !marker.exists(),
+        "git2 must never execute untrusted local smudge filters under auto policy"
     );
-    assert!(!marker.exists(), "git2 must never execute smudge filters");
 }

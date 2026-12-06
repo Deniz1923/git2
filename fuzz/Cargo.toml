@@ -87,3 +87,10 @@ path = "fuzz_targets/fuzz_reftable.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_shallow_and_filter_pktline"
+path = "fuzz_targets/fuzz_shallow_and_filter_pktline.rs"
+test = false
+doc = false
+bench = false

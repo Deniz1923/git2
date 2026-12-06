@@ -140,3 +140,11 @@ pub fn fuzz_reftable(data: &[u8]) {
     #[cfg(not(unix))]
     let _ = data;
 }
+
+/// Fuzz target 11: parse shallow boundaries, filter policy strings, and `pkt-line` frames.
+pub fn fuzz_shallow_and_filter_pktline(data: &[u8]) {
+    #[cfg(unix)]
+    crate::filter::fuzz_shallow_and_pktline(data);
+    #[cfg(not(unix))]
+    let _ = data;
+}
