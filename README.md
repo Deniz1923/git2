@@ -5,7 +5,7 @@
 The project uses ordinary Git repositories as its interchange format. It adds a private, clone-local operation history under `.git/git2/` and is being developed as a learning-first, portfolio-grade implementation of Git’s local mechanics.
 
 > [!WARNING]
-> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11–25 (`v0.2`–`v0.6`); Milestones 26–37 (`v0.7`–`v1.1+`) remain Planned or Future. Always evaluate in disposable clones and keep external backups.
+> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11–30 plus Milestone 31 Part 1 (`v0.2`–`v0.7` and `v0.8` M30 + Part 1 of M31); M31 Part 2 and Milestones 32–37 remain In Progress, Planned, or Future. Always evaluate in disposable clones and keep external backups.
 
 ## Current status
 
@@ -206,7 +206,7 @@ The workspace deliberately contains two crates:
 | `git2-core` | Git object model, repository validation, recovery store, snapshots, object retention, operation history, and status |
 | `git2-cli` | Argument parsing, output, and command orchestration |
 
-`git2` owns its local semantics (with zero runtime `git` binary dependency for local operations, except for opt-in signing programs and hooks). `gix` supplies difficult plumbing such as packed-object reads, index parsing, ignores/path traversal, status machinery, rename detection, revision resolution, and pathspec matching. Network/remote commands (`clone`, `fetch`, `pull`, `push`, `remote`), multi-step history commands (`merge`, `rebase` including `-i`, `cherry-pick`, `revert`), patch workflows (`apply`, `format-patch`, `am`), `worktree`, `submodule`, `bisect`, `range-diff`, and the 13 read-only plumbing passthroughs delegate to the installed `git` executable via strict argument vectors (`-c protocol.ext.allow=never`, non-interactive editors) while `git2` owns recovery snapshots, `pending/delegated` conflict rollback, `oplog`, and privacy guarantees. Native local commands never need `git` on `PATH` (verified by the offline smoke test).
+`git2` owns its local semantics (with zero runtime `git` binary dependency for native local operations, except for opt-in signing programs and hooks). `gix` supplies difficult plumbing such as packed-object reads, index parsing, ignores/path traversal, status machinery, rename detection, revision resolution, and pathspec matching. Native `range-diff`, all 12 local read-only plumbing commands, lockfile-safe `config` writes, and native patch workflows (`apply`, `format-patch`, `am`) never need `git` on `PATH` (verified by the offline smoke test). Network/remote commands (`clone`, `fetch`, `pull`, `push`, `remote`, `ls-remote`), multi-step history commands (`merge`, `rebase` including `-i`, `cherry-pick`, `revert`), and M31 Part 2 commands (`worktree`, `submodule`, `bisect`) still delegate to the installed `git` executable via strict argument vectors (`-c protocol.ext.allow=never`, non-interactive editors) while `git2` owns recovery snapshots, `pending/delegated` conflict rollback, `oplog`, and privacy guarantees.
 
 Read the [architecture](docs/design.md) and [recovery format](docs/recovery-format.md) for details.
 

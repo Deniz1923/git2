@@ -49,11 +49,26 @@ git --version
 │   │   │   ├── network.rs
 │   │   │   ├── object.rs
 │   │   │   ├── oplog.rs
+│   │   │   ├── patch_codec.rs
 │   │   │   ├── patches.rs
 │   │   │   ├── patch.rs
 │   │   │   ├── paths.rs
 │   │   │   ├── pathspec.rs
 │   │   │   ├── plumbing.rs
+│   │   │   ├── plumbing/
+│   │   │   │   ├── archive.rs
+│   │   │   │   ├── blame.rs
+│   │   │   │   ├── check_ignore.rs
+│   │   │   │   ├── config_read.rs
+│   │   │   │   ├── config_write.rs
+│   │   │   │   ├── describe.rs
+│   │   │   │   ├── fsck.rs
+│   │   │   │   ├── grep.rs
+│   │   │   │   ├── ls_files.rs
+│   │   │   │   ├── merge_base.rs
+│   │   │   │   ├── reflog_read.rs
+│   │   │   │   ├── rev_parse.rs
+│   │   │   │   └── shortlog.rs
 │   │   │   ├── range_diff.rs
 │   │   │   ├── reflog.rs
 │   │   │   ├── recovery.rs
@@ -375,7 +390,7 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `editor.rs`, `diff_rich.rs`: editor resolution/templates/cleanup and byte-identical rich rename/copy/word/raw/numstat/combined merge diff/show output.
   - `log_rich.rs`: differential rich `log` output across linear/branching/criss-cross history, pathspec simplification, pretty formats, dates, filters, decorations, graph, and malformed arguments.
   - `patch_mode.rs`: scripted `add -p`/`restore -p` selection, split/edit, CRLF conversion, byte-unsafe paths, refusal-before-write, failpoint recovery, and undo.
-  - `delegation.rs`, `patches.rs`, `bisect.rs`: generic delegated apply/am lifecycles and pseudo-state rollback, patch series/conflict/quit refusals, and bisect session/run/replay/reset parity with failpoints.
+  - `delegation.rs`, `patches.rs`, `bisect.rs`: generic `pending/delegated` lifecycles and pseudo-state rollback, native `apply`/`format-patch`/`am` patch series/conflict/quit refusals and `PATH=""` parity, and bisect session/run/replay/reset parity with failpoints.
   - `streaming.rs`: bounded CAS round trips, dedup across compression levels, torn/corrupt capture refusals, and pruned-object rehydration.
   - `reflog.rs`, `signing.rs`, `hooks.rs`: differential reflog lines/policy, SSH/OpenPGP signature parity, and opt-in hook snapshots/failures.
   - `stash.rs`: Git-byte-identical stash commits/reflogs, three-way apply, drop/pop rewrites, malformed-log and conflict refusals, undo, submodule/sparse/linked-worktree behavior, and failpoints.

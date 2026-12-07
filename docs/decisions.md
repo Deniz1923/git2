@@ -501,8 +501,10 @@ Implement `rebase -i` as delegated Git with the user's normal sequence/editor pr
 
 Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling), D042–D045 (color/pager, interactive patch mode, submodule/`rebase -i` boundaries, and created-path/rescue rollback), and D046 (reftable and sparse indexes). Remaining decisions for upcoming milestones:
 
-- **Amendment (2026-12-06):** D047–D050 completed all `v0.7` decisions (shallow clones, external filter trust policy, Format 5 packed CAS + undo-safe repack, and `fsmonitor` / opt-in `git2 watch`). Remaining decisions for upcoming milestones (`v0.8`–`v1.1+`):
-- native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M30–M32);
+- **Amendment (2026-12-06):** D047–D050 completed all `v0.7` decisions (shallow clones, external filter trust policy, Format 5 packed CAS + undo-safe repack, and `fsmonitor` / opt-in `git2 watch`).
+- **Amendment (2026-12-07):** D051–D052 completed M30 (native `range-diff` and all 12 local read-only plumbing commands) and M31 Part 1 (`Action::WritePseudoFile` tag 15, native lockfile-safe `config` writes, and native `apply`/`format-patch`/`am`). Remaining decisions for upcoming milestones (`v0.8`–`v1.1+`):
+- native `worktree`, `bisect`, and local `submodule` plumbing (`v0.8` M31 Part 2);
+- native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M32);
 - isolated `git2-kernel` verified subcrate boundary (D005) for Verus/Kani (`v0.9` M34);
 - power-loss filesystem durability testing harness under strict sidecar sync rules (`v1.0` M35);
 - whether `v1.0` retains `git` subprocess delegation for wire transport or adopts native protocol libraries (`v1.0` M35);
