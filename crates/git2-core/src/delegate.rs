@@ -447,7 +447,7 @@ pub(crate) fn run_delegated_command_with_paths(
     repo: &LocalRepository,
     command: &DelegateCommand,
     created_paths: Vec<crate::transaction::CreatedPath>,
-    mut hook: impl FnMut(Failpoint) -> Result<()>,
+    hook: impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<DelegateOutcome> {
     ensure_adopted(repo)?;
     if transaction::has_git_conflict_state(repo.git_dir(), repo.object_format())? {
@@ -462,7 +462,7 @@ pub(crate) fn run_delegated_command_with_paths(
     verify_revisions(&workdir, &command.revisions_to_verify)?;
 
     let recorded = format_delegated_argv(&command.kind, &command.args);
-    let recovery = RecoveryRepository::open(repo.workdir())?;
+    let kind = command.kind.as_str();
     let argv = start_argv(command);
     let label = format!("git {}", command.kind);
     let quiet = !command.interactive && command.quiet;
@@ -472,12 +472,13 @@ pub(crate) fn run_delegated_command_with_paths(
         &NON_INTERACTIVE_ENV
     };
 
-    let delegated = transaction::run_delegated_with_hook(
+    run_native_with_conflict_journal(
         repo,
+        kind,
         recorded,
         command.conflict_capable,
         created_paths,
-        &mut hook,
+        hook,
         move || {
             let output = run_git_command_with_env(Some(&workdir), &argv, quiet, env)?;
             if output.status.success() {
@@ -490,6 +491,27 @@ pub(crate) fn run_delegated_command_with_paths(
                 )))
             }
         },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_native_with_conflict_journal(
+    repo: &LocalRepository,
+    kind: &str,
+    recorded: BString,
+    conflict_capable: bool,
+    created_paths: Vec<crate::transaction::CreatedPath>,
+    mut hook: impl FnMut(Failpoint) -> Result<()>,
+    work: impl FnOnce() -> Result<DelegatedExit>,
+) -> Result<DelegateOutcome> {
+    let recovery = RecoveryRepository::open(repo.workdir())?;
+    let delegated = transaction::run_delegated_with_hook(
+        repo,
+        recorded,
+        conflict_capable,
+        created_paths,
+        &mut hook,
+        work,
     );
 
     match delegated {
@@ -511,7 +533,7 @@ pub(crate) fn run_delegated_command_with_paths(
             let pending = transaction::pending(&recovery)?;
             if pending.as_ref().is_some_and(|summary| {
                 summary.phase == PendingPhase::Delegated
-                    && command_matches_kind(&summary.command, command.kind.as_bytes())
+                    && command_matches_kind(&summary.command, kind.as_bytes())
             }) && transaction::has_git_conflict_state(repo.git_dir(), repo.object_format())?
             {
                 let before_view = pending.map_or_else(
@@ -696,10 +718,9 @@ fn resume_delegated(
     git_args: &[OsString],
     quiet: bool,
     interactive: bool,
-    mut hook: impl FnMut(Failpoint) -> Result<()>,
+    hook: impl FnMut(Failpoint) -> Result<()>,
     action: &str,
 ) -> Result<DelegateOutcome> {
-    let summary = pending_for(recovery, kind, action)?;
     let workdir = recovery.workdir().to_path_buf();
     let argv = if interactive {
         git_args.to_vec()
@@ -713,23 +734,30 @@ fn resume_delegated(
         &NON_INTERACTIVE_ENV
     };
     let label = format!("git {kind}");
-    let outcome = transaction::run_delegated_continue_with_hook(
-        recovery,
-        kind.as_bytes(),
-        &mut hook,
-        || {
-            let output = run_git_command_with_env(Some(&workdir), &argv, quiet, env)?;
-            if output.status.success() {
-                Ok(())
-            } else {
-                Err(Error::UnsupportedRepository(format_git_failure(
-                    &label,
-                    output.status,
-                    &output.stderr,
-                )))
-            }
-        },
-    )?;
+    resume_native_with_conflict_journal(recovery, kind, action, hook, move || {
+        let output = run_git_command_with_env(Some(&workdir), &argv, quiet, env)?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedRepository(format_git_failure(
+                &label,
+                output.status,
+                &output.stderr,
+            )))
+        }
+    })
+}
+
+pub(crate) fn resume_native_with_conflict_journal(
+    recovery: &RecoveryRepository,
+    kind: &str,
+    action: &str,
+    mut hook: impl FnMut(Failpoint) -> Result<()>,
+    work: impl FnOnce() -> Result<()>,
+) -> Result<DelegateOutcome> {
+    let summary = pending_for(recovery, kind, action)?;
+    let outcome =
+        transaction::run_delegated_continue_with_hook(recovery, kind.as_bytes(), &mut hook, work)?;
 
     Ok(DelegateOutcome {
         status: if outcome.still_conflicted || outcome.stopped_clean {
@@ -802,22 +830,21 @@ fn verify_revisions(workdir: &Path, revisions: &[String]) -> Result<()> {
 }
 
 fn conflicted_paths(workdir: &Path) -> Result<Vec<BString>> {
-    let args = [
-        OsString::from("diff"),
-        OsString::from("--name-only"),
-        OsString::from("--diff-filter=U"),
-        OsString::from("-z"),
-    ];
-    let output = run_git_command_for_parsing(Some(workdir), &args)?;
-    if !output.status.success() {
+    let Ok(repo) = LocalRepository::discover_allowing_in_progress(workdir) else {
         return Ok(Vec::new());
+    };
+    let index_path = repo.git_dir().join("index");
+    let Ok(bytes) = std::fs::read(&index_path) else {
+        return Ok(Vec::new());
+    };
+    let index = crate::repository::decode_index_in(&bytes, repo.object_format())?;
+    let mut paths = std::collections::BTreeSet::new();
+    for entry in index.entries() {
+        if entry.stage() != gix::index::entry::Stage::Unconflicted {
+            paths.insert(BString::from(entry.path(&index)));
+        }
     }
-    Ok(output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .map(BString::from)
-        .collect())
+    Ok(paths.into_iter().collect())
 }
 
 /// Reject an option-like or private-state token before it reaches a delegated command.

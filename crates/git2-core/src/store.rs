@@ -372,7 +372,29 @@ pub(crate) struct BoundedReader {
 #[cfg(unix)]
 impl BoundedReader {
     /// Return the repository object format used by this reader.
-    #[must_use]
+    pub(crate) fn read_expected(&mut self, id: GitOid, expected: ObjectKind) -> Result<Vec<u8>> {
+        let obj = self.read_shared(id)?;
+        if obj.kind != expected {
+            return Err(Error::CorruptObject(format!(
+                "object {id} is a {}, expected {expected}",
+                obj.kind
+            )));
+        }
+        Ok(obj.data.clone())
+    }
+
+    pub(crate) fn unique_prefix(&mut self, id: GitOid, min_len: usize) -> String {
+        let full = id.to_hex().clone();
+        let start = min_len.max(4).min(full.len());
+        for len in start..=full.len() {
+            let prefix = &full[..len];
+            if self.lookup_abbreviated(prefix).ok().flatten() == Some(id) {
+                return prefix.to_owned();
+            }
+        }
+        full
+    }
+
     pub(crate) fn format(&self) -> ObjectFormat {
         self.format
     }

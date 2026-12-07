@@ -148,7 +148,7 @@ Module responsibilities:
 - `delegate`: generic strict-argv delegated mutation wrapper with revision pre-checks, caller-directory support, continue/skip/abort/edit-todo lifecycles, and undo capture;
 - `diff`: read-only tree/index/worktree diff engine with unified/stat/name-status/numstat/raw/word/combined formats, plus Git-style revision/path disambiguation;
 - `editor`: Git-order editor resolution and message-file launch for `commit`, amend, and annotated tags;
-- `fuzz_targets`: panic-free decoding entrypoints for the 9 binary and JSON codecs used by `fuzz/` and `codec_fuzz_smoke`;
+- `fuzz_targets`: panic-free decoding entrypoints for the 15 binary, patch, pack, and JSON codecs used by `fuzz/` and `codec_fuzz_smoke`;
 - `gc`: storage reporting, reachability scan, horizon selection, verified deletion planning, and crash-safe collection;
 - `history`: delegated `merge` / `rebase` / `cherry-pick` / `revert`, conflict reporting, and continue/abort;
 - `hooks`: opt-in hook resolution, strict-argv execution with Git's hook environment, and pre/post-hook snapshots;
@@ -392,7 +392,8 @@ Each crate compiles its integration tests into a single harness binary (`tests/i
   - `shallow.rs`, `filters_lfs.rs`: shallow boundary retention/`Action::WriteShallow`/worktree routing and external clean/smudge/`process` v2 filter policy, timeouts, and raw-byte offline undo.
   - `packed_cas.rs`, `repack_maintenance.rs`: Format 5 `FastCDC`+`zstd` packs/recipes, crash-recoverable `sidecar migrate`, packed `gc`, bounded RSS streaming, and undo-safe native `repack`/`maintenance`.
   - `fsmonitor_watch.rs`: `statcache` v2, fail-closed `fsmonitor` (`watch.sock`, `fsmonitor--daemon`, trusted `core.fsmonitor`), full-scan fallback, and opt-in Linux `inotify` watcher + `watch.lock` handshaking.
-  - `codec_fuzz_smoke.rs`: deterministic corpus, golden-record, and mutation fuzz smoke tests across all 14 codecs.
+  - `plumbing_native.rs` & `native_mutating_plumbing.rs`: differential & offline `PATH=""` checks for the 12 native local read-only plumbing commands, lockfile-safe `config` writes, and `Action::WritePseudoFile` recovery.
+  - `codec_fuzz_smoke.rs`: deterministic corpus, golden-record, and mutation fuzz smoke tests across all 15 codecs (including `fuzz_patch_apply_and_mbox`).
 - **CLI (`crates/git2-cli/tests/integration/`):**
   - `cli.rs`, `crash_recovery.rs`, `reset_undo_cli.rs`, `stage_cli.rs`, `commit_log_cli.rs`, `branch_switch_tag_cli.rs`, `network_cli.rs`: end-to-end CLI behavior plus `GIT2_TEST_FAILPOINT` child process-kill and rollback matrices.
   - `diff_show_cli.rs`, `restore_cli.rs`, `commit_amend_cli.rs`, `clean_cli.rs`, `recovery_ux_cli.rs`, `status_renames_cli.rs`, `storage_gc_cli.rs`, `history_cli.rs`, `streaming_cli.rs`, `reflog_cli.rs`, `signing_cli.rs`, `hooks_cli.rs`: end-to-end coverage for the new commands and flags, including the 512 MiB bounded-memory test.

@@ -1,6 +1,7 @@
 ------------------------ MODULE PendingTransaction ------------------------
 (* Formal safety specification of git2's 4-phase pending transaction journal
-   implemented in crates/git2-core/src/transaction.rs.
+   implemented in crates/git2-core/src/transaction.rs (action tags 1..15,
+   including tag 14 WriteShallow and tag 15 WritePseudoFile).
 
    Phases on disk:
      Prepared -> Applying -> Finalizing -> Committed

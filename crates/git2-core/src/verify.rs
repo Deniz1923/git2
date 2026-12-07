@@ -1161,7 +1161,8 @@ fn collect_action_cas_ids(actions: &[Action]) -> Vec<ContentId> {
             | Action::RemoveRef { .. }
             | Action::WritePackedRefs { .. }
             | Action::WriteHead { .. }
-            | Action::WriteShallow { .. } => {}
+            | Action::WriteShallow { .. }
+            | Action::WritePseudoFile { .. } => {}
         }
     }
     ids

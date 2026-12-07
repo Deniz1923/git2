@@ -234,13 +234,13 @@ The argument accepts the shared [revision syntax](#revision-syntax), including `
 ## `git2 range-diff`
 
 ```text
-git2 range-diff [<git-range-diff args>...]
+git2 range-diff [<range-diff args>...]
 git2 range-diff --op <operation-id|prefix> [<ref>]
 ```
 
-Compares commit ranges. The diff itself is delegated to installed `git range-diff` (native implementation is M30 work); arguments are forwarded unchanged. Without `--op`, it is a read-only passthrough and preserves Git's exit status; arguments that could execute a program or reach the network (`ext::`, `--upload-pack`, `--receive-pack`, `--exec`) are refused before Git runs.
+Compares commit ranges natively offline (`PATH=""`, no `git` subprocess required) with automatic pager wiring (`GIT_PAGER`/`core.pager`/`pager.range-diff`). Without `--op`, it is read-only; arguments that could execute a program or reach the network (`ext::`, `--upload-pack`, `--receive-pack`, `--exec`) are refused.
 
-With `--op`, requires an adopted repository and resolves the operation by full ID or unique 8+ hex prefix. It reads the operation's `before` and `after` views, resolves `<ref>` in both (default: the ref `HEAD` pointed to in the before view; a detached before view requires an explicit ref), peels annotated tags to commits, and runs `git range-diff <before>...<after>`. Branch/tag ambiguity and refs absent from either view are refused; an operation that did not change the ref is refused (`operation did not change <ref>`); more than one `<ref>` is refused; an object pruned outside git2 is reported. Ref names are byte-safe.
+With `--op`, requires an adopted repository and resolves the operation by full ID or unique 8+ hex prefix. It reads the operation's `before` and `after` views, resolves `<ref>` in both (default: the ref `HEAD` pointed to in the before view; a detached before view requires an explicit ref), peels annotated tags to commits, and compares `<before>...<after>`. Branch/tag ambiguity and refs absent from either view are refused; an operation that did not change the ref is refused (`operation did not change <ref>`); more than one `<ref>` is refused; an object pruned outside git2 is reported. Ref names are byte-safe.
 
 ## `git2 restore`
 
@@ -818,36 +818,36 @@ Reverts commits in the same delegated transaction. Conflicts offer `git2 add` / 
 
 ## Patch commands (`apply`, `format-patch`, `am`)
 
-All three delegate to installed Git with strict argv, `-c protocol.ext.allow=never`, non-interactive editor variables, and require `git` on `PATH`. Mutating runs use `pending/delegated`; read-only runs are plain passthroughs.
+All three execute natively in Rust with zero runtime `git` dependency (`PATH=""` verified). Clean `apply` mutations use the 4-phase `pending/active` journal; `--3way` conflicts and `am` series use `pending/delegated`; read-only checks and `format-patch` require neither adoption nor a transaction.
 
 ### `git2 apply`
 
 ```text
-git2 apply [<git-apply args>...]
+git2 apply [<apply args>...]
 ```
 
-`--check`, `--stat`, `--numstat`, and `--summary` (without `--apply`) are read-only inspection forms: they need no adopted repository, write nothing, and do not touch the sidecar. Every other form is a mutation: it requires an adopted repository, refuses a pending transaction or an in-progress Git operation, runs inside `pending/delegated`, and appends one undoable `git2:apply ...` operation when the view changes. Patch paths are forwarded unchanged and `-` reads the patch from stdin.
+`--check`, `--stat`, `--numstat`, and `--summary` (without `--apply`) are read-only inspection forms: they need no adopted repository, write nothing, and do not touch the sidecar. Every other form is a native mutation: it requires an adopted repository, refuses a pending transaction or an in-progress Git operation, runs cleanly in `pending/active` (or `pending/delegated` when `--3way` conflicts occur), and appends one undoable `git2:apply ...` operation when the view changes. `-` reads the patch from stdin.
 
-`--reject` and `--unidiff-zero` are refused because they can leave partial or inconsistent results; `--unsafe-paths` is refused because a patch could touch paths outside the worktree. `--3way` conflicts exit 1 with the raw conflict paths and the recovery steps: resolve and run `git2 recover`, or run `git2 recover --rollback` to restore the pre-command view byte-for-byte. There is no `apply --continue`.
+`--reject` and `--unidiff-zero` are refused because they can leave partial or inconsistent results; `--unsafe-paths` is refused because a patch could touch paths outside the worktree. `--3way` conflicts record stage 1–3 unmerged index entries and conflict markers, exit 1 with the raw conflict paths and recovery steps: resolve and run `git2 recover`, or run `git2 recover --rollback` to restore the pre-command view byte-for-byte. There is no `apply --continue`.
 
 ### `git2 format-patch`
 
 ```text
-git2 format-patch [<git-format-patch args>...]
+git2 format-patch [<format-patch args>...]
 ```
 
-Read-only passthrough. Arguments are forwarded unchanged and Git's exit status is preserved. Patch files written by `-o` are ordinary files and later appear as untracked worktree entries; no recovery operation is recorded.
+Read-only native `format-patch` emission (both `--stdout` and `.patch` files under cwd or `-o`). Patch files written to disk are ordinary files and later appear as untracked worktree entries; no recovery operation is recorded.
 
 ### `git2 am`
 
 ```text
-git2 am [<git-am args>...]
+git2 am [<am args>...]
 git2 am --continue | --skip | --abort | --show-current-patch
 ```
 
-Starts a mailbox series through `pending/delegated` as one undoable `git2:am ...` operation. A conflict exits 1 with raw conflict paths and the next steps. `--continue` and `--skip` keep the original pending record and `before_view`, so the final operation spans the whole series; `--abort` restores the pre-command view with git2 rollback (it never runs `git am --abort`). `--show-current-patch` is a read-only passthrough.
+Applies a mailbox series natively (updating `.git/rebase-apply/`, objects, index, worktree, and refs/reftable + reflogs) inside `pending/delegated` as one undoable `git2:am ...` operation. A conflict or failed patch exits 1 with hints and recovery steps. `--continue` and `--skip` keep the original pending record and `before_view`, so the final operation spans the whole series; `--abort` restores the pre-command view with git2 rollback cleanly offline. `--show-current-patch[=raw|diff]` is read-only.
 
-Refused before mutation: no adopted repository, a pending transaction, an in-progress Git operation, `--quit` (it would orphan the pending record; use `--abort`), `-i`/`--interactive`, more than one lifecycle action, extra arguments next to `--continue`/`--skip`/`--abort`, and missing `git`.
+Refused before mutation: no adopted repository, a pending transaction, an in-progress Git operation, `--quit` (it would orphan the pending record; use `--abort`), `-i`/`--interactive`, more than one lifecycle action, and extra arguments next to `--continue`/`--skip`/`--abort`.
 
 ## `git2 worktree`
 
@@ -908,19 +908,19 @@ Nested repository contents (`.git/modules/<name>` and the checked-out submodule 
 
 `submodule status`/`summary` output, exit status, and arguments are Git's. `git2 status` still reports gitlinks as opaque pinned pointers.
 
-## Read-only plumbing passthroughs (require installed `git`)
+## Native local plumbing & `ls-remote`
 
 ```text
 git2 config | rev-parse | reflog | grep | blame | describe | check-ignore
-     | merge-base | ls-files | ls-remote | shortlog | fsck | archive [<args>...]
+     | merge-base | ls-files | shortlog | fsck | archive [<args>...]
+git2 ls-remote [<args>...]
 ```
 
-These 13 commands forward every argument verbatim to the installed Git subcommand, with inherited stdio and Git's exit status. Global `-C`, `-c`, `--git-dir`, and `--work-tree` are forwarded; the argument parser does not intercept `--help`, so `git2 fsck --help` shows Git's manpage. They are not part of the recovery journal:
+All 12 local plumbing commands (`config` reads & writes, `rev-parse`, `reflog` show/exists, `grep`, `blame`, `describe`, `check-ignore`, `merge-base`, `ls-files`, `shortlog`, `fsck`, `archive`) run natively in Rust offline (`PATH=""` verified), with automatic pager wiring on `grep`, `blame`, `shortlog`, and `reflog`. Only `ls-remote` delegates to installed Git for remote wire transport. None of these commands touch `.git/git2/` recovery journals or sidecars:
 
-- `config` writes are allowed and **not undoable** (`.git/config` is outside recovery views); `config -e` may run an editor.
-- `archive -o <file>` writes an ordinary archive file; `grep -O`/`--open-files-in-pager` may run a pager.
-- Refused before Git starts, with exit 2: `reflog expire|delete|drop` (would rewrite/delete history), `ls-remote --upload-pack`/`-u...` and `ext::` URLs (execute a caller program), `archive --remote`/`--exec` (fetch or execute remotely), and `fsck --lost-found` (writes `.git/lost-found`).
-- These commands require an installed `git`; they do not create a sidecar or a pending transaction.
+- `config` writes (`--add`, `--replace-all`, `--unset`, `--unset-all`, `--rename-section`, `--remove-section`, `-e`/`--edit`, etc.) use atomic `.lock` files via lossless `gix::config::File` editing and are **not undoable** (`.git/config` is outside recovery views).
+- `archive -o <file>` writes an ordinary archive file (`tar`/`tar.gz`/`zip`); `grep -O`/`--open-files-in-pager` may run a pager.
+- Refused before running, with exit 2: `reflog expire|delete|drop` (would rewrite/delete history), `ls-remote --upload-pack`/`-u...` and `ext::` URLs (execute a caller program), `archive --remote`/`--exec` (fetch or execute remotely), and `fsck --lost-found` (writes `.git/lost-found`).
 
 ## Completion and manpages
 

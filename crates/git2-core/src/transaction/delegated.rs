@@ -18,7 +18,6 @@ use super::{
     cleanup_worktree_temps, foreign_lock_error, metadata_spec, rollback_locked_metadata,
     worktree_temp_name,
 };
-use crate::network::{format_git_failure, run_git_command_with_env};
 use crate::object::ObjectFormat;
 use crate::paths::{CheckedRoot, PathEntryKind};
 use crate::recovery::{
@@ -376,7 +375,16 @@ fn resume_delegated(
     // `git rebase --continue` and `git cherry-pick --continue` exit non-zero when a later commit
     // stops again. That is a normal partial result, not a failed continuation: keep the original
     // record active and report the new conflicts.
-    let op_result = op();
+    let op_result = match op() {
+        Ok(()) => Ok(()),
+        Err(Error::UnsupportedRepository(msg))
+            if msg.contains("git executable not found")
+                || msg.contains("require installed Git") =>
+        {
+            return Err(Error::UnsupportedRepository(msg));
+        }
+        Err(err) => Err(err),
+    };
     let git_meta = repo.meta_root()?;
     let unmerged = index_has_unmerged(&git_meta, record.object_format)?;
     // `apply --3way` leaves conflict stages without any marker file.
@@ -850,7 +858,7 @@ fn untracked_created_files(
         .cloned()
         .collect();
     if !staged_untracked.is_empty() {
-        let statuses = staged_untracked_statuses(repo.workdir(), &staged_untracked)?;
+        let statuses = staged_untracked_statuses(&live_repo, &staged_untracked)?;
         for path in &staged_untracked {
             match statuses.get(path) {
                 // Staged and unchanged: `reset --merge` drops the added entry and deletes the file.
@@ -916,28 +924,18 @@ fn untracked_created_files(
 
 /// Read the two-column porcelain state for staged-untracked paths without touching the index.
 fn staged_untracked_statuses(
-    workdir: &Path,
+    repo: &crate::repository::ReadOnlyRepository,
     candidates: &BTreeSet<BString>,
 ) -> Result<BTreeMap<BString, [u8; 2]>> {
-    let args = [
-        OsString::from("status"),
-        OsString::from("--porcelain=v1"),
-        OsString::from("-z"),
-        OsString::from("--no-renames"),
-        OsString::from("--ignore-submodules=none"),
-    ];
-    let output =
-        run_git_command_with_env(Some(workdir), &args, true, &[("GIT_OPTIONAL_LOCKS", "0")])?;
-    if !output.status.success() {
-        return Err(Error::UnsupportedRepository(format_git_failure(
-            "git status",
-            output.status,
-            &output.stderr,
-        )));
-    }
+    let status = repo.status_with_options(crate::status::StatusOptions {
+        find_renames: false,
+        rename_threshold: None,
+        untracked: crate::status::UntrackedMode::Normal,
+        ignored: crate::status::IgnoreMode::No,
+    })?;
+    let porcelain = status.porcelain_v1(true);
     let mut statuses = BTreeMap::new();
-    for record in output
-        .stdout
+    for record in porcelain
         .split(|byte| *byte == 0)
         .filter(|record| !record.is_empty())
     {

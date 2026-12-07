@@ -379,23 +379,23 @@ Eliminate the runtime dependency on an installed `git` executable for **every lo
 
 ### Milestone 30 — Native Local Read-Only Plumbing & Inspection
 
-**Status: Future**
+**Status: Delivered (2026-12-07)**
 
 - **Deliverables:**
-  - Replace M25's delegated read-only commands with native Rust in `git2-core`: `config` (reads), `rev-parse`, `reflog`, `grep` (byte-safe search across worktree/index/trees honoring ignores and pathspecs), `blame` (line-history attribution), `describe`, `check-ignore`, `merge-base`, `ls-files`, `shortlog`, `fsck` (`.git/` object/ref/index verification), and `archive`.
-  - Expand the `PATH=""` offline smoke suite to cover every replaced command.
+  - Replaced all 12 local read-only plumbing commands from M25 and `range-diff` with native Rust in `git2-core` (`plumbing/{config_read,rev_parse,reflog_read,merge_base,describe,check_ignore,ls_files,grep,shortlog,blame,fsck,archive}.rs` and `range_diff.rs`) with pager integration (`grep`, `blame`, `shortlog`, `reflog`, `range-diff`) and existing M25 safety refusals preserved. **Delivered.**
+  - Expanded the `PATH=""` offline smoke and differential integration suites (`plumbing_native.rs`, `plumbing_cli.rs`, `range_diff_cli.rs`, `release_readiness.rs`). **Delivered.**
 - **Exit criteria:**
-  - All M25 read-only differential and refusal tests pass with `PATH=""` (zero installed `git` binary reachable) on Linux.
+  - All M25 local read-only plumbing and `range-diff` differential/refusal tests pass with `PATH=""` on Linux; only `ls-remote` remains network-delegated. **Met.**
 
 ### Milestone 31 — Native Local Mutating Plumbing, Patching & Worktree/Bisect
 
-**Status: Future**
+**Status: In Progress (Part 1 Delivered 2026-12-07; Part 2 Remaining)**
 
 - **Deliverables:**
-  - Replace M25's delegated mutating plumbing with native Rust inside the 4-phase pending journal: `config` (lockfile-safe writes), `apply`, `format-patch`, `am`, `worktree` management (creating/moving/removing linked worktrees and managing/archiving their per-worktree sidecars natively), `bisect` (journaled binary search with clean `undo`/`reset`), and local `submodule` plumbing.
-  - Expand the `PATH=""` offline smoke suite and failpoint crash matrix to cover every replaced mutating command.
+  - **Part 1 (Delivered):** Added `Action::WritePseudoFile` (plan tag `15`) and `ChangeScope::PseudoFile` (`PendingTransaction.tla`), native lockfile-safe `config` writes (`plumbing/config_write.rs`), native patch/mbox codec (`patch_codec.rs`, `fuzz_patch_apply_and_mbox`), native offline `format-patch`, native `apply` (4-phase clean mutations + `--3way` conflict staging), native `am` (`--continue`/`--skip`/`--abort`/`--show-current-patch`), and native conflict/status readers in `delegate.rs` and `transaction/delegated.rs`. **Delivered.**
+  - **Part 2 (Remaining):** Replace delegated `worktree` (`add`/`list`/`remove`/`move`/`prune`/`lock`/`unlock` with sidecar archiving and reftable stacks), journaled `bisect` (`start`/marks/`skip`/`reset`/`replay`/`run`), and local `submodule` plumbing (`status`/`summary`/`init`/`sync`/local-path `add`/`update`) with native Rust inside the 4-phase pending journal.
 - **Exit criteria:**
-  - All M25 mutating differential, refusal, undo/redo, and crash-recovery tests pass with `PATH=""` on Linux.
+  - Part 1 suites (`native_mutating_plumbing`, `patches`, `patches_cli` with `PATH=""`, `codec_fuzz_smoke`) pass; Part 2 will complete `PATH=""` parity across all remaining M25 local commands (`worktree`, `bisect`, local `submodule`).
 
 ### Milestone 32 — Native Local History, Merge Engine & `rerere`
 

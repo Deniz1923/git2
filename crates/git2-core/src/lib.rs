@@ -60,6 +60,8 @@ pub(crate) mod options;
 #[cfg(unix)]
 pub mod patch;
 #[cfg(unix)]
+pub(crate) mod patch_codec;
+#[cfg(unix)]
 pub mod patches;
 #[cfg(unix)]
 pub mod paths;

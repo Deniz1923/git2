@@ -38,6 +38,8 @@ mod machine_cli;
 #[cfg(unix)]
 mod mv;
 #[cfg(unix)]
+mod native_mutating_plumbing;
+#[cfg(unix)]
 mod network;
 mod object_interop;
 #[cfg(unix)]
@@ -50,6 +52,8 @@ mod patch_stash_review;
 mod patches;
 #[cfg(unix)]
 mod pathspec;
+#[cfg(unix)]
+mod plumbing_native;
 #[cfg(unix)]
 mod protocol_traces;
 #[cfg(unix)]

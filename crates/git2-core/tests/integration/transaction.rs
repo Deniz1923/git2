@@ -432,9 +432,26 @@ fn serialize_action(action: &Action) -> String {
                 .map_or_else(|| "none".to_owned(), |b| hex_encode(b.as_ref()));
             format!("write-shallow|{before}|{after}")
         }
+        Action::WritePseudoFile {
+            path,
+            expected_before,
+            target,
+        } => {
+            let before = expected_before
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |b| hex_encode(b.as_ref()));
+            let after = target
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |b| hex_encode(b.as_ref()));
+            format!(
+                "write-pseudo|{}|{before}|{after}",
+                hex_encode(path.as_ref())
+            )
+        }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn read_plan_fixture(file: &Path) -> MutationPlan {
     let text = fs::read_to_string(file).unwrap();
     let mut lines = text.lines();
@@ -522,6 +539,19 @@ fn read_plan_fixture(file: &Path) -> MutationPlan {
                     None
                 } else {
                     Some(BString::from(hex_decode(parts[2])))
+                },
+            },
+            "write-pseudo" => Action::WritePseudoFile {
+                path: BString::from(hex_decode(parts[1])),
+                expected_before: if parts[2] == "none" {
+                    None
+                } else {
+                    Some(BString::from(hex_decode(parts[2])))
+                },
+                target: if parts[3] == "none" {
+                    None
+                } else {
+                    Some(BString::from(hex_decode(parts[3])))
                 },
             },
             other => panic!("unknown action {other}"),
@@ -1322,4 +1352,141 @@ fn pending_transaction_blocks_checkpoint_and_external_import() {
         RecoveryOutcome::Aborted { .. }
     ));
     assert!(repo.checkpoint().is_ok());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pseudo_file_transaction_roundtrip_rollback_and_reftable() {
+    for ref_backend in ["files", "reftable"] {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args([
+                "init",
+                "--quiet",
+                "-b",
+                "main",
+                &format!("--ref-format={ref_backend}"),
+            ])
+            .current_dir(dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        git(dir.path(), &["config", "user.name", "Test"]);
+        git(dir.path(), &["config", "user.email", "t@e.invalid"]);
+        fs::write(dir.path().join("f.txt"), b"hello\n").unwrap();
+        git(dir.path(), &["add", "f.txt"]);
+        git(dir.path(), &["commit", "--quiet", "-m", "init"]);
+
+        let repo = LocalRepository::discover(dir.path()).unwrap();
+        let adopt = repo
+            .adopt(git2_core::recovery::CapturePolicy::default())
+            .unwrap();
+        let before_view = adopt.view_id;
+        let head = adopt.operation_id;
+
+        let create_actions = vec![
+            Action::WritePseudoFile {
+                path: BString::from("rebase-apply/next"),
+                expected_before: None,
+                target: Some(BString::from("1\n")),
+            },
+            Action::WritePseudoFile {
+                path: BString::from("BISECT_START"),
+                expected_before: None,
+                target: Some(BString::from("main\n")),
+            },
+        ];
+        let plan = MutationPlan {
+            expected_head: head,
+            before_view,
+            target_view: before_view,
+            command: BString::from("pseudo-create"),
+            changes: MutationPlan::changes_for_actions(&create_actions),
+            actions: create_actions,
+        };
+        let op1 = git2_core::transaction::run(&repo, &plan).unwrap();
+        assert_eq!(
+            fs::read(dir.path().join(".git/rebase-apply/next")).unwrap(),
+            b"1\n"
+        );
+        assert_eq!(
+            fs::read(dir.path().join(".git/BISECT_START")).unwrap(),
+            b"main\n"
+        );
+
+        // Now remove them and test rollback restores both files + rebase-apply dir cleanly.
+        let remove_actions = vec![
+            Action::WritePseudoFile {
+                path: BString::from("rebase-apply/next"),
+                expected_before: Some(BString::from("1\n")),
+                target: None,
+            },
+            Action::WritePseudoFile {
+                path: BString::from("BISECT_START"),
+                expected_before: Some(BString::from("main\n")),
+                target: None,
+            },
+        ];
+        let rm_plan = MutationPlan {
+            expected_head: op1,
+            before_view,
+            target_view: before_view,
+            command: BString::from("pseudo-remove"),
+            changes: MutationPlan::changes_for_actions(&remove_actions),
+            actions: remove_actions,
+        };
+        let err = git2_core::transaction::run_with_hook(&repo, &rm_plan, |fp| {
+            if matches!(fp, git2_core::transaction::Failpoint::AfterAction(1)) {
+                return Err(git2_core::Error::UnsupportedRepository(
+                    "abort mid-tx".to_owned(),
+                ));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("abort mid-tx"));
+        let rec = RecoveryRepository::open(dir.path()).unwrap();
+        git2_core::transaction::rollback(&rec).unwrap();
+        assert_eq!(
+            fs::read(dir.path().join(".git/rebase-apply/next")).unwrap(),
+            b"1\n"
+        );
+        assert_eq!(
+            fs::read(dir.path().join(".git/BISECT_START")).unwrap(),
+            b"main\n"
+        );
+
+        // Complete the remove cleanly and ensure rebase-apply empty dir is pruned.
+        let op2 = git2_core::transaction::run(&repo, &rm_plan).unwrap();
+        assert!(!dir.path().join(".git/rebase-apply").exists());
+        assert!(!dir.path().join(".git/BISECT_START").exists());
+        assert!(git2_core::verify::verify(&rec).unwrap().is_ok());
+
+        // Path allowlist rejects escapes and BISECT_HEAD ref name.
+        for bad in [
+            "../HEAD",
+            "BISECT_HEAD",
+            "refs/heads/main",
+            "hooks/pre-commit",
+            "MERGE_MSG.lock",
+        ] {
+            let bad_actions = vec![Action::WritePseudoFile {
+                path: BString::from(bad),
+                expected_before: None,
+                target: Some(BString::from("x")),
+            }];
+            let bad_plan = MutationPlan {
+                expected_head: op2,
+                before_view,
+                target_view: before_view,
+                command: BString::from("pseudo-bad"),
+                changes: MutationPlan::changes_for_actions(&bad_actions),
+                actions: bad_actions,
+            };
+            assert!(
+                git2_core::transaction::run(&repo, &bad_plan).is_err(),
+                "{bad}"
+            );
+        }
+    }
 }

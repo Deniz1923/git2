@@ -475,6 +475,28 @@ Implement `rebase -i` as delegated Git with the user's normal sequence/editor pr
 
 **Consequences:** 1,000+ file captures touch only changed paths with byte-for-byte identical `View` IDs, `status` fast paths preserve `git status --porcelain=v1 -z` parity, and foreground `git2 watch` integrates safely alongside interactive commands and `verify`/`gc`/`sidecar`.
 
+## D051 — Native local read-only plumbing and `range-diff` (M30)
+
+**Date:** 2026-12-07  
+**Status:** Accepted  
+
+**Context:** After M25 delivered differential test suites for `range-diff` and 13 plumbing commands via strict `git` passthroughs, every local inspection and scripting command still failed when `git` was absent from `PATH`.
+
+**Decision:** Replace all 12 local read-only plumbing commands (`rev-parse`, `merge-base`, `describe`, `check-ignore`, `ls-files`, `grep`, `shortlog`, `blame`, `fsck`, `archive`, `reflog` show/exists, `config` reads) and `range-diff` with native Rust implementations inside `git2-core` (`plumbing/*.rs` and `range_diff.rs`), wire `grep`, `blame`, `shortlog`, `reflog`, and `range-diff` into `pager::start`, and keep only network `ls-remote` delegated to installed Git. Preserve every M25 safety refusal (`reflog expire|delete|drop`, `archive --remote|--exec`, `fsck --lost-found`, `ls-remote --upload-pack`/`ext::`).
+
+**Consequences:** Every local read-only inspection and plumbing command passes the `PATH=""` smoke and M25 differential suites with zero runtime `git` dependency.
+
+## D052 — `Action::WritePseudoFile` (tag 15), native `config` writes, and native patch workflows (M31 Part 1)
+
+**Date:** 2026-12-07  
+**Status:** Accepted  
+
+**Context:** Moving M25's local mutating commands off `git` subprocesses requires (a) transactional 4-phase journal support for Git pseudo-files (`.git/rebase-apply/*`, `BISECT_*`, etc.) alongside existing worktree/ref/index/shallow primitives, (b) lossless native `.git/config` writes, and (c) native unified/binary patch parsing, 3-way conflict staging, `format-patch` emission, and mbox application.
+
+**Decision:** Add additive `Action::WritePseudoFile { path, expected_before, target }` (plan tag `15`) and `ChangeScope::PseudoFile` to `transaction/codec.rs` and `PendingTransaction.tla` (guarded by `validate_pseudo_file_path` allowlist, parent recreation on rollback, empty-directory pruning, and `LocalRepository::discover_allowing_in_progress`). Replace `git config` writes with lossless `gix::config::File` edits under atomic `.lock` files (`plumbing/config_write.rs`), and implement `patch_codec.rs` + `fuzz_patch_apply_and_mbox` to run `format-patch`, clean/`--3way` `apply`, and `am` (`--continue`/`--skip`/`--abort`/`--show-current-patch`) natively without spawning `git`, while replacing `conflicted_paths` (`delegate.rs`) and `staged_untracked_statuses` (`transaction/delegated.rs`) with native index/status readers. Remaining M31 items (`worktree`, `bisect`, local `submodule`) remain cleanly scoped for M31 Part 2.
+
+**Consequences:** `config` writes, `format-patch`, `apply`, and `am` (including conflicts, `--continue`, `--skip`, `--abort`, and failpoint crash recovery) run natively under `PATH=""` with undo/rollback parity.
+
 ## Open decisions
 
 Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling), D042–D045 (color/pager, interactive patch mode, submodule/`rebase -i` boundaries, and created-path/rescue rollback), and D046 (reftable and sparse indexes). Remaining decisions for upcoming milestones:

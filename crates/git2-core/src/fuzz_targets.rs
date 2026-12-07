@@ -178,3 +178,11 @@ pub fn fuzz_git_pack_writer(data: &[u8]) {
     #[cfg(not(unix))]
     let _ = data;
 }
+
+/// Fuzz target 15: parse unified/binary patches, delta payloads, and RFC 2822 mbox streams.
+pub fn fuzz_patch_apply_and_mbox(data: &[u8]) {
+    #[cfg(unix)]
+    crate::patch_codec::fuzz_bytes(data);
+    #[cfg(not(unix))]
+    let _ = data;
+}

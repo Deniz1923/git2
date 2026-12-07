@@ -879,6 +879,7 @@ const fn change_scope_label(scope: ChangeScope) -> &'static str {
         ChangeScope::PackedRefs => "packed_refs",
         ChangeScope::Head => "head",
         ChangeScope::Shallow => "shallow",
+        ChangeScope::PseudoFile => "pseudo_file",
     }
 }
 

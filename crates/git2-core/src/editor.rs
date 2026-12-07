@@ -136,7 +136,7 @@ pub fn edit_file_with_env(repo: &LocalRepository, path: &Path, env: &EditorEnv) 
 }
 
 /// Git treats `:` and `true` as no-op editors; every other value is a command.
-fn launch_editor(editor: &[u8], path: &Path) -> Result<()> {
+pub(crate) fn launch_editor(editor: &[u8], path: &Path) -> Result<()> {
     if editor == b":" || editor == b"true" {
         return Ok(());
     }

@@ -399,3 +399,40 @@ fn op_reference_resolution_is_byte_safe() {
     );
     assert_eq!(explicit.stdout, expected.stdout);
 }
+
+#[test]
+fn range_diff_runs_with_empty_path() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().to_path_buf();
+    git(&work, &["init", "--quiet", "-b", "main"]);
+    git(&work, &["config", "user.name", "Range Diff"]);
+    git(
+        &work,
+        &["config", "user.email", "range-diff@example.invalid"],
+    );
+    fs::write(work.join("base.txt"), b"base\n").unwrap();
+    git(&work, &["add", "base.txt"]);
+    git(&work, &["commit", "--quiet", "-m", "base"]);
+    fs::write(work.join("note.txt"), b"initial\n").unwrap();
+    git(&work, &["add", "note.txt"]);
+    git(&work, &["commit", "--quiet", "-m", "note"]);
+    git(&work, &["branch", "before"]);
+    fs::write(work.join("note.txt"), b"amended\n").unwrap();
+    git(&work, &["add", "note.txt"]);
+    git(&work, &["commit", "--quiet", "--amend", "-m", "amended"]);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_git2"))
+        .args(["range-diff", "HEAD~1..before", "HEAD~1..HEAD"])
+        .current_dir(&work)
+        .env("PATH", "")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "range-diff under PATH=\"\" failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("note.txt"));
+}

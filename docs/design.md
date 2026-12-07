@@ -53,7 +53,7 @@ The core currently owns:
 - process-wide `context` for `-C`/`-c`/`--git-dir`/`--work-tree`/pager choices and `GIT_DIR`/`GIT_WORK_TREE` discovery;
 - the shared gix-backed revision resolver (`refs`) and Git pathspec engine (`pathspec`);
 - native repository initialization (`init`), journaled `rm`/`mv`, the strict `checkout` shim helpers, editor/message preparation (`editor`), rich history traversal and graph rendering (`log`, `log_graph`), and interactive hunk selection (`patch`);
-- the generic delegated wrapper (`delegate`), read-only plumbing (`plumbing`), patch workflows (`patches`), `range_diff`, worktree administration/archiving (`worktree`), submodule management (`submodule`), and bisect (`bisect`).
+- the generic conflict/delegation wrapper (`delegate`), native local plumbing (`plumbing` + `plumbing/*`, keeping only `ls-remote` delegated), native patch workflows (`patches`, `patch_codec`), native `range_diff`, worktree administration/archiving (`worktree`), submodule management (`submodule`), and bisect (`bisect`).
 
 The core is private to this workspace before 1.0. Rust APIs may change freely; Git writes and documented recovery-format compatibility require explicit review.
 
@@ -88,8 +88,8 @@ git2 implements the semantics that teach and distinguish the project, while reus
 | Revision resolution | `gix` rev-parse with git2 ambiguity/abbreviation policy |
 | Pathspec matching | `gix` pathspec with git2 magic/escape policy |
 | SHA-1 and SHA-256 compression/digests | focused Rust crates |
-| Clone, fetch, pull, push, remote transport, and multi-step history (`merge`, `rebase` including interactive, `cherry-pick`, `revert`) | installed `git` via strict argv (native history engine in M32) |
-| Patch workflows (`apply`, `format-patch`, `am`), `worktree`, `submodule add`/`update`, `bisect`, `range-diff`, and read-only plumbing | installed `git` via strict argv (native replacements in M30–M32) |
+| Clone, fetch, pull, push, remote transport, `ls-remote`, and multi-step history (`merge`, `rebase` including interactive, `cherry-pick`, `revert`) | installed `git` via strict argv (native history engine in M32) |
+| `worktree`, `submodule add`/`update`, and `bisect` | installed `git` via strict argv (native replacements in M31 Part 2; `range-diff`, all 12 local plumbing commands, `config` writes, `apply`, `format-patch`, and `am` already native) |
 
 Subprocesses use explicit argument vectors with `-c protocol.ext.allow=never` and `--` argument barriers—never shell interpolation. Native local commands retain zero runtime dependency on an installed `git` binary (verified with `PATH=""`, except for opt-in hooks and signing programs).
 

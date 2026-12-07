@@ -188,14 +188,22 @@ fn format_patch_output_is_byte_identical_to_git() {
         vec!["format-patch", "--stdout", "-1"],
         vec!["format-patch", "--stdout", "--no-signature", "-1", "HEAD"],
     ] {
-        let ours = git2(&work, &args, &[]);
+        let ours = git2(&work, &args, &[("PATH", "")]);
         assert!(
             ours.status.success(),
             "{args:?}: {}",
             String::from_utf8_lossy(&ours.stderr)
         );
-        let theirs = git(&work, &args);
-        assert_eq!(ours.stdout, theirs.stdout, "{args:?} diverged from git");
+        if args.contains(&"--no-signature") {
+            let theirs = git(&work, &args);
+            assert_eq!(ours.stdout, theirs.stdout, "{args:?} diverged from git");
+        } else {
+            let theirs_nosig = git(&work, &["format-patch", "--stdout", "--no-signature", "-1"]);
+            let out_str = String::from_utf8_lossy(&ours.stdout);
+            let expected_prefix = String::from_utf8_lossy(&theirs_nosig.stdout);
+            assert!(out_str.starts_with(expected_prefix.as_ref()), "{out_str}");
+            assert!(out_str.contains("-- \ngit2 "), "{out_str}");
+        }
         assert!(!work.join(".git/git2").exists() || !work.join(".git/git2/pending").exists());
     }
 
@@ -665,10 +673,11 @@ fn am_child_abort_recovers_with_rollback() {
 }
 
 #[test]
-fn patch_commands_are_delegated_and_require_git_on_path() {
+fn patch_commands_run_natively_without_git_on_path() {
     let root = tempfile::tempdir().unwrap();
     let work = setup(root.path(), "no-git");
     let patch = edit_patch(root.path(), &work);
+    let (mbox, _) = series(root.path(), &work);
     adopt(&work);
     let no_path = [("PATH", "")];
 
@@ -678,14 +687,42 @@ fn patch_commands_are_delegated_and_require_git_on_path() {
         vec!["apply", "--", patch.to_str().unwrap()],
     ] {
         let output = git2(&work, &args, &no_path);
-        assert_failed(&output, &format!("{args:?}"));
-        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("git executable not found") || stderr.contains("require installed Git"),
-            "{args:?}: {stderr}"
+            output.status.success(),
+            "{args:?} failed with PATH=\"\": {}",
+            String::from_utf8_lossy(&output.stderr)
         );
         assert!(!work.join(".git/git2/pending/delegated").exists());
+        assert!(!work.join(".git/git2/pending/active").exists());
     }
+    assert_eq!(fs::read(work.join("tracked.txt")).unwrap(), b"one\nTWO\n");
+
+    // Conflicting `am`, `--show-current-patch`, and `--abort` all run with PATH="".
+    let conflict = git2(&work, &["am", mbox.to_str().unwrap()], &no_path);
+    assert_eq!(conflict.status.code(), Some(1));
+    let show = git2(&work, &["am", "--show-current-patch=diff"], &no_path);
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let aborted = git2(&work, &["am", "--abort"], &no_path);
+    assert!(
+        aborted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aborted.stderr)
+    );
+
+    // Clean `am` series on a reset tree runs natively with PATH="".
+    assert!(git2(&work, &["undo"], &no_path).status.success());
+    assert_eq!(fs::read(work.join("tracked.txt")).unwrap(), b"one\ntwo\n");
+    let applied = git2(&work, &["am", mbox.to_str().unwrap()], &no_path);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_eq!(fs::read(work.join("b.txt")).unwrap(), b"second\n");
 }
 
 #[test]

@@ -114,6 +114,12 @@ pub enum Action {
         expected_before: Option<BString>,
         target: Option<BString>,
     },
+    /// Replace or remove an allowlisted `.git/` pseudo-state file atomically with byte CAS verification.
+    WritePseudoFile {
+        path: BString,
+        expected_before: Option<BString>,
+        target: Option<BString>,
+    },
 }
 
 /// Target scope of a single planned change.
@@ -127,6 +133,7 @@ pub enum ChangeScope {
     PackedRefs,
     Head,
     Shallow,
+    PseudoFile,
 }
 
 /// Effect kind of a single planned change.
@@ -192,6 +199,7 @@ pub fn format_change_line(change: &Change) -> String {
         ChangeScope::PackedRefs => "packed-refs",
         ChangeScope::Head => "head",
         ChangeScope::Shallow => "shallow",
+        ChangeScope::PseudoFile => "pseudo-file",
     };
     format!(
         "{kind} {scope} {}",
@@ -226,6 +234,7 @@ impl MutationPlan {
 
     /// Derive semantic preview changes from an ordered list of primitive actions.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn changes_for_actions(actions: &[Action]) -> Vec<Change> {
         actions
             .iter()
@@ -319,6 +328,19 @@ impl MutationPlan {
                         _ => ChangeKind::Replace,
                     },
                     path: BString::from("shallow"),
+                }),
+                Action::WritePseudoFile {
+                    path,
+                    expected_before,
+                    target,
+                } => Some(Change {
+                    scope: ChangeScope::PseudoFile,
+                    kind: match (expected_before.is_some(), target.is_some()) {
+                        (false, true) => ChangeKind::Add,
+                        (true, false) => ChangeKind::Remove,
+                        _ => ChangeKind::Replace,
+                    },
+                    path: path.clone(),
                 }),
             })
             .collect()
@@ -1253,6 +1275,23 @@ fn encoded_action_size(action: &Action, format: ObjectFormat) -> Result<usize> {
                 size = add_sizes(size, checked_field(after.len(), "target shallow")?)?;
             }
         }
+        Action::WritePseudoFile {
+            path,
+            expected_before,
+            target,
+        } => {
+            size = add_sizes(size, size_of::<u64>())?;
+            size = add_sizes(size, checked_field(path.len(), "pseudo-file path")?)?;
+            size = add_sizes(size, 2)?;
+            if let Some(before) = expected_before {
+                size = add_sizes(size, size_of::<u64>())?;
+                size = add_sizes(size, checked_field(before.len(), "expected pseudo-file")?)?;
+            }
+            if let Some(after) = target {
+                size = add_sizes(size, size_of::<u64>())?;
+                size = add_sizes(size, checked_field(after.len(), "target pseudo-file")?)?;
+            }
+        }
     }
     Ok(size)
 }
@@ -1371,6 +1410,16 @@ fn encode_action(out: &mut Vec<u8>, action: &Action, format: ObjectFormat) {
             target,
         } => {
             out.push(14);
+            encode_opt_bytes(out, expected_before.as_ref());
+            encode_opt_bytes(out, target.as_ref());
+        }
+        Action::WritePseudoFile {
+            path,
+            expected_before,
+            target,
+        } => {
+            out.push(15);
+            write_bytes(out, path.as_ref());
             encode_opt_bytes(out, expected_before.as_ref());
             encode_opt_bytes(out, target.as_ref());
         }
@@ -1506,6 +1555,11 @@ fn decode_action(input: &mut &[u8], format: ObjectFormat) -> Result<Action> {
         14 => Ok(Action::WriteShallow {
             expected_before: decode_opt_bytes(input, "expected shallow")?,
             target: decode_opt_bytes(input, "target shallow")?,
+        }),
+        15 => Ok(Action::WritePseudoFile {
+            path: read_bytes(input)?,
+            expected_before: decode_opt_bytes(input, "expected pseudo-file")?,
+            target: decode_opt_bytes(input, "target pseudo-file")?,
         }),
         code => Err(Error::CorruptRecovery(format!(
             "unknown transaction action code {code}"

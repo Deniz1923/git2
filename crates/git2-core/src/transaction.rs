@@ -399,7 +399,8 @@ pub fn pending_content_ids(store: &RecoveryStore) -> Result<Vec<ContentId>> {
             | Action::RemoveRef { .. }
             | Action::WritePackedRefs { .. }
             | Action::WriteHead { .. }
-            | Action::WriteShallow { .. } => {}
+            | Action::WriteShallow { .. }
+            | Action::WritePseudoFile { .. } => {}
         }
     }
     Ok(ids)
@@ -686,7 +687,7 @@ pub fn recover_with_hook(
     }
 
     if record.phase == PendingPhase::Prepared {
-        let live_repo = LocalRepository::discover(repo.workdir())?;
+        let live_repo = LocalRepository::discover_allowing_in_progress(repo.workdir())?;
         let actual_before = live_repo.compute_live_view_readonly(policy)?;
         if actual_before != record.before_view {
             return Err(Error::CorruptRecovery(format!(
@@ -710,7 +711,7 @@ pub fn recover_with_hook(
             if let Some(owner) = &record.lock_owner {
                 release_owned_lock(&context, owner)?;
             }
-            let live_repo = LocalRepository::discover(repo.workdir())?;
+            let live_repo = LocalRepository::discover_allowing_in_progress(repo.workdir())?;
             if live_repo.compute_live_view_readonly(policy)? == record.before_view {
                 cleanup_pending_state(&context, &actions)?;
                 crate::trace::tx_recover_abort_unapplied(actions.len());
@@ -729,7 +730,7 @@ pub fn recover_with_hook(
     record.lock_owner = None;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
 
-    let live_repo = LocalRepository::discover(repo.workdir())?;
+    let live_repo = LocalRepository::discover_allowing_in_progress(repo.workdir())?;
     let actual_after = live_repo.capture_and_persist_view(store)?;
     if actual_after != record.target_view {
         return Err(Error::CorruptRecovery(format!(
@@ -807,7 +808,7 @@ fn rollback_with(repo: &RecoveryRepository, preserve_untracked: bool) -> Result<
         )));
     }
     if record.phase == PendingPhase::Prepared {
-        let live_repo = LocalRepository::discover(repo.workdir())?;
+        let live_repo = LocalRepository::discover_allowing_in_progress(repo.workdir())?;
         let actual_before = live_repo.compute_live_view_readonly(policy)?;
         if actual_before != record.before_view {
             return Err(Error::CorruptRecovery(format!(
@@ -844,7 +845,7 @@ fn rollback_with(repo: &RecoveryRepository, preserve_untracked: bool) -> Result<
         }
     }
 
-    let live_repo = LocalRepository::discover(repo.workdir())?;
+    let live_repo = LocalRepository::discover_allowing_in_progress(repo.workdir())?;
     let actual_before = live_repo.capture_and_persist_view(store)?;
     if actual_before != record.before_view {
         return Err(Error::CorruptRecovery(format!(
@@ -1034,6 +1035,9 @@ fn validate_plan_inputs(
                     crate::shallow::parse_shallow_bytes(after.as_slice(), format)?;
                 }
             }
+            Action::WritePseudoFile { path, .. } => {
+                validate_pseudo_file_path(path.as_slice())?;
+            }
             Action::AppendReflog {
                 path,
                 line,
@@ -1171,10 +1175,51 @@ struct MetadataActionSpec {
     rel_path: BString,
     lock_rel_path: BString,
     create_parents: bool,
+    is_pseudo_file: bool,
     expected_before: Option<Vec<u8>>,
     target: Option<Vec<u8>>,
 }
 
+/// Validate that a relative metadata path targets an allowlisted pseudo-state file inside `git_dir`.
+pub(crate) fn validate_pseudo_file_path(path: &[u8]) -> Result<()> {
+    if path.is_empty()
+        || path.starts_with(b"/")
+        || path.ends_with(b"/")
+        || path.ends_with(b".lock")
+        || path.contains(&0)
+    {
+        return Err(Error::CorruptRecovery(format!(
+            "invalid pseudo-state path {:?}",
+            BString::from(path)
+        )));
+    }
+    let parts: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    for &part in &parts {
+        if part.is_empty() || part == b"." || part == b".." || part.eq_ignore_ascii_case(b".git") {
+            return Err(Error::CorruptRecovery(format!(
+                "unsafe pseudo-state path component {:?}",
+                BString::from(path)
+            )));
+        }
+    }
+    let allowed = match parts.as_slice() {
+        [single] => {
+            (*single == b"MERGE_MSG" || *single == b"SQUASH_MSG" || *single == b"AUTO_MERGE")
+                || (single.starts_with(b"BISECT_") && *single != b"BISECT_HEAD")
+        }
+        [dir, ..] => *dir == b"rebase-apply" || *dir == b"rebase-merge" || *dir == b"sequencer",
+        [] => false,
+    };
+    if !allowed {
+        return Err(Error::CorruptRecovery(format!(
+            "pseudo-state path {:?} is outside allowlist",
+            BString::from(path)
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 fn metadata_spec(store: &RecoveryStore, action: &Action) -> Result<Option<MetadataActionSpec>> {
     let spec = match action {
         Action::WriteIndex {
@@ -1184,6 +1229,7 @@ fn metadata_spec(store: &RecoveryStore, action: &Action) -> Result<Option<Metada
             rel_path: BString::from(b"index".to_vec()),
             lock_rel_path: BString::from(b"index.lock".to_vec()),
             create_parents: false,
+            is_pseudo_file: false,
             expected_before: expected_before
                 .map(|id| store.read_content(id))
                 .transpose()?,
@@ -1193,6 +1239,7 @@ fn metadata_spec(store: &RecoveryStore, action: &Action) -> Result<Option<Metada
             rel_path: BString::from(b"index".to_vec()),
             lock_rel_path: BString::from(b"index.lock".to_vec()),
             create_parents: false,
+            is_pseudo_file: false,
             expected_before: Some(store.read_content(*expected_before)?),
             target: None,
         },
@@ -1208,6 +1255,7 @@ fn metadata_spec(store: &RecoveryStore, action: &Action) -> Result<Option<Metada
                 rel_path: name.clone(),
                 lock_rel_path: lock_rel,
                 create_parents: true,
+                is_pseudo_file: false,
                 expected_before: expected_before.as_ref().map(|b| b.to_vec()),
                 target: Some(target.to_vec()),
             }
@@ -1223,6 +1271,7 @@ fn metadata_spec(store: &RecoveryStore, action: &Action) -> Result<Option<Metada
                 rel_path: name.clone(),
                 lock_rel_path: lock_rel,
                 create_parents: false,
+                is_pseudo_file: false,
                 expected_before: Some(expected_before.to_vec()),
                 target: None,
             }
@@ -1234,6 +1283,7 @@ fn metadata_spec(store: &RecoveryStore, action: &Action) -> Result<Option<Metada
             rel_path: BString::from(b"packed-refs".to_vec()),
             lock_rel_path: BString::from(b"packed-refs.lock".to_vec()),
             create_parents: false,
+            is_pseudo_file: false,
             expected_before: expected_before.as_ref().map(|b| b.to_vec()),
             target: target.as_ref().map(|b| b.to_vec()),
         },
@@ -1244,6 +1294,7 @@ fn metadata_spec(store: &RecoveryStore, action: &Action) -> Result<Option<Metada
             rel_path: BString::from(b"HEAD".to_vec()),
             lock_rel_path: BString::from(b"HEAD.lock".to_vec()),
             create_parents: false,
+            is_pseudo_file: false,
             expected_before: Some(expected_before.to_vec()),
             target: Some(target.to_vec()),
         },
@@ -1254,16 +1305,35 @@ fn metadata_spec(store: &RecoveryStore, action: &Action) -> Result<Option<Metada
             rel_path: BString::from(b"shallow".to_vec()),
             lock_rel_path: BString::from(b"shallow.lock".to_vec()),
             create_parents: false,
+            is_pseudo_file: false,
             expected_before: expected_before.as_ref().map(|b| b.to_vec()),
             target: target.as_ref().map(|b| b.to_vec()),
         },
+        Action::WritePseudoFile {
+            path,
+            expected_before,
+            target,
+        } => {
+            validate_pseudo_file_path(path.as_slice())?;
+            let mut lock_rel = path.clone();
+            lock_rel.extend_from_slice(b".lock");
+            MetadataActionSpec {
+                rel_path: path.clone(),
+                lock_rel_path: lock_rel,
+                create_parents: target.is_some(),
+                is_pseudo_file: true,
+                expected_before: expected_before.as_ref().map(|b| b.to_vec()),
+                target: target.as_ref().map(|b| b.to_vec()),
+            }
+        }
         _ => return Ok(None),
     };
     Ok(Some(spec))
 }
 
 fn is_reftable_metadata(ctx: &TxContext<'_>, spec: &MetadataActionSpec) -> bool {
-    ctx.ref_storage == crate::recovery::RefStorage::Reftable
+    !spec.is_pseudo_file
+        && ctx.ref_storage == crate::recovery::RefStorage::Reftable
         && (spec.rel_path == b"HEAD"
             || spec.rel_path.starts_with(b"refs/")
             || spec.rel_path.starts_with(b"logs/")
@@ -1567,6 +1637,30 @@ fn commit_locked_metadata(git_meta: &CheckedRoot, spec: &MetadataActionSpec) -> 
         fsync(parent.as_fd()).map_err(std::io::Error::from)?;
         if spec.rel_path.starts_with(b"refs/") {
             prune_empty_ref_ancestors(git_meta, spec.rel_path.as_slice())?;
+        } else if spec.is_pseudo_file {
+            prune_empty_pseudo_ancestors(git_meta, spec.rel_path.as_slice())?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_pseudo_ancestors(git_meta: &CheckedRoot, pseudo_path: &[u8]) -> Result<()> {
+    let mut current = pseudo_path;
+    while let Some(slash) = current.rfind_byte(b'/') {
+        current = &current[..slash];
+        if current.is_empty() {
+            break;
+        }
+        match git_meta.remove_empty_dir(current) {
+            Ok(()) => {}
+            Err(Error::Io(error))
+                if error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                    || error.raw_os_error() == Some(Errno::NOTEMPTY.raw_os_error())
+                    || error.raw_os_error() == Some(Errno::EXIST.raw_os_error()) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -1899,7 +1993,8 @@ fn apply_unlocked_action(
         | Action::RemoveRef { .. }
         | Action::WritePackedRefs { .. }
         | Action::WriteHead { .. }
-        | Action::WriteShallow { .. } => unreachable!("handled by locked metadata path"),
+        | Action::WriteShallow { .. }
+        | Action::WritePseudoFile { .. } => unreachable!("handled by locked metadata path"),
     }
 }
 
@@ -2065,11 +2160,13 @@ fn rollback_action(ctx: &TxContext<'_>, idx: usize, action: &Action) -> Result<(
         _ => {
             let mut spec = metadata_spec(ctx.store, action)?.expect("metadata variant");
             spec.create_parents = spec.create_parents
-                || (spec.expected_before.is_some() && spec.rel_path.starts_with(b"refs/"));
+                || (spec.expected_before.is_some()
+                    && (spec.rel_path.starts_with(b"refs/") || spec.is_pseudo_file));
             let reversed = MetadataActionSpec {
                 rel_path: spec.rel_path,
                 lock_rel_path: spec.lock_rel_path,
                 create_parents: spec.create_parents,
+                is_pseudo_file: spec.is_pseudo_file,
                 expected_before: spec.target,
                 target: spec.expected_before,
             };
@@ -2364,6 +2461,11 @@ mod tests {
                     b"0000000000000000000000000000000000000000\n".to_vec(),
                 )),
                 target: None,
+            },
+            Action::WritePseudoFile {
+                path: BString::from("rebase-apply/next"),
+                expected_before: None,
+                target: Some(BString::from("1\n")),
             },
         ];
         let encoded_plan = encode_plan(&actions, ObjectFormat::Sha1).unwrap();

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use git2_core::fuzz_targets::{
     fuzz_cas_pack_and_recipe, fuzz_delegated_record, fuzz_git_objects_and_index,
     fuzz_git_pack_writer, fuzz_json_codec, fuzz_mutation_plan, fuzz_operation_decode,
-    fuzz_pending_record, fuzz_policy_parse, fuzz_reftable, fuzz_shallow_and_filter_pktline,
-    fuzz_sidecar_archive, fuzz_sparse_index, fuzz_view_decode,
+    fuzz_patch_apply_and_mbox, fuzz_pending_record, fuzz_policy_parse, fuzz_reftable,
+    fuzz_shallow_and_filter_pktline, fuzz_sidecar_archive, fuzz_sparse_index, fuzz_view_decode,
 };
 
 struct XorShift64(u64);
@@ -243,6 +243,7 @@ fn fuzz_smoke_all_codec_targets() {
     let shallow_pktline_seeds = corpus_files("fuzz_shallow_and_filter_pktline");
     let mut cas_pack_seeds = corpus_files("fuzz_cas_pack_and_recipe");
     let git_pack_seeds = corpus_files("fuzz_git_pack_writer");
+    let patch_mbox_seeds = corpus_files("fuzz_patch_apply_and_mbox");
 
     git_objects
         .push(b"commit 10\x00tree 0000000000000000000000000000000000000000\n\nmsg\n".to_vec());
@@ -295,4 +296,5 @@ fn fuzz_smoke_all_codec_targets() {
     }
     mutate_and_run(&cas_pack_seeds, fuzz_cas_pack_and_recipe);
     mutate_and_run(&git_pack_seeds, fuzz_git_pack_writer);
+    mutate_and_run(&patch_mbox_seeds, fuzz_patch_apply_and_mbox);
 }

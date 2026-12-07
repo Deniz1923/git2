@@ -242,8 +242,37 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     verify_offline_milestone20(dir.path(), &no_path);
     verify_offline_milestone21(dir.path(), &no_path);
     verify_offline_init(dir.path(), &no_path);
+    verify_offline_m30_plumbing(dir.path(), &no_path);
 
     git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+fn verify_offline_m30_plumbing(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    let archive_path = repo_dir.join("../offline-m30.tar");
+    for args in [
+        &["config", "--get", "user.name"][..],
+        &["rev-parse", "--verify", "HEAD"],
+        &["reflog", "exists", "HEAD"],
+        &["grep", "-q", "v1", "HEAD"],
+        &["blame", "--porcelain", "v1.txt"],
+        &["describe", "--tags", "--always", "HEAD"],
+        &["merge-base", "--is-ancestor", "HEAD~1", "HEAD"],
+        &["ls-files", "-z"],
+        &["shortlog", "-sn", "HEAD"],
+        &["fsck", "--full", "--strict"],
+        &["archive", "-o", archive_path.to_str().unwrap(), "HEAD"],
+        &["range-diff", "HEAD~1..HEAD", "HEAD~1..HEAD"],
+    ] {
+        let out = git2(repo_dir, args, no_path);
+        assert!(
+            out.status.success(),
+            "offline M30 {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let check_ignore = git2(repo_dir, &["check-ignore", "v1.txt"], no_path);
+    assert_eq!(check_ignore.status.code(), Some(1));
+    let _ = fs::remove_file(&archive_path);
 }
 
 // `init` must create and adopt a repository without any installed git on PATH.

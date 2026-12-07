@@ -1,0 +1,21 @@
+From 725a7f0c88f60c30a296868ae574a4f94d745747 Mon Sep 17 00:00:00 2001
+From: Patch User <patch@example.invalid>
+Date: Tue, 14 Nov 2023 22:13:20 +0000
+Subject: [PATCH] sample change
+
+Body text
+---
+ a.txt | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/a.txt b/a.txt
+index 814f4a4..879de50 100644
+--- a/a.txt
++++ b/a.txt
+@@ -1,2 +1,2 @@
+ one
+-two
++TWO
+-- 
+2.56.1
+

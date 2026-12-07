@@ -248,6 +248,11 @@ pub(crate) fn ensure_no_foreign_locks(git_meta: &CheckedRoot, actions: &[Action]
             Action::WritePackedRefs { .. } => Some(BString::from(b"packed-refs.lock".to_vec())),
             Action::WriteHead { .. } => Some(BString::from(b"HEAD.lock".to_vec())),
             Action::WriteShallow { .. } => Some(BString::from(b"shallow.lock".to_vec())),
+            Action::WritePseudoFile { path, .. } => {
+                let mut lock = path.clone();
+                lock.extend_from_slice(b".lock");
+                Some(lock)
+            }
             _ => None,
         };
         if let Some(lock_rel) = lock_path {

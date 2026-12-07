@@ -411,8 +411,8 @@ Without a keep flag, only unreachable records are deleted and no horizon is writ
 
 The transaction layer (`crates/git2-core/src/transaction.rs`) drives two pending-state formats under `.git/git2/pending/`:
 
-- a constrained 4-phase state machine (`Prepared -> Applying -> Finalizing -> Committed`) over 14 fixed primitive checked actions (`pending/active` + `pending/plan`) for local mutations;
-- a delegated subprocess journal (`PendingPhase::Delegated = 5`, `pending/delegated`) for `git`-delegated network, remote-tracking, history, patch, worktree, submodule, and bisect mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`, `merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `apply`, `am`, `worktree add/remove/prune`, `submodule add`/`update`, `bisect`).
+- a constrained 4-phase state machine (`Prepared -> Applying -> Finalizing -> Committed`) over 15 fixed primitive checked actions (`pending/active` + `pending/plan`) for local mutations;
+- a delegated/conflict journal (`PendingPhase::Delegated = 5`, `pending/delegated`) for `git`-delegated network, remote-tracking, history, worktree, submodule, and bisect mutations (`fetch`, `pull`, `push`, `remote remove`, `remote rename`, `merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `worktree add/remove/prune`, `submodule add`/`update`, `bisect`) as well as conflict-capable native `apply --3way` and `am`.
 
 Version map for the three record kinds:
 
@@ -480,6 +480,7 @@ Action tags:
 | `12` | `AppendReflog` | `path: bytes`, `line: bytes`, `move_marker: u8` (`0`=none, `1`=source follows), `move_source: bytes` only when marker = `1` |
 | `13` | `RemoveReflog` | `path: bytes` |
 | `14` | `WriteShallow` | `expected_before: u8 marker + optional bytes`, `target: u8 marker + optional bytes` |
+| `15` | `WritePseudoFile` | `path: bytes`, `expected_before: u8 marker + optional bytes`, `target: u8 marker + optional bytes` |
 
 Every `mode` holds exact Unix permission bits (`0..=0o7777`), or `0xffffffff` when the default mode applies. It is a write hint used by `mv`, not part of an entry's identity. Plans written with the earlier `\x01`/`\x02` headers are refused.
 
@@ -487,7 +488,7 @@ Tag 12 is executed immediately before the corresponding ref write. The line is t
 
 ### `pending/delegated` (`b"git2-delegated\0\x06"`)
 
-Whole record limit: 1 MiB (`MAX_OPERATION_BYTES`). Written and synced after capturing `before_view` and before spawning installed `git` for remote/network mutations and for delegated history, patch, worktree, submodule, and bisect commands (`merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `apply`, `am`, `worktree add/remove/prune`, `submodule add`/`update`, `bisect`). Note that in-memory `PendingPhase::Delegated = 5` is reported by `git2 recover --status` whenever `pending/delegated` is present (there is no `pending/active` or `pending/plan` file for delegated transactions). `--continue` and `--skip` run inside the original pending record so the single appended operation keeps the original `before_view`; `--edit-todo` writes only Git's todo list and keeps the record; `--abort` rolls the record back byte-for-byte without calling the matching `git ... --abort`.
+Whole record limit: 1 MiB (`MAX_OPERATION_BYTES`). Written and synced after capturing `before_view` and before running delegated Git commands (or conflict-capable native `apply --3way` / `am`) for remote/network mutations and for delegated history, worktree, submodule, and bisect commands (`merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `worktree add/remove/prune`, `submodule add`/`update`, `bisect`). Note that in-memory `PendingPhase::Delegated = 5` is reported by `git2 recover --status` whenever `pending/delegated` is present (there is no `pending/active` or `pending/plan` file for delegated transactions). `--continue` and `--skip` run inside the original pending record so the single appended operation keeps the original `before_view`; `--edit-todo` writes only Git's todo list and keeps the record; `--abort` rolls the record back byte-for-byte without calling the matching `git ... --abort`.
 
 ```text
 magic:                    16 bytes ("git2-delegated\0\x06")

@@ -1,17 +1,30 @@
-//! Read-only and script plumbing delegated to the installed `git` binary.
+//! Read-only and config plumbing in native Rust (except network `ls-remote`).
 //!
-//! These commands run with inherited stdio and forward the child exit code unchanged. They do not
-//! capture recovery views or open the pending journal: the delegated operations are read-only
-//! except for `config` writes, which live outside git2 recovery state by design.
+//! All 12 local plumbing commands (including `config` writes) execute natively without
+//! spawning `git` or touching `.git/git2/`. Only `ls-remote` (wire network transport)
+//! delegates to installed Git.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
-use crate::network::{
-    reject_ext_protocol_os, run_git_passthrough, run_git_passthrough_unrestricted,
-};
+use crate::network::{reject_ext_protocol_os, run_git_passthrough};
 use crate::options::{long_option, option_segment, short_option};
 use crate::{Error, Result};
+
+pub(crate) mod archive;
+pub(crate) mod blame;
+pub(crate) mod check_ignore;
+pub(crate) mod config_read;
+pub(crate) mod config_write;
+pub(crate) mod describe;
+pub(crate) mod fsck;
+pub(crate) mod grep;
+pub(crate) mod ls_files;
+pub(crate) mod merge_base;
+pub(crate) mod reflog_read;
+pub(crate) mod rev_parse;
+pub(crate) mod shortlog;
 
 /// A Git plumbing subcommand that may be delegated to installed Git.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,18 +143,38 @@ pub fn validate(command: PlumbingCommand, args: &[OsString]) -> Result<()> {
 /// Returns an error if [`validate`] refuses the arguments, the Git executable cannot be started,
 /// or the working directory is missing. A non-zero child exit is returned as its exit code.
 pub fn run(command: PlumbingCommand, args: &[OsString]) -> Result<i32> {
-    validate(command, args)?;
     let cwd = std::env::current_dir()?;
-    let mut git_args = Vec::with_capacity(args.len() + 1);
-    git_args.push(OsString::from(command.name()));
-    git_args.extend_from_slice(args);
-    if command == PlumbingCommand::Config {
-        // Config cannot execute a transport; skipping the internal override keeps `--list`
-        // output identical to Git while user-supplied `-c` values are still forwarded by the
-        // passthrough helper.
-        run_git_passthrough_unrestricted(&cwd, &git_args)
-    } else {
-        run_git_passthrough(&cwd, &git_args)
+    run_in(&cwd, command, args)
+}
+
+#[doc(hidden)]
+pub fn run_in(cwd: &Path, command: PlumbingCommand, args: &[OsString]) -> Result<i32> {
+    validate(command, args)?;
+    match command {
+        PlumbingCommand::Config => {
+            if config_read::is_write_invocation(args) {
+                config_write::run(cwd, args)
+            } else {
+                config_read::run(cwd, args)
+            }
+        }
+        PlumbingCommand::RevParse => rev_parse::run(cwd, args),
+        PlumbingCommand::Reflog => reflog_read::run(cwd, args),
+        PlumbingCommand::MergeBase => merge_base::run(cwd, args),
+        PlumbingCommand::Describe => describe::run(cwd, args),
+        PlumbingCommand::CheckIgnore => check_ignore::run(cwd, args),
+        PlumbingCommand::LsFiles => ls_files::run(cwd, args),
+        PlumbingCommand::Grep => grep::run(cwd, args),
+        PlumbingCommand::Blame => blame::run(cwd, args),
+        PlumbingCommand::Shortlog => shortlog::run(cwd, args),
+        PlumbingCommand::Fsck => fsck::run(cwd, args),
+        PlumbingCommand::Archive => archive::run(cwd, args),
+        PlumbingCommand::LsRemote => {
+            let mut git_args = Vec::with_capacity(args.len() + 1);
+            git_args.push(OsString::from(command.name()));
+            git_args.extend_from_slice(args);
+            run_git_passthrough(cwd, &git_args)
+        }
     }
 }
 

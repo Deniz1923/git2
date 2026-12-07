@@ -171,9 +171,58 @@ fn read_only_plumbing_matches_git_byte_for_byte() {
         assert_matches_git(&work, arguments);
     }
 
-    // Help flags belong to the delegated command, not to git2's subcommand parser.
-    assert_matches_git(&work, &["archive", "-h"]);
-    assert_matches_git(&work, &["config", "-h"]);
+    // Native plumbing commands emit their own exit-129 usage with zero `git` dependency.
+    for help_args in [&["archive", "-h"][..], &["config", "-h"][..]] {
+        let out = run(
+            env!("CARGO_BIN_EXE_git2"),
+            &work,
+            &help_args.iter().map(OsString::from).collect::<Vec<_>>(),
+            &[("PATH", "")],
+        );
+        assert_eq!(out.status.code(), Some(129), "{help_args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("usage:"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn native_readonly_plumbing_runs_with_empty_path() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup(root.path());
+    let tar_out = root.path().join("offline.tar");
+    let no_path = [("PATH", "")];
+
+    for arguments in [
+        &["config", "--get", "user.name"][..],
+        &["config", "--list"],
+        &["rev-parse", "HEAD"],
+        &["reflog", "show", "HEAD"],
+        &["grep", "-n", "needle"],
+        &["blame", "tracked.txt"],
+        &["describe", "--tags", "HEAD"],
+        &["check-ignore", "-v", "ignored.txt"],
+        &["merge-base", "HEAD", "HEAD~1"],
+        &["ls-files", "-z"],
+        &["shortlog", "-s", "-n", "HEAD"],
+        &["fsck", "--full", "--strict"],
+        &["archive", "-o", tar_out.to_str().unwrap(), "HEAD"],
+    ] {
+        let out = run(
+            env!("CARGO_BIN_EXE_git2"),
+            &work,
+            &arguments.iter().map(OsString::from).collect::<Vec<_>>(),
+            &no_path,
+        );
+        assert!(
+            out.status.success(),
+            "native {arguments:?} failed under PATH=\"\": {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!work.join(".git/git2").exists());
 }
 
 #[test]
@@ -308,11 +357,19 @@ fn global_config_works_outside_a_repository() {
     );
     assert_eq!(name.stdout, b"Outside User\n");
 
-    // Outside a repository the delegated command still owns its help flag.
+    // Native `config -h` returns exit 129 with usage without needing git on PATH.
     let help = [OsString::from("config"), OsString::from("-h")];
-    let expected = run("git", dir.path(), &help, &env);
-    let actual = run(env!("CARGO_BIN_EXE_git2"), dir.path(), &help, &env);
-    assert_same(&expected, &actual, &help);
+    let actual = run(
+        env!("CARGO_BIN_EXE_git2"),
+        dir.path(),
+        &help,
+        &[
+            ("PATH", ""),
+            ("GIT_CONFIG_GLOBAL", global.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(actual.status.code(), Some(129));
+    assert!(String::from_utf8_lossy(&actual.stderr).contains("usage:"));
 }
 
 #[test]
@@ -382,7 +439,17 @@ fn config_writes_and_editor_plus_grep_pager_are_allowed() {
     let root = tempfile::tempdir().unwrap();
     let work = setup(root.path());
 
-    let write = git2(&work, &["config", "--local", "plumbing.t16", "written"]);
+    let write = run(
+        env!("CARGO_BIN_EXE_git2"),
+        &work,
+        &[
+            OsString::from("config"),
+            OsString::from("--local"),
+            OsString::from("plumbing.t16"),
+            OsString::from("written"),
+        ],
+        &[("PATH", "")],
+    );
     assert!(
         write.status.success(),
         "config write: {}",
@@ -398,7 +465,7 @@ fn config_writes_and_editor_plus_grep_pager_are_allowed() {
         env!("CARGO_BIN_EXE_git2"),
         &work,
         &[OsString::from("config"), OsString::from("-e")],
-        &[("GIT_EDITOR", "true")],
+        &[("PATH", ""), ("GIT_EDITOR", "true")],
     );
     assert!(
         editor.status.success(),

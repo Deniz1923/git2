@@ -1430,10 +1430,10 @@ pub(crate) enum Command {
 
     /// Write manpages for `git2` and every subcommand into a directory.
     Manpage(ManpageArgs),
-    /// Apply a patch to files and/or to the index (delegated to Git; mutating runs are undoable).
+    /// Apply a patch to files and/or to the index (mutating runs are undoable).
     #[cfg(unix)]
     Apply {
-        /// `git apply` arguments and patch paths, forwarded unchanged after `--`.
+        /// `apply` options and patch paths, forwarded unchanged after `--`.
         #[arg(
             value_name = "ARG",
             trailing_var_arg = true,
@@ -1442,10 +1442,10 @@ pub(crate) enum Command {
         args: Vec<OsString>,
     },
 
-    /// Prepare patches for e-mail submission (delegated to Git, read-only).
+    /// Prepare patches for e-mail submission (read-only).
     #[cfg(unix)]
     FormatPatch {
-        /// `git format-patch` arguments, forwarded unchanged.
+        /// `format-patch` options and revisions.
         #[arg(
             value_name = "ARG",
             trailing_var_arg = true,
@@ -1454,10 +1454,10 @@ pub(crate) enum Command {
         args: Vec<OsString>,
     },
 
-    /// Apply a series of patches from a mailbox (delegated to Git, conflict-recoverable).
+    /// Apply a series of patches from a mailbox (conflict-recoverable).
     #[cfg(unix)]
     Am {
-        /// `git am` arguments and mailbox paths, forwarded unchanged after `--`.
+        /// `am` options and mailbox paths, forwarded unchanged after `--`.
         #[arg(
             value_name = "ARG",
             trailing_var_arg = true,

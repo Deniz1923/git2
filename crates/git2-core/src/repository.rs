@@ -367,6 +367,10 @@ impl LocalRepository {
         Ok(Self::validate(discover_gix(path.as_ref())?, ValidationMode::Mutation)?.0)
     }
 
+    pub(crate) fn discover_allowing_in_progress(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self::validate(discover_gix(path.as_ref())?, ValidationMode::ReadOnly)?.0)
+    }
+
     /// Discover a repository for read-only commands, tolerating in-progress operations.
     ///
     /// Only the in-progress refusal and unresolved conflict stages are relaxed. Every other

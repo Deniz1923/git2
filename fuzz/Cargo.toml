@@ -108,3 +108,10 @@ path = "fuzz_targets/fuzz_git_pack_writer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_patch_apply_and_mbox"
+path = "fuzz_targets/fuzz_patch_apply_and_mbox.rs"
+test = false
+doc = false
+bench = false

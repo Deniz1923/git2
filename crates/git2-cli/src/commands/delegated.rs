@@ -179,6 +179,15 @@ fn run_submodule_update_apply(
 #[cfg(unix)]
 pub(crate) fn run_range_diff(op: Option<&str>, args: &[OsString]) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let is_help = args
+        .iter()
+        .take_while(|a| a.as_os_str().as_encoded_bytes() != b"--")
+        .any(|a| matches!(a.as_os_str().as_encoded_bytes(), b"-h" | b"--help"));
+    let pager = if is_help {
+        None
+    } else {
+        Some(crate::pager::start("range-diff", true)?)
+    };
     let code = if let Some(operation) = op {
         if args.len() > 1 {
             return Err(anyhow::anyhow!(
@@ -196,6 +205,7 @@ pub(crate) fn run_range_diff(op: Option<&str>, args: &[OsString]) -> anyhow::Res
     } else {
         range_diff::run_passthrough(&cwd, args)?
     };
+    drop(pager);
     passthrough_exit(code)
 }
 

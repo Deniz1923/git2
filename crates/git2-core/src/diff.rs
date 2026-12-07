@@ -2295,7 +2295,7 @@ impl<'repo> AttrResolver<'repo> {
         Self { repo, stack }
     }
 
-    fn binary(&mut self, path: &[u8]) -> Option<bool> {
+    pub(crate) fn binary(&mut self, path: &[u8]) -> Option<bool> {
         let stack = self.stack.as_mut()?;
         let mut check = stack.selected_attribute_matches(["diff", "binary"]);
         let platform = stack

@@ -460,15 +460,16 @@ pub fn push_with_hook(
 ///
 /// Returns an error if the Git executable cannot be started or the working directory is missing.
 pub fn run_git_passthrough(cwd: &Path, args: &[OsString]) -> Result<i32> {
-    run_git_passthrough_impl(cwd, args, true)
-}
-
-/// Run `git` without the protocol override for commands that cannot invoke a transport.
-///
-/// `git config` never executes a remote helper, and the override would otherwise appear as an
-/// extra command-scope entry in `config --list`, breaking byte-for-byte Git output parity.
-pub(crate) fn run_git_passthrough_unrestricted(cwd: &Path, args: &[OsString]) -> Result<i32> {
-    run_git_passthrough_impl(cwd, args, false)
+    let mut cmd = git_command();
+    cmd.arg("-c").arg("protocol.ext.allow=never");
+    apply_pager_flags(&mut cmd);
+    cmd.args(args);
+    cmd.current_dir(cwd);
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    let status = cmd.status().map_err(map_git_spawn_error)?;
+    Ok(exit_code_from_status(status))
 }
 
 /// A `git` command carrying the process context: user `-c` overrides first (so git2's own safety
@@ -500,25 +501,6 @@ fn apply_pager_flags(cmd: &mut Command) {
         }
         crate::context::PagerChoice::Default => {}
     }
-}
-
-fn run_git_passthrough_impl(
-    cwd: &Path,
-    args: &[OsString],
-    guard_ext_protocol: bool,
-) -> Result<i32> {
-    let mut cmd = git_command();
-    if guard_ext_protocol {
-        cmd.arg("-c").arg("protocol.ext.allow=never");
-    }
-    apply_pager_flags(&mut cmd);
-    cmd.args(args);
-    cmd.current_dir(cwd);
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    let status = cmd.status().map_err(map_git_spawn_error)?;
-    Ok(exit_code_from_status(status))
 }
 
 fn exit_code_from_status(status: ExitStatus) -> i32 {
