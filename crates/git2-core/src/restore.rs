@@ -722,6 +722,9 @@ fn inspect_worktree(
                     if (current_profile.is_opaque(rel.as_slice()) && !replaces_gitlink)
                         || target_profile.is_opaque(rel.as_slice())
                     {
+                        if target_profile.is_opaque(rel.as_slice()) {
+                            mark_ancestors(rel.as_slice(), &mut scan.dirs_with_kept_entries);
+                        }
                         // Submodule worktrees are opaque and never part of a recovery view.
                         continue;
                     }

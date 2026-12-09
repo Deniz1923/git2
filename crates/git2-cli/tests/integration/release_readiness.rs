@@ -241,8 +241,9 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     verify_offline_storage_and_gc(dir.path(), &no_path);
     verify_offline_milestone20(dir.path(), &no_path);
     verify_offline_milestone21(dir.path(), &no_path);
-    verify_offline_init(dir.path(), &no_path);
     verify_offline_m30_plumbing(dir.path(), &no_path);
+    verify_offline_m31_mutating_plumbing(dir.path(), &no_path);
+    verify_offline_init(dir.path(), &no_path);
 
     git(dir.path(), &["fsck", "--full", "--strict"]);
 }
@@ -994,4 +995,231 @@ fn verify_offline_mv(repo_dir: &Path, no_path: &[(&str, &str)]) {
         b"offline move\n"
     );
     assert!(!repo_dir.join("offline-moved.txt").exists());
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_offline_m31_mutating_plumbing(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    // 1. Native lockfile-safe `config` writes (`PATH=""`).
+    assert!(
+        git2(repo_dir, &["config", "set", "m31.smoke", "yes"], no_path)
+            .status
+            .success()
+    );
+    let get_cfg = git2(repo_dir, &["config", "--get", "m31.smoke"], no_path);
+    assert!(get_cfg.status.success());
+    assert_eq!(String::from_utf8_lossy(&get_cfg.stdout).trim(), "yes");
+    assert!(
+        git2(repo_dir, &["config", "--unset", "m31.smoke"], no_path)
+            .status
+            .success()
+    );
+
+    // 2. Native `format-patch`, `apply`, and `am` (`PATH=""`).
+    let extra = tempfile::tempdir().unwrap();
+    let patch_dir = extra.path().join("patches");
+    fs::write(repo_dir.join("m31-patch.txt"), b"m31 patch\n").unwrap();
+    assert!(
+        git2(repo_dir, &["add", "m31-patch.txt"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(repo_dir, &["commit", "-m", "m31 patch source"], no_path)
+            .status
+            .success()
+    );
+    let fp = git2(
+        repo_dir,
+        &[
+            "format-patch",
+            "-1",
+            "-o",
+            patch_dir.to_str().unwrap(),
+            "HEAD",
+        ],
+        no_path,
+    );
+    assert!(
+        fp.status.success(),
+        "format-patch: {}",
+        String::from_utf8_lossy(&fp.stderr)
+    );
+    let patch_file = fs::read_dir(&patch_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(git2(repo_dir, &["undo"], no_path).status.success());
+    assert!(git2(repo_dir, &["undo"], no_path).status.success());
+    fs::remove_file(repo_dir.join("m31-patch.txt")).unwrap();
+    assert!(!repo_dir.join("m31-patch.txt").exists());
+    let apply_chk = git2(
+        repo_dir,
+        &["apply", "--check", patch_file.to_str().unwrap()],
+        no_path,
+    );
+    assert!(
+        apply_chk.status.success(),
+        "apply --check: {}",
+        String::from_utf8_lossy(&apply_chk.stderr)
+    );
+    let am_out = git2(repo_dir, &["am", patch_file.to_str().unwrap()], no_path);
+    assert!(
+        am_out.status.success(),
+        "am: {}",
+        String::from_utf8_lossy(&am_out.stderr)
+    );
+    assert_eq!(
+        fs::read(repo_dir.join("m31-patch.txt")).unwrap(),
+        b"m31 patch\n"
+    );
+
+    // 3. Native `worktree` (`add`, `list`, `lock`, `unlock`, `move`, `remove`, `prune`, `PATH=""`).
+    let wt1 = extra.path().join("wt1");
+    let wt2 = extra.path().join("wt2");
+    assert!(
+        git2(
+            repo_dir,
+            &["worktree", "add", "-b", "m31-wt", wt1.to_str().unwrap()],
+            no_path
+        )
+        .status
+        .success()
+    );
+    let wt_list = git2(repo_dir, &["worktree", "list"], no_path);
+    assert!(wt_list.status.success());
+    assert!(
+        String::from_utf8_lossy(&wt_list.stdout).contains("m31-wt"),
+        "{}",
+        String::from_utf8_lossy(&wt_list.stdout)
+    );
+    assert!(
+        git2(
+            repo_dir,
+            &["worktree", "lock", wt1.to_str().unwrap()],
+            no_path
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git2(
+            repo_dir,
+            &["worktree", "unlock", wt1.to_str().unwrap()],
+            no_path
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git2(
+            repo_dir,
+            &[
+                "worktree",
+                "move",
+                wt1.to_str().unwrap(),
+                wt2.to_str().unwrap()
+            ],
+            no_path
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git2(
+            repo_dir,
+            &["worktree", "remove", wt2.to_str().unwrap()],
+            no_path
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git2(repo_dir, &["worktree", "prune"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(repo_dir, &["branch", "-D", "m31-wt"], no_path)
+            .status
+            .success()
+    );
+
+    // 4. Native `bisect` (`start`, `terms`, `log`, `reset`, `PATH=""`).
+    assert!(
+        git2(repo_dir, &["bisect", "start", "HEAD", "HEAD~1"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(repo_dir, &["bisect", "terms"], no_path)
+            .status
+            .success()
+    );
+    assert!(git2(repo_dir, &["bisect", "log"], no_path).status.success());
+    assert!(
+        git2(repo_dir, &["bisect", "reset"], no_path)
+            .status
+            .success()
+    );
+
+    // 5. Native local `submodule` (`add`, `status`, `summary`, `init`, `sync`, `update`, `PATH=""`).
+    let sub_src = extra.path().join("sub-src");
+    fs::create_dir(&sub_src).unwrap();
+    assert!(
+        git2(&sub_src, &["init", "-b", "main"], no_path)
+            .status
+            .success()
+    );
+    fs::write(sub_src.join("inside.txt"), b"sub\n").unwrap();
+    assert!(
+        git2(&sub_src, &["add", "inside.txt"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(&sub_src, &["commit", "-m", "sub init"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(
+            repo_dir,
+            &["submodule", "add", sub_src.to_str().unwrap(), "m31-sub"],
+            no_path
+        )
+        .status
+        .success()
+    );
+    assert!(
+        git2(repo_dir, &["submodule", "status"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(repo_dir, &["submodule", "summary"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(repo_dir, &["submodule", "init"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(repo_dir, &["submodule", "sync"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(repo_dir, &["commit", "-m", "m31 sub"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(repo_dir, &["submodule", "update", "--init"], no_path)
+            .status
+            .success()
+    );
 }

@@ -116,10 +116,10 @@ fn run_submodule_mutation(
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
     let outcome = if update {
         run_submodule_update_apply(cwd, &repository, args)
-            .with_context(|| format!("could not {action} through Git"))?
+            .with_context(|| format!("could not {action}"))?
     } else {
         run_submodule_add_apply(cwd, &repository, args)
-            .with_context(|| format!("could not {action} through Git"))?
+            .with_context(|| format!("could not {action}"))?
     };
     if let Some(operation_id) = outcome.operation_id {
         println!(
@@ -231,7 +231,7 @@ pub(crate) fn run_worktree(args: &WorktreeArgs) -> anyhow::Result<()> {
             }
         }
         WorktreeCommand::List { args } => {
-            passthrough_exit(worktree::passthrough(&cwd, &with_subcommand("list", args))?)?;
+            passthrough_exit(worktree::list(&cwd, args)?)?;
         }
         WorktreeCommand::Remove {
             force,
@@ -242,7 +242,8 @@ pub(crate) fn run_worktree(args: &WorktreeArgs) -> anyhow::Result<()> {
                 &cwd,
                 worktree,
                 RemoveOptions {
-                    force: *force,
+                    force: *force >= 1,
+                    force_locked: *force >= 2,
                     discard_recovery: *discard_recovery,
                 },
                 test_failpoint_hook(),
@@ -251,7 +252,7 @@ pub(crate) fn run_worktree(args: &WorktreeArgs) -> anyhow::Result<()> {
             .context("could not remove worktree")?;
         }
         WorktreeCommand::Move { args } => {
-            passthrough_exit(worktree::passthrough(&cwd, &with_subcommand("move", args))?)?;
+            passthrough_exit(worktree::move_wt(&cwd, args)?)?;
         }
         WorktreeCommand::Prune {
             discard_recovery,
@@ -269,24 +270,13 @@ pub(crate) fn run_worktree(args: &WorktreeArgs) -> anyhow::Result<()> {
             .context("could not prune worktrees")?;
         }
         WorktreeCommand::Lock { args } => {
-            passthrough_exit(worktree::passthrough(&cwd, &with_subcommand("lock", args))?)?;
+            passthrough_exit(worktree::lock(&cwd, args)?)?;
         }
         WorktreeCommand::Unlock { args } => {
-            passthrough_exit(worktree::passthrough(
-                &cwd,
-                &with_subcommand("unlock", args),
-            )?)?;
+            passthrough_exit(worktree::unlock(&cwd, args)?)?;
         }
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn with_subcommand(subcommand: &str, args: &[OsString]) -> Vec<OsString> {
-    let mut command_args = Vec::with_capacity(args.len() + 1);
-    command_args.push(OsString::from(subcommand));
-    command_args.extend(args.iter().cloned());
-    command_args
 }
 
 #[cfg(unix)]
@@ -1093,8 +1083,7 @@ pub(crate) fn run_bisect(args: BisectArgs) -> anyhow::Result<()> {
 #[cfg(unix)]
 fn run_bisect_query(query: BisectQuery, args: &[OsString]) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
-    let code = bisect::query(&cwd, query, args)
-        .context("could not run delegated git bisect inspection")?;
+    let code = bisect::query(&cwd, query, args).context("could not run git2 bisect inspection")?;
     passthrough_exit(code)
 }
 
@@ -1103,7 +1092,7 @@ fn run_bisect_mutation(action: &BisectAction) -> anyhow::Result<()> {
     ensure_no_pending()?;
     let repository =
         LocalRepository::discover(".").context("could not open this supported Git repository")?;
-    run_bisect_apply(&repository, action).context("could not run delegated git bisect")?;
+    run_bisect_apply(&repository, action).context("could not run git2 bisect")?;
     Ok(())
 }
 

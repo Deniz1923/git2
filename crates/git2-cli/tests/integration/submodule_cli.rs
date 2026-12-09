@@ -874,3 +874,231 @@ fn killed_add_rollback_refuses_a_worktree_pointing_at_another_module() {
     );
     assert!(superproject.join(".git/git2/pending/delegated").exists());
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn local_submodule_lifecycle_runs_offline_with_empty_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested_src = dir.path().join("nested-src");
+    fs::create_dir(&nested_src).unwrap();
+    init_repo(&nested_src);
+    fs::write(nested_src.join("leaf.txt"), b"leaf\n").unwrap();
+    git(&nested_src, &["add", "leaf.txt"]);
+    git(&nested_src, &["commit", "--quiet", "-m", "leaf"]);
+
+    let sub_src = dir.path().join("sub-src");
+    fs::create_dir(&sub_src).unwrap();
+    init_repo(&sub_src);
+    fs::write(sub_src.join("inside.txt"), b"v1\n").unwrap();
+    git(&sub_src, &["add", "inside.txt"]);
+    git(&sub_src, &["commit", "--quiet", "-m", "v1"]);
+    let nested_url = nested_src.to_string_lossy().into_owned();
+    git(
+        &sub_src,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "--quiet",
+            &nested_url,
+            "deep",
+        ],
+    );
+    git(&sub_src, &["commit", "--quiet", "-m", "add nested"]);
+
+    let superproject = dir.path().join("super");
+    fs::create_dir(&superproject).unwrap();
+    init_repo(&superproject);
+    fs::write(superproject.join("root.txt"), b"root\n").unwrap();
+    git(&superproject, &["add", "root.txt"]);
+    git(&superproject, &["commit", "--quiet", "-m", "base"]);
+
+    let no_path = [("PATH", "")];
+    let sub_url = sub_src.to_string_lossy().into_owned();
+
+    let add_out = git2_os(&superproject, &[OsString::from("adopt")], &no_path);
+    assert!(add_out.status.success());
+
+    let add_sub = git2_os(
+        &superproject,
+        &[
+            OsString::from("submodule"),
+            OsString::from("add"),
+            OsString::from("--name"),
+            OsString::from("custom-sub"),
+            OsString::from(&sub_url),
+            OsString::from("vendor/sub"),
+        ],
+        &no_path,
+    );
+    assert!(
+        add_sub.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_sub.stderr)
+    );
+    assert!(superproject.join(".git/modules/custom-sub").is_dir());
+    assert_eq!(
+        fs::read(superproject.join("vendor/sub/inside.txt")).unwrap(),
+        b"v1\n"
+    );
+
+    let st_out = git2_os(
+        &superproject,
+        &[OsString::from("submodule"), OsString::from("status")],
+        &no_path,
+    );
+    assert!(st_out.status.success());
+    let st_str = String::from_utf8_lossy(&st_out.stdout);
+    assert!(st_str.contains("vendor/sub"), "{st_str}");
+
+    let sum_out = git2_os(
+        &superproject,
+        &[OsString::from("submodule"), OsString::from("summary")],
+        &no_path,
+    );
+    assert!(sum_out.status.success());
+    let sum_str = String::from_utf8_lossy(&sum_out.stdout);
+    assert!(sum_str.contains("* vendor/sub"), "{sum_str}");
+    assert!(sum_str.contains("add nested"), "{sum_str}");
+
+    let commit_out = git2_os(
+        &superproject,
+        &[
+            OsString::from("commit"),
+            OsString::from("-m"),
+            OsString::from("record sub"),
+        ],
+        &no_path,
+    );
+    assert!(commit_out.status.success());
+
+    let upd_out = git2_os(
+        &superproject,
+        &[
+            OsString::from("submodule"),
+            OsString::from("update"),
+            OsString::from("--init"),
+            OsString::from("--recursive"),
+        ],
+        &no_path,
+    );
+    assert!(
+        upd_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&upd_out.stderr)
+    );
+    assert_eq!(
+        fs::read(superproject.join("vendor/sub/deep/leaf.txt")).unwrap(),
+        b"leaf\n"
+    );
+
+    // Sync after updating `.gitmodules` URL.
+    let sub_alt = dir.path().join("sub-alt");
+    fs::create_dir(&sub_alt).unwrap();
+    git(&sub_alt, &["init", "--bare", "--quiet"]);
+    git(
+        &superproject,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.custom-sub.url",
+            sub_alt.to_str().unwrap(),
+        ],
+    );
+    let sync_out = git2_os(
+        &superproject,
+        &[OsString::from("submodule"), OsString::from("sync")],
+        &no_path,
+    );
+    assert!(sync_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&sync_out.stdout).contains("vendor/sub"),
+        "{}",
+        String::from_utf8_lossy(&sync_out.stdout)
+    );
+
+    // Undo/redo on a fresh local `submodule add` + `--force` module reuse offline.
+    let add_leaf = git2_os(
+        &superproject,
+        &[
+            OsString::from("submodule"),
+            OsString::from("add"),
+            OsString::from(&nested_url),
+            OsString::from("leaf"),
+        ],
+        &no_path,
+    );
+    assert!(add_leaf.status.success());
+    let undo_out = git2_os(&superproject, &[OsString::from("undo")], &no_path);
+    assert!(
+        undo_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&undo_out.stderr)
+    );
+    assert!(!superproject.join("leaf").exists());
+    assert!(superproject.join(".git/modules/leaf").is_dir());
+
+    let readd_out = git2_os(
+        &superproject,
+        &[
+            OsString::from("submodule"),
+            OsString::from("add"),
+            OsString::from("--force"),
+            OsString::from(&nested_url),
+            OsString::from("leaf"),
+        ],
+        &no_path,
+    );
+    assert!(
+        readd_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&readd_out.stderr)
+    );
+    assert_eq!(
+        fs::read(superproject.join("leaf/leaf.txt")).unwrap(),
+        b"leaf\n"
+    );
+
+    // Clone fresh copy without module checkout, then offline `init` + `update`.
+    let clone_dir = dir.path().join("clone");
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--quiet",
+            superproject.to_str().unwrap(),
+            clone_dir.to_str().unwrap(),
+        ],
+    );
+    let adopt_clone = git2_os(&clone_dir, &[OsString::from("adopt")], &no_path);
+    assert!(adopt_clone.status.success());
+    let init_clone = git2_os(
+        &clone_dir,
+        &[OsString::from("submodule"), OsString::from("init")],
+        &no_path,
+    );
+    assert!(
+        init_clone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_clone.stderr)
+    );
+    let update_clone = git2_os(
+        &clone_dir,
+        &[OsString::from("submodule"), OsString::from("update")],
+        &no_path,
+    );
+    assert!(
+        update_clone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update_clone.stderr)
+    );
+    assert_eq!(
+        fs::read(clone_dir.join("vendor/sub/inside.txt")).unwrap(),
+        b"v1\n"
+    );
+
+    fsck(&superproject);
+    fsck(&clone_dir);
+}

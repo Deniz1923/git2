@@ -89,7 +89,7 @@ git2 implements the semantics that teach and distinguish the project, while reus
 | Pathspec matching | `gix` pathspec with git2 magic/escape policy |
 | SHA-1 and SHA-256 compression/digests | focused Rust crates |
 | Clone, fetch, pull, push, remote transport, `ls-remote`, and multi-step history (`merge`, `rebase` including interactive, `cherry-pick`, `revert`) | installed `git` via strict argv (native history engine in M32) |
-| `worktree`, `submodule add`/`update`, and `bisect` | installed `git` via strict argv (native replacements in M31 Part 2; `range-diff`, all 12 local plumbing commands, `config` writes, `apply`, `format-patch`, and `am` already native) |
+| `range-diff`, all 12 local plumbing commands, `config` writes, `apply`, `format-patch`, `am`, `worktree`, `bisect`, and local `submodule` plumbing | `git2` native offline (`PATH=""` verified; only `ls-remote` and remote-URL `submodule` transport delegate wire transport via strict argv) |
 
 Subprocesses use explicit argument vectors with `-c protocol.ext.allow=never` and `--` argument barriers—never shell interpolation. Native local commands retain zero runtime dependency on an installed `git` binary (verified with `PATH=""`, except for opt-in hooks and signing programs).
 

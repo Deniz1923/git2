@@ -55,7 +55,7 @@ Structured exit codes across `git2`:
 
 Commands supporting `--json` (`schema_version: 1`, single-line canonical RFC 8259 JSON): `status`, `oplog`, `storage`, `gc`, `recover`, `verify`, `diff --stat` (with or without `--view`), `show --view`, `checkpoint`, `undo`, `redo`, `restore`, `merge`, `rebase`, `cherry-pick`, and `revert`. Every raw byte-oriented field (`path`, `source_path`, `command`, `head`, ref names/values, message labels, conflict paths, file content in `show --view --json`) encodes losslessly as `{"utf8": string | null, "hex": "<lowercase hex>"}`. Failures in `--json` mode emit `{"schema_version":1,"command":"...","ok":false,"error":{"code":"...","exit_code":<n>,"message":"...","recovery_commands":[...]}}` cleanly on stdout (plus `diverged_scopes`, `conflicts`, `tx_id`, or `restore_view` as applicable), with delegated Git stdio captured rather than leaking onto stdout.
 
-The supported repository commands are available on Unix builds. Linux is the tested target. Local commands need no installed `git` binary at runtime; delegated history, network, patch, worktree, submodule, bisect, range-diff, and plumbing commands do. Opt-in signing programs (`gpg`, `ssh-keygen`), a configured editor, a configured pager, and opt-in client hooks are the other external programs local commands may run.
+The supported repository commands are available on Unix builds. Linux is the tested target. Native local commands (including `range-diff`, all 12 local plumbing commands, `config` writes, `apply`, `format-patch`, `am`, `worktree`, `bisect`, and local `submodule` plumbing) need no installed `git` binary at runtime; network transport (`clone`, `fetch`, `pull`, `push`, `remote`, `ls-remote`, and remote-URL `submodule` transport) and delegated M32 history commands (`merge`, `rebase`, `cherry-pick`, `revert`) do. Opt-in signing programs (`gpg`, `ssh-keygen`), a configured editor, a configured pager, opt-in client hooks, and caller-supplied `bisect run` test commands are the other external programs local commands may run.
 
 Non-bare SHA-1 and SHA-256 repositories are supported, including linked worktrees, `.git` files (`gitdir:` / `commondir`), `git init --separate-git-dir`, sparse checkouts with a regular index, and submodule gitlinks. Sparse indexes, partial/promisor clones, and mixed-hash repositories (`extensions.compatObjectFormat`) are refused before any write. In a linked worktree the private sidecar lives at `<git_dir>/git2/` (`.git/worktrees/<id>/git2/`), shared refs/objects come from the common dir, and any mutation that would move or delete a branch checked out in another worktree is refused. Plain `git worktree remove` deletes that worktree's sidecar; `git2 worktree remove` and `git2 worktree prune` archive it first unless `--discard-recovery` is given.
 
@@ -337,7 +337,7 @@ Kinds currently include:
 - `git2:commit`, emitted by `git2 commit`; `git2:commit --amend` for amends;
 - `git2:branch ...`, `git2:switch ...`, `git2:tag ...`, emitted by branch, switch, and tag mutations (all undoable via `git2 undo`; `checkout` forwards to these and never has its own kind);
 - `git2:merge ...`, `git2:rebase ...`, `git2:cherry-pick ...`, `git2:revert ...`, emitted by delegated history commands;
-- `git2:apply ...`, `git2:am ...`, `git2:worktree ...`, `git2:submodule ...`, and `git2:bisect ...`, emitted by the corresponding delegated commands when the captured view changes (`rebase -i` records `git2:rebase -i ...`);
+- `git2:apply ...`, `git2:am ...`, `git2:worktree ...`, `git2:submodule ...`, and `git2:bisect ...`, emitted by the patch, worktree, submodule, and bisect commands when the captured view changes (`rebase -i` records `git2:rebase -i ...`);
 - `git2:fetch ...`, `git2:pull ...`, `git2:remote remove|rename ...` (undoable via `git2 undo`), with any embedded URL credentials (`scheme://user:pass@host`) redacted as `***`;
 - `git2:push ...`, emitted when local tracking refs move during `git2 push` (explicitly refused by `git2 undo`);
 - `git2:undo` and `git2:redo`;
@@ -854,20 +854,19 @@ Refused before mutation: no adopted repository, a pending transaction, an in-pro
 ```text
 git2 worktree add [--no-adopt] [<git-worktree-add args>...] <path> [<commit-ish>]
 git2 worktree list [<git args>...]
-git2 worktree remove [-f|--force] [--discard-recovery] <worktree>
+git2 worktree remove [-f|--force ...] [--discard-recovery] <worktree>
 git2 worktree move [<git args>...]
 git2 worktree prune [--discard-recovery] [<git args>...]
 git2 worktree lock [<git args>...]
 git2 worktree unlock [<git args>...]
 ```
 
-`add`, `remove`, and `prune` are delegated mutations through the invoking worktree's `pending/delegated` journal; `list`, `lock`, `unlock`, and `move` are direct read/admin passthroughs. A current-worktree pending transaction is refused first.
+All 7 `worktree` subcommands run natively in Rust offline (`PATH=""` verified); `add`, `remove`, and `prune` record the invoking worktree's view change in `pending/delegated`. A current-worktree pending transaction is refused first.
 
-- `add` delegates to `git worktree add`, then adopts every newly created worktree unless `--no-adopt`; it prints `adopted worktree <path> (<N> files, <B> bytes) as view <id>` or `added worktree <path> without adoption`. A branch created with `-b`/`-B` and the invoking worktree's own view change are undoable from that worktree.
-- `remove` refuses to remove the current worktree, refuses when the target sidecar has a pending transaction, and exports the target sidecar before Git deletes its admin directory. The archive is written with mode `0700` to `<common>/git2-archives/worktree-<id>-<unix-seconds>.git2a` (non-ASCII/unsafe id bytes percent-encoded) and printed with the exact `git2 sidecar import <archive>` command. `--force` is passed to Git; `--discard-recovery` skips archiving. An archive failure refuses removal before Git runs.
-- `prune` asks `git worktree prune --dry-run -v` which admin directories Git would remove, archives each existing sidecar, then delegates the real prune. `--discard-recovery` skips archiving.
-- `move` is a direct passthrough. The sidecar lives in the admin directory (`<common>/worktrees/<id>/git2/`), so it follows the worktree automatically.
-- `list`, `lock`, and `unlock` are direct passthroughs with Git's output and exit status.
+- `add` creates the admin directory (supporting both files and reftable ref storage), `.git` link, and checked-out tree natively without invoking `git`, then adopts every newly created worktree unless `--no-adopt`; it prints `adopted worktree <path> (<N> files, <B> bytes) as view <id>` or `added worktree <path> without adoption`. A branch created with `-b`/`-B` and the invoking worktree's own view change are undoable from that worktree.
+- `remove` refuses to remove the current or main worktree, refuses when the target sidecar has a pending transaction, and exports the target sidecar before deleting its admin directory and worktree directory. The archive is written with mode `0700` to `<common>/git2-archives/worktree-<id>-<unix-seconds>.git2a` (non-ASCII/unsafe id bytes percent-encoded) and printed with the exact `git2 sidecar import <archive>` command. Pass `-f` (`--force`) to remove a dirty worktree and `-f -f` to remove a locked one; `--discard-recovery` skips archiving. An archive failure refuses removal before writing.
+- `prune` inspects stale admin directories natively, exports any existing sidecars unless `--discard-recovery`, and removes the stale admin entries (`--dry-run` / `-n` reports candidates without archiving or writing).
+- `move`, `list`, `lock`, and `unlock` run natively without spawning `git`. The sidecar lives in `<common>/worktrees/<id>/git2/`, so `move` preserves it automatically.
 
 Archives are ordinary sidecar format; re-add the worktree, `cd` into it, and run `git2 sidecar import <archive>` to restore that worktree's history. Restore/remove/prune do not recreate removed worktree files or branch checkouts.
 
@@ -882,9 +881,10 @@ git2 bisect replay <logfile>
 git2 bisect run <cmd>...
 ```
 
-Mutating steps (`start`, marks, `skip`, `reset`, `replay`, `run`) require an adopted repository, refuse a pending transaction or an in-progress Git operation, validate positional revisions as commits before any write, and run through `pending/delegated` as one undoable `git2:bisect ...` operation whenever the checkout/view changes. `--no-checkout` prepares a session without moving `HEAD`; `--first-parent` limits Git's walk; custom `--term-old`/`--term-new` terms are supported. `bisect run` inherits stdio so script output is visible; interrupting it leaves `pending/delegated` active for `git2 recover --rollback`.
+All `bisect` subcommands run natively offline (`PATH=""` verified, with `bisect run` spawning only the caller's test command):
 
-Read-only `log`, `terms`, `visualize`, and `view` are plain Git passthroughs. The delegated record snapshots the `BISECT_*` files (`BISECT_START`, `BISECT_LOG`, `BISECT_NAMES`, `BISECT_TERMS`, `BISECT_EXPECTED_REV`, `BISECT_ANCESTORS_OK`, `BISECT_HEAD`, `BISECT_FIRST_PARENT`, `BISECT_RUN`, `BISECT_RESET_WHEN_FOUND`) as pseudo-state, so rollback restores the byte-identical session and the previous checkout. `refs/bisect/*` are captured in the recovery view. Refused: unadopted repositories, invalid revisions, empty/NUL log-file or command arguments, `refs/git2/` tokens, and missing `git`. Native commands such as `status` and `commit` keep working during a session.
+- Mutating steps (`start`, marks, `skip`, `reset`, `replay`, `run`) require an adopted repository, refuse a pending transaction or an in-progress Git operation, validate positional revisions as commits before any write, compute reachability midpoints in Rust, and execute through the 4-phase journal using `Action::WritePseudoFile` (tag `15`), ref updates, and `switch::plan_checkout_only` (`run` journals via `pending/delegated`, leaving it active for `git2 recover --rollback` if interrupted). `--no-checkout`, `--first-parent`, and custom `--term-old`/`--term-new` terms are supported.
+- Read-only `log`, `terms`, `visualize`, and `view` run natively (`visualize`/`view` render via `log::run`). `refs/bisect/*` and `BISECT_*` pseudo-state snapshots are captured so undo and rollback restore the byte-identical session and prior checkout. Native commands such as `status` and `commit` keep working during a session.
 
 ## `git2 submodule`
 
@@ -897,11 +897,11 @@ git2 submodule add [<git submodule add args>...] <repository> [<path>]
 git2 submodule update [<git submodule update args>...] [--] [<path>...]
 ```
 
-Delegates to installed Git with strict argv and the caller's directory, so relative URLs and paths mean what Git expects. All forms require installed `git`.
+Read-only (`status`, `summary`), config (`init`, `sync`), cleanliness validation, and local-path (`file://`, absolute, relative, local path) `add`/`update` run natively offline (`PATH=""` verified). Only remote transport URLs (`http://`, `https://`, `ssh://`, `git://`, SCP) in `add`/`update` delegate clone/fetch wire transport to installed Git with strict argv and the caller's directory.
 
-- `status` and `summary` are read-only passthroughs. `init` and `sync` only write `.git/config`; they are outside recovery views and are not undoable.
-- `add` is a superproject mutation recorded in `pending/delegated`. It refuses `ext::` URLs, NUL bytes, private `refs/git2`/`.git/git2` tokens, an existing worktree target, an existing `.git/modules/<name>` unless `--force`, a pending transaction, and an in-progress Git operation before running. `--name` (and Git's `--reference`, `--depth`, `--branch`, `--jobs`) are understood when locating the repository and path. On success it prints `submodule add at view <id> as operation <op>` and notes that nested contents are outside recovery views.
-- `update` is also a superproject mutation recorded in `pending/delegated`. It refuses `ext::` URLs in `.gitmodules`/config, a symlinked submodule path, and any targeted checked-out submodule with uncommitted changes before Git runs (nested worktree contents are not captured, so an update could overwrite them). Arguments such as `--init`, `--recursive`, `--remote`, and explicit paths are forwarded; with no path arguments every index gitlink is a target.
+- `status` and `summary` are native read-only commands. `init` and `sync` write `.git/config` and module `remote.*.url` entries natively via atomic `.lock` files; they are outside recovery views and not undoable.
+- `add` is a superproject mutation recorded in `pending/delegated`. It refuses `ext::` URLs, NUL bytes, private `refs/git2`/`.git/git2` tokens, an existing worktree target, an existing `.git/modules/<name>` unless `--force`, a pending transaction, and an in-progress Git operation before running. `--name` and `-b`/`--branch` are supported natively (and remote clones honor `--reference`/`--depth`/`--jobs`). On success it prints `submodule add at view <id> as operation <op>` and notes that nested contents are outside recovery views.
+- `update` is also a superproject mutation recorded in `pending/delegated`. It refuses `ext::` URLs in `.gitmodules`/`.git/config`, a symlinked submodule path, and any targeted checked-out submodule (recursively) with uncommitted changes before mutating (nested worktree contents are not captured, so an update could overwrite them). Local-path `--init`, `--recursive`, `--remote`, and pathspecs run natively; with no path arguments every index gitlink is a target.
 - `foreach`, `deinit`, and `absorbgitdirs` are refused: they run arbitrary commands or delete/move nested repository history that git2 cannot restore.
 
 Nested repository contents (`.git/modules/<name>` and the checked-out submodule files) are outside recovery views. `git2 undo` and `git2 recover --rollback` restore only the superproject (`index`, `.gitmodules`, gitlink, and refs). For an `add`, rollback may remove the worktree the command created when its `.git` file points inside `.git/modules` and the checkout is disposable; it always keeps `.git/modules/<name>`, so the nested history survives. Re-adding later needs `git2 submodule add --force` (or manual removal of the module directory). The command prints that note. A worktree with local commits, uncommitted changes, a missing absorbed `.git` file, or a `.git` directory is refused rather than deleted.

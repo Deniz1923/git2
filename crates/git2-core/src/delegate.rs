@@ -504,6 +504,7 @@ pub(crate) fn run_native_with_conflict_journal(
     mut hook: impl FnMut(Failpoint) -> Result<()>,
     work: impl FnOnce() -> Result<DelegatedExit>,
 ) -> Result<DelegateOutcome> {
+    ensure_adopted(repo)?;
     let recovery = RecoveryRepository::open(repo.workdir())?;
     let delegated = transaction::run_delegated_with_hook(
         repo,

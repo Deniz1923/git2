@@ -233,3 +233,40 @@ fn submodule_update_refuses_a_dirty_nested_submodule() {
     );
     assert!(!has_pending(&work));
 }
+
+#[test]
+fn native_local_submodule_operations_succeed_and_pass_fsck() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = source_repo(dir.path());
+    let work = super_repo(dir.path());
+    let repository = repo(&work);
+    repository
+        .adopt(git2_core::repository::AdoptOptions::default())
+        .unwrap();
+
+    let outcome = submodule::add(
+        &repository,
+        &[
+            OsString::from(source.to_string_lossy().as_ref()),
+            OsString::from("sub"),
+        ],
+    )
+    .unwrap();
+    assert!(outcome.operation_id.is_some());
+    assert_eq!(fs::read(work.join("sub/inside.txt")).unwrap(), b"first\n");
+    assert_eq!(submodule::status(&work, &[]).unwrap(), 0);
+    assert_eq!(submodule::summary(&work, &[]).unwrap(), 0);
+    assert_eq!(submodule::init(&work, &[]).unwrap(), 0);
+    assert_eq!(submodule::sync(&work, &[]).unwrap(), 0);
+    assert!(submodule::update(&repository, &[OsString::from("--init")]).is_ok());
+
+    git2_core::undo::apply(&repository).unwrap();
+    assert!(!work.join("sub").exists());
+    assert!(work.join(".git/modules/sub").is_dir());
+    let fsck = git(&work, &["fsck", "--full", "--strict"]);
+    assert!(
+        fsck.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fsck.stderr)
+    );
+}

@@ -317,7 +317,7 @@ fn remove_discard_recovery_skips_archiving() {
 }
 
 #[test]
-fn prune_parses_git_output_with_the_c_locale() {
+fn prune_works_offline_regardless_of_locale() {
     let main = main_repo();
     let parent = tempfile::tempdir().unwrap();
     let worktree = parent.path().join("locale-pruned");
@@ -330,53 +330,19 @@ fn prune_parses_git_output_with_the_c_locale() {
             "locale-pruned",
             worktree.to_str().unwrap(),
         ],
-        &[],
+        &[("PATH", "")],
     );
     assert!(added.status.success(), "{}", stderr(&added));
     fs::remove_dir_all(&worktree).unwrap();
 
-    let real_git = String::from_utf8(
-        Command::new("sh")
-            .args(["-c", "command -v git"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap()
-    .trim()
-    .to_owned();
-    let wrapper_dir = tempfile::tempdir().unwrap();
-    let log = wrapper_dir.path().join("locale.log");
-    crate::write_executable_script(
-        &wrapper_dir.path().join("git"),
-        b"#!/bin/sh\nprintf '%s|%s|%s\\n' \"$LC_ALL\" \"${LANGUAGE-<unset>}\" \"$*\" >> \"$GIT2_LOCALE_LOG\"\nexec \"$GIT2_REAL_GIT\" \"$@\"\n",
-    );
-    let path = format!(
-        "{}:{}",
-        wrapper_dir.path().display(),
-        std::env::var("PATH").unwrap()
-    );
-    let log_arg = log.to_str().unwrap();
     let pruned = git2(
         &main.path,
         &["worktree", "prune"],
-        &[
-            ("PATH", &path),
-            ("GIT2_REAL_GIT", &real_git),
-            ("GIT2_LOCALE_LOG", log_arg),
-        ],
+        &[("PATH", ""), ("LC_ALL", "tr_TR.UTF-8"), ("LANGUAGE", "tr")],
     );
     assert!(pruned.status.success(), "{}", stderr(&pruned));
-
-    let logged = fs::read_to_string(&log).unwrap();
-    let parsed = logged
-        .lines()
-        .find(|line| line.contains("worktree prune --dry-run -v"))
-        .unwrap_or_else(|| panic!("no dry-run call recorded:\n{logged}"));
-    assert!(
-        parsed.starts_with("C||"),
-        "parsed git output did not force LC_ALL=C with an empty LANGUAGE:\n{logged}"
-    );
+    assert_eq!(archives(&main.path).len(), 1);
+    fsck(&main.path);
 }
 
 #[test]
@@ -975,4 +941,90 @@ fn crash_rollback_saves_a_gc_protected_rescue_view() {
         fs::read(main.path.join("keep.txt")).unwrap(),
         b"only copy\n"
     );
+}
+
+#[test]
+fn all_worktree_subcommands_run_offline_with_empty_path() {
+    let main = main_repo();
+    let parent = tempfile::tempdir().unwrap();
+    let wt = parent.path().join("offline-wt");
+    let moved = parent.path().join("offline-wt-moved");
+    let no_path = [("PATH", "")];
+
+    let added = git2(
+        &main.path,
+        &["worktree", "add", "-b", "offline-wt", wt.to_str().unwrap()],
+        &no_path,
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    assert!(wt.join("base.txt").exists());
+
+    // Refuse checking out a branch already active in another worktree.
+    let wt_dup = parent.path().join("dup");
+    let dup = git2(
+        &main.path,
+        &["worktree", "add", wt_dup.to_str().unwrap(), "offline-wt"],
+        &no_path,
+    );
+    assert!(!dup.status.success());
+
+    let listed = git2(&main.path, &["worktree", "list", "--porcelain"], &no_path);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    assert!(stdout(&listed).contains("branch refs/heads/offline-wt"));
+
+    let locked = git2(
+        &main.path,
+        &["worktree", "lock", "--reason", "pin", wt.to_str().unwrap()],
+        &no_path,
+    );
+    assert!(locked.status.success(), "{}", stderr(&locked));
+
+    // Removing locked worktree requires `-f -f`.
+    let refused_rm = git2(
+        &main.path,
+        &["worktree", "remove", "-f", wt.to_str().unwrap()],
+        &no_path,
+    );
+    assert!(!refused_rm.status.success());
+
+    let unlocked = git2(
+        &main.path,
+        &["worktree", "unlock", wt.to_str().unwrap()],
+        &no_path,
+    );
+    assert!(unlocked.status.success(), "{}", stderr(&unlocked));
+
+    let moved_out = git2(
+        &main.path,
+        &[
+            "worktree",
+            "move",
+            wt.to_str().unwrap(),
+            moved.to_str().unwrap(),
+        ],
+        &no_path,
+    );
+    assert!(moved_out.status.success(), "{}", stderr(&moved_out));
+    assert!(!wt.exists());
+    assert!(moved.join("base.txt").exists());
+
+    // Re-lock and remove with `-f -f`.
+    assert!(
+        git2(
+            &main.path,
+            &["worktree", "lock", moved.to_str().unwrap()],
+            &no_path,
+        )
+        .status
+        .success()
+    );
+    let forced_rm = git2(
+        &main.path,
+        &["worktree", "remove", "-f", "-f", moved.to_str().unwrap()],
+        &no_path,
+    );
+    assert!(forced_rm.status.success(), "{}", stderr(&forced_rm));
+    assert!(!moved.exists());
+    assert_eq!(archives(&main.path).len(), 1);
+    fsck(&main.path);
 }

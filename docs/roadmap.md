@@ -389,13 +389,13 @@ Eliminate the runtime dependency on an installed `git` executable for **every lo
 
 ### Milestone 31 — Native Local Mutating Plumbing, Patching & Worktree/Bisect
 
-**Status: In Progress (Part 1 Delivered 2026-12-07; Part 2 Remaining)**
+**Status: Delivered (2026-12-09)**
 
 - **Deliverables:**
   - **Part 1 (Delivered):** Added `Action::WritePseudoFile` (plan tag `15`) and `ChangeScope::PseudoFile` (`PendingTransaction.tla`), native lockfile-safe `config` writes (`plumbing/config_write.rs`), native patch/mbox codec (`patch_codec.rs`, `fuzz_patch_apply_and_mbox`), native offline `format-patch`, native `apply` (4-phase clean mutations + `--3way` conflict staging), native `am` (`--continue`/`--skip`/`--abort`/`--show-current-patch`), and native conflict/status readers in `delegate.rs` and `transaction/delegated.rs`. **Delivered.**
-  - **Part 2 (Remaining):** Replace delegated `worktree` (`add`/`list`/`remove`/`move`/`prune`/`lock`/`unlock` with sidecar archiving and reftable stacks), journaled `bisect` (`start`/marks/`skip`/`reset`/`replay`/`run`), and local `submodule` plumbing (`status`/`summary`/`init`/`sync`/local-path `add`/`update`) with native Rust inside the 4-phase pending journal.
+  - **Part 2 (Delivered):** Replaced delegated `worktree` (`add`/`list`/`remove`/`move`/`prune`/`lock`/`unlock` with sidecar archiving and reftable stacks), journaled `bisect` (`start`/marks/`skip`/`reset`/`replay`/`run`, spawning only the user's test command in `bisect run`), and local `submodule` plumbing (`status`/`summary`/`init`/`sync`/local-path `add`/`update` + native cleanliness checks; only remote transport URLs in `add`/`update` still delegate to `network`) with native Rust inside the pending journal. **Delivered.**
 - **Exit criteria:**
-  - Part 1 suites (`native_mutating_plumbing`, `patches`, `patches_cli` with `PATH=""`, `codec_fuzz_smoke`) pass; Part 2 will complete `PATH=""` parity across all remaining M25 local commands (`worktree`, `bisect`, local `submodule`).
+  - `native_mutating_plumbing`, `patches`, `patches_cli`, `worktree_cli`, `linked_worktrees_cli`, `rollback_safety_cli`, `reftable_worktrees`, `bisect`, `bisect_cli`, `submodule`, `submodule_cli`, `submodules_sparse_cli`, `codec_fuzz_smoke`, and `release_readiness` pass with `PATH=""` parity across all M31 local commands (`config` writes, `apply`, `format-patch`, `am`, `worktree`, `bisect`, and local `submodule`). **Met.**
 
 ### Milestone 32 — Native Local History, Merge Engine & `rerere`
 

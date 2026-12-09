@@ -74,9 +74,11 @@ pub(crate) fn capture_pseudo_state(
 ) -> Result<PseudoState> {
     let mut files = Vec::with_capacity(PSEUDO_STATE_FILES.len());
     for name in PSEUDO_STATE_FILES {
-        // ORIG_HEAD is a reftable record in a reftable repository; the captured view restores it
-        // through the stack, so a duplicate raw file must never be created.
-        if ref_storage == crate::recovery::RefStorage::Reftable && name == b"ORIG_HEAD" {
+        // ORIG_HEAD and BISECT_HEAD are reftable records in a reftable repository; the captured
+        // view restores them through the stack, so duplicate raw files must never be created.
+        if ref_storage == crate::recovery::RefStorage::Reftable
+            && (name == b"ORIG_HEAD" || name == b"BISECT_HEAD")
+        {
             continue;
         }
         files.push(PseudoFile {
@@ -1174,7 +1176,9 @@ pub(crate) fn write_pseudo_state(
 ) -> Result<()> {
     for (idx, file) in state.files.iter().enumerate() {
         let path = file.name.as_slice();
-        if ref_storage == crate::recovery::RefStorage::Reftable && path == b"ORIG_HEAD" {
+        if ref_storage == crate::recovery::RefStorage::Reftable
+            && (path == b"ORIG_HEAD" || path == b"BISECT_HEAD")
+        {
             continue;
         }
         match &file.bytes {

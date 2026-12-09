@@ -27,6 +27,8 @@ fn git(directory: &Path, arguments: &[&str]) -> Output {
         .env("GIT_AUTHOR_EMAIL", "bisect@example.invalid")
         .env("GIT_COMMITTER_NAME", "Bisect Test")
         .env("GIT_COMMITTER_EMAIL", "bisect@example.invalid")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
         .output()
         .expect("git must be installed for delegated bisect tests");
     assert!(

@@ -584,26 +584,161 @@ fn replay_accepts_a_byte_unsafe_logfile() {
 }
 
 #[test]
-fn bisect_requires_git_on_path_and_leaves_no_pending_record() {
+fn bisect_session_runs_offline_with_empty_path() {
     let directory = tempfile::tempdir().unwrap();
     let work = setup(directory.path(), "offline");
-    assert!(git2(&work, &["adopt"], &[]).status.success());
-    let before_head = head(&work);
+    assert!(git2(&work, &["adopt"], &[("PATH", "")]).status.success());
+    let original_head = head(&work);
+    let expected = first_bad_commit(&work);
+    let no_path = [("PATH", "")];
 
-    let refused = git2(
-        &work,
-        &["bisect", "start", "HEAD", "HEAD~15"],
-        &[("PATH", "")],
-    );
-    assert!(!refused.status.success());
-    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let started = git2(&work, &["bisect", "start", "HEAD", "HEAD~15"], &no_path);
     assert!(
-        stderr.contains("git executable not found") || stderr.contains("require installed Git"),
-        "{stderr}"
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
     );
     assert!(!has_pending(&work));
-    assert_eq!(head(&work), before_head);
+
+    let skipped = git2(&work, &["bisect", "skip"], &no_path);
+    assert!(
+        skipped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+
+    let terms = git2(&work, &["bisect", "terms"], &no_path);
+    assert!(terms.status.success());
+    assert!(String::from_utf8_lossy(&terms.stdout).contains("'good'"));
+
+    let visualize = git2(&work, &["bisect", "visualize", "--oneline"], &no_path);
+    assert!(visualize.status.success());
+
+    let log = git2(&work, &["bisect", "log"], &no_path);
+    assert!(log.status.success());
+    let logfile = work.join("saved.log");
+    fs::write(&logfile, &log.stdout).unwrap();
+
+    for _ in 0..8 {
+        let term = if is_bad_checkout(&work) {
+            "bad"
+        } else {
+            "good"
+        };
+        let step = git2(&work, &["bisect", term], &no_path);
+        assert!(step.status.success());
+        let current_log =
+            String::from_utf8(git2(&work, &["bisect", "log"], &no_path).stdout).unwrap();
+        if current_log.contains("# first '") {
+            break;
+        }
+    }
+    let final_log = String::from_utf8(git2(&work, &["bisect", "log"], &no_path).stdout).unwrap();
+    assert!(final_log.contains(&expected), "{final_log}");
+
+    assert!(git2(&work, &["bisect", "reset"], &no_path).status.success());
+    assert_eq!(head(&work), original_head);
     assert!(pseudo_state(&work).values().all(Option::is_none));
+
+    let replayed = git2(
+        &work,
+        &["bisect", "replay", logfile.to_str().unwrap()],
+        &no_path,
+    );
+    assert!(
+        replayed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+    assert!(work.join(".git/BISECT_START").exists());
+    assert!(git2(&work, &["undo"], &no_path).status.success());
+    assert_eq!(head(&work), original_head);
+    assert!(pseudo_state(&work).values().all(Option::is_none));
+    git(&work, &["fsck", "--full", "--strict"]);
+}
+
+#[test]
+fn merge_dag_and_skip_exhaustion_work_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("dag");
+    fs::create_dir(&work).unwrap();
+    git(&work, &["init", "--quiet", "-b", "main"]);
+    git(&work, &["config", "user.name", "Bisect CLI"]);
+    git(
+        &work,
+        &["config", "user.email", "bisect-cli@example.invalid"],
+    );
+    fs::write(work.join("state.txt"), "good\n").unwrap();
+    git(&work, &["add", "state.txt"]);
+    git(&work, &["commit", "--quiet", "-m", "root"]);
+
+    git(&work, &["checkout", "--quiet", "-b", "side"]);
+    for i in 1..=3 {
+        let content = if i >= 2 {
+            format!("bug s{i}\n")
+        } else {
+            format!("good s{i}\n")
+        };
+        fs::write(work.join("state.txt"), content).unwrap();
+        git(&work, &["commit", "--quiet", "-am", &format!("s{i}")]);
+    }
+    let expected_first_bad = head(&work);
+    // Actually s2 introduced bug; let's resolve rev of s2.
+    let s2 = stdout(&work, &["rev-parse", "HEAD~1"]);
+    let _ = expected_first_bad;
+
+    git(&work, &["checkout", "--quiet", "main"]);
+    for i in 1..=2 {
+        fs::write(work.join("main.txt"), format!("m{i}\n")).unwrap();
+        git(&work, &["add", "main.txt"]);
+        git(&work, &["commit", "--quiet", "-m", &format!("m{i}")]);
+    }
+    git(
+        &work,
+        &["merge", "--quiet", "--no-ff", "side", "-m", "merge"],
+    );
+    assert!(git2(&work, &["adopt"], &[("PATH", "")]).status.success());
+
+    let no_path = [("PATH", "")];
+    assert!(
+        git2(&work, &["bisect", "start", "HEAD", "main~2"], &no_path)
+            .status
+            .success()
+    );
+    for _ in 0..8 {
+        let term = if is_bad_checkout(&work) {
+            "bad"
+        } else {
+            "good"
+        };
+        assert!(git2(&work, &["bisect", term], &no_path).status.success());
+        let log = String::from_utf8(git2(&work, &["bisect", "log"], &no_path).stdout).unwrap();
+        if log.contains("# first '") {
+            break;
+        }
+    }
+    let log = String::from_utf8(git2(&work, &["bisect", "log"], &no_path).stdout).unwrap();
+    assert!(log.contains(&s2), "expected s2 ({s2}) in log:\n{log}");
+    assert!(git2(&work, &["bisect", "reset"], &no_path).status.success());
+
+    // Skip all intermediate commits cleanly without looping infinitely.
+    assert!(
+        git2(&work, &["bisect", "start", "HEAD", "HEAD~2"], &no_path)
+            .status
+            .success()
+    );
+    let mut saw_only_skipped = false;
+    for _ in 0..10 {
+        let skipped = git2(&work, &["bisect", "skip"], &no_path);
+        assert!(skipped.status.success());
+        if String::from_utf8_lossy(&skipped.stdout).contains("only 'skip'ped commits left") {
+            saw_only_skipped = true;
+            break;
+        }
+    }
+    assert!(saw_only_skipped, "skip exhaustion never terminated");
+    assert!(git2(&work, &["bisect", "reset"], &no_path).status.success());
+    git(&work, &["fsck", "--full", "--strict"]);
 }
 
 #[test]

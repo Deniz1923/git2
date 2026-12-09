@@ -249,6 +249,53 @@ fn finish_switch(
     Ok(outcome)
 }
 
+pub(crate) struct PreparedCheckout {
+    pub(crate) actions: Vec<Action>,
+    pub(crate) target_index_bytes: Option<Vec<u8>>,
+    pub(crate) target_files: Vec<FileRecord>,
+    pub(crate) cas_writes: Vec<Vec<u8>>,
+    pub(crate) trees_equal: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_checkout_only(
+    repo: &LocalRepository,
+    reader: &mut BoundedReader,
+    live_view: &View,
+    live_index: Option<&gix::index::State>,
+    target_commit: GitOid,
+    policy: CapturePolicy,
+) -> Result<PreparedCheckout> {
+    let source_tree = read_current_head_tree(reader, live_view)?;
+    let (target_head_tree, target_tree) = read_commit_tree(reader, target_commit)?;
+    if source_tree == target_tree {
+        return Ok(PreparedCheckout {
+            actions: Vec::new(),
+            target_index_bytes: None,
+            target_files: live_view.files.clone(),
+            cas_writes: Vec::new(),
+            trees_equal: true,
+        });
+    }
+    let prepared = prepare_two_tree_checkout(
+        repo,
+        reader,
+        &source_tree,
+        &target_tree,
+        target_head_tree,
+        live_view,
+        live_index,
+        policy,
+    )?;
+    Ok(PreparedCheckout {
+        actions: prepared.actions,
+        target_index_bytes: prepared.target_index_bytes,
+        target_files: prepared.target_files,
+        cas_writes: prepared.cas_writes,
+        trees_equal: false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_switch_plan(
     repo: &LocalRepository,

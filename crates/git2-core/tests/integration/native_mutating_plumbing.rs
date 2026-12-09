@@ -194,3 +194,92 @@ fn native_config_writes_add_replace_unset_and_sections_preserve_comments() {
     );
     assert!(!work.join(".git/git2").exists());
 }
+
+#[test]
+fn native_worktree_and_bisect_plumbing_interoperate_with_git_fsck() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("repo");
+    fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "--quiet", "-b", "main"]);
+    git(&work, &["config", "user.name", "git2 test"]);
+    git(&work, &["config", "user.email", "git2@example.invalid"]);
+    fs::write(work.join("file.txt"), b"v1\n").unwrap();
+    git(&work, &["add", "file.txt"]);
+    git(&work, &["commit", "--quiet", "-m", "v1"]);
+    fs::write(work.join("file.txt"), b"v2\n").unwrap();
+    git(&work, &["add", "file.txt"]);
+    git(&work, &["commit", "--quiet", "-m", "v2"]);
+
+    let repo = git2_core::repository::LocalRepository::discover(&work).unwrap();
+    repo.adopt(git2_core::repository::AdoptOptions::default())
+        .unwrap();
+
+    // Native `worktree` add/list/lock/unlock/move_wt/remove/prune.
+    let wt1 = root.path().join("wt-native");
+    let wt2 = root.path().join("wt-moved");
+    git2_core::worktree::add(
+        &work,
+        &[
+            OsString::from("-b"),
+            OsString::from("wt-branch"),
+            wt1.clone().into_os_string(),
+        ],
+        true,
+    )
+    .unwrap();
+    assert_eq!(git2_core::worktree::list(&work, &[]).unwrap(), 0);
+    assert_eq!(
+        git2_core::worktree::lock(&work, &[wt1.clone().into_os_string()]).unwrap(),
+        0
+    );
+    assert_eq!(
+        git2_core::worktree::unlock(&work, &[wt1.clone().into_os_string()]).unwrap(),
+        0
+    );
+    assert_eq!(
+        git2_core::worktree::move_wt(&work, &[wt1.into_os_string(), wt2.clone().into_os_string()],)
+            .unwrap(),
+        0
+    );
+    git2_core::worktree::remove(
+        &work,
+        wt2.as_os_str(),
+        git2_core::worktree::RemoveOptions::default(),
+        |_| {},
+    )
+    .unwrap();
+    git2_core::worktree::prune(
+        &work,
+        &[],
+        git2_core::worktree::PruneOptions::default(),
+        |_| {},
+    )
+    .unwrap();
+
+    // Native `bisect` start/query/reset.
+    let repo = git2_core::repository::LocalRepository::discover(&work).unwrap();
+    git2_core::bisect::execute(
+        &repo,
+        &git2_core::bisect::BisectAction::Start(git2_core::bisect::BisectStart {
+            bad: Some("HEAD".to_owned()),
+            good: vec!["HEAD~1".to_owned()],
+            term_old: None,
+            term_new: None,
+            no_checkout: false,
+            first_parent: false,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        git2_core::bisect::query(&work, git2_core::bisect::BisectQuery::Terms, &[]).unwrap(),
+        0
+    );
+    assert_eq!(
+        git2_core::bisect::query(&work, git2_core::bisect::BisectQuery::Log, &[]).unwrap(),
+        0
+    );
+    git2_core::bisect::execute(&repo, &git2_core::bisect::BisectAction::Reset(None)).unwrap();
+
+    let fsck = git(&work, &["fsck", "--full", "--strict"]);
+    assert!(!work.join(".git/BISECT_START").exists(), "{fsck}");
+}

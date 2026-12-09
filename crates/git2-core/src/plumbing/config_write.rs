@@ -661,6 +661,48 @@ fn remove_matching_values(
     }
 }
 
+/// A `(section, subsection, variable, value)` entry passed to [`set_config_values_locked`].
+pub(crate) type ConfigUpdate<'a> = (&'a str, Option<&'a [u8]>, &'a str, &'a [u8]);
+
+/// Set one or more keys in `target` (e.g. `.git/config` or `.gitmodules`) atomically using a `.lock` file.
+pub(crate) fn set_config_values_locked(target: &Path, updates: &[ConfigUpdate<'_>]) -> Result<()> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Error::UnsupportedRepository(format!(
+            "config file {} must not be a symlink",
+            target.display()
+        )));
+    }
+    let existing_bytes = match fs::read(target) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut cfg = if existing_bytes.is_empty() {
+        ConfigFile::new(ConfigMetadata::api())
+    } else {
+        ConfigFile::from_bytes_no_includes(
+            &existing_bytes,
+            ConfigMetadata::api(),
+            gix::config::file::init::Options::default(),
+        )
+        .map_err(|e| Error::UnsupportedRepository(format!("invalid config file: {e}")))?
+    };
+    for &(sec, sub, var, val) in updates {
+        let sub_bstr = sub.map(BStr::new);
+        cfg.set_raw_value_by(sec, sub_bstr, var.to_owned(), BStr::new(val))
+            .map_err(|e| Error::UnsupportedRepository(e.to_string()))?;
+    }
+    let rendered = cfg.to_bstring();
+    write_config_locked(target, rendered.as_slice())
+}
+
 fn write_config_locked(target: &Path, bytes: &[u8]) -> Result<()> {
     let lock_os = {
         let mut os = target.as_os_str().as_encoded_bytes().to_vec();

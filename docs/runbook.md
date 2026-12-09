@@ -12,7 +12,7 @@ Before any mutation, `git2` validates supported repository invariants and **refu
 - bare repositories, symlinked or unrecognized `.git` entries, partial/promisor clones, alternate object stores, or mixed-hash repositories (`extensions.compatObjectFormat`);
 - split indexes, non-cone sparse indexes, resolve-undo (`REUC`) index extensions, unresolved merge conflicts, or in-progress `MERGE_HEAD` / `rebase-*` / `CHERRY_PICK_HEAD` / `REVERT_HEAD` / `sequencer`. A `BISECT_*` session is supported: `git2 bisect` snapshots it and native commands keep running;
 - a branch checked out in another worktree that the planned mutation would move or delete;
-- nested or uninitialized submodules under the worktree; index/tree gitlinks themselves are supported as opaque pinned pointers, and sparse checkouts with a regular index work in cone and non-cone mode. `git2 submodule add`/`update` additionally refuse an existing worktree target or module directory (`--force` reuses the module directory), `ext::` URLs, and dirty targeted submodules before running Git;
+- nested or uninitialized submodules under the worktree; index/tree gitlinks themselves are supported as opaque pinned pointers, and sparse checkouts with a regular index work in cone and non-cone mode. `git2 submodule add`/`update` additionally refuse an existing worktree target or module directory (`--force` reuses the module directory), `ext::` URLs (in CLI args, `.gitmodules`, or `.git/config`), NUL bytes, symlinked submodule paths, and dirty targeted submodules (recursively) before mutating;
 - repository-local external `filter=` clean/smudge/process drivers under default `git2.runFilters = auto` (pass `--run-filters` or set `git config --global git2.runFilters true`), or non-UTF-8 `working-tree-encoding`;
 - active executable commit hooks **unless** you opt in with `git2.runHooks = true` / `--run-hooks`, or pass `--no-verify` to skip them; unsupported signing formats (`gpg.format=x509`, literal SSH `key::` keys), a non-UTF-8 `i18n.commitEncoding`, or `INTENT_TO_ADD` (`git add -N`) index entries during `git2 commit` / annotated `git2 tag -a`;
 - pre-existing foreign `.git/*.lock` files (`index.lock`, `HEAD.lock`, `packed-refs.lock`, `shallow.lock`, or target ref `.lock`);
@@ -23,7 +23,7 @@ Ignored files, Git config files, reflogs, file ownership/ACLs/timestamps, and em
 
 ## 2. Recovering from an interrupted `git2` command
 
-Every native mutating `git2` command (`restore` (view and path forms, including `-p`), `clean -f`, `stash push`/`apply`/`pop`/`drop`, `reset`, `undo`, `redo`, `add` (including `-p`), `rm`, `mv`, `commit`, `commit --amend`, `branch`, `switch`, `tag`) writes an immutable plan and pending state into `.git/git2/pending/` **before** touching Git's index, refs, `HEAD`, or working tree. Delegated network, history, patch, worktree, submodule, and bisect mutations (`fetch`, `pull`, `push`, `remote remove`/`rename`, `merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `apply`, `am`, `worktree add`/`remove`/`prune`, `submodule add`/`update`, `bisect`) write `.git/git2/pending/delegated`. `git2 init` is a repository-creation flow (create-new/fsync/rename plus optional adoption), not a pending transaction. Opt-in hooks add `git2:pre-hook` / `git2:hooks` snapshots so hook-only mutations remain undoable.
+Every native 4-phase mutating `git2` command (`restore` (view and path forms, including `-p`), `clean -f`, `stash push`/`apply`/`pop`/`drop`, `reset`, `undo`, `redo`, `add` (including `-p`), `rm`, `mv`, `commit`, `commit --amend`, `branch`, `switch`, `tag`, clean `apply`, and single-step `bisect` `start`/marks/`skip`/`reset`/`replay`) writes an immutable plan and pending state into `.git/git2/pending/active` + `pending/plan` **before** touching Git's index, refs, `HEAD`, or working tree. Delegated network/history mutations and conflict- or child-process-capable workflows (`fetch`, `pull`, `push`, `remote remove`/`rename`, `merge`, `rebase` including `-i`, `cherry-pick`, `revert`, `apply --3way`, `am`, `bisect run`, `worktree add`/`remove`/`prune`, `submodule add`/`update`) write `.git/git2/pending/delegated`. `git2 init` is a repository-creation flow (create-new/fsync/rename plus optional adoption), not a pending transaction. Opt-in hooks add `git2:pre-hook` / `git2:hooks` snapshots so hook-only mutations remain undoable.
 
 If a process crashes or is killed mid-command, other `git2` commands stop and instruct you to inspect `.git/git2/pending/`:
 
@@ -95,21 +95,21 @@ A finished interactive rebase is one undoable `git2:rebase -i ...` operation wit
 
 ### Interrupted `git2 bisect`
 
-Mutating bisect steps (`start`, `good`/`bad`/`old`/`new`, `skip`, `reset`, `replay`, `run`) run through `pending/delegated` and record one undoable operation when the checkout changes. The record snapshots the `BISECT_*` files as pseudo-state, so rollback restores both the previous checkout and the session bytes:
+Single-step bisect operations (`start`, `good`/`bad`/`old`/`new`, `skip`, `reset`, `replay`) execute natively inside the 4-phase journal (`pending/active` + `Action::WritePseudoFile` tag `15`, skipping raw `BISECT_HEAD` on reftable because reftable stores it in the ref stack) and snapshot `BISECT_*` pseudo-state for undo/redo; `git2 bisect run` executes inside `pending/delegated` and spawns only the caller's test command:
 
-- a normal wrong guess or session step can be undone with `git2 undo` (restores the previous checkout and `refs/bisect/*`);
-- a killed step leaves `pending/delegated`; run `git2 recover --rollback` to return to the pre-step view, or `git2 recover` if the step actually finished;
-- `git2 bisect log`, `terms`, `visualize`, and `view` are read-only passthroughs that do not touch the journal;
-- `git2 bisect run` inherits stdio; Ctrl-C/kill during the run follows the same rollback path.
+- a normal wrong guess or session step can be undone with `git2 undo` (restores the previous checkout, `refs/bisect/*`, and `BISECT_*` pseudo-state);
+- a killed step leaves `pending/active` or `pending/delegated`; run `git2 recover --rollback` to return to the pre-step view and pseudo-state, or `git2 recover` if the step actually finished;
+- `git2 bisect log`, `terms`, `visualize`, and `view` are native read-only queries (`PATH=""`) that do not touch the journal;
+- `git2 bisect run` inherits stdio for the caller's test command; Ctrl-C/kill during the run follows the same `pending/delegated` rollback path.
 
 ### Interrupted `submodule add` / `worktree add`
 
-Both commands write `pending/delegated` with the paths they are about to create before invoking Git, so a crash or conflict can be rolled back without guessing:
+Both commands write `pending/delegated` with the paths they are about to create before executing (native local `worktree add`, local-path `submodule add`, or remote-URL `submodule add`), so a crash or conflict can be rolled back without guessing:
 
-- `git2 recover --status` shows the delegated record; `git2 recover --rollback` first checks that each created path is still a disposable absorbed worktree (its `.git` file points inside the right module/admin directory, it is unlocked, and it holds no unique commits or local changes), then removes the worktree the command created. The nested `.git/modules/<name>` directory and a linked worktree's admin directory are kept, so nested history is never destroyed. A refusal names the obstacle; save or remove it manually and retry.
-- `git2 recover` after the child actually finished records the result instead of rolling back.
+- `git2 recover --status` shows the pending record; `git2 recover --rollback` first checks that each created path is still a disposable absorbed worktree (its `.git` file points inside the right module/admin directory, it is unlocked, and it holds no unique commits or local changes), then removes the worktree the command created. The nested `.git/modules/<name>` directory and a linked worktree's admin directory are kept, so nested history is never destroyed. A refusal names the obstacle; save or remove it manually and retry.
+- `git2 recover` after the command finished records the result instead of rolling back.
 - `git2 submodule add`'s undo/rollback keeps `.git/modules/<name>` and prints a note; re-adding needs `--force` or manual removal of that module directory.
-- If automatic adoption of a newly created worktree fails after Git succeeded, the worktree exists but is unadopted. The error names the path; run `git2 adopt` inside it (or `git2 sidecar import` from an archive) rather than expecting rollback to remove it.
+- If automatic adoption of a newly created worktree fails after creation succeeded, the worktree exists but is unadopted. The error names the path; run `git2 adopt` inside it (or `git2 sidecar import` from an archive) rather than expecting rollback to remove it.
 
 ### Rescue views and refused rollbacks
 

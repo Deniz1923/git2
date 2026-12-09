@@ -352,7 +352,7 @@ fn config_bytes(format: ObjectFormat, filemode: bool) -> Vec<u8> {
 }
 
 /// Probe whether this filesystem keeps the executable bit, like Git's initialization probe.
-fn probe_filemode(git_dir: &Path) -> bool {
+pub(crate) fn probe_filemode(git_dir: &Path) -> bool {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = git_dir.join(format!(
         ".git2-init-filemode-{}-{counter}",

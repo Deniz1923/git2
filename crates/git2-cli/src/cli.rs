@@ -2032,7 +2032,7 @@ pub(crate) enum WorktreeCommand {
         args: Vec<OsString>,
     },
 
-    /// List worktrees (read-only Git passthrough).
+    /// List worktrees.
     List {
         #[arg(
             value_name = "ARG",
@@ -2044,9 +2044,9 @@ pub(crate) enum WorktreeCommand {
 
     /// Remove a worktree, archiving its recovery sidecar first.
     Remove {
-        /// Force removal of a dirty or locked worktree (passed to Git).
-        #[arg(short = 'f', long)]
-        force: bool,
+        /// Force removal of a dirty or locked worktree (pass twice to remove a locked worktree).
+        #[arg(short = 'f', long, action = clap::ArgAction::Count)]
+        force: u8,
 
         /// Remove without archiving the worktree's recovery sidecar.
         #[arg(long)]
@@ -2073,7 +2073,7 @@ pub(crate) enum WorktreeCommand {
         #[arg(long)]
         discard_recovery: bool,
 
-        /// Additional Git `worktree prune` arguments.
+        /// Additional `worktree prune` arguments.
         #[arg(
             value_name = "ARG",
             trailing_var_arg = true,
@@ -2082,7 +2082,7 @@ pub(crate) enum WorktreeCommand {
         args: Vec<OsString>,
     },
 
-    /// Lock a worktree (read-only admin passthrough).
+    /// Lock a worktree.
     Lock {
         #[arg(
             value_name = "ARG",
@@ -2092,7 +2092,7 @@ pub(crate) enum WorktreeCommand {
         args: Vec<OsString>,
     },
 
-    /// Unlock a worktree (read-only admin passthrough).
+    /// Unlock a worktree.
     Unlock {
         #[arg(
             value_name = "ARG",
