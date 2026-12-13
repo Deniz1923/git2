@@ -75,29 +75,17 @@ pub struct ImportOutcome {
     pub head: ContentId,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum EntryKind {
-    Format,
-    Policy,
-    Pointer,
-    Operation,
-    View,
-    Cas,
-    Recipe,
-    Pack,
-}
+pub(crate) type EntryKind = git2_kernel::path_guard::ArchiveEntryKind;
 
-impl EntryKind {
-    const fn max_bytes(self) -> usize {
-        match self {
-            Self::Format | Self::Policy => 32,
-            Self::Pointer => 65,
-            Self::Operation => MAX_OPERATION_BYTES,
-            Self::View => MAX_VIEW_BYTES,
-            Self::Cas => MAX_CAS_BYTES + CAS_ZLIB_OVERHEAD,
-            Self::Recipe => crate::recovery::pack::MAX_RECIPE_BYTES,
-            Self::Pack => MAX_CAS_BYTES.saturating_mul(2),
-        }
+const fn entry_max_bytes(kind: EntryKind) -> usize {
+    match kind {
+        EntryKind::Format | EntryKind::Policy => 32,
+        EntryKind::Pointer => 65,
+        EntryKind::Operation => MAX_OPERATION_BYTES,
+        EntryKind::View => MAX_VIEW_BYTES,
+        EntryKind::Cas => MAX_CAS_BYTES + CAS_ZLIB_OVERHEAD,
+        EntryKind::Recipe => crate::recovery::pack::MAX_RECIPE_BYTES,
+        EntryKind::Pack => MAX_CAS_BYTES.saturating_mul(2),
     }
 }
 
@@ -407,10 +395,10 @@ fn stage_import_entries(
         }
 
         let data_len = read_u64_le(reader, "sidecar entry data length")?;
-        if data_len > kind.max_bytes() as u64 {
+        if data_len > entry_max_bytes(kind) as u64 {
             return Err(Error::CorruptRecovery(format!(
                 "sidecar entry {rel} length {data_len} exceeds {} byte limit",
-                kind.max_bytes()
+                entry_max_bytes(kind)
             )));
         }
 
@@ -559,40 +547,7 @@ fn collect_export_entries(root: &Path) -> Result<Vec<String>> {
 }
 
 pub(crate) fn validate_archive_entry_path(rel: &str) -> Result<EntryKind> {
-    match rel {
-        "format" => return Ok(EntryKind::Format),
-        "policy" => return Ok(EntryKind::Policy),
-        "HEAD" | "horizon" => return Ok(EntryKind::Pointer),
-        _ => {}
-    }
-    if let Some(tag_name) = rel.strip_prefix("tags/")
-        && crate::recovery::validate_tag_name(tag_name).is_ok()
-    {
-        return Ok(EntryKind::Pointer);
-    }
-    if let Some(pack_name) = rel.strip_prefix("packs/")
-        && (crate::recovery::pack::parse_pack_filename(pack_name, ".g2p").is_some()
-            || crate::recovery::pack::parse_pack_filename(pack_name, ".g2i").is_some())
-    {
-        return Ok(EntryKind::Pack);
-    }
-    if let Some((ns, fanout, leaf)) = split_three(rel)
-        && is_lower_hex(fanout, 2)
-        && is_lower_hex(leaf, 62)
-    {
-        return match ns {
-            "operations" => Ok(EntryKind::Operation),
-            "views" => Ok(EntryKind::View),
-            "cas" => Ok(EntryKind::Cas),
-            "recipes" => Ok(EntryKind::Recipe),
-            _ => Err(Error::CorruptRecovery(format!(
-                "disallowed sidecar archive path {rel:?}"
-            ))),
-        };
-    }
-    Err(Error::CorruptRecovery(format!(
-        "disallowed sidecar archive path {rel:?}"
-    )))
+    Ok(git2_kernel::path_guard::validate_archive_entry_path(rel)?)
 }
 
 fn split_three(rel: &str) -> Option<(&str, &str, &str)> {
@@ -602,13 +557,6 @@ fn split_three(rel: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
     Some((a, b, c))
-}
-
-fn is_lower_hex(text: &str, len: usize) -> bool {
-    text.len() == len
-        && text
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn open_parent_dir(path: &Path) -> Result<File> {
@@ -860,7 +808,7 @@ pub(crate) fn decode_archive_bytes_for_fuzz(bytes: &[u8]) -> Result<()> {
         }
 
         let data_len = read_u64_le(&mut cursor, "sidecar entry data length")?;
-        if data_len > kind.max_bytes() as u64 {
+        if data_len > entry_max_bytes(kind) as u64 {
             return Err(Error::CorruptRecovery(
                 "sidecar entry length exceeds limit".to_owned(),
             ));

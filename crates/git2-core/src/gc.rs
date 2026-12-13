@@ -228,6 +228,8 @@ struct Reachable {
     views: BTreeSet<ContentId>,
     content: BTreeSet<ContentId>,
     live_chunks: BTreeSet<ContentId>,
+    pack_status: BTreeMap<ContentId, git2_kernel::gc_graph::PackLiveness>,
+    chunks_to_compact: BTreeSet<ContentId>,
     retained_oids: BTreeSet<GitOid>,
     retained_content: BTreeSet<ContentId>,
 }
@@ -324,6 +326,7 @@ pub fn apply_with_hook(
 ///
 /// Returns an error on lock contention, pending state, verification failure, hook failure,
 /// or durable I/O failure.
+#[allow(clippy::too_many_lines)]
 pub fn apply_packed_with_hook(
     store: &RecoveryStore,
     options: Options,
@@ -332,36 +335,136 @@ pub fn apply_packed_with_hook(
 ) -> Result<Report> {
     let _lock = store.try_lock()?;
     let prepared = prepare(store, options)?;
+    let mut horizon_published_now = false;
     if prepared.horizon != prepared.existing_horizon {
         let id = prepared.horizon.ok_or_else(|| {
             Error::CorruptRecovery("a collection cannot clear an existing horizon".to_owned())
         })?;
         store.write_horizon(id)?;
+        horizon_published_now = true;
     }
-    hook(CollectionFailpoint::AfterHorizon)?;
+    let has_packs = !prepared.packs.is_empty();
+    let horizon_set = prepared.horizon.is_some();
+    if horizon_published_now {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::GcHorizonStep {
+            event: "publish_horizon",
+            namespace: None,
+            horizon_set,
+        });
+        if has_packs {
+            crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::PackedCasGcStep {
+                event: "publish_horizon",
+                packs_written: 0,
+                recipes_deleted: 0,
+                packs_removed: 0,
+            });
+        }
+    } else if horizon_set {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::GcHorizonStep {
+            event: "resume_from_horizon",
+            namespace: None,
+            horizon_set,
+        });
+    }
+    if let Err(err) = hook(CollectionFailpoint::AfterHorizon) {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::GcHorizonStep {
+            event: "crash",
+            namespace: None,
+            horizon_set,
+        });
+        if has_packs {
+            crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::PackedCasGcStep {
+                event: "crash",
+                packs_written: 0,
+                recipes_deleted: 0,
+                packs_removed: 0,
+            });
+        }
+        return Err(err);
+    }
     crate::trace::emit(|| crate::trace::TraceEvent::Gc {
         event: "after_horizon",
         phase: "HorizonPublished",
-        horizon_set: prepared.horizon.is_some(),
+        horizon_set,
         target_namespace: prepared.horizon.map(|_| "current"),
     });
 
-    compact_live_packs(store, &prepared.packs, &prepared.live_chunks, &mut hook)?;
+    compact_live_packs(
+        store,
+        &prepared.packs,
+        &prepared.pack_status,
+        &prepared.chunks_to_compact,
+        &mut hook,
+    )?;
 
     for (index, deletion) in prepared.deletions.iter().enumerate() {
-        hook(CollectionFailpoint::BeforeDelete(index))?;
+        if let Err(err) = hook(CollectionFailpoint::BeforeDelete(index)) {
+            crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::GcHorizonStep {
+                event: "crash",
+                namespace: Some(deletion.namespace),
+                horizon_set,
+            });
+            if has_packs {
+                crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::PackedCasGcStep {
+                    event: "crash",
+                    packs_written: 0,
+                    recipes_deleted: 0,
+                    packs_removed: 0,
+                });
+            }
+            return Err(err);
+        }
         crate::trace::emit(|| crate::trace::TraceEvent::Gc {
             event: "before_delete",
             phase: "Deleting",
-            horizon_set: prepared.horizon.is_some(),
+            horizon_set,
             target_namespace: prepared.horizon.map(|_| "current"),
         });
         remove(deletion, store)?;
-        hook(CollectionFailpoint::AfterDelete(index))?;
+        let ns = deletion.namespace;
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::GcHorizonStep {
+            event: "delete_record",
+            namespace: Some(ns),
+            horizon_set,
+        });
+        if ns == RECIPES {
+            crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::PackedCasGcStep {
+                event: "delete_recipe",
+                packs_written: 0,
+                recipes_deleted: 1,
+                packs_removed: 0,
+            });
+        }
+        if let Err(err) = hook(CollectionFailpoint::AfterDelete(index)) {
+            crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::GcHorizonStep {
+                event: "crash",
+                namespace: Some(ns),
+                horizon_set,
+            });
+            if has_packs {
+                crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::PackedCasGcStep {
+                    event: "crash",
+                    packs_written: 0,
+                    recipes_deleted: 0,
+                    packs_removed: 0,
+                });
+            }
+            return Err(err);
+        }
     }
 
-    remove_superseded_packs(store, &prepared.packs, &prepared.live_chunks)?;
-    hook(CollectionFailpoint::AfterOldPackRemoved)?;
+    remove_superseded_packs(store, &prepared.packs, &prepared.pack_status)?;
+    if let Err(err) = hook(CollectionFailpoint::AfterOldPackRemoved) {
+        if has_packs {
+            crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::PackedCasGcStep {
+                event: "crash",
+                packs_written: 0,
+                recipes_deleted: 0,
+                packs_removed: 0,
+            });
+        }
+        return Err(err);
+    }
 
     if pack_loose {
         pack_loose_cas_entries(&store.root_dir(), DEFAULT_PACK_THRESHOLD_BYTES, true)?;
@@ -371,9 +474,22 @@ pub fn apply_packed_with_hook(
     crate::trace::emit(|| crate::trace::TraceEvent::Gc {
         event: "after_complete",
         phase: "Idle",
-        horizon_set: prepared.horizon.is_some(),
+        horizon_set,
         target_namespace: prepared.horizon.map(|_| "current"),
     });
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::GcHorizonStep {
+        event: "finish",
+        namespace: None,
+        horizon_set,
+    });
+    if has_packs {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::PackedCasGcStep {
+            event: "finish",
+            packs_written: 0,
+            recipes_deleted: 0,
+            packs_removed: 0,
+        });
+    }
     Ok(Report {
         horizon: prepared.horizon,
         deletions: prepared.deletions,
@@ -385,43 +501,21 @@ pub fn apply_packed_with_hook(
 fn compact_live_packs(
     store: &RecoveryStore,
     packs: &BTreeMap<ContentId, PackMeta>,
-    live_chunks: &BTreeSet<ContentId>,
+    pack_status: &BTreeMap<ContentId, git2_kernel::gc_graph::PackLiveness>,
+    chunks_to_compact: &BTreeSet<ContentId>,
     hook: &mut impl FnMut(CollectionFailpoint) -> Result<()>,
 ) -> Result<()> {
-    if packs.is_empty() {
-        return Ok(());
-    }
-    let mut wholly_live_chunks = BTreeSet::new();
-    let mut partial_packs = Vec::new();
-    for (&pack_id, meta) in packs {
-        let total = meta.verified.entries.len();
-        let live_in_pack = meta
-            .verified
-            .entries
-            .iter()
-            .filter(|e| live_chunks.contains(&e.chunk_id))
-            .count();
-        if live_in_pack == total {
-            for e in &meta.verified.entries {
-                wholly_live_chunks.insert(e.chunk_id);
-            }
-        } else if live_in_pack > 0 {
-            partial_packs.push((pack_id, meta));
-        }
-    }
-    if partial_packs.is_empty() {
+    if packs.is_empty() || chunks_to_compact.is_empty() {
         return Ok(());
     }
     let packs_dir = store.namespace_dir(PACKS)?;
     let mut writer = PackWriter::start(&packs_dir)?;
-    for (pack_id, meta) in partial_packs {
+    for (&pack_id, meta) in packs {
+        if pack_status.get(&pack_id) != Some(&git2_kernel::gc_graph::PackLiveness::PartiallyLive) {
+            continue;
+        }
         for entry in &meta.verified.entries {
-            if !live_chunks.contains(&entry.chunk_id)
-                || wholly_live_chunks.contains(&entry.chunk_id)
-            {
-                continue;
-            }
-            if writer.contains(entry.chunk_id) {
+            if !chunks_to_compact.contains(&entry.chunk_id) || writer.contains(entry.chunk_id) {
                 continue;
             }
             let raw_payload = read_raw_encoded_chunk(&packs_dir, pack_id, entry)?;
@@ -437,7 +531,21 @@ fn compact_live_packs(
         let _ = writer.finish(&packs_dir)?;
     } else {
         let _ = writer.finish(&packs_dir)?;
-        hook(CollectionFailpoint::AfterNewPackWritten)?;
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::PackedCasGcStep {
+            event: "write_compacted_pack",
+            packs_written: 1,
+            recipes_deleted: 0,
+            packs_removed: 0,
+        });
+        if let Err(err) = hook(CollectionFailpoint::AfterNewPackWritten) {
+            crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::PackedCasGcStep {
+                event: "crash",
+                packs_written: 0,
+                recipes_deleted: 0,
+                packs_removed: 0,
+            });
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -445,30 +553,29 @@ fn compact_live_packs(
 fn remove_superseded_packs(
     store: &RecoveryStore,
     packs: &BTreeMap<ContentId, PackMeta>,
-    live_chunks: &BTreeSet<ContentId>,
+    pack_status: &BTreeMap<ContentId, git2_kernel::gc_graph::PackLiveness>,
 ) -> Result<()> {
     if packs.is_empty() {
         return Ok(());
     }
     let packs_dir = store.namespace_dir(PACKS)?;
-    let mut removed_any = false;
-    for (&pack_id, meta) in packs {
-        let total = meta.verified.entries.len();
-        let live_in_pack = meta
-            .verified
-            .entries
-            .iter()
-            .filter(|e| live_chunks.contains(&e.chunk_id))
-            .count();
-        if live_in_pack < total {
+    let mut removed_count = 0_usize;
+    for &pack_id in packs.keys() {
+        if pack_status.get(&pack_id) != Some(&git2_kernel::gc_graph::PackLiveness::WhollyLive) {
             // Remove index before packfile so readers never resolve into a half-deleted pack.
             packs_dir.remove_if_exists(&index_file_name(pack_id))?;
             packs_dir.remove_if_exists(&pack_file_name(pack_id))?;
-            removed_any = true;
+            removed_count += 1;
         }
     }
-    if removed_any {
+    if removed_count > 0 {
         packs_dir.sync()?;
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::PackedCasGcStep {
+            event: "remove_old_pack",
+            packs_written: 0,
+            recipes_deleted: 0,
+            packs_removed: removed_count,
+        });
     }
     Ok(())
 }
@@ -479,7 +586,8 @@ struct Prepared {
     deletions: Vec<Deletion>,
     before: StorageReport,
     packs: BTreeMap<ContentId, PackMeta>,
-    live_chunks: BTreeSet<ContentId>,
+    pack_status: BTreeMap<ContentId, git2_kernel::gc_graph::PackLiveness>,
+    chunks_to_compact: BTreeSet<ContentId>,
 }
 
 fn prepare(store: &RecoveryStore, options: Options) -> Result<Prepared> {
@@ -494,16 +602,6 @@ fn prepare(store: &RecoveryStore, options: Options) -> Result<Prepared> {
             conflict_state: false,
         })));
     }
-    if options.keep_last.is_some() && options.keep_days.is_some() {
-        return Err(Error::UnsupportedRepository(
-            "`--keep-last` and `--keep-days` cannot be combined".to_owned(),
-        ));
-    }
-    if options.keep_last == Some(0) {
-        return Err(Error::UnsupportedRepository(
-            "`--keep-last` must be at least 1".to_owned(),
-        ));
-    }
     let scan = scan(store)?;
     let existing_horizon = store.horizon()?;
     let current = reachable_from(store, &scan, existing_horizon)?;
@@ -517,7 +615,8 @@ fn prepare(store: &RecoveryStore, options: Options) -> Result<Prepared> {
         deletions,
         before,
         packs: scan.packs,
-        live_chunks: reachable.live_chunks,
+        pack_status: reachable.pack_status,
+        chunks_to_compact: reachable.chunks_to_compact,
     })
 }
 
@@ -756,97 +855,244 @@ fn verify_error(noun: &str, id: ContentId, error: &Error) -> Error {
     Error::CorruptRecovery(format!("cannot verify {noun} {id}: {error}"))
 }
 
+#[allow(clippy::too_many_lines)]
 fn reachable_from(
     store: &RecoveryStore,
     scan: &Scan,
     horizon: Option<ContentId>,
 ) -> Result<Reachable> {
-    let mut reachable = Reachable::default();
+    // Map scanned ContentIds to dense indices for the Verus-verified `git2_kernel::gc_graph`.
+    let op_ids: Vec<ContentId> = scan.operations.keys().copied().collect();
+    let op_index: BTreeMap<ContentId, usize> = op_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+
+    let view_ids: Vec<ContentId> = scan.views.keys().copied().collect();
+    let view_index: BTreeMap<ContentId, usize> = view_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+
+    let content_ids: Vec<ContentId> = scan.content.iter().copied().collect();
+    let content_index: BTreeMap<ContentId, usize> = content_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+
+    let mut chunk_set = BTreeSet::new();
+    for recipe in scan.recipes.values() {
+        for &(chunk_id, _) in &recipe.chunks {
+            chunk_set.insert(chunk_id);
+        }
+    }
+    for meta in scan.packs.values() {
+        for entry in &meta.verified.entries {
+            chunk_set.insert(entry.chunk_id);
+        }
+    }
+    let chunk_ids: Vec<ContentId> = chunk_set.into_iter().collect();
+    let chunk_index: BTreeMap<ContentId, usize> = chunk_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+
+    let mut chain = Vec::new();
+    let mut head_chain = Vec::new();
     let mut cursor = Some(store.head()?);
+    let mut horizon_seen = false;
     while let Some(id) = cursor {
-        let operation = scan.operations.get(&id).ok_or_else(|| {
+        let &o_idx = op_index.get(&id).ok_or_else(|| {
             Error::CorruptRecovery(format!("operation {id} on the current chain is missing"))
         })?;
-        reachable.operations.insert(id);
-        reachable.views.insert(operation.before);
-        reachable.views.insert(operation.after);
-        reachable.chain.push(id);
+        let operation = &scan.operations[&id];
+        chain.push(id);
+        head_chain.push(o_idx);
         if horizon == Some(id) {
+            horizon_seen = true;
             break;
         }
         cursor = operation.parent;
     }
     if let Some(id) = horizon
-        && !reachable.operations.contains(&id)
+        && !horizon_seen
     {
         return Err(Error::CorruptRecovery(format!(
             "horizon {id} is not on the current operation chain"
         )));
     }
+
+    let mut op_views = Vec::with_capacity(op_ids.len());
+    for &id in &op_ids {
+        let op = &scan.operations[&id];
+        let before = view_index.get(&op.before).copied();
+        let after = view_index.get(&op.after).copied();
+        if head_chain.contains(&op_index[&id]) {
+            let b = before.ok_or_else(|| {
+                Error::CorruptRecovery(format!("reachable view {} is missing", op.before))
+            })?;
+            let a = after.ok_or_else(|| {
+                Error::CorruptRecovery(format!("reachable view {} is missing", op.after))
+            })?;
+            op_views.push((b, a));
+        } else {
+            // Unreachable orphan ops with missing views cannot become live; keep indices in bounds.
+            op_views.push((before.unwrap_or(0), after.unwrap_or(0)));
+        }
+    }
+
+    let mut pending_views = Vec::new();
     for id in transaction::pending_view_ids(store)? {
-        if !scan.views.contains_key(&id) {
-            return Err(Error::CorruptRecovery(format!(
+        let &v_idx = view_index.get(&id).ok_or_else(|| {
+            Error::CorruptRecovery(format!(
                 "view {id} referenced by a pending record is missing"
-            )));
-        }
-        reachable.views.insert(id);
+            ))
+        })?;
+        pending_views.push(v_idx);
     }
+
+    let mut tag_views = Vec::new();
     for (tag_name, _, id) in &scan.tags {
-        if !scan.views.contains_key(id) {
-            return Err(Error::CorruptRecovery(format!(
+        let &v_idx = view_index.get(id).ok_or_else(|| {
+            Error::CorruptRecovery(format!(
                 "view {id} referenced by checkpoint tag {tag_name:?} is missing"
-            )));
-        }
-        reachable.views.insert(*id);
+            ))
+        })?;
+        tag_views.push(v_idx);
     }
+
+    let mut pending_content = Vec::new();
     for id in transaction::pending_content_ids(store)? {
-        if !scan.content.contains(&id) {
-            return Err(Error::CorruptRecovery(format!(
+        let &c_idx = content_index.get(&id).ok_or_else(|| {
+            Error::CorruptRecovery(format!(
                 "content {id} referenced by a pending plan is missing"
-            )));
+            ))
+        })?;
+        pending_content.push(c_idx);
+    }
+
+    // Track whether a view is reachable before requiring all its content IDs to exist,
+    // matching the exact previous semantics for unreachable orphan views.
+    let mut seed_live_views = vec![false; view_ids.len()];
+    for &o_idx in &head_chain {
+        let (b, a) = op_views[o_idx];
+        seed_live_views[b] = true;
+        seed_live_views[a] = true;
+    }
+    for &v_idx in &pending_views {
+        seed_live_views[v_idx] = true;
+    }
+    for &v_idx in &tag_views {
+        seed_live_views[v_idx] = true;
+    }
+
+    let mut view_content = Vec::with_capacity(view_ids.len());
+    for (v_idx, &id) in view_ids.iter().enumerate() {
+        let view = &scan.views[&id];
+        let mut refs = Vec::new();
+        let mut raw_ids = Vec::new();
+        if let Some(index) = view.index {
+            raw_ids.push(index);
         }
-        reachable.content.insert(id);
+        raw_ids.extend(view.files.iter().map(|file| file.content));
+        raw_ids.extend(view.conflict_pseudo.iter().map(|(_, content)| *content));
+        raw_ids.extend(view.retained_objects.iter().map(|object| object.content));
+        for cid in raw_ids {
+            if let Some(&c_idx) = content_index.get(&cid) {
+                refs.push(c_idx);
+            } else if seed_live_views[v_idx] {
+                return Err(Error::CorruptRecovery(format!(
+                    "content {cid} referenced by a reachable view is missing"
+                )));
+            }
+        }
+        view_content.push(refs);
     }
-    let views: Vec<ContentId> = reachable.views.iter().copied().collect();
-    for id in views {
-        let view = scan
-            .views
-            .get(&id)
-            .ok_or_else(|| Error::CorruptRecovery(format!("reachable view {id} is missing")))?;
-        collect_view_content(scan, view, &mut reachable)?;
-    }
-    let content_ids: Vec<ContentId> = reachable.content.iter().copied().collect();
-    for id in content_ids {
+
+    let mut recipe_chunks = Vec::with_capacity(content_ids.len());
+    for &id in &content_ids {
         if let Some(recipe) = scan.recipes.get(&id) {
-            for &(chunk_id, _) in &recipe.chunks {
-                reachable.live_chunks.insert(chunk_id);
+            recipe_chunks.push(
+                recipe
+                    .chunks
+                    .iter()
+                    .map(|(chunk_id, _)| chunk_index[chunk_id])
+                    .collect(),
+            );
+        } else {
+            recipe_chunks.push(Vec::new());
+        }
+    }
+
+    let pack_ids: Vec<ContentId> = scan.packs.keys().copied().collect();
+    let mut pack_chunks = Vec::with_capacity(pack_ids.len());
+    for &pid in &pack_ids {
+        pack_chunks.push(
+            scan.packs[&pid]
+                .verified
+                .entries
+                .iter()
+                .map(|entry| chunk_index[&entry.chunk_id])
+                .collect(),
+        );
+    }
+
+    let input = git2_kernel::gc_graph::GcGraphInput {
+        num_ops: op_ids.len(),
+        num_views: view_ids.len(),
+        num_content: content_ids.len(),
+        num_chunks: chunk_ids.len(),
+        head_chain,
+        op_views,
+        pending_views,
+        tag_views,
+        pending_content,
+        view_content,
+        recipe_chunks,
+        pack_chunks,
+    };
+    let plan = git2_kernel::gc_graph::compute_gc_plan(&input)?;
+
+    let mut reachable = Reachable {
+        chain,
+        ..Reachable::default()
+    };
+    for (idx, &live) in plan.live_ops.iter().enumerate() {
+        if live {
+            reachable.operations.insert(op_ids[idx]);
+        }
+    }
+    for (idx, &live) in plan.live_views.iter().enumerate() {
+        if live {
+            let vid = view_ids[idx];
+            reachable.views.insert(vid);
+            for object in &scan.views[&vid].retained_objects {
+                reachable.retained_oids.insert(object.oid);
+                reachable.retained_content.insert(object.content);
             }
         }
     }
-    Ok(reachable)
-}
-
-fn collect_view_content(scan: &Scan, view: &View, reachable: &mut Reachable) -> Result<()> {
-    let mut ids = Vec::new();
-    if let Some(index) = view.index {
-        ids.push(index);
-    }
-    ids.extend(view.files.iter().map(|file| file.content));
-    ids.extend(view.conflict_pseudo.iter().map(|(_, content)| *content));
-    ids.extend(view.retained_objects.iter().map(|object| object.content));
-    for id in ids {
-        if !scan.content.contains(&id) {
-            return Err(Error::CorruptRecovery(format!(
-                "content {id} referenced by a reachable view is missing"
-            )));
+    for (idx, &live) in plan.live_content.iter().enumerate() {
+        if live {
+            reachable.content.insert(content_ids[idx]);
         }
-        reachable.content.insert(id);
     }
-    for object in &view.retained_objects {
-        reachable.retained_oids.insert(object.oid);
-        reachable.retained_content.insert(object.content);
+    for (idx, &live) in plan.live_chunks.iter().enumerate() {
+        if live {
+            reachable.live_chunks.insert(chunk_ids[idx]);
+        }
     }
-    Ok(())
+    for (idx, &status) in plan.pack_status.iter().enumerate() {
+        reachable.pack_status.insert(pack_ids[idx], status);
+    }
+    for &ch_idx in &plan.chunks_to_compact {
+        reachable.chunks_to_compact.insert(chunk_ids[ch_idx]);
+    }
+    Ok(reachable)
 }
 
 fn select_horizon(
@@ -855,37 +1101,36 @@ fn select_horizon(
     scan: &Scan,
     existing: Option<ContentId>,
 ) -> Result<Option<ContentId>> {
-    let selected = if let Some(count) = options.keep_last {
-        let index = count.min(chain.len()).saturating_sub(1);
-        chain.get(index).copied()
-    } else if let Some(days) = options.keep_days {
+    let mut timestamps = Vec::with_capacity(chain.len());
+    for id in chain {
+        let operation = scan.operations.get(id).ok_or_else(|| {
+            Error::CorruptRecovery(format!("operation {id} on the current chain is missing"))
+        })?;
+        timestamps.push(operation.timestamp_seconds);
+    }
+    let threshold = options.keep_days.map(|days| {
         let window = days.saturating_mul(SECONDS_PER_DAY);
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |duration| duration.as_secs());
-        let threshold = i64::try_from(now.saturating_sub(window)).unwrap_or(i64::MAX);
-        let mut selected = chain.first().copied();
-        for (index, id) in chain.iter().enumerate() {
-            let operation = scan.operations.get(id).ok_or_else(|| {
-                Error::CorruptRecovery(format!("operation {id} on the current chain is missing"))
-            })?;
-            if index > 0 && operation.timestamp_seconds < threshold {
-                break;
-            }
-            selected = Some(*id);
-        }
-        selected
-    } else {
-        existing
+        i64::try_from(now.saturating_sub(window)).unwrap_or(i64::MAX)
+    });
+    let existing_index = match existing {
+        Some(id) => Some(chain.iter().position(|c| *c == id).ok_or_else(|| {
+            Error::CorruptRecovery(format!(
+                "requested horizon {id} is not on the current operation chain"
+            ))
+        })?),
+        None => None,
     };
-    if let Some(id) = selected
-        && !chain.contains(&id)
-    {
-        return Err(Error::CorruptRecovery(format!(
-            "requested horizon {id} is not on the current operation chain"
-        )));
-    }
-    Ok(selected)
+    let selected_idx = git2_kernel::gc_graph::select_horizon_index(
+        chain.len(),
+        &timestamps,
+        options.keep_last,
+        threshold,
+        existing_index,
+    )?;
+    Ok(selected_idx.and_then(|idx| chain.get(idx).copied()))
 }
 
 #[allow(clippy::too_many_lines)]

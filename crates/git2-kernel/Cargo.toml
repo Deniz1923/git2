@@ -1,0 +1,20 @@
+[package]
+name = "git2-kernel"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Pure, syscall-free, formally verified safety kernel for git2."
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(kani)'] }
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

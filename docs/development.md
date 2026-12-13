@@ -144,6 +144,7 @@ git --version
 │   ├── compare-git.sh
 │   ├── demo.sh
 │   ├── package-release.sh
+│   ├── verify-kernel.sh
 │   └── verify-tla.sh
 └── spec/
     └── tla/
@@ -243,11 +244,12 @@ cargo run -p git2-cli -- --help
 cargo run -p git2-cli -- status -z
 ```
 
-Demo, TLA+ formal checks, deterministic codec fuzz smoke tests, and local release packaging:
+Demo, TLA+ formal checks, Verus & Kani kernel verification, deterministic codec fuzz smoke tests, and local release packaging:
 
 ```sh
 bash scripts/demo.sh
 TLA2TOOLS_JAR=/tmp/tla2tools.jar bash scripts/verify-tla.sh
+bash scripts/verify-kernel.sh
 cargo test -p git2-core --test integration codec_fuzz_smoke -- --nocapture
 bash scripts/package-release.sh
 ```
@@ -449,7 +451,7 @@ Environment-dependent tests:
 6. `cargo build --release --workspace`;
 7. `GIT2_BIN="$PWD/target/release/git2" bash scripts/demo.sh`.
 
-A parallel `tla` job downloads pinned `tla2tools.jar` `v1.7.4` (verified against its SHA-256 checksum inside `scripts/verify-tla.sh`) and runs TLC across all 9 protocol specifications (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`, `ReftableStack`, `SparseTreeRetention`, `ShallowRetention`, `SidecarMigrate`, `PackedCasGc`) plus runtime trace validation (`PendingTransactionTrace`). A parallel `fuzz-smoke` job runs `codec_fuzz_smoke`, and `audit` runs `rustsec/audit-check@v2` against `Cargo.lock` to flag RustSec security advisories automatically.
+A parallel `tla` job downloads pinned `tla2tools.jar` `v1.7.4` (verified against its SHA-256 checksum inside `scripts/verify-tla.sh`) and runs TLC across all 10 protocol specifications (`PendingTransaction`, `DelegatedHistory`, `GcHorizon`, `LockConcurrency`, `ReftableStack`, `SparseTreeRetention`, `ShallowRetention`, `SidecarMigrate`, `PackedCasGc`, `NativeMergeSequencer`) plus all 6 end-to-end runtime trace validators (`PendingTransactionTrace`, `GcHorizonTrace`, `SidecarMigrateTrace`, `PackedCasGcTrace`, `ReftableStackTrace`, `NativeMergeSequencerTrace`). A dedicated [Verify Kernel workflow](../.github/workflows/verify-kernel.yml) runs pinned Verus (`0.2026.12.06.d8ac11a`, Rust `1.100.1`) and pinned Kani (`0.68.0`) directly against `crates/git2-kernel` via `scripts/verify-kernel.sh` without pinning back the main workspace Rust toolchain. A parallel `fuzz-smoke` job runs `codec_fuzz_smoke`, and `audit` runs `rustsec/audit-check@v2` against `Cargo.lock` to flag RustSec security advisories automatically.
 
 The [Codec fuzzing workflow](../.github/workflows/fuzz.yml) runs daily and on manual dispatch. It uses nightly Rust and a pinned `cargo-fuzz` version to build and run each target for 30 seconds, with a five-second timeout per input.
 

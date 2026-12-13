@@ -1249,6 +1249,14 @@ fn run_rebase_loop(repo: &LocalRepository) -> Result<DelegatedExit> {
                 }
             }
         }
+        let rem_steps = remaining.len();
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+            event: "step_clean",
+            state: "Running",
+            conflict: false,
+            refs_published: false,
+            steps_remaining: rem_steps,
+        });
     }
 }
 

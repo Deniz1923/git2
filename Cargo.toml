@@ -1,12 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/git2-kernel",
     "crates/git2-core",
     "crates/git2-cli",
 ]
 exclude = ["fuzz"]
 
 [workspace.dependencies]
+git2-kernel = { path = "crates/git2-kernel" }
 git2-core = { path = "crates/git2-core" }
 anyhow = "1.0.102"
 bstr = "1.12.1"

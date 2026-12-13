@@ -42,10 +42,8 @@ pub use self::codec::{
 };
 use self::codec::{DIGEST_HEX_LEN, POLICY_MAGIC, parse_policy, policy_record, verify_id};
 pub(crate) use self::codec::{
-    DIGEST_LEN, MAX_CAS_BYTES, MAX_FIELD_BYTES, MAX_OPERATION_BYTES, MAX_VIEW_BYTES, add_sizes,
-    check_count, check_view_size_for_conflict, check_view_size_for_shallow, checked_field,
-    read_bytes, read_content_id, read_count, read_fixed, read_fixed_bytes, read_u64, take_byte,
-    take_exact, validate_conflict_pseudo_path, write_bytes, write_count,
+    DIGEST_LEN, MAX_CAS_BYTES, MAX_FIELD_BYTES, MAX_OPERATION_BYTES, MAX_VIEW_BYTES,
+    check_view_size_for_conflict, check_view_size_for_shallow, validate_conflict_pseudo_path,
 };
 use self::disk::Directory;
 use self::pack::{
@@ -78,32 +76,7 @@ pub const MAX_TAG_NAME_BYTES: usize = 128;
 ///
 /// Returns [`Error::UnsupportedRepository`] if the tag name violates any rule.
 pub fn validate_tag_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.len() > MAX_TAG_NAME_BYTES {
-        return Err(Error::UnsupportedRepository(format!(
-            "checkpoint tag name must be between 1 and {MAX_TAG_NAME_BYTES} bytes"
-        )));
-    }
-    if name == "." || name == ".." || name.starts_with('-') || name.starts_with("tmp_git2_") {
-        return Err(Error::UnsupportedRepository(format!(
-            "invalid checkpoint tag name {name:?}"
-        )));
-    }
-    if !name
-        .bytes()
-        .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
-    {
-        return Err(Error::UnsupportedRepository(format!(
-            "checkpoint tag name {name:?} may only use ASCII [A-Za-z0-9._-]"
-        )));
-    }
-    if (MIN_PREFIX_HEX_LEN..=DIGEST_HEX_LEN).contains(&name.len())
-        && name.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(Error::UnsupportedRepository(format!(
-            "checkpoint tag name {name:?} collides with hexadecimal view ID syntax"
-        )));
-    }
-    Ok(())
+    Ok(git2_kernel::path_guard::validate_tag_name(name)?)
 }
 
 /// The private recovery database rooted at `.git/git2`.

@@ -829,6 +829,11 @@ fn append_locked(
     compact: bool,
 ) -> Result<u64> {
     let names = read_table_list(dir)?;
+    let initial_tables = names.len();
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::ReftableStep {
+        event: "begin",
+        table_count: initial_tables,
+    });
     if !expected.is_empty() {
         let common_dir = dir
             .parent()
@@ -921,6 +926,10 @@ fn append_locked(
             return Err(error);
         }
     };
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::ReftableStep {
+        event: "write_table",
+        table_count: initial_tables,
+    });
 
     let mut list = Vec::new();
     for name in &names {
@@ -939,12 +948,21 @@ fn append_locked(
 
     fs::rename(lock_path, dir.join("tables.list"))?;
     sync_dir(dir)?;
+    let new_tables = initial_tables + 1;
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::ReftableStep {
+        event: "rename_list",
+        table_count: new_tables,
+    });
     // Auto-compaction is best effort: it changes no logical value, so a lock conflict or an
     // I/O error must never fail the command that just appended a table. The plain
     // `append_updates` helper writes exactly one table so callers can inspect it.
     if compact {
         let _ = compact_dir_with_hook(dir, &mut |_| Ok(()));
     }
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::ReftableStep {
+        event: "finish",
+        table_count: new_tables,
+    });
     Ok(update_index)
 }
 
@@ -1085,7 +1103,18 @@ fn compact_locked(
             return Err(error);
         }
     };
-    hook(CompactionFailpoint::AfterTablePublish)?;
+    let before_compact_count = names.len();
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::ReftableStep {
+        event: "compact_table_published",
+        table_count: before_compact_count,
+    });
+    if let Err(err) = hook(CompactionFailpoint::AfterTablePublish) {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::ReftableStep {
+            event: "compact_crash",
+            table_count: before_compact_count,
+        });
+        return Err(err);
+    }
 
     let mut list = Vec::new();
     for name in &names[..start] {
@@ -1102,6 +1131,11 @@ fn compact_locked(
 
     fs::rename(lock_path, dir.join("tables.list"))?;
     sync_dir(dir)?;
+    let after_compact_count = start + 1;
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::ReftableStep {
+        event: "compact_done",
+        table_count: after_compact_count,
+    });
     // The replaced files are no longer listed. Deleting them is best effort and may race a
     // reader that opened the old list; such readers retry from `tables.list`.
     for name in &names[start..] {

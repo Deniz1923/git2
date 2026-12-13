@@ -429,18 +429,18 @@ After the full native local engine settles, lock in deductive code-level proofs 
 
 ### Milestone 34 — Verified `git2-kernel` (`Verus` & `Kani`) & Full TLA+ Trace Validation
 
-**Status: Future**
+**Status: Delivered**
 
-- **Deliverables:**
-  - Extract pure, syscall-free, `gix`-free safety logic into a small isolated subcrate (`git2-kernel`, honoring ADR [D005](decisions.md#d005--two-crates-until-a-real-boundary-appears)'s security/verification boundary rule) called directly by `git2-core`:
-    - transaction state-machine transitions and recovery reconciliation logic (including native merge/conflict states);
-    - GC reachability graph and horizon cutoff invariants;
-    - repository-relative path and pathspec safety validator (proving impossibility of `..`, `.`, absolute, empty-component, or `.git` path escapes);
-    - binary codec bounds checks and encode/decode round-trip properties (`View`, `Operation`, `Policy`, `PendingRecord`, `MutationPlan`, packed CAS headers).
-  - Deductive **Verus** proofs for core invariants and **Kani** bounded model-checking harnesses for panic-freedom, overflow-freedom, and codec parsing safety, run in a dedicated pinned-toolchain CI job so the main workspace remains free to track modern Rust.
-  - Complete end-to-end **TLA+ trace validation** across the finished native journal, GC/horizon, packed sidecar, and merge/rebase failpoint suites.
-- **Exit criteria:**
-  - Every `git2-kernel` Verus proof, Kani harness, TLC model check, and trace-validation suite passes cleanly in CI, and `git2-core` delegates all covered safety checks directly to `git2-kernel` with zero duplicated logic.
+- **Delivered:**
+  - Extracted the pure, syscall-free, `gix`-free, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, zero-dependency `crates/git2-kernel` crate (honoring ADR [D005](decisions.md#d005--two-crates-until-a-real-boundary-appears) and recorded in ADR [D055](decisions.md#d055--isolated-verified-git2-kernel-subcrate-verus--kani-and-full-6-protocol-tla-trace-validation-honoring-d005-m34)), called directly by `git2-core` with zero duplicated logic:
+    - `journal_fsm`: 4-phase pending-transaction state machine, crash-recovery/rollback reconciliation (`transition_phase`, `decide_recovery`, `decide_rollback`, `reconcile_journal_snapshot`), and native merge/rebase sequencer transitions (`initial_sequencer_snapshot`, `sequencer_step`);
+    - `gc_graph`: GC horizon selection (`select_horizon_index`), transitive reachability, and Format 5 pack liveness classification (`compute_gc_plan`);
+    - `path_guard`: repository-relative path, checkpoint tag, conflict pseudo-file, pack filename, and sidecar archive path validators (`is_unsafe_component`, `checked_split`, `validate_tag_bytes`, `validate_conflict_pseudo_path`, `is_pack_filename_bytes`, `validate_archive_entry_path_bytes`);
+    - `codecs`: bounded binary framing (`add_sizes`, `checked_field`, `check_count`) and canonical binary codecs for `Policy`, `Operation` (v1/v2), `View` (v2–v6), `PendingRecord` (v1/v2), `PseudoState`, `DelegatedRecord` (v6), `MutationPlan` (tags 1–15), `ChunkRecipe`, and packed CAS headers/index bodies.
+  - Deductive **Verus** proofs (`78 verified, 0 errors`, pinned Verus `0.2026.12.06.d8ac11a`) and **Kani** bounded model-checking harnesses (pinned Kani `0.68.0`) verifying the exact production functions compiled into `git2-core`, automated via `scripts/verify-kernel.sh` and dedicated `.github/workflows/verify-kernel.yml` CI jobs without pinning back main workspace Rust (`1.98.0`).
+  - Full end-to-end **TLA+ runtime trace validation** across all 6 protocols (`PendingTransactionTrace`, `GcHorizonTrace`, `SidecarMigrateTrace`, `PackedCasGcTrace`, `ReftableStackTrace`, `NativeMergeSequencerTrace`) exported from real failpoint/recovery runs in `protocol_traces.rs` and checked by TLC via `scripts/verify-tla.sh`.
+- **Exit criteria met:**
+  - Every `git2-kernel` Verus proof, Kani harness, TLC model check (10 specs), and runtime trace validator (6 trace specs) passes cleanly, and `git2-core` delegates all covered safety checks and codecs directly to `git2-kernel` with zero duplicated logic.
 
 ---
 

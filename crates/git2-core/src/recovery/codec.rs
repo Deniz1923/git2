@@ -13,24 +13,14 @@ use sha2::{Digest as _, Sha256};
 use crate::object::{GitOid, ObjectFormat};
 use crate::{Error, Result};
 
-/// The operation record header, unchanged from format 1.
-pub(super) const OPERATION_MAGIC: &[u8] = b"git2-operation\0\x01";
-/// The versioned operation record header carrying an optional label message.
-pub(super) const OPERATION_MAGIC_V2: &[u8] = b"git2-operation\0\x02";
-/// Maximum byte length of an explicit operation label message.
-pub const MAX_OPERATION_MESSAGE_BYTES: usize = 64 * 1024;
-/// The view record header introduced with format 2 (SHA-1 repositories).
-pub(super) const VIEW_MAGIC: &[u8] = b"git2-view\0\x02";
-/// The versioned view header for SHA-256 repositories: a format byte follows.
-pub(super) const VIEW_MAGIC_V3: &[u8] = b"git2-view\0\x03";
-/// The versioned view header that also records which reference backend the view came from.
-pub(super) const VIEW_MAGIC_V4: &[u8] = b"git2-view\0\x04";
-/// The versioned view header that records shallow boundary graft OIDs.
-pub(super) const VIEW_MAGIC_V5: &[u8] = b"git2-view\0\x05";
-/// The versioned view header that records multi-stage conflict pseudo-files (and optional shallow OIDs).
-pub(super) const VIEW_MAGIC_V6: &[u8] = b"git2-view\0\x06";
-/// Smallest possible encoded conflict pseudo-file entry: empty path plus digest.
-const CONFLICT_PSEUDO_ENTRY_BYTES: usize = size_of::<u64>() + DIGEST_LEN;
+#[cfg(test)]
+pub(super) use git2_kernel::codecs::SHA1_OID_LEN;
+#[cfg(test)]
+pub(super) use git2_kernel::codecs::framing::MAX_RECORDS;
+pub use git2_kernel::codecs::recovery::MAX_OPERATION_MESSAGE_BYTES;
+pub(super) use git2_kernel::codecs::recovery::POLICY_MAGIC;
+#[cfg(test)]
+pub(super) use git2_kernel::codecs::recovery::{OPERATION_MAGIC, VIEW_MAGIC};
 
 /// The on-disk reference backend a repository uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,49 +31,23 @@ pub enum RefStorage {
     Reftable,
 }
 
-impl RefStorage {
-    pub(super) const fn code(self) -> u8 {
-        match self {
-            Self::Files => 0,
-            Self::Reftable => 1,
-        }
-    }
-
-    pub(super) fn from_code(code: u8) -> Result<Self> {
-        match code {
-            0 => Ok(Self::Files),
-            1 => Ok(Self::Reftable),
-            other => Err(Error::CorruptRecovery(format!(
-                "invalid view reference-storage code {other}"
-            ))),
-        }
-    }
-}
-/// The versioned capture-policy record header.
-pub(super) const POLICY_MAGIC: &[u8] = b"git2-policy\0\x01";
-pub(crate) const DIGEST_LEN: usize = 32;
+pub(crate) const DIGEST_LEN: usize = git2_kernel::codecs::DIGEST_LEN;
 pub(super) const DIGEST_HEX_LEN: usize = DIGEST_LEN * 2;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 /// Shortest abbreviated recovery ID accepted by prefix resolution.
-pub const MIN_PREFIX_HEX_LEN: usize = 8;
+pub const MIN_PREFIX_HEX_LEN: usize = git2_kernel::path_guard::MIN_PREFIX_HEX_LEN;
 /// Length used when abbreviating IDs for human-readable output.
 pub const SHORT_PREFIX_HEX_LEN: usize = 12;
-pub(super) const SHA1_OID_LEN: usize = 20;
-/// Safety cap on any declared record count.
-pub(super) const MAX_RECORDS: usize = 10_000_000;
 /// Largest single byte field inside a view record.
-pub(crate) const MAX_FIELD_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_FIELD_BYTES: usize = git2_kernel::codecs::framing::MAX_FIELD_BYTES;
 /// Largest whole view record.
-pub(crate) const MAX_VIEW_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_VIEW_BYTES: usize = git2_kernel::codecs::framing::MAX_VIEW_BYTES;
 /// Largest whole operation record; control records use the same limit.
-pub(crate) const MAX_OPERATION_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_OPERATION_BYTES: usize = git2_kernel::codecs::framing::MAX_OPERATION_BYTES;
 /// Largest single content-addressed payload.
-pub(crate) const MAX_CAS_BYTES: usize = 1024 * 1024 * 1024;
-/// Smallest possible encoded reference entry: two empty length prefixes.
-const REFERENCE_ENTRY_BYTES: usize = size_of::<u64>() * 2;
-/// Smallest possible encoded file entry: empty path, kind byte, digest.
-const FILE_ENTRY_BYTES: usize = size_of::<u64>() + 1 + DIGEST_LEN;
+pub(crate) const MAX_CAS_BYTES: usize = git2_kernel::codecs::framing::MAX_CAS_BYTES;
 /// One encoded retained-object map entry: raw object id plus raw content id.
+#[cfg(test)]
 pub(super) const RETAINED_OBJECT_BYTES: usize = SHA1_OID_LEN + DIGEST_LEN;
 
 /// A SHA-256 identifier for bytes held by the recovery store.
@@ -290,27 +254,6 @@ pub enum FileKind {
     Symlink,
 }
 
-impl FileKind {
-    pub(crate) const fn code(self) -> u8 {
-        match self {
-            Self::Regular => 1,
-            Self::Executable => 2,
-            Self::Symlink => 3,
-        }
-    }
-
-    pub(crate) fn from_code(code: u8) -> Result<Self> {
-        match code {
-            1 => Ok(Self::Regular),
-            2 => Ok(Self::Executable),
-            3 => Ok(Self::Symlink),
-            _ => Err(Error::CorruptRecovery(format!(
-                "unknown captured file kind {code}"
-            ))),
-        }
-    }
-}
-
 /// A working-copy entry in a recovery view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRecord {
@@ -365,100 +308,64 @@ pub struct View {
 ///
 /// Returns [`Error::CorruptRecovery`] if `path` escapes `.git/` or is outside the allowlist.
 pub(crate) fn validate_conflict_pseudo_path(path: &[u8]) -> Result<()> {
-    if path.is_empty()
-        || path.starts_with(b"/")
-        || path.ends_with(b"/")
-        || path.ends_with(b".lock")
-        || path.contains(&0)
-    {
-        return Err(Error::CorruptRecovery(format!(
-            "invalid conflict pseudo-file path {:?}",
-            BString::from(path)
-        )));
-    }
-    let parts: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
-    for &part in &parts {
-        if part.is_empty() || part == b"." || part == b".." || part.eq_ignore_ascii_case(b".git") {
-            return Err(Error::CorruptRecovery(format!(
-                "unsafe conflict pseudo-file path {:?}",
-                BString::from(path)
-            )));
-        }
-    }
-    let allowed = match parts.as_slice() {
-        [single] => matches!(
-            *single,
-            b"MERGE_HEAD"
-                | b"MERGE_MSG"
-                | b"MERGE_MODE"
-                | b"AUTO_MERGE"
-                | b"SQUASH_MSG"
-                | b"CHERRY_PICK_HEAD"
-                | b"REVERT_HEAD"
-        ),
-        [dir, ..] => *dir == b"rebase-apply" || *dir == b"rebase-merge" || *dir == b"sequencer",
-        [] => false,
-    };
-    if !allowed {
-        return Err(Error::CorruptRecovery(format!(
-            "conflict pseudo-file path {:?} is outside allowlist",
-            BString::from(path)
-        )));
-    }
-    Ok(())
+    Ok(git2_kernel::path_guard::validate_conflict_pseudo_path(
+        path,
+    )?)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ViewHeaderKind {
-    Legacy,
-    Shallow,
-    Conflict,
+fn to_kernel_format(format: ObjectFormat) -> git2_kernel::codecs::KernelObjectFormat {
+    match format {
+        ObjectFormat::Sha1 => git2_kernel::codecs::KernelObjectFormat::Sha1,
+        ObjectFormat::Sha256 => git2_kernel::codecs::KernelObjectFormat::Sha256,
+    }
 }
 
-/// Read a view header and return its object format, reference storage, header kind,
-/// and remaining body bytes.
-fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, RefStorage, ViewHeaderKind, &[u8])> {
-    let mut input = bytes;
-    let magic = take_exact(&mut input, 11)
-        .ok_or_else(|| Error::CorruptRecovery("view header is truncated".to_owned()))?;
-    if magic == VIEW_MAGIC {
-        return Ok((
-            ObjectFormat::Sha1,
-            RefStorage::Files,
-            ViewHeaderKind::Legacy,
-            input,
-        ));
+fn from_kernel_format(format: git2_kernel::codecs::KernelObjectFormat) -> ObjectFormat {
+    match format {
+        git2_kernel::codecs::KernelObjectFormat::Sha1 => ObjectFormat::Sha1,
+        git2_kernel::codecs::KernelObjectFormat::Sha256 => ObjectFormat::Sha256,
     }
-    if magic == VIEW_MAGIC_V4 {
-        let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
-        let storage = RefStorage::from_code(take_byte(&mut input)?)?;
-        if storage != RefStorage::Reftable {
-            return Err(Error::CorruptRecovery(
-                "non-canonical view header: files-backed views use versions 2 and 3".to_owned(),
-            ));
-        }
-        return Ok((format, storage, ViewHeaderKind::Legacy, input));
+}
+
+fn to_kernel_ref_storage(storage: RefStorage) -> git2_kernel::codecs::KernelRefStorage {
+    match storage {
+        RefStorage::Files => git2_kernel::codecs::KernelRefStorage::Files,
+        RefStorage::Reftable => git2_kernel::codecs::KernelRefStorage::Reftable,
     }
-    if magic == VIEW_MAGIC_V5 {
-        let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
-        let storage = RefStorage::from_code(take_byte(&mut input)?)?;
-        return Ok((format, storage, ViewHeaderKind::Shallow, input));
+}
+
+fn from_kernel_ref_storage(storage: git2_kernel::codecs::KernelRefStorage) -> RefStorage {
+    match storage {
+        git2_kernel::codecs::KernelRefStorage::Files => RefStorage::Files,
+        git2_kernel::codecs::KernelRefStorage::Reftable => RefStorage::Reftable,
     }
-    if magic == VIEW_MAGIC_V6 {
-        let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
-        let storage = RefStorage::from_code(take_byte(&mut input)?)?;
-        return Ok((format, storage, ViewHeaderKind::Conflict, input));
+}
+
+fn to_kernel_file_kind(kind: FileKind) -> git2_kernel::codecs::KernelFileKind {
+    match kind {
+        FileKind::Regular => git2_kernel::codecs::KernelFileKind::Regular,
+        FileKind::Executable => git2_kernel::codecs::KernelFileKind::Executable,
+        FileKind::Symlink => git2_kernel::codecs::KernelFileKind::Symlink,
     }
-    if magic != VIEW_MAGIC_V3 {
-        return Err(Error::CorruptRecovery("invalid view header".to_owned()));
+}
+
+fn from_kernel_file_kind(kind: git2_kernel::codecs::KernelFileKind) -> FileKind {
+    match kind {
+        git2_kernel::codecs::KernelFileKind::Regular => FileKind::Regular,
+        git2_kernel::codecs::KernelFileKind::Executable => FileKind::Executable,
+        git2_kernel::codecs::KernelFileKind::Symlink => FileKind::Symlink,
     }
-    let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
-    if format != ObjectFormat::Sha256 {
-        return Err(Error::CorruptRecovery(format!(
-            "view header declares {format} with an incompatible record version"
-        )));
-    }
-    Ok((format, RefStorage::Files, ViewHeaderKind::Legacy, input))
+}
+
+fn to_kernel_oid(oid: GitOid) -> Result<git2_kernel::codecs::KernelOid> {
+    Ok(git2_kernel::codecs::KernelOid::from_raw(
+        oid.as_slice(),
+        to_kernel_format(oid.format()),
+    )?)
+}
+
+fn from_kernel_oid(oid: git2_kernel::codecs::KernelOid) -> Result<GitOid> {
+    GitOid::from_raw(oid.as_slice(), from_kernel_format(oid.format))
 }
 
 impl View {
@@ -468,11 +375,7 @@ impl View {
         !self.conflict_pseudo.is_empty()
     }
 
-    /// Encode this view in its versioned binary format.
-    ///
-    /// The exact encoded size is preflighted with checked arithmetic before any
-    /// allocation, so a view beyond the record, field, or map-ordering bounds is
-    /// refused without touching storage.
+    /// Encode this view in its versioned binary format via `git2-kernel`.
     ///
     /// # Errors
     ///
@@ -480,101 +383,92 @@ impl View {
     /// encoded-size bounds, or if the shallow, conflict-pseudo, or retained-object lists
     /// are not strictly sorted.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let size = self.encoded_size()?;
-        let mut output = Vec::with_capacity(size);
-        if !self.conflict_pseudo.is_empty() {
-            output.extend_from_slice(VIEW_MAGIC_V6);
-            output.push(self.object_format.code());
-            output.push(self.ref_storage.code());
-            write_count(&mut output, self.shallow_oids.len());
-            for oid in &self.shallow_oids {
-                if oid.format() != self.object_format {
-                    return Err(Error::CorruptRecovery(format!(
-                        "shallow object id {oid} format differs from view format {}",
-                        self.object_format
-                    )));
-                }
-                output.extend_from_slice(oid.as_slice());
-            }
-            write_count(&mut output, self.conflict_pseudo.len());
-            for (path, content) in &self.conflict_pseudo {
-                write_bytes(&mut output, path.as_ref());
-                output.extend_from_slice(&content.0);
-            }
-        } else if self.shallow_oids.is_empty() {
-            match (self.ref_storage, self.object_format) {
-                (RefStorage::Files, ObjectFormat::Sha1) => output.extend_from_slice(VIEW_MAGIC),
-                (RefStorage::Files, ObjectFormat::Sha256) => {
-                    output.extend_from_slice(VIEW_MAGIC_V3);
-                    output.push(self.object_format.code());
-                }
-                (RefStorage::Reftable, format) => {
-                    output.extend_from_slice(VIEW_MAGIC_V4);
-                    output.push(format.code());
-                    output.push(self.ref_storage.code());
-                }
-            }
-        } else {
-            output.extend_from_slice(VIEW_MAGIC_V5);
-            output.push(self.object_format.code());
-            output.push(self.ref_storage.code());
-            write_count(&mut output, self.shallow_oids.len());
-            for oid in &self.shallow_oids {
-                if oid.format() != self.object_format {
-                    return Err(Error::CorruptRecovery(format!(
-                        "shallow object id {oid} format differs from view format {}",
-                        self.object_format
-                    )));
-                }
-                output.extend_from_slice(oid.as_slice());
-            }
+        let mut shallow_oids = Vec::with_capacity(self.shallow_oids.len());
+        for &oid in &self.shallow_oids {
+            shallow_oids.push(to_kernel_oid(oid)?);
         }
-        write_bytes(&mut output, self.head.as_ref());
-        write_count(&mut output, self.refs.len());
-        for (name, value) in &self.refs {
-            write_bytes(&mut output, name.as_ref());
-            write_bytes(&mut output, value.as_ref());
+        let mut retained_objects = Vec::with_capacity(self.retained_objects.len());
+        for r in &self.retained_objects {
+            retained_objects.push(git2_kernel::codecs::recovery::KernelRetainedObject {
+                oid: to_kernel_oid(r.oid)?,
+                content: r.content.0,
+            });
         }
-        match self.index {
-            Some(id) => {
-                output.push(1);
-                output.extend_from_slice(&id.0);
-            }
-            None => output.push(0),
-        }
-        write_count(&mut output, self.files.len());
-        for file in &self.files {
-            write_bytes(&mut output, file.path.as_ref());
-            output.push(file.kind.code());
-            output.extend_from_slice(&file.content.0);
-        }
-        write_count(&mut output, self.retained_objects.len());
-        for retained in &self.retained_objects {
-            output.extend_from_slice(retained.oid.as_slice());
-            output.extend_from_slice(&retained.content.0);
-        }
-        debug_assert_eq!(output.len(), size);
-        Ok(output)
+        let kv = git2_kernel::codecs::recovery::KernelView {
+            head: self.head.as_slice().to_vec(),
+            refs: self
+                .refs
+                .iter()
+                .map(|(n, v)| (n.as_slice().to_vec(), v.as_slice().to_vec()))
+                .collect(),
+            index: self.index.map(|id| id.0),
+            files: self
+                .files
+                .iter()
+                .map(|f| git2_kernel::codecs::recovery::KernelFileRecord {
+                    path: f.path.as_slice().to_vec(),
+                    kind: to_kernel_file_kind(f.kind),
+                    content: f.content.0,
+                })
+                .collect(),
+            retained_objects,
+            object_format: to_kernel_format(self.object_format),
+            ref_storage: to_kernel_ref_storage(self.ref_storage),
+            shallow_oids,
+            conflict_pseudo: self
+                .conflict_pseudo
+                .iter()
+                .map(|(p, c)| (p.as_slice().to_vec(), c.0))
+                .collect(),
+        };
+        Ok(kv.encode()?)
     }
 
-    /// Decode and validate a v2 binary view.
-    ///
-    /// Decoding refuses records beyond the whole-view limit, unknown variants,
-    /// truncated fields, counts whose minimum encoding cannot fit in the remaining
-    /// bytes, retained-object maps that do not strictly increase, and trailing bytes.
+    /// Decode and validate a v2–v6 binary view via `git2-kernel`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::CorruptRecovery`] if the record is oversized, truncated, or malformed.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_VIEW_BYTES {
-            return Err(Error::CorruptRecovery(format!(
-                "view record of {} bytes exceeds the {MAX_VIEW_BYTES} byte limit",
-                bytes.len()
-            )));
+        let kv = git2_kernel::codecs::recovery::KernelView::decode(bytes)?;
+        let mut shallow_oids = Vec::with_capacity(kv.shallow_oids.len());
+        for oid in kv.shallow_oids {
+            shallow_oids.push(from_kernel_oid(oid)?);
         }
-        let (format, storage, header_kind, mut input) = read_view_header(bytes)?;
-        Self::decode_body(&mut input, format, storage, header_kind)
+        let mut retained_objects = Vec::with_capacity(kv.retained_objects.len());
+        for r in kv.retained_objects {
+            retained_objects.push(RetainedObject {
+                oid: from_kernel_oid(r.oid)?,
+                content: ContentId(r.content),
+            });
+        }
+        Ok(Self {
+            head: BString::from(kv.head),
+            refs: kv
+                .refs
+                .into_iter()
+                .map(|(n, v)| (BString::from(n), BString::from(v)))
+                .collect(),
+            index: kv.index.map(ContentId),
+            files: kv
+                .files
+                .into_iter()
+                .map(|f| FileRecord {
+                    path: BString::from(f.path),
+                    kind: from_kernel_file_kind(f.kind),
+                    content: ContentId(f.content),
+                })
+                .collect(),
+            retained_objects,
+            object_format: from_kernel_format(kv.object_format),
+            ref_storage: from_kernel_ref_storage(kv.ref_storage),
+            shallow_oids,
+            conflict_pseudo: kv
+                .conflict_pseudo
+                .into_iter()
+                .map(|(p, c)| (BString::from(p), ContentId(c)))
+                .collect(),
+        })
     }
 
     /// Decode a view and refuse a record whose object format differs from `expected`.
@@ -583,7 +477,8 @@ impl View {
     ///
     /// Returns [`Error::CorruptRecovery`] for malformed records or a cross-format mismatch.
     pub fn decode_for(bytes: &[u8], expected: ObjectFormat) -> Result<Self> {
-        let (format, _, _, _) = read_view_header(bytes)?;
+        let (kformat, _, _, _) = git2_kernel::codecs::recovery::read_view_header(bytes)?;
+        let format = from_kernel_format(kformat);
         if format != expected {
             return Err(Error::CorruptRecovery(format!(
                 "view uses the {format} object format but the repository uses {expected}"
@@ -591,205 +486,6 @@ impl View {
         }
         Self::decode(bytes)
     }
-
-    fn decode_body(
-        input: &mut &[u8],
-        format: ObjectFormat,
-        ref_storage: RefStorage,
-        header_kind: ViewHeaderKind,
-    ) -> Result<Self> {
-        let (shallow_oids, conflict_pseudo) = match header_kind {
-            ViewHeaderKind::Legacy => (Vec::new(), Vec::new()),
-            ViewHeaderKind::Shallow => (decode_shallow_oids(input, format, false)?, Vec::new()),
-            ViewHeaderKind::Conflict => (
-                decode_shallow_oids(input, format, true)?,
-                decode_conflict_pseudo(input)?,
-            ),
-        };
-        let head = read_bytes(input)?;
-        let reference_count = read_count(input)?;
-        check_count(
-            reference_count,
-            REFERENCE_ENTRY_BYTES,
-            input.len(),
-            "reference",
-        )?;
-        let mut refs = Vec::with_capacity(reference_count);
-        for _ in 0..reference_count {
-            refs.push((read_bytes(input)?, read_bytes(input)?));
-        }
-        let index = match take_byte(input)? {
-            0 => None,
-            1 => Some(read_content_id(input, "index digest")?),
-            marker => {
-                return Err(Error::CorruptRecovery(format!(
-                    "invalid index marker {marker}"
-                )));
-            }
-        };
-        let file_count = read_count(input)?;
-        check_count(file_count, FILE_ENTRY_BYTES, input.len(), "file")?;
-        let mut files = Vec::with_capacity(file_count);
-        for _ in 0..file_count {
-            let path = read_bytes(input)?;
-            let kind = FileKind::from_code(take_byte(input)?)?;
-            let content = read_content_id(input, "file digest")?;
-            files.push(FileRecord {
-                path,
-                kind,
-                content,
-            });
-        }
-        let retained_count = read_count(input)?;
-        check_count(
-            retained_count,
-            RETAINED_OBJECT_BYTES + (format.raw_len() - SHA1_OID_LEN),
-            input.len(),
-            "retained object",
-        )?;
-        let mut retained_objects = Vec::with_capacity(retained_count);
-        let mut previous: Option<GitOid> = None;
-        for _ in 0..retained_count {
-            let retained_len = format.raw_len();
-            let oid = GitOid::from_raw(
-                read_fixed_bytes(input, retained_len, "retained object id")?,
-                format,
-            )?;
-            if previous.is_some_and(|value| value >= oid) {
-                return Err(Error::CorruptRecovery(
-                    "the retained-object map must strictly increase by object id".to_owned(),
-                ));
-            }
-            previous = Some(oid);
-            let content = read_content_id(input, "retained content")?;
-            retained_objects.push(RetainedObject { oid, content });
-        }
-        if !input.is_empty() {
-            return Err(Error::CorruptRecovery("view has trailing bytes".to_owned()));
-        }
-        Ok(Self {
-            head,
-            refs,
-            index,
-            files,
-            retained_objects,
-            object_format: format,
-            ref_storage,
-            shallow_oids,
-            conflict_pseudo,
-        })
-    }
-
-    /// Compute the exact encoded size, checking every bound first.
-    fn encoded_size(&self) -> Result<usize> {
-        for adjacent in self.shallow_oids.windows(2) {
-            if adjacent[0] >= adjacent[1] {
-                return Err(Error::CorruptRecovery(
-                    "shallow object ids must strictly increase".to_owned(),
-                ));
-            }
-        }
-        for oid in &self.shallow_oids {
-            if oid.is_zero() || oid.format() != self.object_format {
-                return Err(Error::CorruptRecovery(
-                    "shallow object id is invalid for view format".to_owned(),
-                ));
-            }
-        }
-        for adjacent in self.conflict_pseudo.windows(2) {
-            if adjacent[0].0 >= adjacent[1].0 {
-                return Err(Error::CorruptRecovery(
-                    "conflict pseudo-file paths must strictly increase".to_owned(),
-                ));
-            }
-        }
-        for (path, _) in &self.conflict_pseudo {
-            validate_conflict_pseudo_path(path.as_slice())?;
-        }
-        for adjacent in self.retained_objects.windows(2) {
-            if adjacent[0].oid >= adjacent[1].oid {
-                return Err(Error::CorruptRecovery(
-                    "the retained-object map must strictly increase by object id".to_owned(),
-                ));
-            }
-        }
-        check_view_size_for_conflict(
-            self.head.len(),
-            &self.refs,
-            self.index.is_some(),
-            self.files.iter().map(|file| file.path.len()),
-            self.retained_objects.len(),
-            self.object_format,
-            self.ref_storage,
-            self.shallow_oids.len(),
-            &self.conflict_pseudo,
-        )
-    }
-}
-
-fn decode_shallow_oids(
-    input: &mut &[u8],
-    format: ObjectFormat,
-    allow_empty: bool,
-) -> Result<Vec<GitOid>> {
-    let shallow_count = read_count(input)?;
-    if !allow_empty && shallow_count == 0 {
-        return Err(Error::CorruptRecovery(
-            "non-canonical v5 view has zero shallow OIDs".to_owned(),
-        ));
-    }
-    check_count(shallow_count, format.raw_len(), input.len(), "shallow OID")?;
-    let mut oids = Vec::with_capacity(shallow_count);
-    let mut previous: Option<GitOid> = None;
-    for _ in 0..shallow_count {
-        let oid = GitOid::from_raw(
-            read_fixed_bytes(input, format.raw_len(), "shallow object id")?,
-            format,
-        )?;
-        if oid.is_zero() {
-            return Err(Error::CorruptRecovery(
-                "shallow object id cannot be zero".to_owned(),
-            ));
-        }
-        if previous.is_some_and(|value| value >= oid) {
-            return Err(Error::CorruptRecovery(
-                "shallow object ids must strictly increase".to_owned(),
-            ));
-        }
-        previous = Some(oid);
-        oids.push(oid);
-    }
-    Ok(oids)
-}
-
-fn decode_conflict_pseudo(input: &mut &[u8]) -> Result<Vec<(BString, ContentId)>> {
-    let count = read_count(input)?;
-    if count == 0 {
-        return Err(Error::CorruptRecovery(
-            "non-canonical v6 view has zero conflict pseudo-files".to_owned(),
-        ));
-    }
-    check_count(
-        count,
-        CONFLICT_PSEUDO_ENTRY_BYTES,
-        input.len(),
-        "conflict pseudo-file",
-    )?;
-    let mut entries = Vec::with_capacity(count);
-    let mut previous: Option<BString> = None;
-    for _ in 0..count {
-        let path = read_bytes(input)?;
-        validate_conflict_pseudo_path(path.as_slice())?;
-        if previous.as_ref().is_some_and(|prev| *prev >= path) {
-            return Err(Error::CorruptRecovery(
-                "conflict pseudo-file paths must strictly increase".to_owned(),
-            ));
-        }
-        previous = Some(path.clone());
-        let content = read_content_id(input, "conflict pseudo-file digest")?;
-        entries.push((path, content));
-    }
-    Ok(entries)
 }
 
 /// Check view bounds including optional shallow graft OIDs.
@@ -830,86 +526,18 @@ pub(crate) fn check_view_size_for_conflict(
     shallow_count: usize,
     conflict_pseudo: &[(BString, ContentId)],
 ) -> Result<usize> {
-    let retained_bytes = SHA1_OID_LEN + DIGEST_LEN + (format.raw_len() - SHA1_OID_LEN);
-    let header_len = if !conflict_pseudo.is_empty() {
-        let shallow_bytes = shallow_count
-            .checked_mul(format.raw_len())
-            .and_then(|bytes| bytes.checked_add(size_of::<u64>()))
-            .ok_or_else(|| {
-                Error::CorruptRecovery("shallow object list exceeds the encodable size".to_owned())
-            })?;
-        let mut pseudo_bytes = size_of::<u64>();
-        for (path, _) in conflict_pseudo {
-            pseudo_bytes = add_sizes(pseudo_bytes, CONFLICT_PSEUDO_ENTRY_BYTES)?;
-            pseudo_bytes = add_sizes(
-                pseudo_bytes,
-                checked_field(path.len(), "conflict pseudo-file path")?,
-            )?;
-        }
-        add_sizes(
-            VIEW_MAGIC.len() + 2,
-            add_sizes(shallow_bytes, pseudo_bytes)?,
-        )?
-    } else if shallow_count > 0 {
-        let shallow_bytes = shallow_count
-            .checked_mul(format.raw_len())
-            .and_then(|bytes| bytes.checked_add(size_of::<u64>()))
-            .ok_or_else(|| {
-                Error::CorruptRecovery("shallow object list exceeds the encodable size".to_owned())
-            })?;
-        VIEW_MAGIC.len() + 2 + shallow_bytes
-    } else {
-        match ref_storage {
-            RefStorage::Files => VIEW_MAGIC.len() + usize::from(format == ObjectFormat::Sha256),
-            RefStorage::Reftable => VIEW_MAGIC.len() + 2,
-        }
-    };
-    check_view_size_impl(
+    let conflict_lens: Vec<usize> = conflict_pseudo.iter().map(|(p, _)| p.len()).collect();
+    Ok(git2_kernel::codecs::recovery::check_view_encoded_size(
         head_len,
-        refs,
+        refs.iter().map(|(n, v)| (n.len(), v.len())),
         has_index,
         path_lengths,
         retained_count,
-        retained_bytes,
-        header_len,
-    )
-}
-
-fn check_view_size_impl(
-    head_len: usize,
-    refs: &[(BString, BString)],
-    has_index: bool,
-    path_lengths: impl Iterator<Item = usize>,
-    retained_count: usize,
-    retained_bytes: usize,
-    header_len: usize,
-) -> Result<usize> {
-    let mut total = header_len + 4 * size_of::<u64>() + 1;
-    if has_index {
-        total += DIGEST_LEN;
-    }
-    total = add_sizes(total, checked_field(head_len, "view HEAD")?)?;
-    for (name, value) in refs {
-        total = add_sizes(total, REFERENCE_ENTRY_BYTES)?;
-        total = add_sizes(total, checked_field(name.len(), "reference name")?)?;
-        total = add_sizes(total, checked_field(value.len(), "reference value")?)?;
-    }
-    for length in path_lengths {
-        total = add_sizes(total, FILE_ENTRY_BYTES)?;
-        total = add_sizes(total, checked_field(length, "file path")?)?;
-    }
-    total = add_sizes(
-        total,
-        retained_count.checked_mul(retained_bytes).ok_or_else(|| {
-            Error::CorruptRecovery("the retained-object map exceeds the encodable size".to_owned())
-        })?,
-    )?;
-    if total > MAX_VIEW_BYTES {
-        return Err(Error::CorruptRecovery(format!(
-            "the encoded view is {total} bytes, above the {MAX_VIEW_BYTES} byte record limit"
-        )));
-    }
-    Ok(total)
+        to_kernel_format(format),
+        to_kernel_ref_storage(ref_storage),
+        shallow_count,
+        &conflict_lens,
+    )?)
 }
 
 /// Why a recovery view was recorded.
@@ -938,165 +566,65 @@ pub struct Operation {
 /// Labels must be non-empty, contain non-whitespace content, contain no NUL bytes,
 /// and fit within [`MAX_OPERATION_MESSAGE_BYTES`].
 pub(crate) fn validate_operation_message(bytes: &[u8]) -> Result<()> {
-    if bytes.is_empty() || bytes.iter().all(u8::is_ascii_whitespace) {
-        return Err(Error::UnsupportedRepository(
-            "checkpoint message must not be empty or whitespace only".to_owned(),
-        ));
-    }
-    if bytes.contains(&0) {
-        return Err(Error::UnsupportedRepository(
-            "checkpoint message must not contain NUL bytes".to_owned(),
-        ));
-    }
-    if bytes.len() > MAX_OPERATION_MESSAGE_BYTES {
-        return Err(Error::UnsupportedRepository(format!(
-            "checkpoint message of {} bytes exceeds the {MAX_OPERATION_MESSAGE_BYTES} byte limit",
-            bytes.len()
-        )));
-    }
-    Ok(())
+    Ok(git2_kernel::codecs::recovery::validate_operation_message(
+        bytes,
+    )?)
 }
 
 impl Operation {
-    /// Encode this operation in its versioned binary format (`v1` without a message, `v2` with one).
-    ///
-    /// The exact encoded size is preflighted with checked arithmetic before any
-    /// allocation, so an operation beyond the whole-record limit is refused without
-    /// touching storage.
+    /// Encode this operation in its versioned binary format (`v1` without a message, `v2` with one)
+    /// via `git2-kernel`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::CorruptRecovery`] if the encoded record would exceed the
     /// whole-operation limit or if an attached message is invalid.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let command: Option<&[u8]> = match &self.kind {
-            OperationKind::Git2(command) => Some(command.as_ref()),
-            OperationKind::Adopt | OperationKind::ExternalGit | OperationKind::Watch => None,
-        };
-        let magic = if let Some(message) = &self.message {
-            validate_operation_message(message.as_ref()).map_err(|error| match error {
-                Error::UnsupportedRepository(msg) => Error::CorruptRecovery(msg),
-                other => other,
-            })?;
-            OPERATION_MAGIC_V2
-        } else {
-            OPERATION_MAGIC
-        };
-        let mut total = magic.len() + 1 + DIGEST_LEN * 2 + size_of::<i64>() + 1;
-        if self.parent.is_some() {
-            total += DIGEST_LEN;
-        }
-        if let Some(command) = command {
-            total = add_sizes(total, add_sizes(size_of::<u64>(), command.len())?)?;
-        }
-        if let Some(message) = &self.message {
-            total = add_sizes(total, add_sizes(size_of::<u64>(), message.len())?)?;
-        }
-        if total > MAX_OPERATION_BYTES {
-            return Err(Error::CorruptRecovery(format!(
-                "the encoded operation is {total} bytes, above the {MAX_OPERATION_BYTES} byte record limit"
-            )));
-        }
-        let mut output = Vec::with_capacity(total);
-        output.extend_from_slice(magic);
-        match self.parent {
-            Some(parent) => {
-                output.push(1);
-                output.extend_from_slice(&parent.0);
+        let kind = match &self.kind {
+            OperationKind::Adopt => git2_kernel::codecs::recovery::KernelOperationKind::Adopt,
+            OperationKind::ExternalGit => {
+                git2_kernel::codecs::recovery::KernelOperationKind::ExternalGit
             }
-            None => output.push(0),
-        }
-        output.extend_from_slice(&self.before.0);
-        output.extend_from_slice(&self.after.0);
-        output.extend_from_slice(&self.timestamp_seconds.to_le_bytes());
-        match &self.kind {
-            OperationKind::Adopt => output.push(1),
-            OperationKind::ExternalGit => output.push(2),
-            OperationKind::Git2(command) => {
-                output.push(3);
-                write_bytes(&mut output, command.as_ref());
+            OperationKind::Git2(cmd) => {
+                git2_kernel::codecs::recovery::KernelOperationKind::Git2(cmd.as_slice().to_vec())
             }
-            OperationKind::Watch => output.push(4),
-        }
-        if let Some(message) = &self.message {
-            write_bytes(&mut output, message.as_ref());
-        }
-        debug_assert_eq!(output.len(), total);
-        Ok(output)
+            OperationKind::Watch => git2_kernel::codecs::recovery::KernelOperationKind::Watch,
+        };
+        let kop = git2_kernel::codecs::recovery::KernelOperation {
+            parent: self.parent.map(|id| id.0),
+            before: self.before.0,
+            after: self.after.0,
+            kind,
+            timestamp_seconds: self.timestamp_seconds,
+            message: self.message.as_ref().map(|m| m.as_slice().to_vec()),
+        };
+        Ok(kop.encode()?)
     }
 
-    /// Decode and validate a v1 or v2 operation record.
+    /// Decode and validate a v1 or v2 operation record via `git2-kernel`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::CorruptRecovery`] if the record is oversized, truncated, or malformed.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_OPERATION_BYTES {
-            return Err(Error::CorruptRecovery(format!(
-                "operation record of {} bytes exceeds the {MAX_OPERATION_BYTES} byte limit",
-                bytes.len()
-            )));
-        }
-        let mut input = bytes;
-        let magic = take_exact(&mut input, OPERATION_MAGIC.len())
-            .ok_or_else(|| Error::CorruptRecovery("invalid operation header".to_owned()))?;
-        let has_message = if magic == OPERATION_MAGIC {
-            false
-        } else if magic == OPERATION_MAGIC_V2 {
-            true
-        } else {
-            return Err(Error::CorruptRecovery(
-                "invalid operation header".to_owned(),
-            ));
-        };
-        let parent = match take_byte(&mut input)? {
-            0 => None,
-            1 => Some(read_content_id(&mut input, "parent operation")?),
-            marker => {
-                return Err(Error::CorruptRecovery(format!(
-                    "invalid parent marker {marker}"
-                )));
+        let kop = git2_kernel::codecs::recovery::KernelOperation::decode(bytes)?;
+        let kind = match kop.kind {
+            git2_kernel::codecs::recovery::KernelOperationKind::Adopt => OperationKind::Adopt,
+            git2_kernel::codecs::recovery::KernelOperationKind::ExternalGit => {
+                OperationKind::ExternalGit
             }
-        };
-        let before = read_content_id(&mut input, "before view")?;
-        let after = read_content_id(&mut input, "after view")?;
-        let timestamp_bytes = take_required(&mut input, size_of::<i64>(), "operation timestamp")?;
-        let mut timestamp = [0_u8; size_of::<i64>()];
-        timestamp.copy_from_slice(timestamp_bytes);
-        let timestamp_seconds = i64::from_le_bytes(timestamp);
-        let kind = match take_byte(&mut input)? {
-            1 => OperationKind::Adopt,
-            2 => OperationKind::ExternalGit,
-            3 => OperationKind::Git2(read_bytes(&mut input)?),
-            4 => OperationKind::Watch,
-            code => {
-                return Err(Error::CorruptRecovery(format!(
-                    "unknown operation kind {code}"
-                )));
+            git2_kernel::codecs::recovery::KernelOperationKind::Git2(cmd) => {
+                OperationKind::Git2(BString::from(cmd))
             }
+            git2_kernel::codecs::recovery::KernelOperationKind::Watch => OperationKind::Watch,
         };
-        let message = if has_message {
-            let msg = read_bytes(&mut input)?;
-            validate_operation_message(msg.as_ref()).map_err(|error| match error {
-                Error::UnsupportedRepository(text) => Error::CorruptRecovery(text),
-                other => other,
-            })?;
-            Some(msg)
-        } else {
-            None
-        };
-        if !input.is_empty() {
-            return Err(Error::CorruptRecovery(
-                "operation has trailing bytes".to_owned(),
-            ));
-        }
         Ok(Self {
-            parent,
-            before,
-            after,
+            parent: kop.parent.map(ContentId),
+            before: ContentId(kop.before),
+            after: ContentId(kop.after),
             kind,
-            timestamp_seconds,
-            message,
+            timestamp_seconds: kop.timestamp_seconds,
+            message: kop.message.map(BString::from),
         })
     }
 }
@@ -1114,25 +642,21 @@ pub struct CapturePolicy {
 
 impl CapturePolicy {
     /// The default eligible-file limit: 100 MiB.
-    const DEFAULT_MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+    const DEFAULT_MAX_FILE_BYTES: u64 = git2_kernel::codecs::recovery::DEFAULT_POLICY_FILE_BYTES;
     /// The fixed implementation cap: no configuration may exceed 1 GiB.
-    pub(super) const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+    #[cfg(test)]
+    pub(super) const MAX_FILE_BYTES: u64 = git2_kernel::codecs::recovery::MAX_POLICY_FILE_BYTES;
 
-    /// Validate that this policy is within the implementation bounds.
-    ///
-    /// A zero limit is allowed (it refuses every non-empty eligible file), while
-    /// limits above 1 GiB are refused before any Git state is touched.
+    /// Validate that this policy is within the implementation bounds via `git2-kernel`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::UnsupportedRepository`] if the limit exceeds 1 GiB.
     pub fn validate(self) -> Result<Self> {
-        if self.max_file_bytes > Self::MAX_FILE_BYTES {
-            return Err(Error::UnsupportedRepository(format!(
-                "the eligible-file limit {} exceeds the 1 GiB implementation cap",
-                self.max_file_bytes
-            )));
+        let _ = git2_kernel::codecs::recovery::KernelCapturePolicy {
+            max_file_bytes: self.max_file_bytes,
         }
+        .validate()?;
         Ok(self)
     }
 }
@@ -1145,76 +669,21 @@ impl Default for CapturePolicy {
     }
 }
 
-/// Encode the versioned, owner-private policy record.
+/// Encode the versioned, owner-private policy record via `git2-kernel`.
 pub(super) fn policy_record(policy: CapturePolicy) -> Vec<u8> {
-    let mut record = Vec::with_capacity(POLICY_MAGIC.len() + size_of::<u64>());
-    record.extend_from_slice(POLICY_MAGIC);
-    record.extend_from_slice(&policy.max_file_bytes.to_le_bytes());
-    record
+    git2_kernel::codecs::recovery::encode_policy(
+        git2_kernel::codecs::recovery::KernelCapturePolicy {
+            max_file_bytes: policy.max_file_bytes,
+        },
+    )
 }
 
-/// Decode and sanity-check the persisted policy record.
+/// Decode and sanity-check the persisted policy record via `git2-kernel`.
 pub(super) fn parse_policy(record: &[u8]) -> Result<CapturePolicy> {
-    let expected = POLICY_MAGIC.len() + size_of::<u64>();
-    if record.len() != expected {
-        return Err(Error::CorruptRecovery(format!(
-            "the policy record has {} bytes, expected {expected}",
-            record.len()
-        )));
-    }
-    if record[..POLICY_MAGIC.len()] != *POLICY_MAGIC {
-        return Err(Error::CorruptRecovery(
-            "the policy record has an invalid header".to_owned(),
-        ));
-    }
-    let mut limit = [0_u8; size_of::<u64>()];
-    limit.copy_from_slice(&record[POLICY_MAGIC.len()..]);
-    let policy = CapturePolicy {
-        max_file_bytes: u64::from_le_bytes(limit),
-    };
-    if policy.max_file_bytes > CapturePolicy::MAX_FILE_BYTES {
-        return Err(Error::CorruptRecovery(format!(
-            "the persisted eligible-file limit {} exceeds the {} byte bound",
-            policy.max_file_bytes,
-            CapturePolicy::MAX_FILE_BYTES
-        )));
-    }
-    Ok(policy)
-}
-
-/// Add two encoded sizes, refusing the impossible overflow before allocation.
-pub(crate) fn add_sizes(total: usize, addend: usize) -> Result<usize> {
-    total
-        .checked_add(addend)
-        .ok_or_else(|| Error::CorruptRecovery("the encoded record size overflows".to_owned()))
-}
-
-/// Return one view field's length, refusing fields beyond the per-field cap.
-pub(crate) fn checked_field(len: usize, noun: &str) -> Result<usize> {
-    if len > MAX_FIELD_BYTES {
-        return Err(Error::CorruptRecovery(format!(
-            "the {noun} field is {len} bytes, above the {MAX_FIELD_BYTES} byte field limit"
-        )));
-    }
-    Ok(len)
-}
-
-/// Refuse a declared count whose minimum encoding cannot fit in the remaining bytes.
-pub(crate) fn check_count(
-    count: usize,
-    entry_bytes: usize,
-    remaining: usize,
-    noun: &str,
-) -> Result<()> {
-    let required = count.checked_mul(entry_bytes).ok_or_else(|| {
-        Error::CorruptRecovery(format!("the {noun} count overflows the record size"))
-    })?;
-    if required > remaining {
-        return Err(Error::CorruptRecovery(format!(
-            "the {noun} count {count} needs {required} bytes but only {remaining} remain"
-        )));
-    }
-    Ok(())
+    let p = git2_kernel::codecs::recovery::decode_policy(record)?;
+    Ok(CapturePolicy {
+        max_file_bytes: p.max_file_bytes,
+    })
 }
 
 pub(super) fn verify_id(expected: ContentId, bytes: &[u8], noun: &str) -> Result<()> {
@@ -1227,82 +696,10 @@ pub(super) fn verify_id(expected: ContentId, bytes: &[u8], noun: &str) -> Result
     Ok(())
 }
 
-pub(crate) fn write_count(output: &mut Vec<u8>, count: usize) {
-    output.extend_from_slice(&(count as u64).to_le_bytes());
-}
-
-pub(crate) fn write_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
-    output.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    output.extend_from_slice(bytes);
-}
-
-pub(crate) fn read_count(input: &mut &[u8]) -> Result<usize> {
-    let count = read_u64(input)?;
-    let count = usize::try_from(count).map_err(|_| {
-        Error::CorruptRecovery("record count does not fit this platform".to_owned())
-    })?;
-    if count > MAX_RECORDS {
-        return Err(Error::CorruptRecovery(format!(
-            "record count {count} exceeds safety limit"
-        )));
-    }
-    Ok(count)
-}
-
-pub(crate) fn read_bytes(input: &mut &[u8]) -> Result<BString> {
-    let length = read_u64(input)?;
-    let length = usize::try_from(length).map_err(|_| {
-        Error::CorruptRecovery("field length does not fit this platform".to_owned())
-    })?;
-    if length > MAX_FIELD_BYTES {
-        return Err(Error::CorruptRecovery(format!(
-            "field length {length} exceeds safety limit"
-        )));
-    }
-    Ok(BString::from(
-        take_required(input, length, "byte field")?.to_vec(),
-    ))
-}
-
-pub(crate) fn read_u64(input: &mut &[u8]) -> Result<u64> {
-    let bytes = take_required(input, size_of::<u64>(), "integer")?;
-    let mut value = [0_u8; size_of::<u64>()];
-    value.copy_from_slice(bytes);
-    Ok(u64::from_le_bytes(value))
-}
-
-pub(crate) fn read_content_id(input: &mut &[u8], noun: &str) -> Result<ContentId> {
-    Ok(ContentId(read_fixed::<DIGEST_LEN>(input, noun)?))
-}
-
-pub(crate) fn read_fixed_bytes<'a>(
-    input: &mut &'a [u8],
-    length: usize,
-    noun: &str,
-) -> Result<&'a [u8]> {
-    take_required(input, length, noun)
-}
-
-pub(crate) fn read_fixed<const N: usize>(input: &mut &[u8], noun: &str) -> Result<[u8; N]> {
-    let mut bytes = [0_u8; N];
-    bytes.copy_from_slice(take_required(input, N, noun)?);
-    Ok(bytes)
-}
-
 pub(crate) fn take_byte(input: &mut &[u8]) -> Result<u8> {
-    Ok(take_required(input, 1, "marker")?[0])
-}
-
-pub(crate) fn take_required<'a>(
-    input: &mut &'a [u8],
-    length: usize,
-    noun: &str,
-) -> Result<&'a [u8]> {
-    take_exact(input, length).ok_or_else(|| Error::CorruptRecovery(format!("truncated {noun}")))
+    Ok(git2_kernel::codecs::framing::take_byte(input)?)
 }
 
 pub(crate) fn take_exact<'a>(input: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
-    let (head, tail) = input.split_at_checked(length)?;
-    *input = tail;
-    Some(head)
+    git2_kernel::codecs::framing::take_exact(input, length)
 }

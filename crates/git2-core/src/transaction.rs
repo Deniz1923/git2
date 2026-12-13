@@ -593,7 +593,8 @@ fn finalize_locked_transaction(
     known_cas: &std::collections::BTreeSet<ContentId>,
     hook: &mut impl FnMut(Failpoint) -> Result<()>,
 ) -> Result<ContentId> {
-    record.phase = PendingPhase::Finalizing;
+    record.phase =
+        git2_kernel::journal_fsm::transition_phase(record.phase, PendingPhase::Finalizing)?;
     record.lock_owner = None;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
     crate::trace::tx_enter_finalizing(plan.actions.len());
@@ -619,7 +620,8 @@ fn finalize_locked_transaction(
     crate::trace::tx_publish_head(plan.actions.len());
     hook(Failpoint::AfterHeadSelection)?;
 
-    record.phase = PendingPhase::Committed;
+    record.phase =
+        git2_kernel::journal_fsm::transition_phase(record.phase, PendingPhase::Committed)?;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
     crate::trace::tx_mark_committed(plan.actions.len());
     hook(Failpoint::BeforePendingCleanup)?;
@@ -677,8 +679,16 @@ pub fn recover_with_hook(
     )?;
     let expected_op_id = record.operation_id()?;
     let current_head = store.head()?;
+    let head_rel = if current_head == expected_op_id {
+        git2_kernel::journal_fsm::HeadRelation::MatchesExpectedOp
+    } else if current_head == record.parent {
+        git2_kernel::journal_fsm::HeadRelation::MatchesParent
+    } else {
+        git2_kernel::journal_fsm::HeadRelation::Diverged
+    };
+    let decision = git2_kernel::journal_fsm::decide_recovery(record.phase, head_rel, true)?;
 
-    if current_head == expected_op_id {
+    if decision == git2_kernel::journal_fsm::RecoveryDecision::FinalizeCleanupOnly {
         if let Some(owner) = &record.lock_owner {
             release_owned_lock(&context, owner)?;
         }
@@ -689,17 +699,11 @@ pub fn recover_with_hook(
             after_view: record.target_view,
         });
     }
-    if current_head != record.parent {
-        return Err(Error::CorruptRecovery(format!(
-            "recovery HEAD {current_head} matches neither pending parent {} nor expected operation {expected_op_id}",
-            record.parent
-        )));
-    }
     if let Some(owner) = &record.lock_owner {
         verify_lock_if_present(&context.git_meta, owner)?;
     }
 
-    if record.phase == PendingPhase::Prepared {
+    if decision == git2_kernel::journal_fsm::RecoveryDecision::AbortPrepared {
         let live_repo = LocalRepository::discover_allowing_in_progress(repo.workdir())?;
         let actual_before = live_repo.compute_live_view_readonly(policy)?;
         if actual_before != record.before_view {
@@ -739,7 +743,8 @@ pub fn recover_with_hook(
     if record.phase != PendingPhase::Finalizing {
         crate::trace::tx_enter_finalizing(actions.len());
     }
-    record.phase = PendingPhase::Finalizing;
+    record.phase =
+        git2_kernel::journal_fsm::transition_phase(record.phase, PendingPhase::Finalizing)?;
     record.lock_owner = None;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
 
@@ -762,7 +767,8 @@ pub fn recover_with_hook(
     crate::trace::tx_publish_head(actions.len());
     hook(Failpoint::RecoverAfterHeadSelection)?;
 
-    record.phase = PendingPhase::Committed;
+    record.phase =
+        git2_kernel::journal_fsm::transition_phase(record.phase, PendingPhase::Committed)?;
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
     crate::trace::tx_mark_committed(actions.len());
     cleanup_pending_state(&context, &actions)?;
@@ -813,18 +819,15 @@ fn rollback_with(repo: &RecoveryRepository, preserve_untracked: bool) -> Result<
     )?;
     let expected_op_id = record.operation_id()?;
     let current_head = store.head()?;
-    if current_head == expected_op_id {
-        return Err(Error::UnsupportedRepository(
-            "pending transaction already selected recovery HEAD; run `recover` instead".to_owned(),
-        ));
-    }
-    if current_head != record.parent {
-        return Err(Error::CorruptRecovery(format!(
-            "recovery HEAD {current_head} does not match pending parent {}",
-            record.parent
-        )));
-    }
-    if record.phase == PendingPhase::Prepared {
+    let head_rel = if current_head == expected_op_id {
+        git2_kernel::journal_fsm::HeadRelation::MatchesExpectedOp
+    } else if current_head == record.parent {
+        git2_kernel::journal_fsm::HeadRelation::MatchesParent
+    } else {
+        git2_kernel::journal_fsm::HeadRelation::Diverged
+    };
+    let rb_decision = git2_kernel::journal_fsm::decide_rollback(record.phase, head_rel, true)?;
+    if rb_decision == git2_kernel::journal_fsm::RollbackDecision::AbortPrepared {
         let live_repo = LocalRepository::discover_allowing_in_progress(repo.workdir())?;
         let actual_before = live_repo.compute_live_view_readonly(policy)?;
         if actual_before != record.before_view {
@@ -845,12 +848,7 @@ fn rollback_with(repo: &RecoveryRepository, preserve_untracked: bool) -> Result<
     }
     cleanup_worktree_temps(&context, &actions)?;
 
-    let phase_str = match record.phase {
-        PendingPhase::Prepared => "Prepared",
-        PendingPhase::Applying => "Applying",
-        PendingPhase::Finalizing => "Finalizing",
-        PendingPhase::Committed | PendingPhase::Delegated => "Committed",
-    };
+    let phase_str = record.phase.trace_name();
     if !actions.is_empty() {
         let last = record.next_action.min(actions.len() - 1);
         for (idx, action) in actions.iter().enumerate().take(last + 1).rev() {

@@ -35,6 +35,17 @@ The ordinary Git repository remains authoritative for collaboration and interope
 
 ## Workspace boundaries
 
+### `git2-kernel`
+
+`crates/git2-kernel` (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, zero external dependencies, ADR D005 & D055) is the pure, syscall-free, `gix`-free verification kernel shared directly by `git2-core`:
+
+- `path_guard`: repository-relative path splitting (`checked_split`, `is_unsafe_component`), checkpoint tag validation, conflict pseudo-file allowlist, pack filename validation, and sidecar archive path validation;
+- `journal_fsm`: 4-phase pending-transaction transitions, crash-recovery/rollback decision tables, and native merge/rebase sequencer state transitions;
+- `gc_graph`: GC horizon selection, transitive reachability graph, and Format 5 pack liveness classification;
+- `codecs`: bounded binary framing (`add_sizes`, `checked_field`, `check_count`) and canonical binary encoders/decoders for `Policy`, `Operation`, `View` (v2–v6), `PendingRecord`, `PseudoState`, `DelegatedRecord`, `MutationPlan`, `ChunkRecipe`, and packed CAS headers/index bodies.
+
+Deductive Verus specifications (`#[cfg_attr(verus_keep_ghost, verus_spec(...))]`) and Kani bounded model-checking harnesses (`#[cfg(kani)]`) run directly against these production functions via `scripts/verify-kernel.sh` and `.github/workflows/verify-kernel.yml`.
+
 ### `git2-core`
 
 The core currently owns:
@@ -70,7 +81,7 @@ Business rules and on-disk encodings do not belong in the CLI.
 
 ### When to add another crate
 
-The workspace stays at two crates until a component has an independently useful boundary, a distinct dependency profile, or a separately testable security boundary. File count alone is not a reason to split a crate.
+The workspace holds three crates (`git2-kernel`, `git2-core`, and `git2-cli`, per ADR D005 & D055): `git2-kernel` isolates the zero-dependency, `#![no_std]` formal-verification boundary, `git2-core` holds repository/recovery/Git I/O and workflows, and `git2-cli` holds CLI parsing and presentation. File count alone is not a reason to split another crate.
 
 ## Dependency policy
 
@@ -223,7 +234,7 @@ The following invariants are enforced in the current implementation:
 - Ref and index writes use staged-inode lock attribution and compare-and-swap semantics.
 - The pre-operation view remains reachable even if post-operation capture fails.
 
-Remaining hardening targets (TLA+ protocol specs, `Verus`/`Kani` verified safety kernels, `cargo-fuzz` codec fuzzing, `dm-flakey` power-loss fault injection, and streaming Git-object retention during capture) are tracked in the [roadmap](roadmap.md).
+Remaining hardening targets (`dm-flakey` power-loss fault injection, expanded long-running `cargo-fuzz` campaigns, and streaming Git-object retention during capture) are tracked in the [roadmap](roadmap.md).
 
 ## Concurrency model
 

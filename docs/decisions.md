@@ -523,13 +523,29 @@ Implement `rebase -i` as delegated Git with the user's normal sequence/editor pr
 
 **Consequences:** Daily stacked and history-editing ergonomics run 100% offline with zero local `git` dependency, pass `git fsck --full --strict` and `git push --mirror` privacy checks, and roll back atomically on conflict (`--abort`) or via `git2 undo`.
 
+## D055 — Isolated verified `git2-kernel` subcrate (`Verus` & `Kani`) and full 6-protocol TLA+ trace validation, honoring D005 (M34)
+
+**Date:** 2026-12-13  
+**Status:** Accepted  
+
+**Context:** ADR D005 kept the workspace at two crates (`git2-core` and `git2-cli`) until a separately testable security or verification boundary emerged. Deductively verifying `git2-core` directly with Verus or model-checking it with Kani is impractical because `git2-core` links `gix`, `flate2`, `zstd`, `sha2`, and POSIX syscalls, and Verus/Kani pin specific Rust toolchains that must not hold back the main workspace (`rust-toolchain.toml` stays on modern Rust). At the same time, formal proofs only protect production if they verify the *exact* production code executed by `git2-core` with zero duplicated logic.
+
+**Decision:** Extract a third workspace crate `crates/git2-kernel` (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `edition = "2021"`, **zero external dependencies**) owning the four pure safety domains:
+1. `path_guard`: `is_unsafe_component`, `checked_split`, `validate_tag_bytes`/`validate_tag_name`, `validate_conflict_pseudo_path`, `is_lower_hex_bytes`, `is_pack_filename_bytes`, and `validate_archive_entry_path_bytes`.
+2. `journal_fsm`: 4-phase pending-transaction transitions, crash-recovery/rollback reconciliation (`transition_phase`, `decide_recovery`, `decide_rollback`, `reconcile_journal_snapshot`), and the native merge/rebase sequencer state machine (`initial_sequencer_snapshot`, `sequencer_step`).
+3. `gc_graph`: GC horizon selection (`select_horizon_index`), transitive reachability, and Format 5 pack liveness classification (`compute_gc_plan`, proving reachable records and surviving shared chunks are never deleted).
+4. `codecs`: bounded binary framing (`add_sizes`, `checked_field`, `check_count`) and canonical binary codecs for `Policy`, `Operation` (v1/v2), `View` (v2–v6), `PendingRecord` (v1/v2), `PseudoState`, `DelegatedRecord` (v6), `MutationPlan` (tags 1–15), `ChunkRecipe`, and packed CAS headers/index bodies.
+
+`git2-core` delegates all covered safety checks and binary record codecs directly to `git2-kernel` with zero duplicated logic. Deductive Verus specifications (`#[cfg_attr(verus_keep_ghost, verus_spec(...))]`) and Kani harnesses (`#[cfg(kani)]`) live directly on the production functions with zero Verus/Kani crates in `Cargo.toml`/`Cargo.lock`, verified via pinned `scripts/verify-kernel.sh` and a dedicated `.github/workflows/verify-kernel.yml` workflow. Extend `trace.rs`, `protocol_traces.rs`, and `scripts/verify-tla.sh` to export and TLC-validate runtime failpoint/recovery traces across all 6 protocols (`PendingTransaction`, `GcHorizon`, `SidecarMigrate`, `PackedCasGc`, `ReftableStack`, `NativeMergeSequencer`).
+
+**Consequences:** Production `git2-core` safety invariants are proved directly on the compiled code by Verus and Kani without pinning back the workspace Rust toolchain, and all 10 TLA+ protocol specifications plus 6 end-to-end runtime trace validators pass cleanly under TLC.
+
 ## Open decisions
 
 Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling), D042–D045 (color/pager, interactive patch mode, submodule/`rebase -i` boundaries, and created-path/rescue rollback), and D046 (reftable and sparse indexes). Remaining decisions for upcoming milestones:
 
 - **Amendment (2026-12-06):** D047–D050 completed all `v0.7` decisions (shallow clones, external filter trust policy, Format 5 packed CAS + undo-safe repack, and `fsmonitor` / opt-in `git2 watch`).
-- **Amendment (2026-12-13):** D053–D054 completed `v0.8` M32 (native ORT three-way merge engine, `git2-view\0\x06` multi-stage conflict views, native `merge`/`rebase`/`rebase -i`/`cherry-pick`/`revert`/conflict-`add`/`rm`/`commit`, `NativeMergeSequencer.tla`, `fuzz_view_v6_conflict` + `fuzz_rebase_todo_and_merge`, and native `rerere`) and M33 (native `absorb`, `restack`, `split`, and `squash` with zero custom ref namespaces). Remaining decisions for upcoming milestones (`v0.9`–`v1.1+`):
-- isolated `git2-kernel` verified subcrate boundary (D005) for Verus/Kani (`v0.9` M34);
+- **Amendment (2026-12-13):** D053–D055 completed `v0.8` M32 (native ORT three-way merge engine, `git2-view\0\x06` multi-stage conflict views, native `merge`/`rebase`/`rebase -i`/`cherry-pick`/`revert`/conflict-`add`/`rm`/`commit`, `NativeMergeSequencer.tla`, `fuzz_view_v6_conflict` + `fuzz_rebase_todo_and_merge`, and native `rerere`), M33 (native `absorb`, `restack`, `split`, and `squash` with zero custom ref namespaces), and `v0.9` M34 (isolated `#![no_std]` + `alloc` zero-dependency `git2-kernel` crate with Verus deductive proofs, Kani bounded model-checking harnesses, zero-duplication delegation from `git2-core`, dedicated pinned-toolchain CI workflow, and full 6-protocol TLA+ runtime trace validation). Remaining decisions for upcoming milestones (`v1.0`–`v1.1+`):
 - power-loss filesystem durability testing harness under strict sidecar sync rules (`v1.0` M35);
 - whether `v1.0` retains `git` subprocess delegation for wire transport or adopts native protocol libraries (`v1.0` M35);
 - macOS (APFS case-insensitivity/Unicode normalization) and Windows (NTFS handles/ACLs/symlinks) recovery semantics (`v1.1+` M36).

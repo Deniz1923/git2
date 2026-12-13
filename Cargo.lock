@@ -439,6 +439,7 @@ dependencies = [
  "bstr",
  "crc32fast",
  "flate2",
+ "git2-kernel",
  "gix",
  "gix-pack",
  "regex",
@@ -449,6 +450,10 @@ dependencies = [
  "thiserror",
  "zstd",
 ]
+
+[[package]]
+name = "git2-kernel"
+version = "0.1.0-alpha.1"
 
 [[package]]
 name = "gix"

@@ -302,6 +302,15 @@ pub fn conflict_add_with_hook(
             let repo = LocalRepository::discover_allowing_in_progress(&workdir)?;
             execute_conflict_add(&repo, &cwd_buf, all, &paths_owned)
         })?;
+    if !outcome.still_conflicted {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+            event: "resolve_conflict",
+            state: "PausedConflict",
+            conflict: false,
+            refs_published: false,
+            steps_remaining: 0,
+        });
+    }
 
     Ok(DelegatedStep {
         kind,

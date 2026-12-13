@@ -1,0 +1,62 @@
+name: Verify Kernel (Verus & Kani)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "crates/git2-kernel/**"
+      - "scripts/verify-kernel.sh"
+      - ".github/workflows/verify-kernel.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  pull_request:
+    paths:
+      - "crates/git2-kernel/**"
+      - "scripts/verify-kernel.sh"
+      - ".github/workflows/verify-kernel.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  VERUS_VERSION: "0.2026.12.06.d8ac11a"
+  VERUS_TOOLCHAIN: "1.100.1"
+  KANI_VERSION: "0.68.0"
+
+jobs:
+  verus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rust-src
+      - name: Download pinned Verus release
+        run: |
+          curl -fsSL \
+            "https://github.com/verus-lang/verus/releases/download/release/${VERUS_VERSION}/verus-${VERUS_VERSION}-x86-linux.zip" \
+            -o "/tmp/verus-${VERUS_VERSION}-x86-linux.zip"
+      - name: Run Verus deductive proofs
+        run: VERUS_ZIP="/tmp/verus-${VERUS_VERSION}-x86-linux.zip" bash scripts/verify-kernel.sh --verus-only
+
+  kani:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install pinned Kani verifier
+        run: |
+          cargo install --locked kani-verifier --version "${KANI_VERSION}"
+          cargo kani setup
+      - name: Run Kani bounded model-checking harnesses
+        run: bash scripts/verify-kernel.sh --kani-only

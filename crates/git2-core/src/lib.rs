@@ -245,3 +245,12 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<git2_kernel::KernelError> for Error {
+    fn from(error: git2_kernel::KernelError) -> Self {
+        match error {
+            git2_kernel::KernelError::Unsupported(msg) => Self::UnsupportedRepository(msg),
+            git2_kernel::KernelError::Corrupt(msg) => Self::CorruptRecovery(msg),
+        }
+    }
+}

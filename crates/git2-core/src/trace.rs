@@ -3,7 +3,7 @@
 //! When inactive (the default in normal CLI and library execution), trace
 //! emission checks one relaxed `AtomicBool` and allocates nothing. Integration
 //! tests and `scripts/verify-tla.sh` enable tracing explicitly to verify real
-//! failpoint/recover runs against the TLA+ specifications under `spec/tla/`.
+//! failpoint/recover runs against all TLA+ specifications under `spec/tla/`.
 
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -56,6 +56,120 @@ pub struct TxTraceState {
     pub tx_round: usize,
 }
 
+/// Serializable state snapshot matching `spec/tla/GcHorizon.tla`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcHorizonTraceState {
+    pub event: &'static str,
+    pub horizon: usize,
+    pub gc_phase: &'static str,
+    pub live_ops: Vec<usize>,
+    pub live_views: Vec<usize>,
+    pub live_cas: Vec<usize>,
+}
+
+/// Serializable state snapshot matching `spec/tla/SidecarMigrate.tla`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarMigrateTraceState {
+    pub event: &'static str,
+    pub format_marker: &'static str,
+    pub migrate_marker: &'static str,
+    pub dirs_ready: bool,
+    pub loose_cas: Vec<usize>,
+    pub packed_recipes: Vec<usize>,
+    pub phase: &'static str,
+}
+
+/// Serializable state snapshot matching `spec/tla/PackedCasGc.tla`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedCasGcTraceState {
+    pub event: &'static str,
+    pub gc_phase: &'static str,
+    pub live_recipes: Vec<&'static str>,
+    pub has_p1: bool,
+    pub has_p2: bool,
+    pub has_p_new: bool,
+}
+
+/// Abstract table record matching `spec/tla/ReftableStack.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReftableTraceTable {
+    pub ref_a: &'static str,
+    pub ref_b: &'static str,
+    pub has_l1: bool,
+}
+
+impl ReftableTraceTable {
+    /// Empty table (`"absent"` for every ref, empty log set).
+    pub const EMPTY: Self = Self {
+        ref_a: "absent",
+        ref_b: "absent",
+        has_l1: false,
+    };
+}
+
+/// Serializable state snapshot matching `spec/tla/ReftableStack.tla`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReftableStackTraceState {
+    pub event: &'static str,
+    pub stack: Vec<ReftableTraceTable>,
+    pub logical_a: &'static str,
+    pub logical_b: &'static str,
+    pub logical_l1: bool,
+    pub state: &'static str,
+    pub pending: ReftableTraceTable,
+}
+
+/// Serializable state snapshot matching `spec/tla/NativeMergeSequencer.tla`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SequencerTraceState {
+    pub event: &'static str,
+    pub state: &'static str,
+    pub pending_present: bool,
+    pub before_durable: bool,
+    pub conflict_present: bool,
+    pub repo_view: &'static str,
+    pub refs_published: bool,
+    pub rr_cache_intact: bool,
+    pub ops_appended: usize,
+    pub steps_remaining: usize,
+}
+
+/// Raw runtime transition markers emitted by `gc.rs`, `migrate.rs`, `reftable.rs`, and `sequencer.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProtocolHookEvent {
+    GcHorizonStep {
+        event: &'static str,
+        namespace: Option<&'static str>,
+        horizon_set: bool,
+    },
+    SidecarMigrateStep {
+        event: &'static str,
+        format: &'static str,
+        marker_present: bool,
+        dirs_ready: bool,
+        packed_count: usize,
+        cleaned_count: usize,
+    },
+    PackedCasGcStep {
+        event: &'static str,
+        packs_written: usize,
+        recipes_deleted: usize,
+        packs_removed: usize,
+    },
+    ReftableStep {
+        event: &'static str,
+        table_count: usize,
+    },
+    SequencerStep {
+        event: &'static str,
+        state: &'static str,
+        conflict: bool,
+        refs_published: bool,
+        steps_remaining: usize,
+    },
+}
+
 /// Structured protocol transition emitted during runtime failpoint/recovery runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TraceEvent {
@@ -77,11 +191,13 @@ pub enum TraceEvent {
         lock_owner: &'static str,
         retries: usize,
     },
+    Hook(ProtocolHookEvent),
 }
 
 impl TraceEvent {
     /// Encode one protocol event as canonical JSON.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn to_json(&self) -> JsonValue {
         match self {
             Self::Tx(s) => JsonValue::obj([
@@ -138,6 +254,73 @@ impl TraceEvent {
                 ("lock_owner", JsonValue::string(*lock_owner)),
                 ("retries", JsonValue::Uint(*retries as u64)),
             ]),
+            Self::Hook(hook) => match hook {
+                ProtocolHookEvent::GcHorizonStep {
+                    event,
+                    namespace,
+                    horizon_set,
+                } => JsonValue::obj([
+                    ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+                    ("protocol", JsonValue::string("gc_horizon_step")),
+                    ("event", JsonValue::string(*event)),
+                    (
+                        "namespace",
+                        namespace.map_or(JsonValue::Null, JsonValue::string),
+                    ),
+                    ("horizon_set", JsonValue::Bool(*horizon_set)),
+                ]),
+                ProtocolHookEvent::SidecarMigrateStep {
+                    event,
+                    format,
+                    marker_present,
+                    dirs_ready,
+                    packed_count,
+                    cleaned_count,
+                } => JsonValue::obj([
+                    ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+                    ("protocol", JsonValue::string("sidecar_migrate")),
+                    ("event", JsonValue::string(*event)),
+                    ("format", JsonValue::string(*format)),
+                    ("marker_present", JsonValue::Bool(*marker_present)),
+                    ("dirs_ready", JsonValue::Bool(*dirs_ready)),
+                    ("packed_count", JsonValue::Uint(*packed_count as u64)),
+                    ("cleaned_count", JsonValue::Uint(*cleaned_count as u64)),
+                ]),
+                ProtocolHookEvent::PackedCasGcStep {
+                    event,
+                    packs_written,
+                    recipes_deleted,
+                    packs_removed,
+                } => JsonValue::obj([
+                    ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+                    ("protocol", JsonValue::string("packed_cas_gc")),
+                    ("event", JsonValue::string(*event)),
+                    ("packs_written", JsonValue::Uint(*packs_written as u64)),
+                    ("recipes_deleted", JsonValue::Uint(*recipes_deleted as u64)),
+                    ("packs_removed", JsonValue::Uint(*packs_removed as u64)),
+                ]),
+                ProtocolHookEvent::ReftableStep { event, table_count } => JsonValue::obj([
+                    ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+                    ("protocol", JsonValue::string("reftable_stack")),
+                    ("event", JsonValue::string(*event)),
+                    ("table_count", JsonValue::Uint(*table_count as u64)),
+                ]),
+                ProtocolHookEvent::SequencerStep {
+                    event,
+                    state,
+                    conflict,
+                    refs_published,
+                    steps_remaining,
+                } => JsonValue::obj([
+                    ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+                    ("protocol", JsonValue::string("native_merge_sequencer")),
+                    ("event", JsonValue::string(*event)),
+                    ("state", JsonValue::string(*state)),
+                    ("conflict", JsonValue::Bool(*conflict)),
+                    ("refs_published", JsonValue::Bool(*refs_published)),
+                    ("steps_remaining", JsonValue::Uint(*steps_remaining as u64)),
+                ]),
+            },
         }
     }
 }
@@ -200,6 +383,12 @@ pub(crate) fn emit(build: impl FnOnce() -> TraceEvent) {
     if let Ok(mut buf) = TRACE_BUFFER.lock() {
         buf.push(build());
     }
+}
+
+/// Record a zero-overhead protocol hook event when tracing is active.
+#[inline]
+pub(crate) fn emit_hook(build: impl FnOnce() -> ProtocolHookEvent) {
+    emit(|| TraceEvent::Hook(build()));
 }
 
 #[inline]
@@ -442,6 +631,184 @@ pub fn format_pending_trace_tla(max_actions: usize, steps: &[TxTraceState]) -> S
         "=========================================================================="
     );
     out
+}
+
+/// Format a `GcHorizon` trace sequence as TLA+ `GcHorizonTraceData.tla`.
+#[must_use]
+pub fn format_gc_horizon_trace_tla(steps: &[GcHorizonTraceState]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "---------------------- MODULE GcHorizonTraceData ----------------------"
+    );
+    let _ = writeln!(out, "Trace == <<");
+    for (idx, s) in steps.iter().enumerate() {
+        let comma = if idx + 1 == steps.len() { "" } else { "," };
+        let _ = writeln!(
+            out,
+            "  [horizon |-> {}, gc_phase |-> {:?}, live_ops |-> {}, live_views |-> {}, live_cas |-> {}]{comma}",
+            s.horizon,
+            s.gc_phase,
+            tla_int_set(&s.live_ops),
+            tla_int_set(&s.live_views),
+            tla_int_set(&s.live_cas),
+        );
+    }
+    let _ = writeln!(out, ">>");
+    let _ = writeln!(
+        out,
+        "======================================================================="
+    );
+    out
+}
+
+/// Format a `SidecarMigrate` trace sequence as TLA+ `SidecarMigrateTraceData.tla`.
+#[must_use]
+pub fn format_sidecar_migrate_trace_tla(steps: &[SidecarMigrateTraceState]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "-------------------- MODULE SidecarMigrateTraceData --------------------"
+    );
+    let _ = writeln!(out, "Trace == <<");
+    for (idx, s) in steps.iter().enumerate() {
+        let comma = if idx + 1 == steps.len() { "" } else { "," };
+        let _ = writeln!(
+            out,
+            "  [formatMarker |-> {:?}, migrateMarker |-> {:?}, dirsReady |-> {}, looseCas |-> {}, packedRecipes |-> {}, phase |-> {:?}]{comma}",
+            s.format_marker,
+            s.migrate_marker,
+            tla_bool(s.dirs_ready),
+            tla_int_set(&s.loose_cas),
+            tla_int_set(&s.packed_recipes),
+            s.phase,
+        );
+    }
+    let _ = writeln!(out, ">>");
+    let _ = writeln!(
+        out,
+        "========================================================================"
+    );
+    out
+}
+
+/// Format a `PackedCasGc` trace sequence as TLA+ `PackedCasGcTraceData.tla`.
+#[must_use]
+pub fn format_packed_cas_gc_trace_tla(steps: &[PackedCasGcTraceState]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "--------------------- MODULE PackedCasGcTraceData ---------------------"
+    );
+    let _ = writeln!(out, "Trace == <<");
+    for (idx, s) in steps.iter().enumerate() {
+        let comma = if idx + 1 == steps.len() { "" } else { "," };
+        let mut pack_fields = Vec::new();
+        if s.has_p1 {
+            pack_fields.push("P1 |-> {\"C_dead\", \"C_shared\", \"C_live\"}");
+        }
+        if s.has_p2 {
+            pack_fields.push("P2 |-> {\"C_tag\"}");
+        }
+        if s.has_p_new {
+            pack_fields.push("P_new |-> {\"C_shared\", \"C_live\"}");
+        }
+        let packs_expr = format!("[{}]", pack_fields.join(", "));
+        let _ = writeln!(
+            out,
+            "  [gc_phase |-> {:?}, live_recipes |-> {}, packs_on_disk |-> {}]{comma}",
+            s.gc_phase,
+            tla_str_set(&s.live_recipes),
+            packs_expr,
+        );
+    }
+    let _ = writeln!(out, ">>");
+    let _ = writeln!(
+        out,
+        "======================================================================="
+    );
+    out
+}
+
+/// Format a `ReftableStack` trace sequence as TLA+ `ReftableStackTraceData.tla`.
+#[must_use]
+pub fn format_reftable_stack_trace_tla(steps: &[ReftableStackTraceState]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "-------------------- MODULE ReftableStackTraceData --------------------"
+    );
+    let _ = writeln!(out, "Trace == <<");
+    for (idx, s) in steps.iter().enumerate() {
+        let comma = if idx + 1 == steps.len() { "" } else { "," };
+        let stack_elems: Vec<String> = s.stack.iter().map(tla_reftable).collect();
+        let stack_expr = format!("<<{}>>", stack_elems.join(", "));
+        let logical_refs = format!("[a |-> {:?}, b |-> {:?}]", s.logical_a, s.logical_b);
+        let logical_logs = if s.logical_l1 { "{\"l1\"}" } else { "{}" };
+        let pending_expr = tla_reftable(&s.pending);
+        let _ = writeln!(
+            out,
+            "  [stack |-> {stack_expr}, logical_refs |-> {logical_refs}, logical_logs |-> {logical_logs}, state |-> {:?}, pending |-> {pending_expr}]{comma}",
+            s.state,
+        );
+    }
+    let _ = writeln!(out, ">>");
+    let _ = writeln!(
+        out,
+        "======================================================================="
+    );
+    out
+}
+
+/// Format a `NativeMergeSequencer` trace sequence as TLA+ `NativeMergeSequencerTraceData.tla`.
+#[must_use]
+pub fn format_sequencer_trace_tla(steps: &[SequencerTraceState]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "----------------- MODULE NativeMergeSequencerTraceData -----------------"
+    );
+    let _ = writeln!(out, "Trace == <<");
+    for (idx, s) in steps.iter().enumerate() {
+        let comma = if idx + 1 == steps.len() { "" } else { "," };
+        let _ = writeln!(
+            out,
+            "  [state |-> {:?}, pending_present |-> {}, before_durable |-> {}, conflict_present |-> {}, repo_view |-> {:?}, refs_published |-> {}, rr_cache_intact |-> {}, ops_appended |-> {}, steps_remaining |-> {}]{comma}",
+            s.state,
+            tla_bool(s.pending_present),
+            tla_bool(s.before_durable),
+            tla_bool(s.conflict_present),
+            s.repo_view,
+            tla_bool(s.refs_published),
+            tla_bool(s.rr_cache_intact),
+            s.ops_appended,
+            s.steps_remaining,
+        );
+    }
+    let _ = writeln!(out, ">>");
+    let _ = writeln!(
+        out,
+        "========================================================================"
+    );
+    out
+}
+
+fn tla_reftable(t: &ReftableTraceTable) -> String {
+    let logs = if t.has_l1 { "{\"l1\"}" } else { "{}" };
+    format!(
+        "[refs |-> [a |-> {:?}, b |-> {:?}], logs |-> {logs}]",
+        t.ref_a, t.ref_b
+    )
+}
+
+fn tla_int_set(items: &[usize]) -> String {
+    let parts: Vec<String> = items.iter().map(ToString::to_string).collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn tla_str_set(items: &[&str]) -> String {
+    let parts: Vec<String> = items.iter().map(|s| format!("{s:?}")).collect();
+    format!("{{{}}}", parts.join(", "))
 }
 
 const fn tla_bool(value: bool) -> &'static str {

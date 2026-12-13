@@ -10,6 +10,7 @@ publish = false
 description = "Local Git-compatible repository core and recovery engine for git2."
 
 [dependencies]
+git2-kernel.workspace = true
 bstr.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true

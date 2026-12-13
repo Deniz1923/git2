@@ -1247,25 +1247,16 @@ fn read_leaf_at(
 }
 
 /// Split a worktree-relative byte path into validated parent components and its leaf name.
+///
+/// Delegates directly to the formally verified `git2_kernel::path_guard::checked_split`.
 pub(crate) fn checked_split(path: &[u8]) -> Result<(Vec<&[u8]>, &[u8])> {
-    let mut components: Vec<&[u8]> = path.split(|byte| *byte == b'/').collect();
-    // Splitting any slice yields at least one component, so the `None` arm below is
-    // unreachable; it only exists to keep this function total without panicking.
-    let Some(leaf) = components.pop() else {
-        return Err(unsafe_path_error(path));
-    };
-    if is_unsafe_component(leaf) || components.iter().copied().any(is_unsafe_component) {
-        return Err(unsafe_path_error(path));
-    }
-    Ok((components, leaf))
+    Ok(git2_kernel::path_guard::checked_split(path)?)
 }
 
-/// One path component is unusable when empty, relative, or reserved Git metadata.
 fn is_unsafe_component(component: &[u8]) -> bool {
-    component.is_empty() || component == b"." || component == b".." || component == b".git"
+    git2_kernel::path_guard::is_unsafe_component(component)
 }
 
-/// The refusal used for any path that is not a plain worktree-relative byte path.
 fn unsafe_path_error(path: &[u8]) -> Error {
     Error::UnsupportedRepository(format!("unsafe worktree path {:?}", BString::from(path)))
 }

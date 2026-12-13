@@ -506,6 +506,13 @@ pub(crate) fn run_native_with_conflict_journal(
 ) -> Result<DelegateOutcome> {
     ensure_adopted(repo)?;
     let recovery = RecoveryRepository::open(repo.workdir())?;
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+        event: "start",
+        state: "Running",
+        conflict: false,
+        refs_published: false,
+        steps_remaining: 0,
+    });
     let delegated = transaction::run_delegated_with_hook(
         repo,
         recorded,
@@ -516,20 +523,39 @@ pub(crate) fn run_native_with_conflict_journal(
     );
 
     match delegated {
-        Ok(outcome) => Ok(DelegateOutcome {
-            status: if outcome.stopped_clean {
-                DelegateStatus::Stopped
+        Ok(outcome) => {
+            if outcome.stopped_clean {
+                crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+                    event: "pause_clean",
+                    state: "PausedEditOrBreak",
+                    conflict: false,
+                    refs_published: false,
+                    steps_remaining: 0,
+                });
             } else if outcome.operation_id.is_some() {
-                DelegateStatus::Applied
-            } else {
-                DelegateStatus::UpToDate
-            },
-            before_view: outcome.before_view,
-            after_view: outcome.after_view,
-            operation_id: outcome.operation_id,
-            conflicts: Vec::new(),
-            stopped_clean: outcome.stopped_clean,
-        }),
+                crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+                    event: "commit",
+                    state: "Committed",
+                    conflict: false,
+                    refs_published: true,
+                    steps_remaining: 0,
+                });
+            }
+            Ok(DelegateOutcome {
+                status: if outcome.stopped_clean {
+                    DelegateStatus::Stopped
+                } else if outcome.operation_id.is_some() {
+                    DelegateStatus::Applied
+                } else {
+                    DelegateStatus::UpToDate
+                },
+                before_view: outcome.before_view,
+                after_view: outcome.after_view,
+                operation_id: outcome.operation_id,
+                conflicts: Vec::new(),
+                stopped_clean: outcome.stopped_clean,
+            })
+        }
         Err(error) => {
             let pending = transaction::pending(&recovery)?;
             if pending.as_ref().is_some_and(|summary| {
@@ -541,6 +567,13 @@ pub(crate) fn run_native_with_conflict_journal(
                     || recovery.store().head(),
                     |summary| Ok(summary.before_view),
                 )?;
+                crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+                    event: "pause_conflict",
+                    state: "PausedConflict",
+                    conflict: true,
+                    refs_published: false,
+                    steps_remaining: 0,
+                });
                 Ok(DelegateOutcome {
                     status: DelegateStatus::Stopped,
                     before_view,
@@ -645,14 +678,23 @@ pub fn abort_delegated(recovery: &RecoveryRepository, kind: &str) -> Result<Dele
     pending_for(recovery, kind, "abort")?;
     match transaction::rollback_preserving_untracked(recovery)? {
         RecoveryOutcome::RolledBack { before_view, .. }
-        | RecoveryOutcome::Aborted { before_view } => Ok(DelegateOutcome {
-            status: DelegateStatus::Aborted,
-            before_view,
-            after_view: before_view,
-            operation_id: None,
-            conflicts: Vec::new(),
-            stopped_clean: false,
-        }),
+        | RecoveryOutcome::Aborted { before_view } => {
+            crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+                event: "abort",
+                state: "Aborted",
+                conflict: false,
+                refs_published: false,
+                steps_remaining: 0,
+            });
+            Ok(DelegateOutcome {
+                status: DelegateStatus::Aborted,
+                before_view,
+                after_view: before_view,
+                operation_id: None,
+                conflicts: Vec::new(),
+                stopped_clean: false,
+            })
+        }
         other => Err(Error::UnsupportedRepository(format!(
             "unexpected recovery outcome while aborting {kind}: {other:?}"
         ))),
@@ -730,8 +772,42 @@ pub(crate) fn resume_native_with_conflict_journal(
     work: impl FnOnce() -> Result<()>,
 ) -> Result<DelegateOutcome> {
     let summary = pending_for(recovery, kind, action)?;
+    let resume_event = if action == "skip" { "skip" } else { "continue" };
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+        event: resume_event,
+        state: "Running",
+        conflict: false,
+        refs_published: false,
+        steps_remaining: 0,
+    });
     let outcome =
         transaction::run_delegated_continue_with_hook(recovery, kind.as_bytes(), &mut hook, work)?;
+
+    if outcome.still_conflicted {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+            event: "pause_conflict",
+            state: "PausedConflict",
+            conflict: true,
+            refs_published: false,
+            steps_remaining: 0,
+        });
+    } else if outcome.stopped_clean {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+            event: "pause_clean",
+            state: "PausedEditOrBreak",
+            conflict: false,
+            refs_published: false,
+            steps_remaining: 0,
+        });
+    } else if outcome.operation_id.is_some() {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SequencerStep {
+            event: "commit",
+            state: "Committed",
+            conflict: false,
+            refs_published: true,
+            steps_remaining: 0,
+        });
+    }
 
     Ok(DelegateOutcome {
         status: if outcome.still_conflicted || outcome.stopped_clean {

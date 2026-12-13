@@ -50,17 +50,32 @@ run_tlc() {
 TRACE_TMP="$(mktemp -d)"
 trap 'rm -rf "$TRACE_TMP"' EXIT
 
-echo "==> Exporting runtime trace from protocol_traces"
+echo "==> Exporting runtime traces from protocol_traces (all 6 protocols)"
 GIT2_EXPORT_TRACE_DIR="$TRACE_TMP" cargo test -p git2-core --test integration \
-  protocol_traces::pending_transaction_failpoints_and_trace_export -- --exact
+  protocol_traces::
 
-cp "$TLA_DIR/PendingTransaction.tla" "$TRACE_TMP/PendingTransaction.tla"
-cp "$TLA_DIR/PendingTransactionTrace.tla" "$TRACE_TMP/PendingTransactionTrace.tla"
-cp "$TLA_DIR/PendingTransactionTrace.cfg" "$TRACE_TMP/PendingTransactionTrace.cfg"
+for pair in \
+  "PendingTransaction PendingTransactionTrace" \
+  "GcHorizon GcHorizonTrace" \
+  "SidecarMigrate SidecarMigrateTrace" \
+  "PackedCasGc PackedCasGcTrace" \
+  "ReftableStack ReftableStackTrace" \
+  "NativeMergeSequencer NativeMergeSequencerTrace"
+do
+  read -r base trace_mod <<<"$pair"
+  cp "$TLA_DIR/${base}.tla" "$TRACE_TMP/${base}.tla"
+  cp "$TLA_DIR/${trace_mod}.tla" "$TRACE_TMP/${trace_mod}.tla"
+  cp "$TLA_DIR/${trace_mod}.cfg" "$TRACE_TMP/${trace_mod}.cfg"
+done
 
 (
   cd "$TRACE_TMP"
   run_tlc PendingTransactionTrace.tla PendingTransactionTrace.cfg
+  run_tlc GcHorizonTrace.tla GcHorizonTrace.cfg
+  run_tlc SidecarMigrateTrace.tla SidecarMigrateTrace.cfg
+  run_tlc PackedCasGcTrace.tla PackedCasGcTrace.cfg
+  run_tlc ReftableStackTrace.tla ReftableStackTrace.cfg
+  run_tlc NativeMergeSequencerTrace.tla NativeMergeSequencerTrace.cfg
 )
 
-echo "All TLA+ specifications and runtime trace checks passed."
+echo "All TLA+ specifications and all 6 runtime trace checks passed."

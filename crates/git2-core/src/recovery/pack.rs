@@ -10,18 +10,14 @@ use crc32fast::Hasher as Crc32Hasher;
 use sha2::{Digest as _, Sha256};
 
 use super::cdc::{CDC_MAX_SIZE, FastCdc};
-use super::codec::{
-    ContentId, DIGEST_HEX_LEN, DIGEST_LEN, MAX_CAS_BYTES, add_sizes, take_byte, take_exact,
-};
+use super::codec::{ContentId, DIGEST_LEN, MAX_CAS_BYTES, take_byte, take_exact};
 use super::disk::{Directory, TempFile};
 use crate::{Error, Result};
 
 /// Recipe record header (`recipes/<2>/<62>`).
 pub(crate) const RECIPE_MAGIC: &[u8] = b"git2-recipe\0\x01";
 /// Packfile header (`packs/pack-<64hex>.g2p`).
-pub(crate) const PACK_MAGIC: &[u8] = b"git2-pack\0\x01";
-/// Pack index header (`packs/pack-<64hex>.g2i`).
-pub(crate) const PIDX_MAGIC: &[u8] = b"git2-pidx\0\x01";
+pub(crate) const PACK_MAGIC: &[u8] = git2_kernel::codecs::pack::PACK_MAGIC;
 
 /// Maximum chunks permitted in one recipe (`1 GiB / 16 KiB`).
 pub const MAX_CHUNKS_PER_RECIPE: usize = 65_536;
@@ -43,8 +39,7 @@ const ZSTD_LEVEL: i32 = 3;
 const PACK_HEADER_BYTES: usize = PACK_MAGIC.len() + 8;
 const PACK_ENTRY_HEADER_BYTES: usize = DIGEST_LEN + 4 + 4 + 1;
 const PACK_ENTRY_CRC_BYTES: usize = 4;
-const PIDX_HEADER_BYTES: usize = PIDX_MAGIC.len() + DIGEST_LEN + 8;
-const PIDX_ENTRY_BYTES: usize = DIGEST_LEN + 8 + 4 + 4;
+const PIDX_HEADER_BYTES: usize = git2_kernel::codecs::pack::PIDX_HEADER_BYTES;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
 
 /// A verified chunk list describing how to reconstruct one logical CAS payload.
@@ -55,124 +50,36 @@ pub struct ChunkRecipe {
 }
 
 impl ChunkRecipe {
-    /// Encode this recipe into its canonical binary representation.
+    /// Encode this recipe into its canonical binary representation via `git2-kernel`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::CorruptRecovery`] if chunk counts, chunk lengths, or total size
     /// violate Format 5 bounds.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.total_size == 0 || self.total_size > MAX_CAS_BYTES as u64 {
-            return Err(Error::CorruptRecovery(format!(
-                "recipe total size {} is outside 1..={MAX_CAS_BYTES}",
-                self.total_size
-            )));
-        }
-        if self.chunks.is_empty() || self.chunks.len() > MAX_CHUNKS_PER_RECIPE {
-            return Err(Error::CorruptRecovery(format!(
-                "recipe chunk count {} is outside 1..={MAX_CHUNKS_PER_RECIPE}",
-                self.chunks.len()
-            )));
-        }
-        let mut sum = 0_u64;
-        for &(_, len) in &self.chunks {
-            if len == 0 || len as usize > CDC_MAX_SIZE {
-                return Err(Error::CorruptRecovery(format!(
-                    "recipe chunk length {len} is outside 1..={CDC_MAX_SIZE}"
-                )));
-            }
-            sum = sum
-                .checked_add(u64::from(len))
-                .ok_or_else(|| Error::CorruptRecovery("recipe size overflows".to_owned()))?;
-        }
-        if sum != self.total_size {
-            return Err(Error::CorruptRecovery(format!(
-                "recipe total size {} does not match chunk sum {sum}",
-                self.total_size
-            )));
-        }
-        let encoded_len = add_sizes(
-            RECIPE_MAGIC.len() + 16,
-            self.chunks
-                .len()
-                .checked_mul(DIGEST_LEN + 4)
-                .ok_or_else(|| Error::CorruptRecovery("recipe byte length overflows".to_owned()))?,
-        )?;
-        let mut out = Vec::with_capacity(encoded_len);
-        out.extend_from_slice(RECIPE_MAGIC);
-        out.extend_from_slice(&self.total_size.to_le_bytes());
-        out.extend_from_slice(&(self.chunks.len() as u64).to_le_bytes());
-        for &(chunk_id, len) in &self.chunks {
-            out.extend_from_slice(chunk_id.as_bytes());
-            out.extend_from_slice(&len.to_le_bytes());
-        }
-        debug_assert_eq!(out.len(), encoded_len);
-        Ok(out)
+        let kr = git2_kernel::codecs::pack::KernelChunkRecipe {
+            total_size: self.total_size,
+            chunks: self.chunks.iter().map(|&(id, len)| (id.0, len)).collect(),
+        };
+        Ok(kr.encode()?)
     }
 
-    /// Decode and validate a `git2-recipe\0\x01` record.
+    /// Decode and validate a `git2-recipe\0\x01` record via `git2-kernel`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::CorruptRecovery`] on bad magic, invalid bounds, mismatched sum,
     /// truncation, or trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() > MAX_RECIPE_BYTES {
-            return Err(Error::CorruptRecovery(format!(
-                "recipe record of {} bytes exceeds {MAX_RECIPE_BYTES}",
-                bytes.len()
-            )));
-        }
-        let mut input = bytes;
-        let magic = take_exact(&mut input, RECIPE_MAGIC.len())
-            .ok_or_else(|| Error::CorruptRecovery("truncated recipe header".to_owned()))?;
-        if magic != RECIPE_MAGIC {
-            return Err(Error::CorruptRecovery("invalid recipe header".to_owned()));
-        }
-        let total_size = read_u64_le(&mut input, "recipe total_size")?;
-        if total_size == 0 || total_size > MAX_CAS_BYTES as u64 {
-            return Err(Error::CorruptRecovery(format!(
-                "recipe total_size {total_size} is outside 1..={MAX_CAS_BYTES}"
-            )));
-        }
-        let count_u64 = read_u64_le(&mut input, "recipe chunk_count")?;
-        let count = usize::try_from(count_u64)
-            .map_err(|_| Error::CorruptRecovery("recipe chunk_count overflows".to_owned()))?;
-        if count == 0 || count > MAX_CHUNKS_PER_RECIPE {
-            return Err(Error::CorruptRecovery(format!(
-                "recipe chunk_count {count} is outside 1..={MAX_CHUNKS_PER_RECIPE}"
-            )));
-        }
-        let expected_remaining = count
-            .checked_mul(DIGEST_LEN + 4)
-            .ok_or_else(|| Error::CorruptRecovery("recipe chunk byte size overflows".to_owned()))?;
-        if input.len() != expected_remaining {
-            return Err(Error::CorruptRecovery(format!(
-                "recipe payload length {} does not match {count} chunk entries",
-                input.len()
-            )));
-        }
-        let mut chunks = Vec::with_capacity(count);
-        let mut sum = 0_u64;
-        for _ in 0..count {
-            let chunk_id = read_digest(&mut input, "recipe chunk_id")?;
-            let len = read_u32_le(&mut input, "recipe chunk length")?;
-            if len == 0 || len as usize > CDC_MAX_SIZE {
-                return Err(Error::CorruptRecovery(format!(
-                    "recipe chunk length {len} is outside 1..={CDC_MAX_SIZE}"
-                )));
-            }
-            sum = sum
-                .checked_add(u64::from(len))
-                .ok_or_else(|| Error::CorruptRecovery("recipe size overflows".to_owned()))?;
-            chunks.push((chunk_id, len));
-        }
-        if sum != total_size {
-            return Err(Error::CorruptRecovery(format!(
-                "recipe total_size {total_size} does not match chunk sum {sum}"
-            )));
-        }
-        Ok(Self { total_size, chunks })
+        let kr = git2_kernel::codecs::pack::KernelChunkRecipe::decode(bytes)?;
+        Ok(Self {
+            total_size: kr.total_size,
+            chunks: kr
+                .chunks
+                .into_iter()
+                .map(|(id, len)| (ContentId(id), len))
+                .collect(),
+        })
     }
 }
 
@@ -229,60 +136,33 @@ impl PackIndex {
             })
     }
 
-    /// Encode this pack index with its trailing SHA-256 checksum.
+    /// Encode this pack index via `git2-kernel` and append its trailing SHA-256 checksum.
     ///
     /// # Errors
     ///
     /// Returns [`Error::CorruptRecovery`] if entries are unsorted, duplicate, or out of bounds.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if self.entries.len() > MAX_PACK_ENTRIES {
-            return Err(Error::CorruptRecovery(
-                "pack index entry count exceeds limit".to_owned(),
-            ));
-        }
-        let body_len = PIDX_HEADER_BYTES
-            .checked_add(
-                self.entries
-                    .len()
-                    .checked_mul(PIDX_ENTRY_BYTES)
-                    .ok_or_else(|| {
-                        Error::CorruptRecovery("pack index size overflows".to_owned())
-                    })?,
-            )
-            .ok_or_else(|| Error::CorruptRecovery("pack index size overflows".to_owned()))?;
-        let total_len = add_sizes(body_len, DIGEST_LEN)?;
-        if total_len > MAX_PIDX_BYTES {
-            return Err(Error::CorruptRecovery(format!(
-                "pack index size {total_len} exceeds {MAX_PIDX_BYTES}"
-            )));
-        }
-
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(PIDX_MAGIC);
-        out.extend_from_slice(self.pack_id.as_bytes());
-        out.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
-
-        let mut prev: Option<ContentId> = None;
-        for entry in &self.entries {
-            if prev.is_some_and(|p| p >= entry.chunk_id) {
-                return Err(Error::CorruptRecovery(
-                    "pack index entries must be strictly sorted by chunk_id".to_owned(),
-                ));
-            }
-            validate_index_entry(entry)?;
-            prev = Some(entry.chunk_id);
-            out.extend_from_slice(entry.chunk_id.as_bytes());
-            out.extend_from_slice(&entry.offset.to_le_bytes());
-            out.extend_from_slice(&entry.raw_len.to_le_bytes());
-            out.extend_from_slice(&entry.compressed_len.to_le_bytes());
-        }
+        let body = git2_kernel::codecs::pack::KernelPackIndexBody {
+            pack_id: self.pack_id.0,
+            entries: self
+                .entries
+                .iter()
+                .map(|e| git2_kernel::codecs::pack::KernelPackIndexEntry {
+                    chunk_id: e.chunk_id.0,
+                    offset: e.offset,
+                    raw_len: e.raw_len,
+                    compressed_len: e.compressed_len,
+                })
+                .collect(),
+        };
+        let mut out = body.encode_body()?;
         let trailer = Sha256::digest(&out);
         out.extend_from_slice(&trailer);
-        debug_assert_eq!(out.len(), total_len);
         Ok(out)
     }
 
-    /// Decode and verify a `.g2i` pack index, including its trailing SHA-256 and strict sorting.
+    /// Decode and verify a `.g2i` pack index, checking its trailing SHA-256 and delegating
+    /// body parsing and sorting verification to `git2-kernel`.
     ///
     /// # Errors
     ///
@@ -301,82 +181,21 @@ impl PackIndex {
                 "pack index trailer SHA-256 mismatch".to_owned(),
             ));
         }
-
-        let mut input = body;
-        let magic = take_exact(&mut input, PIDX_MAGIC.len())
-            .ok_or_else(|| Error::CorruptRecovery("truncated pack index header".to_owned()))?;
-        if magic != PIDX_MAGIC {
-            return Err(Error::CorruptRecovery(
-                "invalid pack index magic".to_owned(),
-            ));
-        }
-        let pack_id = read_digest(&mut input, "pack_id")?;
-        let count_u64 = read_u64_le(&mut input, "pack index entry_count")?;
-        let count = usize::try_from(count_u64)
-            .map_err(|_| Error::CorruptRecovery("pack index entry_count overflows".to_owned()))?;
-        if count > MAX_PACK_ENTRIES {
-            return Err(Error::CorruptRecovery(
-                "pack index entry_count exceeds limit".to_owned(),
-            ));
-        }
-        let expected_bytes = count
-            .checked_mul(PIDX_ENTRY_BYTES)
-            .ok_or_else(|| Error::CorruptRecovery("pack index byte count overflows".to_owned()))?;
-        if input.len() != expected_bytes {
-            return Err(Error::CorruptRecovery(format!(
-                "pack index body length {} does not match {count} entries",
-                input.len()
-            )));
-        }
-
-        let mut entries = Vec::with_capacity(count);
-        let mut prev: Option<ContentId> = None;
-        for _ in 0..count {
-            let chunk_id = read_digest(&mut input, "pack index chunk_id")?;
-            let offset = read_u64_le(&mut input, "pack index offset")?;
-            let raw_len = read_u32_le(&mut input, "pack index raw_len")?;
-            let compressed_len = read_u32_le(&mut input, "pack index compressed_len")?;
-            let entry = PackIndexEntry {
-                chunk_id,
-                offset,
-                raw_len,
-                compressed_len,
-            };
-            validate_index_entry(&entry)?;
-            if prev.is_some_and(|p| p >= chunk_id) {
-                return Err(Error::CorruptRecovery(
-                    "pack index entries are not strictly sorted".to_owned(),
-                ));
-            }
-            prev = Some(chunk_id);
-            entries.push(entry);
-        }
-
-        Ok(Self { pack_id, entries })
+        let decoded = git2_kernel::codecs::pack::KernelPackIndexBody::decode_body(body)?;
+        Ok(Self {
+            pack_id: ContentId(decoded.pack_id),
+            entries: decoded
+                .entries
+                .into_iter()
+                .map(|e| PackIndexEntry {
+                    chunk_id: ContentId(e.chunk_id),
+                    offset: e.offset,
+                    raw_len: e.raw_len,
+                    compressed_len: e.compressed_len,
+                })
+                .collect(),
+        })
     }
-}
-
-fn validate_index_entry(entry: &PackIndexEntry) -> Result<()> {
-    if entry.offset < PACK_HEADER_BYTES as u64 {
-        return Err(Error::CorruptRecovery(format!(
-            "pack index entry offset {} lies inside header",
-            entry.offset
-        )));
-    }
-    if entry.raw_len == 0 || entry.raw_len as usize > CDC_MAX_SIZE {
-        return Err(Error::CorruptRecovery(format!(
-            "pack index raw_len {} is outside 1..={CDC_MAX_SIZE}",
-            entry.raw_len
-        )));
-    }
-    let max_compressed = (entry.raw_len as usize).saturating_add(MAX_ZSTD_FRAME_OVERHEAD);
-    if entry.compressed_len == 0 || entry.compressed_len as usize > max_compressed {
-        return Err(Error::CorruptRecovery(format!(
-            "pack index compressed_len {} is outside 1..={max_compressed}",
-            entry.compressed_len
-        )));
-    }
-    Ok(())
 }
 
 /// Streaming writer that constructs one immutable `.g2p` packfile and its `.g2i` index.
@@ -1487,10 +1306,10 @@ pub(crate) fn index_file_name(pack_id: ContentId) -> String {
 /// Parse `pack-<64hex><ext>` into its [`ContentId`].
 #[must_use]
 pub(crate) fn parse_pack_filename(name: &str, ext: &str) -> Option<ContentId> {
-    let rest = name.strip_prefix("pack-")?.strip_suffix(ext)?;
-    if rest.len() != DIGEST_HEX_LEN {
+    if !git2_kernel::path_guard::is_pack_filename(name, ext) {
         return None;
     }
+    let rest = name.strip_prefix("pack-")?.strip_suffix(ext)?;
     ContentId::from_hex(rest.as_bytes()).ok()
 }
 

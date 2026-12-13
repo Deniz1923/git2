@@ -6,6 +6,10 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Added
 
+- Milestone 34 (`v0.9`, Verified `git2-kernel` (`Verus` & `Kani`) & Full TLA+ Trace Validation, ADR D055):
+  - Extracted pure, syscall-free, `gix`-free, `#![no_std]` (+ `alloc`), `#![forbid(unsafe_code)]`, zero-dependency `crates/git2-kernel` crate covering `path_guard`, `journal_fsm`, `gc_graph`, and `codecs`, called directly by `git2-core` with zero duplicated logic.
+  - Added deductive **Verus** proofs (`78 verified, 0 errors`, pinned `0.2026.12.06.d8ac11a`) and **Kani** bounded model-checking harnesses (pinned `0.68.0`) directly on the production kernel functions, automated via `scripts/verify-kernel.sh` and dedicated `.github/workflows/verify-kernel.yml` CI jobs without pinning back main workspace Rust (`1.98.0`).
+  - Extended runtime TLA+ trace capture (`trace.rs`, `protocol_traces.rs`, `scripts/verify-tla.sh`) to export and TLC-validate all 6 protocols (`PendingTransactionTrace`, `GcHorizonTrace`, `SidecarMigrateTrace`, `PackedCasGcTrace`, `ReftableStackTrace`, `NativeMergeSequencerTrace`).
 - Milestone 32 & Milestone 33 (`v0.8`, 100% zero-`git` local binary + Beyond-Git workflows):
   - Native ORT three-way merge engine (`merge_engine.rs` over `gix::Repository::with_object_memory()`: `merge`/`diff3`/`zdiff3`, rename/modify/delete/rename-rename, D/F disambiguation, binary/symlink/mode conflicts, recursive criss-cross virtual merge bases, SHA-1 & SHA-256).
   - Additive `git2-view\0\x06` multi-stage conflict views (`recovery/codec.rs`, `retention.rs`, `verify.rs`, `gc.rs`, `restore.rs`, `undo.rs`, `oplog.rs`) preserving stage 1/2/3 blobs, `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD` commits, and allowlisted conflict pseudo-files.

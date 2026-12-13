@@ -161,8 +161,24 @@ pub fn migrate_sidecar_with_hook(
                 first.scope, first.message
             )));
         }
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+            event: "resume_format5",
+            format: "5",
+            marker_present: true,
+            dirs_ready: true,
+            packed_count: usize::try_from(journal.packed_records).unwrap_or(0),
+            cleaned_count: 0,
+        });
         let cleaned = cleanup_verified_packed_loose_cas(&store)?;
         pending_dir.remove_if_exists("migrate")?;
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+            event: "finish",
+            format: "5",
+            marker_present: false,
+            dirs_ready: true,
+            packed_count: usize::try_from(journal.packed_records).unwrap_or(cleaned),
+            cleaned_count: cleaned,
+        });
         hook(MigrateFailpoint::AfterCleanupMarker)?;
         let bytes_after = sidecar_disk_bytes(&store)?;
         let packed_records = usize::try_from(journal.packed_records)
@@ -189,7 +205,17 @@ pub fn migrate_sidecar_with_hook(
     }
 
     let mut journal = if has_marker {
-        MigrateJournal::decode(&pending_dir.read("migrate", MIGRATE_RECORD_BYTES)?)?
+        let j = MigrateJournal::decode(&pending_dir.read("migrate", MIGRATE_RECORD_BYTES)?)?;
+        let dirs_ready = store.root_dir().exists("packs")? && store.root_dir().exists("recipes")?;
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+            event: "resume_format4",
+            format: "4",
+            marker_present: true,
+            dirs_ready,
+            packed_count: usize::try_from(j.packed_records).unwrap_or(0),
+            cleaned_count: 0,
+        });
+        j
     } else {
         let bytes_before = sidecar_disk_bytes(&store)?;
         let initial = MigrateJournal {
@@ -198,14 +224,50 @@ pub fn migrate_sidecar_with_hook(
             packed_records: 0,
         };
         pending_dir.write_pointer("migrate", &initial.encode())?;
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+            event: "write_marker",
+            format: "4",
+            marker_present: true,
+            dirs_ready: false,
+            packed_count: 0,
+            cleaned_count: 0,
+        });
         initial
     };
-    hook(MigrateFailpoint::AfterVerifyFormat4)?;
+    if let Err(err) = hook(MigrateFailpoint::AfterVerifyFormat4) {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+            event: "crash",
+            format: "4",
+            marker_present: true,
+            dirs_ready: false,
+            packed_count: usize::try_from(journal.packed_records).unwrap_or(0),
+            cleaned_count: 0,
+        });
+        return Err(err);
+    }
 
     let root = store.root_dir();
     root.create_child("packs", false)?;
     root.create_child("recipes", false)?;
-    hook(MigrateFailpoint::AfterCreateDirs)?;
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+        event: "create_dirs",
+        format: "4",
+        marker_present: true,
+        dirs_ready: true,
+        packed_count: usize::try_from(journal.packed_records).unwrap_or(0),
+        cleaned_count: 0,
+    });
+    if let Err(err) = hook(MigrateFailpoint::AfterCreateDirs) {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+            event: "crash",
+            format: "4",
+            marker_present: true,
+            dirs_ready: true,
+            packed_count: usize::try_from(journal.packed_records).unwrap_or(0),
+            cleaned_count: 0,
+        });
+        return Err(err);
+    }
 
     if options.pack_existing || journal.pack_existing {
         // Keep ALL loose cas/ files intact while format is still 4\n!
@@ -215,15 +277,59 @@ pub fn migrate_sidecar_with_hook(
             .packed_records
             .max(u64::try_from(packed.records_packed).unwrap_or(u64::MAX));
         pending_dir.write_pointer("migrate", &journal.encode())?;
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+            event: "pack_cas",
+            format: "4",
+            marker_present: true,
+            dirs_ready: true,
+            packed_count: usize::try_from(journal.packed_records).unwrap_or(0),
+            cleaned_count: 0,
+        });
     }
-    hook(MigrateFailpoint::AfterPackCas)?;
+    if let Err(err) = hook(MigrateFailpoint::AfterPackCas) {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+            event: "crash",
+            format: "4",
+            marker_present: true,
+            dirs_ready: true,
+            packed_count: usize::try_from(journal.packed_records).unwrap_or(0),
+            cleaned_count: 0,
+        });
+        return Err(err);
+    }
 
     // Atomically publish Format 5 marker + fsync sidecar root.
     root.write_pointer("format", b"5\n")?;
-    hook(MigrateFailpoint::AfterWriteFormat5)?;
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+        event: "switch_format5",
+        format: "5",
+        marker_present: true,
+        dirs_ready: true,
+        packed_count: usize::try_from(journal.packed_records).unwrap_or(0),
+        cleaned_count: 0,
+    });
+    if let Err(err) = hook(MigrateFailpoint::AfterWriteFormat5) {
+        crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+            event: "crash",
+            format: "5",
+            marker_present: true,
+            dirs_ready: true,
+            packed_count: usize::try_from(journal.packed_records).unwrap_or(0),
+            cleaned_count: 0,
+        });
+        return Err(err);
+    }
 
     let cleaned = cleanup_verified_packed_loose_cas(&store)?;
     pending_dir.remove_if_exists("migrate")?;
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+        event: "finish",
+        format: "5",
+        marker_present: false,
+        dirs_ready: true,
+        packed_count: usize::try_from(journal.packed_records).unwrap_or(cleaned),
+        cleaned_count: cleaned,
+    });
     hook(MigrateFailpoint::AfterCleanupMarker)?;
 
     let bytes_after = sidecar_disk_bytes(&store)?;
@@ -267,6 +373,14 @@ pub fn rollback_migration(git_dir: &Path) -> Result<bool> {
     remove_namespace_tree(&root, "packs")?;
     remove_namespace_tree(&root, "recipes")?;
     pending_dir.remove_if_exists("migrate")?;
+    crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+        event: "rollback",
+        format: "4",
+        marker_present: false,
+        dirs_ready: false,
+        packed_count: 0,
+        cleaned_count: 0,
+    });
     Ok(true)
 }
 
@@ -381,6 +495,14 @@ fn cleanup_verified_packed_loose_cas(store: &RecoveryStore) -> Result<usize> {
                 .copy_to(io::sink())?;
             cas_dir.remove_if_exists(&name)?;
             cleaned += 1;
+            crate::trace::emit_hook(|| crate::trace::ProtocolHookEvent::SidecarMigrateStep {
+                event: "cleanup_loose",
+                format: "5",
+                marker_present: true,
+                dirs_ready: true,
+                packed_count: 0,
+                cleaned_count: cleaned,
+            });
         }
         if cas_dir.entries()?.is_empty() {
             cas_root.remove_empty_child(&fanout)?;
