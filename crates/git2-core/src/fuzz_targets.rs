@@ -119,12 +119,16 @@ pub fn fuzz_sparse_index(data: &[u8]) {
 pub fn fuzz_json_codec(data: &[u8]) {
     if let Ok(parsed) = json::parse(data) {
         let encoded = parsed.to_json_string();
-        let reparsed =
-            json::parse(encoded.as_bytes()).expect("canonical JSON encoding must re-parse cleanly");
-        assert_eq!(reparsed, parsed);
+        if encoded.len() <= json::MAX_JSON_BYTES {
+            let reparsed = json::parse(encoded.as_bytes())
+                .expect("canonical JSON encoding must re-parse cleanly");
+            assert_eq!(reparsed, parsed);
+        }
     }
     let wrapped = JsonValue::bytes_field(data).to_json_string();
-    assert!(json::parse(wrapped.as_bytes()).is_ok());
+    if wrapped.len() <= json::MAX_JSON_BYTES {
+        assert!(json::parse(wrapped.as_bytes()).is_ok());
+    }
 }
 
 /// Fuzz target 10: decode and round-trip a reftable file.
@@ -183,6 +187,56 @@ pub fn fuzz_git_pack_writer(data: &[u8]) {
 pub fn fuzz_patch_apply_and_mbox(data: &[u8]) {
     #[cfg(unix)]
     crate::patch_codec::fuzz_bytes(data);
+    #[cfg(not(unix))]
+    let _ = data;
+}
+
+/// Fuzz target 16: decode and round-trip `git2-view\0\x06` multi-stage conflict views and validate
+/// conflict pseudo-file path allowlists.
+pub fn fuzz_view_v6_conflict(data: &[u8]) {
+    #[cfg(unix)]
+    {
+        if let Ok(view) = crate::recovery::View::decode(data) {
+            let encoded = view.encode().expect("decoded v6 View must encode cleanly");
+            let reparsed =
+                crate::recovery::View::decode(&encoded).expect("re-encoded v6 View must decode");
+            assert_eq!(reparsed, view);
+            for (path, _) in &view.conflict_pseudo {
+                crate::recovery::validate_conflict_pseudo_path(path.as_slice())
+                    .expect("decoded conflict pseudo-file path must pass validation");
+            }
+        }
+        let _ = crate::recovery::validate_conflict_pseudo_path(data);
+    }
+    #[cfg(not(unix))]
+    let _ = data;
+}
+
+/// Fuzz target 17: parse/format/autosquash rebase todo lists and exercise three-way blob merging.
+pub fn fuzz_rebase_todo_and_merge(data: &[u8]) {
+    #[cfg(unix)]
+    {
+        crate::rebase::fuzz_rebase_todo_bytes(data);
+        // Split input into three slices to exercise `merge_engine::merge_blobs` across all styles.
+        let third = data.len() / 3;
+        let base = &data[..third];
+        let ours = &data[third..third * 2];
+        let theirs = &data[third * 2..];
+        for style in [
+            crate::merge_engine::ConflictStyle::Merge,
+            crate::merge_engine::ConflictStyle::Diff3,
+            crate::merge_engine::ConflictStyle::Zdiff3,
+        ] {
+            let _ = crate::merge_engine::merge_blobs(
+                base,
+                ours,
+                theirs,
+                ("base", "ours", "theirs"),
+                style,
+                None,
+            );
+        }
+    }
     #[cfg(not(unix))]
     let _ = data;
 }

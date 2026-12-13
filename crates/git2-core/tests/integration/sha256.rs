@@ -419,6 +419,7 @@ fn golden_view(format: ObjectFormat) -> View {
         object_format: format,
         ref_storage: git2_core::recovery::RefStorage::Files,
         shallow_oids: Vec::new(),
+        conflict_pseudo: Vec::new(),
     }
 }
 

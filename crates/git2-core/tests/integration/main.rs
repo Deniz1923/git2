@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod adoption;
 #[cfg(unix)]
+mod beyond_git;
+#[cfg(unix)]
 mod bisect;
 #[cfg(unix)]
 mod branch_switch_tag;
@@ -36,6 +38,8 @@ mod log_rich;
 #[cfg(unix)]
 mod machine_cli;
 #[cfg(unix)]
+mod merge_engine;
+#[cfg(unix)]
 mod mv;
 #[cfg(unix)]
 mod native_mutating_plumbing;
@@ -70,6 +74,8 @@ mod reftable_review;
 mod reftable_worktrees;
 #[cfg(unix)]
 mod repack_maintenance;
+#[cfg(unix)]
+mod rerere;
 #[cfg(unix)]
 mod reset_undo;
 #[cfg(unix)]

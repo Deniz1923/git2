@@ -14,7 +14,7 @@ use crate::recovery::{
     ContentId, FileKind, MAX_CAS_BYTES, MAX_OPERATION_BYTES, MAX_VIEW_BYTES, Operation,
     RecoveryStore, View,
 };
-use crate::repository::{decode_index_in, validate_index};
+use crate::repository::decode_index_in;
 use crate::restore::MAX_SYMLINK_TARGET_BYTES;
 use crate::retention;
 use crate::statcache::{MAX_STAT_CACHE_BYTES, StatCache};
@@ -1193,6 +1193,7 @@ fn audit_views_and_objects(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn audit_single_view(
     store: &RecoveryStore,
     view_id: ContentId,
@@ -1211,8 +1212,10 @@ fn audit_single_view(
                 reachable_cas.insert(index_id);
                 match store.read_content_bounded(index_id, MAX_CAS_BYTES) {
                     Ok(bytes) => {
-                        if let Err(err) = decode_index_in(&bytes, view.object_format)
-                            .and_then(|state| validate_index(&state))
+                        if let Err(err) =
+                            decode_index_in(&bytes, view.object_format).and_then(|state| {
+                                crate::repository::validate_index_with(&state, view.has_conflicts())
+                            })
                         {
                             push_issue(
                                 report,
@@ -1265,6 +1268,24 @@ fn audit_single_view(
                     "view {view_id} path {} references missing CAS {}",
                     escape_path_bytes(file.path.as_slice()),
                     file.content
+                ),
+            );
+            all_present = false;
+        }
+    }
+
+    for (path, content) in &view.conflict_pseudo {
+        if cas.contains_key(content) {
+            if is_reachable {
+                reachable_cas.insert(*content);
+            }
+        } else {
+            push_issue(
+                report,
+                "views",
+                format!(
+                    "view {view_id} conflict pseudo-file {} references missing CAS {content}",
+                    escape_path_bytes(path.as_slice()),
                 ),
             );
             all_present = false;

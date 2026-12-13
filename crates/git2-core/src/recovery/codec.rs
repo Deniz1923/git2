@@ -27,6 +27,10 @@ pub(super) const VIEW_MAGIC_V3: &[u8] = b"git2-view\0\x03";
 pub(super) const VIEW_MAGIC_V4: &[u8] = b"git2-view\0\x04";
 /// The versioned view header that records shallow boundary graft OIDs.
 pub(super) const VIEW_MAGIC_V5: &[u8] = b"git2-view\0\x05";
+/// The versioned view header that records multi-stage conflict pseudo-files (and optional shallow OIDs).
+pub(super) const VIEW_MAGIC_V6: &[u8] = b"git2-view\0\x06";
+/// Smallest possible encoded conflict pseudo-file entry: empty path plus digest.
+const CONFLICT_PSEUDO_ENTRY_BYTES: usize = size_of::<u64>() + DIGEST_LEN;
 
 /// The on-disk reference backend a repository uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,22 +353,81 @@ pub struct View {
     pub ref_storage: RefStorage,
     /// Strictly ascending shallow graft commit IDs from `<common_dir>/shallow` (empty if unshallow).
     pub shallow_oids: Vec<GitOid>,
+    /// Strictly ascending allowlisted conflict pseudo-files (`MERGE_HEAD`, `MERGE_MSG`,
+    /// `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `rebase-merge/*`, `rebase-apply/*`, `sequencer/*`).
+    /// Non-empty lists emit `git2-view\0\x06`.
+    pub conflict_pseudo: Vec<(BString, ContentId)>,
 }
 
-/// Read a view header and return its object format, reference storage, whether shallow
-/// grafts follow, and remaining body bytes.
+/// Validate that `path` names an allowlisted conflict pseudo-file inside a worktree's Git dir.
 ///
-/// Format 2 records are SHA-1 only and carry no format byte. Format 3 records carry an explicit
-/// object-format byte so a SHA-1 record can never be reinterpreted as a SHA-256 view (or vice
-/// versa). Format 4 records add the reference backend; files-backed views keep using formats
-/// 2 and 3 so existing bytes are unchanged. Format 5 records add shallow graft OIDs (always
-/// non-empty) across any object format and reference backend. Unknown versions are refused.
-fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, RefStorage, bool, &[u8])> {
+/// # Errors
+///
+/// Returns [`Error::CorruptRecovery`] if `path` escapes `.git/` or is outside the allowlist.
+pub(crate) fn validate_conflict_pseudo_path(path: &[u8]) -> Result<()> {
+    if path.is_empty()
+        || path.starts_with(b"/")
+        || path.ends_with(b"/")
+        || path.ends_with(b".lock")
+        || path.contains(&0)
+    {
+        return Err(Error::CorruptRecovery(format!(
+            "invalid conflict pseudo-file path {:?}",
+            BString::from(path)
+        )));
+    }
+    let parts: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    for &part in &parts {
+        if part.is_empty() || part == b"." || part == b".." || part.eq_ignore_ascii_case(b".git") {
+            return Err(Error::CorruptRecovery(format!(
+                "unsafe conflict pseudo-file path {:?}",
+                BString::from(path)
+            )));
+        }
+    }
+    let allowed = match parts.as_slice() {
+        [single] => matches!(
+            *single,
+            b"MERGE_HEAD"
+                | b"MERGE_MSG"
+                | b"MERGE_MODE"
+                | b"AUTO_MERGE"
+                | b"SQUASH_MSG"
+                | b"CHERRY_PICK_HEAD"
+                | b"REVERT_HEAD"
+        ),
+        [dir, ..] => *dir == b"rebase-apply" || *dir == b"rebase-merge" || *dir == b"sequencer",
+        [] => false,
+    };
+    if !allowed {
+        return Err(Error::CorruptRecovery(format!(
+            "conflict pseudo-file path {:?} is outside allowlist",
+            BString::from(path)
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewHeaderKind {
+    Legacy,
+    Shallow,
+    Conflict,
+}
+
+/// Read a view header and return its object format, reference storage, header kind,
+/// and remaining body bytes.
+fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, RefStorage, ViewHeaderKind, &[u8])> {
     let mut input = bytes;
     let magic = take_exact(&mut input, 11)
         .ok_or_else(|| Error::CorruptRecovery("view header is truncated".to_owned()))?;
     if magic == VIEW_MAGIC {
-        return Ok((ObjectFormat::Sha1, RefStorage::Files, false, input));
+        return Ok((
+            ObjectFormat::Sha1,
+            RefStorage::Files,
+            ViewHeaderKind::Legacy,
+            input,
+        ));
     }
     if magic == VIEW_MAGIC_V4 {
         let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
@@ -374,12 +437,17 @@ fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, RefStorage, bool, &[u
                 "non-canonical view header: files-backed views use versions 2 and 3".to_owned(),
             ));
         }
-        return Ok((format, storage, false, input));
+        return Ok((format, storage, ViewHeaderKind::Legacy, input));
     }
     if magic == VIEW_MAGIC_V5 {
         let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
         let storage = RefStorage::from_code(take_byte(&mut input)?)?;
-        return Ok((format, storage, true, input));
+        return Ok((format, storage, ViewHeaderKind::Shallow, input));
+    }
+    if magic == VIEW_MAGIC_V6 {
+        let format = ObjectFormat::from_code(take_byte(&mut input)?)?;
+        let storage = RefStorage::from_code(take_byte(&mut input)?)?;
+        return Ok((format, storage, ViewHeaderKind::Conflict, input));
     }
     if magic != VIEW_MAGIC_V3 {
         return Err(Error::CorruptRecovery("invalid view header".to_owned()));
@@ -390,10 +458,16 @@ fn read_view_header(bytes: &[u8]) -> Result<(ObjectFormat, RefStorage, bool, &[u
             "view header declares {format} with an incompatible record version"
         )));
     }
-    Ok((format, RefStorage::Files, false, input))
+    Ok((format, RefStorage::Files, ViewHeaderKind::Legacy, input))
 }
 
 impl View {
+    /// Return `true` when this view captures conflict/sequencer pseudo-state (`git2-view\0\x06`).
+    #[must_use]
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflict_pseudo.is_empty()
+    }
+
     /// Encode this view in its versioned binary format.
     ///
     /// The exact encoded size is preflighted with checked arithmetic before any
@@ -403,11 +477,31 @@ impl View {
     /// # Errors
     ///
     /// Returns [`Error::CorruptRecovery`] if any field or the whole record exceeds the
-    /// encoded-size bounds, or if the shallow or retained-object lists are not strictly sorted.
+    /// encoded-size bounds, or if the shallow, conflict-pseudo, or retained-object lists
+    /// are not strictly sorted.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let size = self.encoded_size()?;
         let mut output = Vec::with_capacity(size);
-        if self.shallow_oids.is_empty() {
+        if !self.conflict_pseudo.is_empty() {
+            output.extend_from_slice(VIEW_MAGIC_V6);
+            output.push(self.object_format.code());
+            output.push(self.ref_storage.code());
+            write_count(&mut output, self.shallow_oids.len());
+            for oid in &self.shallow_oids {
+                if oid.format() != self.object_format {
+                    return Err(Error::CorruptRecovery(format!(
+                        "shallow object id {oid} format differs from view format {}",
+                        self.object_format
+                    )));
+                }
+                output.extend_from_slice(oid.as_slice());
+            }
+            write_count(&mut output, self.conflict_pseudo.len());
+            for (path, content) in &self.conflict_pseudo {
+                write_bytes(&mut output, path.as_ref());
+                output.extend_from_slice(&content.0);
+            }
+        } else if self.shallow_oids.is_empty() {
             match (self.ref_storage, self.object_format) {
                 (RefStorage::Files, ObjectFormat::Sha1) => output.extend_from_slice(VIEW_MAGIC),
                 (RefStorage::Files, ObjectFormat::Sha256) => {
@@ -479,8 +573,8 @@ impl View {
                 bytes.len()
             )));
         }
-        let (format, storage, has_shallow, mut input) = read_view_header(bytes)?;
-        Self::decode_body(&mut input, format, storage, has_shallow)
+        let (format, storage, header_kind, mut input) = read_view_header(bytes)?;
+        Self::decode_body(&mut input, format, storage, header_kind)
     }
 
     /// Decode a view and refuse a record whose object format differs from `expected`.
@@ -502,12 +596,15 @@ impl View {
         input: &mut &[u8],
         format: ObjectFormat,
         ref_storage: RefStorage,
-        has_shallow: bool,
+        header_kind: ViewHeaderKind,
     ) -> Result<Self> {
-        let shallow_oids = if has_shallow {
-            decode_shallow_oids(input, format)?
-        } else {
-            Vec::new()
+        let (shallow_oids, conflict_pseudo) = match header_kind {
+            ViewHeaderKind::Legacy => (Vec::new(), Vec::new()),
+            ViewHeaderKind::Shallow => (decode_shallow_oids(input, format, false)?, Vec::new()),
+            ViewHeaderKind::Conflict => (
+                decode_shallow_oids(input, format, true)?,
+                decode_conflict_pseudo(input)?,
+            ),
         };
         let head = read_bytes(input)?;
         let reference_count = read_count(input)?;
@@ -579,6 +676,7 @@ impl View {
             object_format: format,
             ref_storage,
             shallow_oids,
+            conflict_pseudo,
         })
     }
 
@@ -598,6 +696,16 @@ impl View {
                 ));
             }
         }
+        for adjacent in self.conflict_pseudo.windows(2) {
+            if adjacent[0].0 >= adjacent[1].0 {
+                return Err(Error::CorruptRecovery(
+                    "conflict pseudo-file paths must strictly increase".to_owned(),
+                ));
+            }
+        }
+        for (path, _) in &self.conflict_pseudo {
+            validate_conflict_pseudo_path(path.as_slice())?;
+        }
         for adjacent in self.retained_objects.windows(2) {
             if adjacent[0].oid >= adjacent[1].oid {
                 return Err(Error::CorruptRecovery(
@@ -605,7 +713,7 @@ impl View {
                 ));
             }
         }
-        check_view_size_for_shallow(
+        check_view_size_for_conflict(
             self.head.len(),
             &self.refs,
             self.index.is_some(),
@@ -614,13 +722,18 @@ impl View {
             self.object_format,
             self.ref_storage,
             self.shallow_oids.len(),
+            &self.conflict_pseudo,
         )
     }
 }
 
-fn decode_shallow_oids(input: &mut &[u8], format: ObjectFormat) -> Result<Vec<GitOid>> {
+fn decode_shallow_oids(
+    input: &mut &[u8],
+    format: ObjectFormat,
+    allow_empty: bool,
+) -> Result<Vec<GitOid>> {
     let shallow_count = read_count(input)?;
-    if shallow_count == 0 {
+    if !allow_empty && shallow_count == 0 {
         return Err(Error::CorruptRecovery(
             "non-canonical v5 view has zero shallow OIDs".to_owned(),
         ));
@@ -649,6 +762,36 @@ fn decode_shallow_oids(input: &mut &[u8], format: ObjectFormat) -> Result<Vec<Gi
     Ok(oids)
 }
 
+fn decode_conflict_pseudo(input: &mut &[u8]) -> Result<Vec<(BString, ContentId)>> {
+    let count = read_count(input)?;
+    if count == 0 {
+        return Err(Error::CorruptRecovery(
+            "non-canonical v6 view has zero conflict pseudo-files".to_owned(),
+        ));
+    }
+    check_count(
+        count,
+        CONFLICT_PSEUDO_ENTRY_BYTES,
+        input.len(),
+        "conflict pseudo-file",
+    )?;
+    let mut entries = Vec::with_capacity(count);
+    let mut previous: Option<BString> = None;
+    for _ in 0..count {
+        let path = read_bytes(input)?;
+        validate_conflict_pseudo_path(path.as_slice())?;
+        if previous.as_ref().is_some_and(|prev| *prev >= path) {
+            return Err(Error::CorruptRecovery(
+                "conflict pseudo-file paths must strictly increase".to_owned(),
+            ));
+        }
+        previous = Some(path.clone());
+        let content = read_content_id(input, "conflict pseudo-file digest")?;
+        entries.push((path, content));
+    }
+    Ok(entries)
+}
+
 /// Check view bounds including optional shallow graft OIDs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_view_size_for_shallow(
@@ -661,10 +804,53 @@ pub(crate) fn check_view_size_for_shallow(
     ref_storage: RefStorage,
     shallow_count: usize,
 ) -> Result<usize> {
+    check_view_size_for_conflict(
+        head_len,
+        refs,
+        has_index,
+        path_lengths,
+        retained_count,
+        format,
+        ref_storage,
+        shallow_count,
+        &[],
+    )
+}
+
+/// Check view bounds including optional shallow graft OIDs and v6 conflict pseudo-files.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_view_size_for_conflict(
+    head_len: usize,
+    refs: &[(BString, BString)],
+    has_index: bool,
+    path_lengths: impl Iterator<Item = usize>,
+    retained_count: usize,
+    format: ObjectFormat,
+    ref_storage: RefStorage,
+    shallow_count: usize,
+    conflict_pseudo: &[(BString, ContentId)],
+) -> Result<usize> {
     let retained_bytes = SHA1_OID_LEN + DIGEST_LEN + (format.raw_len() - SHA1_OID_LEN);
-    // Reftable views use the v4 header (object-format plus reference-storage bytes); shallow
-    // views use the v5 header plus shallow count and OIDs; files non-shallow views keep v2/v3.
-    let header_len = if shallow_count > 0 {
+    let header_len = if !conflict_pseudo.is_empty() {
+        let shallow_bytes = shallow_count
+            .checked_mul(format.raw_len())
+            .and_then(|bytes| bytes.checked_add(size_of::<u64>()))
+            .ok_or_else(|| {
+                Error::CorruptRecovery("shallow object list exceeds the encodable size".to_owned())
+            })?;
+        let mut pseudo_bytes = size_of::<u64>();
+        for (path, _) in conflict_pseudo {
+            pseudo_bytes = add_sizes(pseudo_bytes, CONFLICT_PSEUDO_ENTRY_BYTES)?;
+            pseudo_bytes = add_sizes(
+                pseudo_bytes,
+                checked_field(path.len(), "conflict pseudo-file path")?,
+            )?;
+        }
+        add_sizes(
+            VIEW_MAGIC.len() + 2,
+            add_sizes(shallow_bytes, pseudo_bytes)?,
+        )?
+    } else if shallow_count > 0 {
         let shallow_bytes = shallow_count
             .checked_mul(format.raw_len())
             .and_then(|bytes| bytes.checked_add(size_of::<u64>()))

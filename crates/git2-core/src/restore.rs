@@ -14,7 +14,7 @@ use crate::paths::{CheckedRoot, PathEntryKind, checked_split};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, RecoveryStore, View,
 };
-use crate::repository::{LocalRepository, decode_index_in, validate_index};
+use crate::repository::{LocalRepository, decode_index_in};
 use crate::retention;
 use crate::store::ObjectStore;
 use crate::transaction::{self, Action, EntryState, Failpoint, MutationPlan, escape_path_bytes};
@@ -113,7 +113,13 @@ pub(crate) fn plan_prepared(
     let expected_head = store.head()?;
     let policy = store.policy()?;
 
-    let (live_view_id, live_view) = repo.capture_live_view_readonly(policy)?;
+    let live_has_conflict_pseudo =
+        !crate::repository::collect_conflict_pseudo_files(repo.git_dir())?.is_empty();
+    let (live_view_id, live_view) = if target_view.has_conflicts() || live_has_conflict_pseudo {
+        repo.capture_live_view_readonly_allowing_conflicts(policy)?
+    } else {
+        repo.capture_live_view_readonly(policy)?
+    };
     let live_index = decode_view_index_readonly(repo.git_dir(), &live_view)?;
     let target_worktree_paths: BTreeSet<BString> = target_view
         .files
@@ -191,6 +197,7 @@ pub(crate) fn plan_prepared(
         reflog_message.map(|message| (repo, message)),
         live_shallow_raw,
     )?;
+    append_conflict_pseudo_actions(&mut actions, repo.git_dir(), store, target_view)?;
 
     let changes = MutationPlan::changes_for_actions(&actions);
     Ok(MutationPlan {
@@ -223,7 +230,11 @@ pub fn apply_with_hook(
         "git2: restore {}",
         &target.to_hex()[..crate::reflog::REFLOG_ID_HEX_LEN]
     );
-    repo.import_external_changes()?;
+    if crate::repository::collect_conflict_pseudo_files(repo.git_dir())?.is_empty() {
+        repo.import_external_changes()?;
+    } else {
+        repo.import_external_changes_allowing_conflicts()?;
+    }
     let mutation_plan = plan_with_command_and_reflog(
         repo,
         target,
@@ -289,7 +300,7 @@ pub(crate) fn verify_target_view(
         .transpose()?;
     let decoded = match decoded {
         Some(index_state) => {
-            validate_index(&index_state)?;
+            crate::repository::validate_index_with(&index_state, view.has_conflicts())?;
             Some(crate::repository::expand_index_from_view(
                 store,
                 view,
@@ -298,6 +309,9 @@ pub(crate) fn verify_target_view(
         }
         None => None,
     };
+    for (_, content) in &view.conflict_pseudo {
+        store.verify_content_bounded(*content, crate::recovery::MAX_FIELD_BYTES)?;
+    }
 
     let max_bytes = usize::try_from(policy.max_file_bytes)
         .unwrap_or(usize::MAX)
@@ -1098,6 +1112,37 @@ pub(crate) fn append_metadata_actions(
     Ok(())
 }
 
+fn append_conflict_pseudo_actions(
+    actions: &mut Vec<Action>,
+    git_dir: &Path,
+    store: &RecoveryStore,
+    target_view: &View,
+) -> Result<()> {
+    let live_map: BTreeMap<BString, BString> =
+        crate::repository::collect_conflict_pseudo_files(git_dir)?
+            .into_iter()
+            .map(|(path, bytes)| (path, BString::from(bytes)))
+            .collect();
+    let mut target_map: BTreeMap<BString, BString> = BTreeMap::new();
+    for (path, content) in &target_view.conflict_pseudo {
+        let bytes = store.read_content_bounded(*content, crate::recovery::MAX_FIELD_BYTES)?;
+        target_map.insert(path.clone(), BString::from(bytes));
+    }
+    let all_paths: BTreeSet<BString> = live_map.keys().chain(target_map.keys()).cloned().collect();
+    for path in all_paths {
+        let before = live_map.get(&path).cloned();
+        let target = target_map.get(&path).cloned();
+        if before != target {
+            actions.push(Action::WritePseudoFile {
+                path,
+                expected_before: before,
+                target,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn file_map(view: &View) -> BTreeMap<BString, EntryState> {
     view.files
         .iter()
@@ -1147,6 +1192,7 @@ pub(crate) fn capture_newly_unignored_files(
         object_format: live_view.object_format,
         ref_storage: live_view.ref_storage,
         shallow_oids: live_view.shallow_oids.clone(),
+        conflict_pseudo: live_view.conflict_pseudo.clone(),
     };
     let target_profile = IgnoreProfile::for_target(
         repo.common_dir(),

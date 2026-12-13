@@ -593,3 +593,204 @@ fn interactive_rebase_child_abort_recovers() {
     assert_eq!(stdout(&work, &["rev-parse", "HEAD"]), before);
     git(&work, &["fsck", "--full", "--strict"], &[]);
 }
+
+#[test]
+fn native_merge_cherry_pick_revert_and_rebase_work_with_empty_path() {
+    let root = tempfile::tempdir().unwrap();
+    let work = setup_diverged(root.path(), "no-git-path");
+    let no_path = [("PATH", "")];
+
+    // 1. Native merge under PATH="".
+    let merged = git2(
+        &work,
+        &["merge", "--no-ff", "-m", "native merge", "side"],
+        &no_path,
+    );
+    assert!(
+        merged.status.success(),
+        "merge with PATH='' failed: {}",
+        String::from_utf8_lossy(&merged.stderr)
+    );
+    assert!(work.join("side.txt").exists());
+    assert!(git2(&work, &["undo"], &no_path).status.success());
+    assert!(!work.join("side.txt").exists());
+
+    // 2. Native cherry-pick + revert under PATH="".
+    let picked = git2(&work, &["cherry-pick", "side"], &no_path);
+    assert!(
+        picked.status.success(),
+        "cherry-pick with PATH='' failed: {}",
+        String::from_utf8_lossy(&picked.stderr)
+    );
+    assert!(work.join("side.txt").exists());
+    let reverted = git2(&work, &["revert", "HEAD"], &no_path);
+    assert!(
+        reverted.status.success(),
+        "revert with PATH='' failed: {}",
+        String::from_utf8_lossy(&reverted.stderr)
+    );
+    assert!(!work.join("side.txt").exists());
+    assert!(git2(&work, &["undo"], &no_path).status.success());
+    assert!(work.join("side.txt").exists());
+
+    // 3. Native rebase under PATH="" on a fresh diverged repo.
+    let rwork = setup_diverged(root.path(), "no-git-rebase");
+    let rebased = git2(&rwork, &["rebase", "side"], &no_path);
+    assert!(
+        rebased.status.success(),
+        "rebase with PATH='' failed: {}",
+        String::from_utf8_lossy(&rebased.stderr)
+    );
+    assert!(rwork.join("side.txt").exists());
+    assert!(rwork.join("main.txt").exists());
+    assert!(git2(&rwork, &["undo"], &no_path).status.success());
+    assert!(!rwork.join("side.txt").exists());
+
+    // Conflict resolution with `git2 add` and `git2 commit` under PATH="".
+    let conflict_work = setup_conflict(root.path(), "no-git-conflict");
+    let stopped = git2(&conflict_work, &["merge", "side"], &no_path);
+    assert_eq!(stopped.status.code(), Some(1));
+    fs::write(conflict_work.join("base.txt"), b"resolved without git\n").unwrap();
+    let added = git2(&conflict_work, &["add", "base.txt"], &no_path);
+    assert!(
+        added.status.success(),
+        "conflict add with PATH='' failed: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let committed = git2(&conflict_work, &["commit", "-m", "resolved"], &no_path);
+    assert!(
+        committed.status.success(),
+        "conflict commit with PATH='' failed: {}",
+        String::from_utf8_lossy(&committed.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(conflict_work.join("base.txt")).unwrap(),
+        "resolved without git\n"
+    );
+    git(&conflict_work, &["fsck", "--full", "--strict"], &[]);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn native_rebase_autosquash_update_refs_and_rebase_merges() {
+    let root = tempfile::tempdir().unwrap();
+
+    // 1. `--autosquash` + `--update-refs` under PATH="" with GIT_SEQUENCE_EDITOR=true.
+    let work = root.path().join("stack-update-refs");
+    init_repo(&work);
+    fs::write(work.join("base.txt"), b"base\n").unwrap();
+    git(&work, &["add", "base.txt"], &[]);
+    git(&work, &["commit", "--quiet", "-m", "base"], &[]);
+    git(&work, &["branch", "upstream-tip"], &[]);
+
+    // Stacked branch `feat-1` then `feat-2` with a fixup! commit.
+    git(&work, &["checkout", "--quiet", "-b", "feat-1"], &[]);
+    fs::write(work.join("f1.txt"), b"f1\n").unwrap();
+    git(&work, &["add", "f1.txt"], &[]);
+    git(&work, &["commit", "--quiet", "-m", "add f1"], &[]);
+
+    git(&work, &["checkout", "--quiet", "-b", "feat-2"], &[]);
+    fs::write(work.join("f2.txt"), b"f2\n").unwrap();
+    git(&work, &["add", "f2.txt"], &[]);
+    git(&work, &["commit", "--quiet", "-m", "add f2"], &[]);
+    fs::write(work.join("f1.txt"), b"f1 fixed\n").unwrap();
+    git(&work, &["commit", "--quiet", "-am", "fixup! add f1"], &[]);
+
+    // Advance `main` with a disjoint commit.
+    git(&work, &["checkout", "--quiet", "main"], &[]);
+    fs::write(work.join("main.txt"), b"main\n").unwrap();
+    git(&work, &["add", "main.txt"], &[]);
+    git(&work, &["commit", "--quiet", "-m", "advance main"], &[]);
+    git(&work, &["checkout", "--quiet", "feat-2"], &[]);
+    adopt(&work);
+
+    let before_f1 = stdout(&work, &["rev-parse", "feat-1"]);
+    let before_f2 = stdout(&work, &["rev-parse", "feat-2"]);
+    let env = [
+        ("PATH", ""),
+        ("GIT_SEQUENCE_EDITOR", "true"),
+        ("GIT_EDITOR", "true"),
+    ];
+    let out = git2(
+        &work,
+        &["rebase", "-i", "--autosquash", "--update-refs", "main"],
+        &env,
+    );
+    assert!(
+        out.status.success(),
+        "autosquash+update-refs failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after_f1 = stdout(&work, &["rev-parse", "feat-1"]);
+    let after_f2 = stdout(&work, &["rev-parse", "feat-2"]);
+    assert_ne!(after_f1, before_f1, "feat-1 must advance via --update-refs");
+    assert_ne!(after_f2, before_f2);
+    assert_eq!(
+        fs::read_to_string(work.join("f1.txt")).unwrap(),
+        "f1 fixed\n"
+    );
+    assert!(work.join("main.txt").exists());
+    // `fixup! add f1` must have been squashed into `add f1` (so only 2 commits above main).
+    assert_eq!(stdout(&work, &["rev-list", "--count", "main..feat-2"]), "2");
+    git(&work, &["fsck", "--full", "--strict"], &[]);
+
+    // Undo restores BOTH feat-1 and feat-2 atomically!
+    assert!(git2(&work, &["undo"], &[("PATH", "")]).status.success());
+    assert_eq!(stdout(&work, &["rev-parse", "feat-1"]), before_f1);
+    assert_eq!(stdout(&work, &["rev-parse", "feat-2"]), before_f2);
+
+    // 2. `--rebase-merges` preserves merge topology under PATH="".
+    let mwork = root.path().join("rebase-merges");
+    init_repo(&mwork);
+    fs::write(mwork.join("base.txt"), b"base\n").unwrap();
+    git(&mwork, &["add", "base.txt"], &[]);
+    git(&mwork, &["commit", "--quiet", "-m", "base"], &[]);
+
+    git(&mwork, &["checkout", "--quiet", "-b", "topic"], &[]);
+    fs::write(mwork.join("t1.txt"), b"t1\n").unwrap();
+    git(&mwork, &["add", "t1.txt"], &[]);
+    git(&mwork, &["commit", "--quiet", "-m", "t1"], &[]);
+
+    git(&mwork, &["checkout", "--quiet", "-b", "sub"], &[]);
+    fs::write(mwork.join("sub.txt"), b"sub\n").unwrap();
+    git(&mwork, &["add", "sub.txt"], &[]);
+    git(&mwork, &["commit", "--quiet", "-m", "sub"], &[]);
+
+    git(&mwork, &["checkout", "--quiet", "topic"], &[]);
+    fs::write(mwork.join("t2.txt"), b"t2\n").unwrap();
+    git(&mwork, &["add", "t2.txt"], &[]);
+    git(&mwork, &["commit", "--quiet", "-m", "t2"], &[]);
+    git(
+        &mwork,
+        &["merge", "--quiet", "--no-ff", "-m", "merge sub", "sub"],
+        &[],
+    );
+
+    git(&mwork, &["checkout", "--quiet", "main"], &[]);
+    fs::write(mwork.join("m.txt"), b"m\n").unwrap();
+    git(&mwork, &["add", "m.txt"], &[]);
+    git(&mwork, &["commit", "--quiet", "-m", "main advance"], &[]);
+    git(&mwork, &["checkout", "--quiet", "topic"], &[]);
+    adopt(&mwork);
+
+    let rm_out = git2(
+        &mwork,
+        &["rebase", "--rebase-merges", "main"],
+        &[("PATH", "")],
+    );
+    assert!(
+        rm_out.status.success(),
+        "rebase --rebase-merges failed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    let parents = stdout(&mwork, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "rebased merge commit must still have 2 parents: {parents}"
+    );
+    assert!(mwork.join("m.txt").exists());
+    assert!(mwork.join("sub.txt").exists());
+    git(&mwork, &["fsck", "--full", "--strict"], &[]);
+}

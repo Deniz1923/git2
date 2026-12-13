@@ -1333,21 +1333,41 @@ pub(crate) enum Command {
     #[cfg(unix)]
     Push(PushArgs),
 
-    /// Merge a commit into the current branch (delegated to Git, conflict-recoverable).
+    /// Merge a commit into the current branch (native, conflict-recoverable).
     #[cfg(unix)]
     Merge(MergeArgs),
 
-    /// Rebase the current branch onto an upstream (delegated to Git, conflict-recoverable).
+    /// Rebase the current branch onto an upstream (native, conflict-recoverable).
     #[cfg(unix)]
     Rebase(RebaseArgs),
 
-    /// Cherry-pick commits onto the current branch (delegated to Git, conflict-recoverable).
+    /// Cherry-pick commits onto the current branch (native, conflict-recoverable).
     #[cfg(unix)]
     CherryPick(PickArgs),
 
-    /// Revert commits on the current branch (delegated to Git, conflict-recoverable).
+    /// Revert commits on the current branch (native, conflict-recoverable).
     #[cfg(unix)]
     Revert(PickArgs),
+
+    /// Reuse recorded conflict resolutions in `.git/rr-cache/`.
+    #[cfg(unix)]
+    Rerere(RerereArgs),
+
+    /// Automatically route staged (or `--all`) hunks into unpushed stack commits as `fixup!` commits.
+    #[cfg(unix)]
+    Absorb(AbsorbArgs),
+
+    /// Replay stacked local descendant branches onto amended or rebased parent branches.
+    #[cfg(unix)]
+    Restack(RestackArgs),
+
+    /// Split `HEAD` (or an earlier commit) into two sequential commits by pathspec.
+    #[cfg(unix)]
+    Split(SplitArgs),
+
+    /// Fold `HEAD` into its parent, a commit range into one commit, or staged changes `--into <rev>`.
+    #[cfg(unix)]
+    Squash(SquashArgs),
 
     /// Drive a binary-search session (delegated to Git, interruption-recoverable).
     #[cfg(unix)]
@@ -2304,6 +2324,161 @@ pub(crate) struct RebaseArgs {
         conflicts_with_all = ["continue_op", "abort", "skip", "edit_todo", "quit"]
     )]
     pub(crate) branch: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct RerereArgs {
+    #[command(subcommand)]
+    pub(crate) action: Option<RerereAction>,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+pub(crate) enum RerereAction {
+    /// Reset the metadata used by rerere if a merge was aborted.
+    Clear,
+    /// Forget recorded resolutions for the named paths.
+    Forget {
+        /// Pathspecs whose recorded resolution should be forgotten.
+        #[arg(required = true)]
+        paths: Vec<OsString>,
+    },
+    /// Show the diff between the preimage and current resolution.
+    Diff,
+    /// Print paths with unresolved conflicts tracked by rerere.
+    Remaining,
+    /// Print paths currently tracked by rerere.
+    Status,
+    /// Prune expired entries from `.git/rr-cache/`.
+    Gc,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct AbsorbArgs {
+    /// Explicit base revision bounding the mutable stack (`<BASE>..HEAD`).
+    #[arg(short = 'b', long, value_name = "REV")]
+    pub(crate) base: Option<String>,
+
+    /// Immediately run an autosquash rebase to fold the created `fixup!` commits.
+    #[arg(short = 'r', long = "and-rebase")]
+    pub(crate) and_rebase: bool,
+
+    /// Absorb unstaged tracked modifications in addition to staged changes.
+    #[arg(short = 'a', long)]
+    pub(crate) all: bool,
+
+    /// Override the pushed-commit safety boundary (`refs/remotes/*`).
+    #[arg(short = 'f', long)]
+    pub(crate) force: bool,
+
+    /// Preview hunk assignments without modifying the repository.
+    #[arg(short = 'n', long = "dry-run")]
+    pub(crate) dry_run: bool,
+
+    /// Maximum number of commits to walk in the mutable stack.
+    #[arg(long = "max-stack", default_value_t = 20)]
+    pub(crate) max_stack: usize,
+
+    /// Emit versioned RFC 8259 JSON instead of human-readable output.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct RestackArgs {
+    /// Optional base revision restricting which stacked branches are restacked.
+    #[arg(long, value_name = "REV", conflicts_with_all = ["continue_op", "abort"])]
+    pub(crate) base: Option<String>,
+
+    /// Preview the restack plan without mutating branches.
+    #[arg(short = 'n', long = "dry-run", conflicts_with_all = ["continue_op", "abort"])]
+    pub(crate) dry_run: bool,
+
+    /// Continue a paused restack after resolving conflicts.
+    #[arg(long = "continue", conflicts_with = "abort")]
+    pub(crate) continue_op: bool,
+
+    /// Abort a paused restack and restore every branch and file to the pre-restack view.
+    #[arg(long, conflicts_with = "continue_op")]
+    pub(crate) abort: bool,
+
+    /// Emit versioned RFC 8259 JSON instead of human-readable output.
+    #[arg(long)]
+    pub(crate) json: bool,
+
+    /// Optional subset of local branch names to restack.
+    #[arg(value_name = "BRANCH", conflicts_with_all = ["continue_op", "abort"])]
+    pub(crate) branches: Vec<String>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+pub(crate) struct SplitArgs {
+    /// Commit to split (defaults to `HEAD`).
+    #[arg(long, value_name = "REV")]
+    pub(crate) target: Option<String>,
+
+    /// Commit message for the first split commit.
+    #[arg(long = "first-message", value_name = "MSG")]
+    pub(crate) first_message: Option<String>,
+
+    /// Commit message for the second split commit.
+    #[arg(long = "second-message", value_name = "MSG")]
+    pub(crate) second_message: Option<String>,
+
+    /// Update stacked local branches pointing at replayed descendants.
+    #[arg(long = "update-refs")]
+    pub(crate) update_refs: bool,
+
+    /// Preview the split without modifying the repository.
+    #[arg(short = 'n', long = "dry-run")]
+    pub(crate) dry_run: bool,
+
+    /// Emit versioned RFC 8259 JSON instead of human-readable output.
+    #[arg(long)]
+    pub(crate) json: bool,
+
+    /// Pathspecs selecting changes for the first split commit (remaining changes go into the second).
+    #[arg(required = true, value_name = "PATH")]
+    pub(crate) paths: Vec<OsString>,
+}
+
+#[cfg(unix)]
+#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct SquashArgs {
+    /// Squash staged changes directly into an earlier commit `<REV>`.
+    #[arg(long, value_name = "REV")]
+    pub(crate) into: Option<String>,
+
+    /// Explicit commit message for the squashed commit.
+    #[arg(short = 'm', long, value_name = "MSG")]
+    pub(crate) message: Option<String>,
+
+    /// Keep the target/base commit message without combining folded messages.
+    #[arg(long = "no-edit")]
+    pub(crate) no_edit: bool,
+
+    /// Update stacked local branches pointing at replayed descendants.
+    #[arg(long = "update-refs")]
+    pub(crate) update_refs: bool,
+
+    /// Preview the squash without modifying the repository.
+    #[arg(short = 'n', long = "dry-run")]
+    pub(crate) dry_run: bool,
+
+    /// Emit versioned RFC 8259 JSON instead of human-readable output.
+    #[arg(long)]
+    pub(crate) json: bool,
+
+    /// Commits or range (`<from>..<to>`) to squash; omit to squash `HEAD` into `HEAD~1`.
+    #[arg(value_name = "REV")]
+    pub(crate) targets: Vec<String>,
 }
 
 #[cfg(unix)]

@@ -938,6 +938,7 @@ fn build_target_view(
         object_format: objects.object_format(),
         ref_storage,
         shallow_oids: shallow_oids.to_vec(),
+        conflict_pseudo: Vec::new(),
     };
     store.put_view(&view)
 }

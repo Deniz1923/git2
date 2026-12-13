@@ -32,6 +32,7 @@ fn sample_view() -> View {
         ref_storage: git2_core::recovery::RefStorage::Files,
         retained_objects: Vec::new(),
         shallow_oids: Vec::new(),
+        conflict_pseudo: Vec::new(),
     }
 }
 

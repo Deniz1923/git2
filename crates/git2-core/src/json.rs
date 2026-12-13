@@ -433,6 +433,11 @@ impl Parser<'_> {
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| Error::CorruptRecovery("truncated \\u escape in JSON".to_owned()))?;
         self.pos += 4;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err(Error::CorruptRecovery(
+                "invalid hex in \\u escape in JSON".to_owned(),
+            ));
+        }
         let hex_str = std::str::from_utf8(slice)
             .map_err(|_| Error::CorruptRecovery("non-ASCII \\u escape in JSON".to_owned()))?;
         u16::from_str_radix(hex_str, 16)

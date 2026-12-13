@@ -375,6 +375,7 @@ fn v4_view_with_files_storage_is_rejected() {
         object_format: ObjectFormat::Sha1,
         ref_storage: RefStorage::Reftable,
         shallow_oids: Vec::new(),
+        conflict_pseudo: Vec::new(),
     };
     let mut bytes = view.encode().unwrap();
     assert_eq!(&bytes[..11], b"git2-view\0\x04");

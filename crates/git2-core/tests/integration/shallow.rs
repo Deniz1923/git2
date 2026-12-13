@@ -30,6 +30,7 @@ fn sample_view(format: ObjectFormat, ref_storage: RefStorage, shallow_oids: Vec<
         object_format: format,
         ref_storage,
         shallow_oids,
+        conflict_pseudo: Vec::new(),
     }
 }
 

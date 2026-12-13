@@ -512,6 +512,7 @@ fn change_summary_tracks_ref_additions_updates_deletions_and_head_moves() {
         ref_storage: git2_core::recovery::RefStorage::Files,
         retained_objects: Vec::new(),
         shallow_oids: Vec::new(),
+        conflict_pseudo: Vec::new(),
     };
     let after = View {
         head: BString::from(b"0123456789012345678901234567890123456789\n".to_vec()),
@@ -531,6 +532,7 @@ fn change_summary_tracks_ref_additions_updates_deletions_and_head_moves() {
         ref_storage: git2_core::recovery::RefStorage::Files,
         retained_objects: Vec::new(),
         shallow_oids: Vec::new(),
+        conflict_pseudo: Vec::new(),
     };
     let before_id = store.put_view(&before).unwrap();
     let after_id = store.put_view(&after).unwrap();

@@ -625,33 +625,6 @@ pub fn skip_delegated_with_mode(
     resume_delegated(recovery, kind, git_args, false, interactive, hook, "skip")
 }
 
-/// Run `git <kind> --edit-todo` while keeping the pending delegated record active.
-///
-/// This is the one delegated continuation that intentionally does not finalize: Git only rewrites
-/// its todo list, and the caller must still choose `--continue`, `--skip`, or `--abort`.
-///
-/// # Errors
-///
-/// Returns an error if there is no matching pending record, Git fails, or sidecar state is corrupt.
-pub(crate) fn edit_todo_delegated(recovery: &RecoveryRepository, kind: &str) -> Result<()> {
-    pending_for(recovery, kind, "edit-todo")?;
-    let store = RecoveryStore::open(recovery.git_dir())?.with_format(recovery.object_format()?);
-    let _lock = store.try_lock()?;
-    pending_for(recovery, kind, "edit-todo")?;
-    let workdir = recovery.workdir().to_path_buf();
-    let argv = [OsString::from(kind), OsString::from("--edit-todo")];
-    let output = run_git_command_with_env(Some(&workdir), &argv, false, &[])?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(Error::UnsupportedRepository(format_git_failure(
-            &format!("git {kind}"),
-            output.status,
-            &output.stderr,
-        )))
-    }
-}
-
 #[doc(hidden)]
 pub fn skip_delegated_with_hook(
     recovery: &RecoveryRepository,

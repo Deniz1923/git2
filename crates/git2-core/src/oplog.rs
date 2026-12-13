@@ -16,7 +16,7 @@ use crate::recovery::{
     ContentId, FileRecord, MAX_CAS_BYTES, Operation, OperationKind, RecoveryStore,
     SHORT_PREFIX_HEX_LEN, View,
 };
-use crate::repository::{decode_index_in, validate_index};
+use crate::repository::{decode_index_in, validate_index_with};
 use crate::transaction::escape_path_bytes;
 use crate::{Error, Result};
 
@@ -319,7 +319,7 @@ fn load_semantic_index_map(store: &RecoveryStore, view: &View) -> Result<IndexEn
     };
     let bytes = store.read_content_bounded(index_id, MAX_CAS_BYTES)?;
     let state = decode_index_in(&bytes, view.object_format)?;
-    validate_index(&state)?;
+    validate_index_with(&state, view.has_conflicts())?;
     let state = crate::repository::expand_index_from_view(store, view, &state)?;
     let mask =
         Flags::STAGE_MASK | Flags::ASSUME_VALID | Flags::INTENT_TO_ADD | Flags::SKIP_WORKTREE;

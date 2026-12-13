@@ -832,6 +832,7 @@ fn collect_view_content(scan: &Scan, view: &View, reachable: &mut Reachable) -> 
         ids.push(index);
     }
     ids.extend(view.files.iter().map(|file| file.content));
+    ids.extend(view.conflict_pseudo.iter().map(|(_, content)| *content));
     ids.extend(view.retained_objects.iter().map(|object| object.content));
     for id in ids {
         if !scan.content.contains(&id) {

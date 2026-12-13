@@ -17,8 +17,8 @@ use crate::object::{GitOid, ObjectFormat, ObjectKind, Tree, TreeMode};
 use crate::paths::{CheckedRoot, EntryCapture, PathEntryKind};
 use crate::recovery::{
     CapturePolicy, ContentId, FileKind, FileRecord, MAX_CAS_BYTES, MAX_FIELD_BYTES, Operation,
-    OperationKind, RecoveryLock, RecoveryStore, RefStorage, View, check_view_size_for_shallow,
-    validate_operation_message,
+    OperationKind, RecoveryLock, RecoveryStore, RefStorage, View, check_view_size_for_conflict,
+    validate_conflict_pseudo_path, validate_operation_message,
 };
 use crate::retention::{self, Root};
 use crate::statcache::StatCache;
@@ -718,6 +718,7 @@ impl LocalRepository {
             object_format: self.format,
             ref_storage: self.ref_storage,
             shallow_oids: Vec::new(),
+            conflict_pseudo: Vec::new(),
         })
     }
 
@@ -1097,9 +1098,81 @@ impl LocalRepository {
         store: &RecoveryStore,
         known: &BTreeSet<ContentId>,
     ) -> Result<ContentId> {
-        let draft =
-            self.capture_draft_for_plan(store.policy()?, CaptureSink::EnsureContent(store))?;
+        let draft = self.capture_draft_for_plan_with_mode(
+            store.policy()?,
+            CaptureSink::EnsureContent(store),
+            false,
+        )?;
         Ok(self.persist_draft(store, draft, known)?.view_id)
+    }
+
+    /// Capture and persist a view allowing multi-stage unmerged indexes and active conflict
+    /// pseudo-files (`git2-view\0\x06`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if metadata, index, or worktree capture fails or exceeds policy limits.
+    pub fn capture_conflict_view(&self, store: &RecoveryStore) -> Result<ContentId> {
+        let known = store
+            .current_view()
+            .and_then(|id| store.read_view(id))
+            .map(|view| known_cas_for_view(&view))
+            .unwrap_or_default();
+        self.capture_conflict_view_with_known(store, &known)
+    }
+
+    pub(crate) fn capture_conflict_view_with_known(
+        &self,
+        store: &RecoveryStore,
+        known: &BTreeSet<ContentId>,
+    ) -> Result<ContentId> {
+        let draft = self.capture_draft_for_plan_with_mode(
+            store.policy()?,
+            CaptureSink::EnsureContent(store),
+            true,
+        )?;
+        Ok(self.persist_draft(store, draft, known)?.view_id)
+    }
+
+    /// Open a repository allowing in-progress conflict markers and multi-stage indexes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no repository exists or the repository format is unsupported.
+    pub fn discover_allowing_conflicts(path: impl AsRef<Path>) -> Result<Self> {
+        Self::discover_allowing_in_progress(path)
+    }
+
+    pub(crate) fn import_external_changes_allowing_conflicts(&self) -> Result<Option<ContentId>> {
+        let store = RecoveryStore::open(&self.git_dir)?.with_format(self.format);
+        let _lock = store.try_lock()?;
+        if store.has_pending()? {
+            return Err(Error::UnsupportedRepository(
+                "a pending transaction exists; reconcile or inspect it with `recover` first"
+                    .to_owned(),
+            ));
+        }
+        let parent = store.head()?;
+        let current_view = store.current_view()?;
+        let known = store
+            .read_view(current_view)
+            .map(|view| known_cas_for_view(&view))
+            .unwrap_or_default();
+        let live_view = self.capture_conflict_view_with_known(&store, &known)?;
+        if live_view == current_view {
+            return Ok(None);
+        }
+        let operation = Operation {
+            parent: Some(parent),
+            before: current_view,
+            after: live_view,
+            kind: OperationKind::ExternalGit,
+            timestamp_seconds: current_timestamp_seconds(),
+            message: None,
+        };
+        let op_id = store.put_operation(&operation)?;
+        store.set_head(op_id)?;
+        Ok(Some(op_id))
     }
 
     pub(crate) fn capture_and_persist_view(&self, store: &RecoveryStore) -> Result<ContentId> {
@@ -1128,6 +1201,15 @@ impl LocalRepository {
         Ok((id, view))
     }
 
+    pub(crate) fn capture_live_view_readonly_allowing_conflicts(
+        &self,
+        policy: AdoptOptions,
+    ) -> Result<(ContentId, View)> {
+        let draft = self.capture_draft_for_plan_with_mode(policy, CaptureSink::Hash, true)?;
+        let (id, view, _, _) = self.compute_draft_view_readonly(&draft)?;
+        Ok((id, view))
+    }
+
     fn compute_draft_view_readonly(
         &self,
         draft: &ViewDraft,
@@ -1136,7 +1218,12 @@ impl LocalRepository {
         let shallow_set: BTreeSet<GitOid> = draft.shallow_oids.iter().copied().collect();
         let retained =
             retention::compute_roots_readonly(&objects, draft.roots.iter().copied(), &shallow_set)?;
-        check_view_size_for_shallow(
+        let pseudo_ids: Vec<(BString, ContentId)> = draft
+            .conflict_pseudo
+            .iter()
+            .map(|(p, id, _)| (p.clone(), *id))
+            .collect();
+        check_view_size_for_conflict(
             draft.head.len(),
             &draft.refs,
             draft.index.is_some(),
@@ -1145,6 +1232,7 @@ impl LocalRepository {
             draft.format,
             draft.ref_storage,
             draft.shallow_oids.len(),
+            &pseudo_ids,
         )?;
         let (view, file_count, content_bytes) = build_candidate_view(draft, retained);
         let id = ContentId::for_bytes(&view.encode()?);
@@ -1194,7 +1282,7 @@ impl LocalRepository {
     /// file's stat identity is re-checked afterwards. A changing repository is retried a bounded
     /// number of times before refusing with a clear retry error, so no torn view is persisted.
     fn capture_draft(&self, options: AdoptOptions, sink: CaptureSink<'_>) -> Result<ViewDraft> {
-        self.capture_draft_with_locks(options, sink, true, true)
+        self.capture_draft_with_locks(options, sink, true, true, false)
     }
 
     /// Capture for adoption: a tracked path below a symlink is still refused before the sidecar
@@ -1204,17 +1292,18 @@ impl LocalRepository {
         options: AdoptOptions,
         sink: CaptureSink<'_>,
     ) -> Result<ViewDraft> {
-        self.capture_draft_with_locks(options, sink, true, false)
+        self.capture_draft_with_locks(options, sink, true, false, false)
     }
 
     /// Capture for a mutation plan, whose journal already owns lock attribution and must be able
     /// to leave a durable pending record when it meets a foreign lock.
-    fn capture_draft_for_plan(
+    fn capture_draft_for_plan_with_mode(
         &self,
         options: AdoptOptions,
         sink: CaptureSink<'_>,
+        allow_conflicts: bool,
     ) -> Result<ViewDraft> {
-        self.capture_draft_with_locks(options, sink, false, true)
+        self.capture_draft_with_locks(options, sink, false, true, allow_conflicts)
     }
 
     fn capture_draft_with_locks(
@@ -1223,6 +1312,7 @@ impl LocalRepository {
         sink: CaptureSink<'_>,
         check_locks: bool,
         tolerate_symlink_missing: bool,
+        allow_conflicts: bool,
     ) -> Result<ViewDraft> {
         for attempt in 0..consistency::CAPTURE_RETRIES {
             if check_locks && let Err(error) = self.ensure_no_foreign_locks() {
@@ -1234,7 +1324,13 @@ impl LocalRepository {
                 return Err(error);
             }
             let before = self.metadata_fingerprint()?;
-            match self.capture_draft_once(options, sink, || {}, tolerate_symlink_missing) {
+            match self.capture_draft_once_with_mode(
+                options,
+                sink,
+                || {},
+                tolerate_symlink_missing,
+                allow_conflicts,
+            ) {
                 Ok(draft) => {
                     if check_locks && let Err(error) = self.ensure_no_foreign_locks() {
                         crate::trace::emit(|| crate::trace::TraceEvent::Lock {
@@ -1387,22 +1483,39 @@ impl LocalRepository {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn capture_draft_once(
+    fn capture_draft_once_with_mode(
         &self,
         options: AdoptOptions,
         sink: CaptureSink<'_>,
         after_capture: impl FnOnce(),
         tolerate_symlink_missing: bool,
+        allow_conflicts: bool,
     ) -> Result<Option<ViewDraft>> {
         let head = self.logical_head_bytes()?.to_vec();
         let refs = capture_refs(&self.layout(), self.ref_storage)?;
         let shallow_oids = self.shallow_oids()?;
         let (index_bytes, index, expanded) = self.capture_index()?;
-        // Validate the same semantics that discovery checked, so the raw bytes about to
-        // be persisted can only carry modeled index states even if Git changed them
-        // after discovery. Roots are computed from the raw index so sparse-directory
-        // trees (and their descendants) are retained with the view.
-        let roots = retention::roots(&head, &refs, index.as_ref(), self.format)?;
+        let raw_conflict_pseudo = if allow_conflicts {
+            collect_conflict_pseudo_files(&self.git_dir)?
+        } else {
+            Vec::new()
+        };
+        let mut roots =
+            retention::roots_with(&head, &refs, index.as_ref(), self.format, allow_conflicts)?;
+        let mut conflict_pseudo = Vec::with_capacity(raw_conflict_pseudo.len());
+        for (path, bytes) in raw_conflict_pseudo {
+            validate_conflict_pseudo_path(path.as_slice())?;
+            if matches!(
+                path.as_slice(),
+                b"MERGE_HEAD" | b"CHERRY_PICK_HEAD" | b"REVERT_HEAD"
+            ) {
+                for oid in retention::parse_pseudo_head_oids(&bytes, self.format) {
+                    roots.push(Root(oid, Some(ObjectKind::Commit)));
+                }
+            }
+            let content_id = ContentId::for_bytes(&bytes);
+            conflict_pseudo.push((path, content_id, bytes));
+        }
         let expanded_index = expanded.as_ref().or(index.as_ref());
 
         let mut tracked_paths = BTreeSet::<Vec<u8>>::new();
@@ -1492,7 +1605,11 @@ impl LocalRepository {
             (full_files, full_cache)
         };
 
-        check_view_size_for_shallow(
+        let pseudo_ids: Vec<(BString, ContentId)> = conflict_pseudo
+            .iter()
+            .map(|(p, id, _)| (p.clone(), *id))
+            .collect();
+        check_view_size_for_conflict(
             head.len(),
             &refs,
             index_bytes.is_some(),
@@ -1501,6 +1618,7 @@ impl LocalRepository {
             self.format,
             self.ref_storage,
             shallow_oids.len(),
+            &pseudo_ids,
         )?;
         Ok(Some(ViewDraft {
             head: head.into(),
@@ -1512,6 +1630,7 @@ impl LocalRepository {
             format: self.format,
             ref_storage: self.ref_storage,
             shallow_oids,
+            conflict_pseudo,
         }))
     }
 
@@ -2002,7 +2121,12 @@ impl LocalRepository {
             &shallow_set,
             known_cas,
         )?;
-        check_view_size_for_shallow(
+        let pseudo_ids: Vec<(BString, ContentId)> = draft
+            .conflict_pseudo
+            .iter()
+            .map(|(p, id, _)| (p.clone(), *id))
+            .collect();
+        check_view_size_for_conflict(
             draft.head.len(),
             &draft.refs,
             draft.index.is_some(),
@@ -2011,6 +2135,7 @@ impl LocalRepository {
             draft.format,
             draft.ref_storage,
             draft.shallow_oids.len(),
+            &pseudo_ids,
         )?;
         let persisted = persist_draft(store, draft, retained, known_cas)?;
         if let Some(mut cache) = stat_cache {
@@ -2417,6 +2542,69 @@ struct ViewDraft {
     ref_storage: RefStorage,
     /// Sorted shallow graft commit IDs.
     shallow_oids: Vec<GitOid>,
+    /// Sorted allowlisted conflict pseudo-files (`path`, `ContentId`, raw bytes).
+    conflict_pseudo: Vec<(BString, ContentId, Vec<u8>)>,
+}
+
+/// Collect all active allowlisted conflict/sequencer pseudo-files inside `git_dir`, strictly sorted.
+pub(crate) fn collect_conflict_pseudo_files(git_dir: &Path) -> Result<Vec<(BString, Vec<u8>)>> {
+    const ACTIVE_MARKERS: [&[u8]; 3] = [b"MERGE_HEAD", b"CHERRY_PICK_HEAD", b"REVERT_HEAD"];
+    const AUXILIARY: [&[u8]; 4] = [b"MERGE_MSG", b"MERGE_MODE", b"AUTO_MERGE", b"SQUASH_MSG"];
+    const DIRS: [&str; 3] = ["rebase-apply", "rebase-merge", "sequencer"];
+
+    let meta = CheckedRoot::open(git_dir)?;
+    let mut out: BTreeMap<BString, Vec<u8>> = BTreeMap::new();
+    for name in ACTIVE_MARKERS {
+        if let Some(bytes) = meta.read_file_raw(name, MAX_FIELD_BYTES as u64)? {
+            out.insert(BString::from(name), bytes);
+        }
+    }
+    for dir_name in DIRS {
+        let dir_path = git_dir.join(dir_name);
+        if fs::symlink_metadata(&dir_path).is_ok_and(|m| m.is_dir()) {
+            collect_pseudo_dir_recursive(&meta, &dir_path, dir_name.as_bytes(), &mut out)?;
+        }
+    }
+    // Auxiliary files like `AUTO_MERGE` can linger after a completed Git rebase/merge; only
+    // include them when an active conflict/sequencer operation is in progress.
+    if !out.is_empty() {
+        for name in AUXILIARY {
+            if let Some(bytes) = meta.read_file_raw(name, MAX_FIELD_BYTES as u64)? {
+                out.insert(BString::from(name), bytes);
+            }
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn collect_pseudo_dir_recursive(
+    meta: &CheckedRoot,
+    dir_path: &Path,
+    rel_prefix: &[u8],
+    out: &mut BTreeMap<BString, Vec<u8>>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir_path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_bytes = name.as_bytes();
+        if name_bytes.ends_with(b".lock") || name_bytes.starts_with(b"tmp_git2_") {
+            continue;
+        }
+        let mut rel = Vec::with_capacity(rel_prefix.len() + 1 + name_bytes.len());
+        rel.extend_from_slice(rel_prefix);
+        rel.push(b'/');
+        rel.extend_from_slice(name_bytes);
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            collect_pseudo_dir_recursive(meta, &entry.path(), &rel, out)?;
+        } else if ft.is_file() {
+            validate_conflict_pseudo_path(&rel)?;
+            if let Some(bytes) = meta.read_file_raw(&rel, MAX_FIELD_BYTES as u64)? {
+                out.insert(BString::from(rel), bytes);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How regular-file content is handled while building a view draft.
@@ -2463,6 +2651,9 @@ pub(crate) fn known_cas_for_view(view: &View) -> BTreeSet<ContentId> {
     }
     for file in &view.files {
         known.insert(file.content);
+    }
+    for (_, content) in &view.conflict_pseudo {
+        known.insert(*content);
     }
     for retained in &view.retained_objects {
         known.insert(retained.content);
@@ -2511,6 +2702,11 @@ fn build_candidate_view(
         object_format: draft.format,
         ref_storage: draft.ref_storage,
         shallow_oids: draft.shallow_oids.clone(),
+        conflict_pseudo: draft
+            .conflict_pseudo
+            .iter()
+            .map(|(p, id, _)| (p.clone(), *id))
+            .collect(),
     };
     (view, file_count, content_bytes)
 }
@@ -2538,6 +2734,12 @@ fn draft_to_view(
             content,
         });
     }
+    let mut conflict_pseudo = Vec::with_capacity(draft.conflict_pseudo.len());
+    for (path, expected_id, bytes) in draft.conflict_pseudo {
+        let content = persist(&bytes)?;
+        debug_assert_eq!(content, expected_id);
+        conflict_pseudo.push((path, content));
+    }
     let file_count = files.len();
     let view = View {
         head: draft.head,
@@ -2548,6 +2750,7 @@ fn draft_to_view(
         object_format: draft.format,
         ref_storage: draft.ref_storage,
         shallow_oids: draft.shallow_oids,
+        conflict_pseudo,
     };
     Ok((view, file_count, content_bytes))
 }
@@ -2799,7 +3002,7 @@ pub(crate) fn decode_index_in(bytes: &[u8], format: ObjectFormat) -> Result<gix:
     // so a crafted index without the marker still parses and would otherwise be expanded as
     // if it were a valid sparse index. Refuse it here, before any command can use it.
     if index.entries().iter().any(|entry| entry.mode.is_sparse())
-        && index_has_sdir_extension(data) == Some(false)
+        && index_has_sdir_extension(data, format) == Some(false)
     {
         return Err(Error::UnsupportedRepository(
             "a sparse index with directory entries requires the `sdir` extension".to_owned(),
@@ -2812,20 +3015,22 @@ pub(crate) fn decode_index_in(bytes: &[u8], format: ObjectFormat) -> Result<gix:
 ///
 /// Returns `None` when the entry block cannot be walked safely, in which case callers must not
 /// infer anything from the missing answer.
-fn index_has_sdir_extension(data: &[u8]) -> Option<bool> {
+fn index_has_sdir_extension(data: &[u8], format: ObjectFormat) -> Option<bool> {
     if data.len() < 12 || &data[..4] != b"DIRC" {
         return None;
     }
     let version = u32::from_be_bytes(data[4..8].try_into().ok()?);
     let count = u32::from_be_bytes(data[8..12].try_into().ok()?);
+    let fixed_len = 40 + format.raw_len() + 2;
+    let flags_off = 40 + format.raw_len();
     let mut pos = 12usize;
     for _ in 0..count {
         let start = pos;
-        if pos.checked_add(62)? > data.len() {
+        if pos.checked_add(fixed_len)? > data.len() {
             return None;
         }
-        let flags = u16::from_be_bytes(data[pos + 60..pos + 62].try_into().ok()?);
-        pos += 62;
+        let flags = u16::from_be_bytes(data[pos + flags_off..pos + fixed_len].try_into().ok()?);
+        pos += fixed_len;
         if flags & 0x4000 != 0 {
             if pos.checked_add(2)? > data.len() {
                 return None;
@@ -3239,13 +3444,14 @@ mod capture_tests {
             fs::remove_file(root.join("tracked")).unwrap();
 
             let repo = LocalRepository::discover(root).unwrap();
-            let result = repo.capture_draft_once(
+            let result = repo.capture_draft_once_with_mode(
                 CapturePolicy::default(),
                 CaptureSink::Hash,
                 || {
                     fs::write(root.join(filename), b"arrived during capture\n").unwrap();
                 },
                 true,
+                false,
             );
             assert!(matches!(result, Ok(None)), "{filename}");
         }

@@ -115,3 +115,17 @@ path = "fuzz_targets/fuzz_patch_apply_and_mbox.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_view_v6_conflict"
+path = "fuzz_targets/fuzz_view_v6_conflict.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rebase_todo_and_merge"
+path = "fuzz_targets/fuzz_rebase_todo_and_merge.rs"
+test = false
+doc = false
+bench = false

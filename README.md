@@ -5,7 +5,7 @@
 The project uses ordinary Git repositories as its interchange format. It adds a private, clone-local operation history under `.git/git2/` and is being developed as a learning-first, portfolio-grade implementation of Git’s local mechanics.
 
 > [!WARNING]
-> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` and Milestones 11–31 (`v0.2`–`v0.7` and `v0.8` M30–M31); Milestones 32–37 remain Planned or Future. Always evaluate in disposable clones and keep external backups.
+> git2 is experimental (`0.1.0-alpha.1`, `publish = false`) and **not safe for important repositories**. It completes `v0.1` through `v0.8` (Milestones 11–33, 100% zero-`git` local binary); Milestones 34–37 (`v0.9`–`v1.1+`) remain Planned or Future. Always evaluate in disposable clones and keep external backups.
 
 ## Current status
 
@@ -30,7 +30,8 @@ The project uses ordinary Git repositories as its interchange format. It adds a 
 | Storage management | Implemented | `storage [--porcelain]`, `gc [--dry-run] [--keep-last N \| --keep-days D] [--porcelain]`, and the additive `.git/git2/horizon` record with horizon-aware `oplog`/`undo`/`redo` |
 | Streaming capture & concurrency | Implemented | Bounded-memory CAS capture/restore (512 MiB test passes), `.git/git2/statcache` incremental scans, and multi-phase consistency checks with bounded retry and foreign-lock refusals |
 | Expanded repository support | Implemented | Linked worktrees and `.git` files (per-worktree sidecars), sparse checkouts with a regular index, opaque submodule gitlinks, and SHA-256 object format |
-| Delegated history commands | Implemented | `merge`, `rebase` (including interactive `-i` with `--autosquash`, `--exec`, `--root`, `--update-refs`, `--rebase-merges`, `--skip`, `--edit-todo`), `cherry-pick`, `revert` with `--continue`/`--abort` over `pending/delegated`; conflict stops exit 1 |
+| Native history & `rerere` | Implemented | Native offline (`PATH=""`) ORT three-way merge engine, `git2-view\0\x06` multi-stage conflict views, `merge`, `rebase` (including `-i`, `--autosquash`, `--exec`, `--root`, `--update-refs`, `--rebase-merges`, `--skip`, `--edit-todo`), `cherry-pick`, `revert`, conflict-resolution `add`/`rm`/`commit`, and Git-compatible `rerere` (`.git/rr-cache/`) |
+| Beyond-Git stacked workflows | Implemented | Native offline (`PATH=""`) `absorb` (`--and-rebase`, `--all`, `--base`), `restack` (zero custom refs via oplog/reflog provenance, `--continue`/`--abort`, linked-worktree guard), `split`, and `squash` (`--into`, `--update-refs`), all with `--dry-run`, `--json`, and single-step `git2 undo` |
 | Reflogs, signing & hooks | Implemented | Git reflog writes under `core.logAllRefUpdates`; GPG/SSH signing (`-S`, `tag -s/-u`, `gpg.format`); opt-in hooks (`git2.runHooks`, `--run-hooks`, `--no-verify`) with pre-hook snapshots |
 | Surgical view recovery & archiving | Implemented | `restore --view <id|prefix|tag> -- <path>...`, `diff --view`, `show --view`, `checkpoint -m`, `oplog --path`, read-only `verify`, and SHA-256-verified `sidecar export|import` |
 | Machine-readable CLI & tags | Implemented | Versioned `--json` output (`schema_version: 1`, lossless `{utf8, hex}` bytes), named `.git/git2/tags/<name>` checkpoint tags, and structured exit codes (`0`–`6`) |
@@ -39,7 +40,7 @@ The project uses ordinary Git repositories as its interchange format. It adds a 
 | Native daily plumbing | Implemented | `init` (auto-adopt), journaled `rm`/`mv`, strict `checkout` shim, `completion` for 5 shells, and `manpage` generation; release archives ship completions/manpages |
 | Rich inspection | Implemented | Editor-driven `commit`/amend/tag (`-F`, `-e`, `--cleanup`), rich `diff`/`show` (renames/copies, name-status, numstat, raw, word diff including color, binary attributes, combined merge diffs), interactive `add -p`/`restore -p`, and native offline (`PATH=""`) `range-diff` |
 | Native plumbing, patches & worktree/bisect | Implemented | 12 native offline (`PATH=""`) read-only plumbing commands (`rev-parse`, `merge-base`, `describe`, `check-ignore`, `ls-files`, `grep`, `shortlog`, `blame`, `fsck`, `archive`, `reflog`, `config` reads), lockfile-safe `config` writes, native `apply`/`format-patch`/`am`, native `worktree`/`bisect`, local `submodule` plumbing (`status`/`summary`/`init`/`sync`/local-path `add`/`update`), and `Action::WritePseudoFile` (tag `15`); `ls-remote` and remote-URL `submodule` transport remain delegated |
-| Formal verification & fuzzing | Implemented | 9 TLC-checked TLA+ protocol specs, runtime trace validation (`scripts/verify-tla.sh`), 15 `cargo-fuzz` codec targets (`fuzz/`), deterministic CI smoke tests, and a scheduled instrumented fuzz run |
+| Formal verification & fuzzing | Implemented | 10 TLC-checked TLA+ protocol specs (including `NativeMergeSequencer.tla`), runtime trace validation (`scripts/verify-tla.sh`), 17 `cargo-fuzz` codec targets (`fuzz/`), deterministic CI smoke tests, and a scheduled instrumented fuzz run |
 
 See the [full roadmap](docs/roadmap.md) (`v0.1` through `v1.1+`) for completed work, upcoming milestones, and exit criteria.
 
@@ -72,9 +73,9 @@ Object retention has its own bounds (128 MiB per Git object payload, 1,000,000 d
 - While a merge, rebase, cherry-pick, revert, or `am` is stopped, read-only `status`, `diff`, `log`, `show`, `branch`/`tag` listing, and `oplog` keep working, including Git's unmerged status codes and combined `diff --cc` output. `git2 add` stages resolutions (and `git2 commit` finishes a git2-started merge, cherry-pick, or revert); `git2 rm` removes conflicted paths only when the live bytes are recoverable from an index stage, and otherwise suggests `--cached`. Other mutations stay refused with the next `git2 add` / `--continue` / `--abort` step.
 - Native line diffs may choose different but equivalent hunks than Git on large rewrites; `--patience` is refused.
 - Interactive patch prompts have no `>`/`<` file navigation, and `P` prints without a pager.
-- `!` shell aliases are refused (`range-diff`, all 12 local plumbing commands, `config` writes, `apply`, `format-patch`, `am`, `worktree`, `bisect`, and local `submodule` plumbing run natively offline without `git` on `PATH`; `ls-remote`, remote-URL `submodule` transport, and M32 history commands still delegate to installed Git).
+- `!` shell aliases are refused (100% of local commands — including `merge`, `rebase`, `rebase -i`, `cherry-pick`, `revert`, `rerere`, `absorb`, `restack`, `split`, `squash`, `range-diff`, all 12 local plumbing commands, `config` writes, `apply`, `format-patch`, `am`, `worktree`, `bisect`, and local `submodule` plumbing — run natively offline without `git` on `PATH`; only network transport commands `clone`, `fetch`, `pull`, `push`, `ls-remote`, and remote-URL `submodule` transport delegate to installed Git).
 - `submodule add`/`update` recover the superproject only; nested repository contents are not captured or rolled back.
-- `rebase -i` delegates todo execution to installed Git, refuses `--quit`, and cannot combine `--json` with interactive todo editing.
+- `rebase -i` refuses `--quit` and cannot combine `--json` with interactive todo editing.
 - `diff --submodule=diff` is refused, `status.renames=copies` does not detect copies, and `show` takes one revision.
 - Partial clones and mixed-hash repositories are refused (shallow clones and trust-bounded external `filter=` drivers / Git LFS are supported as of M27).
 

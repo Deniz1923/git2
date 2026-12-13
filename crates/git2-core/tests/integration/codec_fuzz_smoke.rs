@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use git2_core::fuzz_targets::{
     fuzz_cas_pack_and_recipe, fuzz_delegated_record, fuzz_git_objects_and_index,
     fuzz_git_pack_writer, fuzz_json_codec, fuzz_mutation_plan, fuzz_operation_decode,
-    fuzz_patch_apply_and_mbox, fuzz_pending_record, fuzz_policy_parse, fuzz_reftable,
-    fuzz_shallow_and_filter_pktline, fuzz_sidecar_archive, fuzz_sparse_index, fuzz_view_decode,
+    fuzz_patch_apply_and_mbox, fuzz_pending_record, fuzz_policy_parse, fuzz_rebase_todo_and_merge,
+    fuzz_reftable, fuzz_shallow_and_filter_pktline, fuzz_sidecar_archive, fuzz_sparse_index,
+    fuzz_view_decode, fuzz_view_v6_conflict,
 };
 
 struct XorShift64(u64);
@@ -244,6 +245,8 @@ fn fuzz_smoke_all_codec_targets() {
     let mut cas_pack_seeds = corpus_files("fuzz_cas_pack_and_recipe");
     let git_pack_seeds = corpus_files("fuzz_git_pack_writer");
     let patch_mbox_seeds = corpus_files("fuzz_patch_apply_and_mbox");
+    let mut v6_conflict_seeds = corpus_files("fuzz_view_v6_conflict");
+    let rebase_todo_seeds = corpus_files("fuzz_rebase_todo_and_merge");
 
     git_objects
         .push(b"commit 10\x00tree 0000000000000000000000000000000000000000\n\nmsg\n".to_vec());
@@ -297,4 +300,86 @@ fn fuzz_smoke_all_codec_targets() {
     mutate_and_run(&cas_pack_seeds, fuzz_cas_pack_and_recipe);
     mutate_and_run(&git_pack_seeds, fuzz_git_pack_writer);
     mutate_and_run(&patch_mbox_seeds, fuzz_patch_apply_and_mbox);
+    {
+        use bstr::BString;
+        use git2_core::object::ObjectFormat;
+        use git2_core::recovery::{ContentId, RefStorage, View};
+        let v6 = View {
+            object_format: ObjectFormat::Sha1,
+            ref_storage: RefStorage::Files,
+            head: BString::from("ref: refs/heads/main\n"),
+            index: Some(ContentId::for_bytes(b"multi-stage-index")),
+            refs: vec![(
+                BString::from("refs/heads/main"),
+                BString::from("1111111111111111111111111111111111111111"),
+            )],
+            files: Vec::new(),
+            retained_objects: Vec::new(),
+            shallow_oids: Vec::new(),
+            conflict_pseudo: vec![
+                (
+                    BString::from("MERGE_HEAD"),
+                    ContentId::for_bytes(b"2222222222222222222222222222222222222222\n"),
+                ),
+                (
+                    BString::from("MERGE_MSG"),
+                    ContentId::for_bytes(b"Merge branch 'side'\n"),
+                ),
+            ],
+        };
+        v6_conflict_seeds.push(v6.encode().unwrap());
+    }
+    mutate_and_run(&v6_conflict_seeds, fuzz_view_v6_conflict);
+    mutate_and_run(&rebase_todo_seeds, fuzz_rebase_todo_and_merge);
+}
+
+#[test]
+fn scheduled_fuzz_regressions() {
+    // 2026-12-09 scheduled failure: huge RFC 2822 year overflow + non-ASCII/out-of-range tz.
+    fuzz_patch_apply_and_mbox(b"24 Nov 2023000000000000 22:13:20 +0000");
+    fuzz_patch_apply_and_mbox(b"24 Nov 2023 22:13:20 +\xc3\xa912");
+    fuzz_patch_apply_and_mbox(b"24 Nov 2023 22:13:20 +9999");
+    // Tiny delta claiming a 128 MiB target size must not OOM or panic.
+    fuzz_patch_apply_and_mbox(&[10, 0x80, 0x80, 0x80, 0x40, 0x01, b'x']);
+
+    // 2026-12-06..2026-12-12 scheduled failures: NUL bytes in reftable ref names and symref targets.
+    let ci_symref_nul: &[u8] = &[
+        82, 69, 70, 84, 2, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4, 115, 50, 53,
+        54, 114, 0, 0, 210, 0, 35, 72, 69, 65, 68, 0, 15, 114, 101, 102, 31, 0, 0, 0, 97, 100, 115,
+        47, 109, 97, 105, 110, 0, 123, 114, 101, 102, 115, 47, 104, 101, 97, 100, 115, 47, 108,
+        105, 110, 107, 3, 15, 114, 101, 102, 115, 47, 104, 101, 97, 100, 115, 47, 109, 97, 105,
+        110, 11, 33, 109, 97, 105, 110, 1, 45, 235, 50, 32, 129, 50, 201, 238, 19, 80, 47, 120, 71,
+        149, 28, 54, 181, 232, 55, 124, 185, 224, 90, 232, 78, 101, 34, 242, 195, 252, 120, 10, 5,
+        58, 116, 97, 103, 115, 47, 118, 49, 2, 86, 121, 110, 39, 248, 78, 142, 127, 225, 203, 145,
+        255, 10, 0, 131, 161, 88, 115, 229, 10, 251, 123, 254, 245, 109, 214, 3, 202, 1, 158, 57,
+        85, 45, 235, 50, 32, 129, 50, 201, 238, 19, 80, 47, 120, 71, 149, 28, 54, 181, 232, 55,
+        124, 185, 224, 90, 232, 78, 101, 34, 242, 195, 252, 120, 10, 0, 0, 32, 0, 0, 55, 0, 2, 103,
+        0, 1, 154, 120, 218, 99, 200, 244, 112, 117, 116, 97, 248, 15, 1, 127, 25, 8, 0, 221, 215,
+        70, 10, 141, 70, 39, 223, 9, 7, 232, 87, 184, 79, 149, 48, 219, 250, 194, 188, 102, 231,
+        131, 168, 23, 126, 169, 74, 159, 14, 255, 169, 224, 98, 9, 78, 77, 77, 17, 41, 6, 18, 14,
+        169, 21, 137, 185, 5, 57, 169, 122, 153, 121, 101, 137, 57, 153, 41, 173, 215, 207, 247,
+        251, 50, 234, 136, 39, 231, 231, 230, 102, 150, 40, 104, 89, 230, 101, 150, 100, 38, 230,
+        104, 90, 41, 128, 84, 115, 49, 52, 56, 22, 165, 166, 21, 235, 103, 164, 38, 166, 20, 235,
+        231, 100, 230, 101, 195, 220, 244, 155, 182, 110, 242, 99, 212, 97, 228, 226, 206, 204, 77,
+        204, 204, 27, 4, 161, 192, 192, 194, 192, 208, 195, 192, 4, 0, 80, 249, 134, 95, 82, 69,
+        70, 84, 2, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4, 115, 50, 53, 54, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 210, 0, 0, 0, 0, 0, 0, 0, 0, 56, 244, 84, 13,
+    ];
+    fuzz_reftable(ci_symref_nul);
+
+    for mut table in corpus_files("fuzz_reftable") {
+        for name in [b"HEAD".as_slice(), b"refs/heads/main"] {
+            let Some(start) = table.windows(name.len()).position(|bytes| bytes == name) else {
+                continue;
+            };
+            table[start] = 0;
+            fuzz_reftable(&table);
+            table[start] = name[0];
+        }
+    }
+
+    // JSON `\u+123` is rejected cleanly.
+    fuzz_json_codec(br#""\u+123""#);
+    assert!(git2_core::json::parse(br#""\u+123""#).is_err());
 }

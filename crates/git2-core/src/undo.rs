@@ -15,7 +15,7 @@ use gix::index::entry::Flags;
 use crate::recovery::{
     ContentId, MAX_CAS_BYTES, Operation, OperationKind, RecoveryStore, SHORT_PREFIX_HEX_LEN, View,
 };
-use crate::repository::{LocalRepository, decode_index, decode_index_in, validate_index};
+use crate::repository::{LocalRepository, decode_index, decode_index_in, validate_index_with};
 use crate::restore;
 use crate::transaction::{self, Failpoint, MutationPlan, PseudoState};
 use crate::{DivergedDetails, Error, HorizonDetails, PendingDetails, Result};
@@ -228,7 +228,15 @@ fn preserves_conflict_untracked(kind: &OperationKind) -> bool {
         .unwrap_or(command);
     matches!(
         word,
-        b"merge" | b"rebase" | b"cherry-pick" | b"revert" | b"pull"
+        b"merge"
+            | b"rebase"
+            | b"cherry-pick"
+            | b"revert"
+            | b"pull"
+            | b"absorb"
+            | b"restack"
+            | b"split"
+            | b"squash"
     )
 }
 
@@ -553,12 +561,15 @@ fn diverged_scopes(
     if left.shallow_oids != right.shallow_oids {
         scopes.push("shallow");
     }
+    if left.conflict_pseudo != right.conflict_pseudo {
+        scopes.push("conflict-state");
+    }
     Ok(scopes)
 }
 
 /// Compare two views semantically, allowing raw index stat-cache differences while
-/// requiring identical `HEAD`, refs, captured files, shallow grafts, and staged index
-/// entry tuples (path, stage, mode, OID, and semantic flags).
+/// requiring identical `HEAD`, refs, captured files, shallow grafts, conflict
+/// pseudo-files, and staged index entry tuples (path, stage, mode, OID, and semantic flags).
 pub(crate) fn views_semantically_equal(
     store: &RecoveryStore,
     left_id: ContentId,
@@ -575,6 +586,7 @@ pub(crate) fn views_semantically_equal(
         || left.refs != right.refs
         || left.files != right.files
         || left.shallow_oids != right.shallow_oids
+        || left.conflict_pseudo != right.conflict_pseudo
     {
         return Ok(false);
     }
@@ -620,7 +632,7 @@ fn semantic_index_entries(
     bytes: &[u8],
 ) -> Result<Vec<SemanticIndexEntry>> {
     let state = decode_index(bytes)?;
-    validate_index(&state)?;
+    validate_index_with(&state, view.has_conflicts())?;
     let state = crate::repository::expand_index_from_view(store, view, &state)?;
     let mask =
         Flags::STAGE_MASK | Flags::ASSUME_VALID | Flags::INTENT_TO_ADD | Flags::SKIP_WORKTREE;

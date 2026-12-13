@@ -33,8 +33,9 @@ use self::commands::docs::{run_completion, run_manpage};
 use self::commands::init::run_init;
 #[cfg(unix)]
 use self::commands::local::{
-    run_add, run_branch, run_checkout, run_clean, run_commit, run_diff, run_log, run_mv, run_reset,
-    run_rm, run_show, run_stash, run_status, run_switch, run_tag,
+    run_absorb, run_add, run_branch, run_checkout, run_clean, run_commit, run_diff, run_log,
+    run_mv, run_rerere, run_reset, run_restack, run_rm, run_show, run_split, run_squash, run_stash,
+    run_status, run_switch, run_tag,
 };
 #[cfg(unix)]
 use self::commands::plumbing::run_plumbing;
@@ -369,6 +370,11 @@ fn command_json_meta(command: &Command) -> (&'static str, bool) {
         Command::Rebase(args) => ("rebase", args.json),
         Command::CherryPick(args) => ("cherry-pick", args.json),
         Command::Revert(args) => ("revert", args.json),
+        Command::Rerere(_) => ("rerere", false),
+        Command::Absorb(args) => ("absorb", args.json),
+        Command::Restack(args) => ("restack", args.json),
+        Command::Split(args) => ("split", args.json),
+        Command::Squash(args) => ("squash", args.json),
         Command::Bisect(_) => ("bisect", false),
         Command::Submodule(_) => ("submodule", false),
         Command::Config(_) => ("config", false),
@@ -736,6 +742,16 @@ fn run_remote_and_native(command: Command) -> anyhow::Result<()> {
         Command::CherryPick(args) => run_cherry_pick(&args),
         #[cfg(unix)]
         Command::Revert(args) => run_revert(&args),
+        #[cfg(unix)]
+        Command::Rerere(args) => run_rerere(&args),
+        #[cfg(unix)]
+        Command::Absorb(args) => run_absorb(&args),
+        #[cfg(unix)]
+        Command::Restack(args) => run_restack(&args),
+        #[cfg(unix)]
+        Command::Split(args) => run_split(&args),
+        #[cfg(unix)]
+        Command::Squash(args) => run_squash(&args),
         #[cfg(unix)]
         Command::Apply { args } => run_apply(&args),
         #[cfg(unix)]

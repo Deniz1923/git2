@@ -243,9 +243,146 @@ fn empty_path_smoke_test_proves_zero_runtime_dependency_on_git() {
     verify_offline_milestone21(dir.path(), &no_path);
     verify_offline_m30_plumbing(dir.path(), &no_path);
     verify_offline_m31_mutating_plumbing(dir.path(), &no_path);
+    verify_offline_m32_history_and_rerere(dir.path(), &no_path);
     verify_offline_init(dir.path(), &no_path);
 
     git(dir.path(), &["fsck", "--full", "--strict"]);
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_offline_m32_history_and_rerere(repo_dir: &Path, no_path: &[(&str, &str)]) {
+    // Exercise init -> merge -> undo -> cherry-pick -> revert -> rebase -> rebase -i -> rerere
+    // completely offline in a clean repo with `PATH=""`.
+    let m32_dir = repo_dir.join("../offline-m32");
+    assert!(
+        git2(
+            repo_dir,
+            &["init", "-q", "-b", "main", m32_dir.to_str().unwrap()],
+            no_path
+        )
+        .status
+        .success()
+    );
+    fs::write(m32_dir.join("base.txt"), b"base\n").unwrap();
+    assert!(
+        git2(&m32_dir, &["add", "base.txt"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(&m32_dir, &["commit", "-m", "base"], no_path)
+            .status
+            .success()
+    );
+
+    assert!(
+        git2(&m32_dir, &["branch", "m32-side"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(&m32_dir, &["switch", "m32-side"], no_path)
+            .status
+            .success()
+    );
+    fs::write(m32_dir.join("m32-side.txt"), b"side\n").unwrap();
+    assert!(
+        git2(&m32_dir, &["add", "m32-side.txt"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(&m32_dir, &["commit", "-m", "m32 side"], no_path)
+            .status
+            .success()
+    );
+
+    assert!(
+        git2(&m32_dir, &["switch", "main"], no_path)
+            .status
+            .success()
+    );
+    fs::write(m32_dir.join("m32-main.txt"), b"main\n").unwrap();
+    assert!(
+        git2(&m32_dir, &["add", "m32-main.txt"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(&m32_dir, &["commit", "-m", "m32 main"], no_path)
+            .status
+            .success()
+    );
+
+    // Native merge + undo.
+    let m = git2(
+        &m32_dir,
+        &["merge", "--no-ff", "-m", "m32 merge", "m32-side"],
+        no_path,
+    );
+    assert!(
+        m.status.success(),
+        "offline merge: {}",
+        String::from_utf8_lossy(&m.stderr)
+    );
+    assert!(git2(&m32_dir, &["undo"], no_path).status.success());
+
+    // Native cherry-pick + revert + undo.
+    let cp = git2(&m32_dir, &["cherry-pick", "m32-side"], no_path);
+    assert!(
+        cp.status.success(),
+        "offline cherry-pick: {}",
+        String::from_utf8_lossy(&cp.stderr)
+    );
+    let rv = git2(&m32_dir, &["revert", "HEAD"], no_path);
+    assert!(
+        rv.status.success(),
+        "offline revert: {}",
+        String::from_utf8_lossy(&rv.stderr)
+    );
+    assert!(git2(&m32_dir, &["undo"], no_path).status.success());
+
+    // Native rebase + interactive rebase (GIT_SEQUENCE_EDITOR=true) + rerere status/gc.
+    let rb = git2(&m32_dir, &["rebase", "m32-side"], no_path);
+    assert!(
+        rb.status.success(),
+        "offline rebase: {}",
+        String::from_utf8_lossy(&rb.stderr)
+    );
+    let rbi_env = [
+        ("PATH", ""),
+        ("GIT_SEQUENCE_EDITOR", "true"),
+        ("GIT_EDITOR", "true"),
+    ];
+    let rbi = git2(&m32_dir, &["rebase", "-i", "HEAD~1"], &rbi_env);
+    assert!(
+        rbi.status.success(),
+        "offline rebase -i: {}",
+        String::from_utf8_lossy(&rbi.stderr)
+    );
+    assert!(
+        git2(&m32_dir, &["rerere", "status"], no_path)
+            .status
+            .success()
+    );
+    assert!(git2(&m32_dir, &["rerere", "gc"], no_path).status.success());
+    // M33 Beyond-Git workflows offline under PATH="".
+    assert!(
+        git2(&m32_dir, &["restack", "--dry-run"], no_path)
+            .status
+            .success()
+    );
+    assert!(
+        git2(
+            &m32_dir,
+            &["absorb", "--base", "HEAD~1", "--dry-run"],
+            no_path
+        )
+        .status
+        .success()
+    );
+    git(&m32_dir, &["fsck", "--full", "--strict"]);
+    let _ = fs::remove_dir_all(&m32_dir);
 }
 
 fn verify_offline_m30_plumbing(repo_dir: &Path, no_path: &[(&str, &str)]) {
@@ -583,7 +720,7 @@ fn verify_offline_diff_show(repo_dir: &Path, no_path: &[(&str, &str)]) {
 }
 
 #[test]
-fn delegated_history_commands_require_git_on_path() {
+fn native_history_commands_run_offline_without_git_on_path() {
     let dir = tempfile::tempdir().unwrap();
     let work = dir.path();
     git(work, &["init", "--quiet", "-b", "main"]);
@@ -594,30 +731,18 @@ fn delegated_history_commands_require_git_on_path() {
     git(work, &["commit", "--quiet", "-m", "base"]);
     assert!(git2(work, &["adopt"], &[("PATH", "")]).status.success());
 
-    // Start commands validate through strict-argv `git rev-parse` before any pending is written,
-    // so an empty PATH is an explicit delegation refusal, not a silent local success.
-    for arguments in [
-        vec!["merge", "HEAD"],
-        vec!["rebase", "HEAD"],
-        vec!["cherry-pick", "HEAD"],
-        vec!["revert", "HEAD"],
-    ] {
+    // As of M32, merge, rebase, cherry-pick, and revert execute 100% natively without `git`.
+    for arguments in [vec!["merge", "HEAD"], vec!["rebase", "HEAD"]] {
         let output = git2(work, &arguments, &[("PATH", "")]);
         assert!(
-            !output.status.success(),
-            "{arguments:?} must be delegated: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("git executable not found") || stderr.contains("require installed Git"),
-            "{arguments:?}: {stderr}"
+            output.status.success(),
+            "{arguments:?} must run natively under PATH=\"\": {}",
+            String::from_utf8_lossy(&output.stderr)
         );
         assert!(!work.join(".git/git2/pending/delegated").exists());
     }
 
-    // `--continue` also delegates to Git: with a real pending record it fails on empty PATH and
-    // leaves the record intact for a later retry.
+    // Conflict -> native `git2 add` + `git2 merge --continue` and `--abort` all work with `PATH=""`.
     git(work, &["checkout", "--quiet", "-b", "side"]);
     fs::write(work.join("a.txt"), b"side\n").unwrap();
     git(work, &["commit", "--quiet", "-am", "side"]);
@@ -628,20 +753,20 @@ fn delegated_history_commands_require_git_on_path() {
         .unwrap()
         .trim()
         .to_owned();
-    let conflicted = git2(work, &["merge", "side"], &[]);
+    let conflicted = git2(work, &["merge", "side"], &[("PATH", "")]);
     assert_eq!(conflicted.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&conflicted.stderr);
     assert!(!stderr.starts_with("Error:"), "{stderr}");
     assert!(stderr.contains("stopped with conflicts"), "{stderr}");
-    let continued = git2(work, &["merge", "--continue"], &[("PATH", "")]);
-    assert!(!continued.status.success());
-    let stderr = String::from_utf8_lossy(&continued.stderr);
-    assert!(
-        stderr.contains("git executable not found") || stderr.contains("require installed Git"),
-        "{stderr}"
-    );
+    // Unresolved `--continue` fails cleanly without invoking `git`.
+    let unresolved = git2(work, &["merge", "--continue"], &[("PATH", "")]);
+    assert!(!unresolved.status.success());
     assert!(work.join(".git/git2/pending/delegated").exists());
-    assert!(git2(work, &["merge", "--abort"], &[]).status.success());
+    assert!(
+        git2(work, &["merge", "--abort"], &[("PATH", "")])
+            .status
+            .success()
+    );
     assert_eq!(
         String::from_utf8(git(work, &["rev-parse", "HEAD"]).stdout)
             .unwrap()

@@ -852,7 +852,7 @@ fn apply_git_delta_bounded(base: &[u8], delta: &[u8], limit: usize) -> Result<Ve
             "delta target exceeds limit".to_owned(),
         ));
     }
-    let mut out = Vec::with_capacity(target_len);
+    let mut out = Vec::with_capacity(target_len.min(64 * 1024));
     while pos < delta.len() {
         let cmd = delta[pos];
         pos += 1;

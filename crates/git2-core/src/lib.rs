@@ -6,6 +6,8 @@
 //! building on the same verified local core.
 
 #[cfg(unix)]
+pub mod absorb;
+#[cfg(unix)]
 pub mod amend;
 #[cfg(unix)]
 pub mod bisect;
@@ -47,6 +49,9 @@ pub mod json;
 pub mod log;
 mod log_graph;
 #[cfg(unix)]
+#[cfg(unix)]
+pub mod merge_engine;
+#[cfg(unix)]
 pub mod migrate;
 #[cfg(unix)]
 pub mod mv;
@@ -72,7 +77,19 @@ pub mod plumbing;
 #[cfg(unix)]
 pub mod range_diff;
 #[cfg(unix)]
+pub mod rebase;
+#[cfg(unix)]
 pub mod recovery;
+#[cfg(unix)]
+pub mod rerere;
+#[cfg(unix)]
+pub mod restack;
+#[cfg(unix)]
+pub mod sequencer;
+#[cfg(unix)]
+pub mod split;
+#[cfg(unix)]
+pub mod squash;
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod recovery_pack_support {

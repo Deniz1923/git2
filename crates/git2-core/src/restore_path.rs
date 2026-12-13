@@ -412,6 +412,7 @@ fn prepare(
             object_format: repo.object_format(),
             ref_storage: live_view.ref_storage,
             shallow_oids: live_view.shallow_oids.clone(),
+            conflict_pseudo: Vec::new(),
         };
         let excludes = repo.global_excludes_file()?;
         let case = if repo.ignore_case() {
@@ -488,6 +489,7 @@ fn prepare(
         object_format: repo.object_format(),
         ref_storage: repo.ref_storage(),
         shallow_oids: live_view.shallow_oids.clone(),
+        conflict_pseudo: Vec::new(),
     };
     Ok(PreparedPath {
         live_view_id,

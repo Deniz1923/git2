@@ -6,6 +6,14 @@ All notable project changes are recorded here. The project has not made a suppor
 
 ### Added
 
+- Milestone 32 & Milestone 33 (`v0.8`, 100% zero-`git` local binary + Beyond-Git workflows):
+  - Native ORT three-way merge engine (`merge_engine.rs` over `gix::Repository::with_object_memory()`: `merge`/`diff3`/`zdiff3`, rename/modify/delete/rename-rename, D/F disambiguation, binary/symlink/mode conflicts, recursive criss-cross virtual merge bases, SHA-1 & SHA-256).
+  - Additive `git2-view\0\x06` multi-stage conflict views (`recovery/codec.rs`, `retention.rs`, `verify.rs`, `gc.rs`, `restore.rs`, `undo.rs`, `oplog.rs`) preserving stage 1/2/3 blobs, `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD` commits, and allowlisted conflict pseudo-files.
+  - Native offline (`PATH=""`) `git2 merge`, `git2 cherry-pick`, `git2 revert`, `git2 rebase` (standard & interactive `-i`, `--onto`, `--root`, `--autosquash`, `-x`/`--exec`, `--update-refs`, `--rebase-merges`, `--edit-todo`, `--continue`, `--skip`, `--abort`), and native conflict-resolution `git2 add`/`rm`/`commit` (`sequencer.rs`, `rebase.rs`, ADR D053 amending D021).
+  - Native `git2 rerere` (`rerere.rs` over standard `.git/rr-cache/` and `MERGE_RR` with Git-compatible SHA-1/SHA-256 conflict-ID hashing; `clear`/`forget`/`diff`/`remaining`/`status`/`gc`; preserved across `undo`/`--abort`).
+  - Formal spec `spec/tla/NativeMergeSequencer.tla` + `.cfg` (10 TLA+ specs) and two new fuzz targets `fuzz_view_v6_conflict` and `fuzz_rebase_todo_and_merge` (17 codec fuzz targets).
+  - Native offline (`PATH=""`) Beyond-Git workflows with `--dry-run`, `--json` (`schema_version: 1`), zero custom ref namespaces, and single-step `git2 undo` (ADR D054): `git2 absorb` (`absorb.rs`), `git2 restack` (`restack.rs`), `git2 split` (`split.rs`), and `git2 squash` (`squash.rs`).
+- Fixed scheduled codec fuzzing failures across `reftable.rs` (NUL/empty ref & symref validation, cross-block strict sorting, bounded chunked inflation, oversize ref/index block handling), `patch_codec.rs` (RFC 2822 year overflow & timezone bounds, bounded zlib/base85/delta allocation, O(N) RFC 2047 decoding), `json.rs` (`\uXXXX` strict hex validation), `repack.rs` (bounded delta capacity), and `repository.rs` (SHA-256 `sdir` entry width), with regressions in `codec_fuzz_smoke`.
 - Milestone 30 & Milestone 31 (`v0.8`):
   - Native offline (`PATH=""`) `git2 range-diff` (`range_diff.rs`, diff-matching ` ## <path> ##` formatting + automatic pager wiring).
   - Native offline (`PATH=""`) implementations of all 12 local read-only plumbing commands under `crates/git2-core/src/plumbing/` (`config` reads, `rev-parse`, `reflog`, `merge-base`, `describe`, `check-ignore`, `ls-files`, `grep`, `shortlog`, `blame`, `fsck`, `archive`), keeping only `ls-remote` network-delegated, plus pager wiring on `grep`, `blame`, `shortlog`, `reflog`, and `range-diff`.

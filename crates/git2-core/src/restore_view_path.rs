@@ -240,6 +240,7 @@ fn prepare(
         object_format: repo.object_format(),
         ref_storage: live_view.ref_storage,
         shallow_oids: live_view.shallow_oids,
+        conflict_pseudo: Vec::new(),
     };
     Ok(PreparedViewPath {
         live_view_id,

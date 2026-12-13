@@ -454,6 +454,7 @@ fn build_plan(
             object_format: live_view.object_format,
             ref_storage: live_view.ref_storage,
             shallow_oids: live_view.shallow_oids.clone(),
+            conflict_pseudo: Vec::new(),
         };
         ContentId::for_bytes(&view.encode()?)
     };

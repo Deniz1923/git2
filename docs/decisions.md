@@ -26,7 +26,7 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D018 | Track delegated remote/network commands with `pending/delegated`, conflict-safe rollback, and non-undoable push | Accepted |
 | D019 | Separate `switch` for branch/HEAD checkout from `restore` without an overloaded `checkout` command | Accepted |
 | D020 | Explicit, verified `gc` with a durable retention horizon | Accepted |
-| D021 | Delegate multi-step history commands over `pending/delegated` | Accepted |
+| D021 | Delegate multi-step history commands over `pending/delegated` (amended by D053) | Amended |
 | D022 | Explicit `redo`, short ID prefixes, and strict non-HEAD divergence policy | Accepted |
 | D023 | Native reflogs are append-only and outside recovery views | Accepted |
 | D024 | Sign commits and tags with external `gpg` / `ssh-keygen` programs | Accepted |
@@ -56,6 +56,10 @@ This is a lightweight decision log. Entries describe durable choices that shape 
 | D048 | Trust policy for external filters (`git2.runFilters = auto`) and raw-byte offline recovery | Accepted |
 | D049 | Format 5 FastCDC+zstd packed CAS, crash-safe `sidecar migrate`, and undo-safe native `repack` | Accepted |
 | D050 | `statcache` v2 `fsmonitor` acceleration (trust-gated hooks) and opt-in `git2 watch` daemon | Accepted |
+| D051 | Native local read-only plumbing and `range-diff` (M30) | Accepted |
+| D052 | `Action::WritePseudoFile` (tag 15), native `config` writes, patches, `worktree`, `bisect`, and local `submodule` plumbing (M31) | Accepted |
+| D053 | Native ORT merge/rebase/cherry-pick/revert sequencer, `git2-view\0\x06` conflict views, and native `rerere`, amending D021 (M32) | Accepted |
+| D054 | Native zero-custom-ref `absorb`, `restack`, `split`, and `squash` workflows over the M32 sequencer (M33) | Accepted |
 
 ## D001 — ordinary Git remains the repository format
 
@@ -497,13 +501,34 @@ Implement `rebase -i` as delegated Git with the user's normal sequence/editor pr
 
 **Consequences:** `config` writes, `format-patch`, `apply`, `am`, `worktree`, `bisect`, and local `submodule` plumbing run natively under `PATH=""` with full 4-phase/pending journal, undo/redo, and crash-recovery parity.
 
+## D053 — Native ORT merge/rebase/cherry-pick/revert sequencer, `git2-view\0\x06` conflict views, and native `rerere`, amending D021 (M32)
+
+**Date:** 2026-12-12  
+**Status:** Accepted (amends D021)  
+
+**Context:** D021 delegated `merge`, `rebase`, `cherry-pick`, `revert`, and conflict-resolution `add`/`rm`/`commit` to the installed `git` binary. Completing the zero-`git` local binary goal requires executing all local history-rewriting and conflict-resolution commands natively in Rust while preserving 100% bidirectional Git compatibility (`.git/MERGE_HEAD`, `.git/CHERRY_PICK_HEAD`, `.git/REVERT_HEAD`, `.git/sequencer/`, `.git/rebase-merge/`, `.git/rr-cache/`), single-step `undo`/`redo`, and crash recovery.
+
+**Decision:** Add a pure in-memory ORT three-way merge engine (`merge_engine.rs`) backed by `gix::Repository::with_object_memory()` + `merge_trees`/`merge_commits` (handling `merge`/`diff3`/`zdiff3`, rename/modify/delete/rename-rename, D/F disambiguation, binary/symlink/mode conflicts, recursive criss-cross virtual merge bases, and SHA-1/SHA-256). Add additive `git2-view\0\x06` conflict views storing multi-stage index entries, stage 1/2/3 + `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD` retained objects, and allowlisted conflict pseudo-files (`Action::WritePseudoFile` restore/rollback). Replace all `git` subprocess calls in `history.rs` and owned conflict `add`/`rm`/`commit` with native `sequencer.rs` and `rebase.rs` (`--onto`, `--root`, `-i`, `--autosquash`, `-x`/`--exec`, `--update-refs`, `--rebase-merges`, `--edit-todo`, `--continue`, `--skip`, `--abort`), formally verified by `spec/tla/NativeMergeSequencer.tla` and fuzzed by `fuzz_view_v6_conflict` and `fuzz_rebase_todo_and_merge`. Add native `rerere.rs` operating on Git's standard `.git/rr-cache/` and `MERGE_RR` with Git-compatible normalized SHA-1/SHA-256 conflict-ID hashing, while guaranteeing `.git/rr-cache/` is never deleted or rewound by `undo` or `--abort`.
+
+**Consequences:** 100% of local `git2` commands — including `merge`, `rebase`, `rebase -i`, `cherry-pick`, `revert`, `rerere`, and conflict-resolution `add`/`rm`/`commit` — pass under `PATH=""` with zero local `git` runtime dependency, while remaining bidirectionally compatible with ordinary Git and `git rerere`. Only remote wire transport (`clone`, `fetch`, `pull`, `push`, `ls-remote`, remote `submodule`) remains delegated to Git.
+
+## D054 — Native zero-custom-ref `absorb`, `restack`, `split`, and `squash` workflows over the M32 sequencer (M33)
+
+**Date:** 2026-12-13  
+**Status:** Accepted  
+
+**Context:** Stacked-branch and fixup-heavy workflows in ordinary Git require repetitive manual `rebase -i`, `commit --fixup`, and branch-by-branch `--onto` invocations, while existing third-party stack tools typically introduce custom ref namespaces or metadata files that break `git push --mirror` privacy or ordinary Git interoperability.
+
+**Decision:** Implement `git2 absorb`, `git2 restack`, `git2 split`, and `git2 squash` natively in `git2-core` (`absorb.rs`, `restack.rs`, `split.rs`, `squash.rs`) directly on top of M32's native ORT merge engine, programmatic rebase sequencer, and `rerere`. Enforce strict safety invariants: (1) zero custom Git ref namespaces — `restack` derives exact `(old_base, new_base)` rewrite provenance from git2's private `.git/git2/` oplog and standard Git reflogs, tightening immediate-parent edges across multi-level DAGs; (2) `absorb` never guesses on ambiguous hunks touching 2+ stack commits or crossing the remote-tracking pushed boundary; (3) `restack` refuses before mutation if any target branch is checked out in another linked worktree; (4) `split` refuses degenerate 0%/100% splits before mutation; (5) every command supports `--dry-run`, `--json` (`schema_version: 1`), `PATH=""` execution, and single-step `git2 undo`.
+
+**Consequences:** Daily stacked and history-editing ergonomics run 100% offline with zero local `git` dependency, pass `git fsck --full --strict` and `git push --mirror` privacy checks, and roll back atomically on conflict (`--abort`) or via `git2 undo`.
+
 ## Open decisions
 
 Resolved by D020 (explicit `gc`/`storage` retention), D021 (delegated history), D022 (redo UX, 8-hex minimum prefix with collision refusal, strict non-HEAD divergence), D027–D031 (stash reflog, per-worktree sidecars, gitlink/sparse policy, SHA-256 records, stat cache/concurrency), D032 (current compatibility target), D033 (operation labels, surgical view-path restore, `verify`, and sidecar archives), D034 (`--json` schema v1, `.git/git2/tags/`, and structured exit codes), D035 (TLA+ specs, runtime trace validation, and codec fuzzing), D036 (format 4 and linked-worktree private-ref isolation), D037–D041 (strict `checkout`, global options/aliases, shared revision/pathspec parsing, generic delegation/plumbing, and worktree/bisect handling), D042–D045 (color/pager, interactive patch mode, submodule/`rebase -i` boundaries, and created-path/rescue rollback), and D046 (reftable and sparse indexes). Remaining decisions for upcoming milestones:
 
 - **Amendment (2026-12-06):** D047–D050 completed all `v0.7` decisions (shallow clones, external filter trust policy, Format 5 packed CAS + undo-safe repack, and `fsmonitor` / opt-in `git2 watch`).
-- **Amendment (2026-12-09):** D051–D052 completed M30 (native `range-diff` and all 12 local read-only plumbing commands) and M31 (`Action::WritePseudoFile` tag 15, native lockfile-safe `config` writes, `apply`/`format-patch`/`am`, `worktree`, `bisect`, and local `submodule` plumbing). Remaining decisions for upcoming milestones (`v0.8`–`v1.1+`):
-- native Rust three-way merge/rebase engine, `rerere`, and multi-stage conflict view representation amending D021 for a zero-`git` local binary (`v0.8` M32);
+- **Amendment (2026-12-13):** D053–D054 completed `v0.8` M32 (native ORT three-way merge engine, `git2-view\0\x06` multi-stage conflict views, native `merge`/`rebase`/`rebase -i`/`cherry-pick`/`revert`/conflict-`add`/`rm`/`commit`, `NativeMergeSequencer.tla`, `fuzz_view_v6_conflict` + `fuzz_rebase_todo_and_merge`, and native `rerere`) and M33 (native `absorb`, `restack`, `split`, and `squash` with zero custom ref namespaces). Remaining decisions for upcoming milestones (`v0.9`–`v1.1+`):
 - isolated `git2-kernel` verified subcrate boundary (D005) for Verus/Kani (`v0.9` M34);
 - power-loss filesystem durability testing harness under strict sidecar sync rules (`v1.0` M35);
 - whether `v1.0` retains `git` subprocess delegation for wire transport or adopts native protocol libraries (`v1.0` M35);

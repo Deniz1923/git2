@@ -1324,6 +1324,7 @@ pub(crate) fn persist_commit_view(
         object_format: objects.object_format(),
         ref_storage: live_view.ref_storage,
         shallow_oids: live_view.shallow_oids.clone(),
+        conflict_pseudo: Vec::new(),
     };
     store.put_view(&view)
 }

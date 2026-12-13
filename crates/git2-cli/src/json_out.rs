@@ -1037,3 +1037,224 @@ pub(crate) fn watch_summary_json(summary: &WatchSummary) -> JsonValue {
         ("overflows", JsonValue::Uint(summary.overflows)),
     ])
 }
+
+pub(crate) fn absorb_json(outcome: &git2_core::absorb::AbsorbOutcome, dry_run: bool) -> JsonValue {
+    let assignments = outcome
+        .plan
+        .assignments
+        .iter()
+        .map(|a| {
+            JsonValue::obj([
+                ("path", JsonValue::bytes_field(a.path.as_slice())),
+                ("hunk_header", JsonValue::string(&a.hunk_header)),
+                ("target_commit", JsonValue::string(a.target_commit.to_hex())),
+                ("target_subject", JsonValue::string(&a.target_subject)),
+            ])
+        })
+        .collect();
+    let skipped = outcome
+        .plan
+        .skipped
+        .iter()
+        .map(|s| {
+            JsonValue::obj([
+                ("path", JsonValue::bytes_field(s.path.as_slice())),
+                ("hunk_header", JsonValue::string(&s.hunk_header)),
+                ("reason", JsonValue::string(&s.reason)),
+                (
+                    "competing_commits",
+                    JsonValue::Array(
+                        s.competing_commits
+                            .iter()
+                            .map(|c| JsonValue::string(c.to_hex()))
+                            .collect(),
+                    ),
+                ),
+            ])
+        })
+        .collect();
+    JsonValue::obj([
+        ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+        ("command", JsonValue::string("absorb")),
+        ("ok", JsonValue::Bool(true)),
+        ("dry_run", JsonValue::Bool(dry_run)),
+        ("assignments", JsonValue::Array(assignments)),
+        ("skipped", JsonValue::Array(skipped)),
+        (
+            "created_commits",
+            JsonValue::Array(
+                outcome
+                    .created_commits
+                    .iter()
+                    .map(|c| JsonValue::string(c.to_hex()))
+                    .collect(),
+            ),
+        ),
+        (
+            "rewritten_head",
+            opt_str_owned(
+                outcome
+                    .rewritten_head
+                    .map(git2_core::object::GitOid::to_hex),
+            ),
+        ),
+        (
+            "operation_id",
+            opt_str_owned(outcome.operation_id.map(ContentId::to_hex)),
+        ),
+    ])
+}
+
+pub(crate) fn restack_json(
+    outcome: &git2_core::restack::RestackOutcome,
+    dry_run: bool,
+) -> JsonValue {
+    let ok = outcome.status != HistoryStatus::Stopped;
+    let status = match outcome.status {
+        HistoryStatus::Applied => "applied",
+        HistoryStatus::UpToDate => "up_to_date",
+        HistoryStatus::Stopped => "stopped",
+        HistoryStatus::Aborted => "aborted",
+    };
+    let steps = outcome
+        .plan
+        .steps
+        .iter()
+        .map(|s| {
+            JsonValue::obj([
+                ("branch", JsonValue::bytes_field(s.branch.as_slice())),
+                ("old_tip", JsonValue::string(s.old_tip.to_hex())),
+                ("old_base", JsonValue::string(s.old_base.to_hex())),
+                ("new_base", JsonValue::string(s.new_base.to_hex())),
+                (
+                    "commits_to_replay",
+                    JsonValue::Uint(s.commits_to_replay as u64),
+                ),
+            ])
+        })
+        .collect();
+    let updated = outcome
+        .updated_branches
+        .iter()
+        .map(|(b, old, new)| {
+            JsonValue::obj([
+                ("branch", JsonValue::bytes_field(b.as_slice())),
+                ("old_oid", JsonValue::string(old.to_hex())),
+                ("new_oid", JsonValue::string(new.to_hex())),
+            ])
+        })
+        .collect();
+    let conflicts = outcome
+        .conflicts
+        .iter()
+        .map(|p| JsonValue::bytes_field(p.as_slice()))
+        .collect();
+    JsonValue::obj([
+        ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+        ("command", JsonValue::string("restack")),
+        ("ok", JsonValue::Bool(ok)),
+        ("dry_run", JsonValue::Bool(dry_run)),
+        ("status", JsonValue::string(status)),
+        ("steps", JsonValue::Array(steps)),
+        ("updated_branches", JsonValue::Array(updated)),
+        ("conflicts", JsonValue::Array(conflicts)),
+        (
+            "operation_id",
+            opt_str_owned(outcome.operation_id.map(ContentId::to_hex)),
+        ),
+    ])
+}
+
+pub(crate) fn split_json(outcome: &git2_core::split::SplitOutcome, dry_run: bool) -> JsonValue {
+    JsonValue::obj([
+        ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+        ("command", JsonValue::string("split")),
+        (
+            "ok",
+            JsonValue::Bool(outcome.status != HistoryStatus::Stopped),
+        ),
+        ("dry_run", JsonValue::Bool(dry_run)),
+        (
+            "target_oid",
+            JsonValue::string(outcome.plan.target_oid.to_hex()),
+        ),
+        (
+            "first_paths",
+            JsonValue::Array(
+                outcome
+                    .plan
+                    .first_paths
+                    .iter()
+                    .map(|p| JsonValue::bytes_field(p.as_slice()))
+                    .collect(),
+            ),
+        ),
+        (
+            "second_paths",
+            JsonValue::Array(
+                outcome
+                    .plan
+                    .second_paths
+                    .iter()
+                    .map(|p| JsonValue::bytes_field(p.as_slice()))
+                    .collect(),
+            ),
+        ),
+        (
+            "first_oid",
+            opt_str_owned(outcome.first_oid.map(git2_core::object::GitOid::to_hex)),
+        ),
+        (
+            "second_oid",
+            opt_str_owned(outcome.second_oid.map(git2_core::object::GitOid::to_hex)),
+        ),
+        (
+            "new_head",
+            opt_str_owned(outcome.new_head.map(git2_core::object::GitOid::to_hex)),
+        ),
+        (
+            "operation_id",
+            opt_str_owned(outcome.operation_id.map(ContentId::to_hex)),
+        ),
+    ])
+}
+
+pub(crate) fn squash_json(outcome: &git2_core::squash::SquashOutcome, dry_run: bool) -> JsonValue {
+    JsonValue::obj([
+        ("schema_version", JsonValue::Uint(u64::from(SCHEMA_VERSION))),
+        ("command", JsonValue::string("squash")),
+        (
+            "ok",
+            JsonValue::Bool(outcome.status != HistoryStatus::Stopped),
+        ),
+        ("dry_run", JsonValue::Bool(dry_run)),
+        (
+            "base_commit",
+            JsonValue::string(outcome.plan.base_commit.to_hex()),
+        ),
+        (
+            "folded_commits",
+            JsonValue::Array(
+                outcome
+                    .plan
+                    .folded_commits
+                    .iter()
+                    .map(|o| JsonValue::string(o.to_hex()))
+                    .collect(),
+            ),
+        ),
+        ("staged_into", JsonValue::Bool(outcome.plan.staged_into)),
+        (
+            "new_commit",
+            opt_str_owned(outcome.new_commit.map(git2_core::object::GitOid::to_hex)),
+        ),
+        (
+            "new_head",
+            opt_str_owned(outcome.new_head.map(git2_core::object::GitOid::to_hex)),
+        ),
+        (
+            "operation_id",
+            opt_str_owned(outcome.operation_id.map(ContentId::to_hex)),
+        ),
+    ])
+}

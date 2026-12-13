@@ -343,6 +343,22 @@ pub fn show_view_metadata(store: &RecoveryStore, view_id: ContentId) -> Result<V
             let _ = writeln!(out, "  {oid}");
         }
     }
+    if !view.conflict_pseudo.is_empty() {
+        let _ = writeln!(
+            out,
+            "conflict pseudo-files ({}):",
+            view.conflict_pseudo.len()
+        );
+        for (path, content) in &view.conflict_pseudo {
+            let hex = content.to_hex();
+            let _ = writeln!(
+                out,
+                "  {} {}",
+                &hex[..SHORT_PREFIX_HEX_LEN],
+                escape_path_bytes(path.as_slice())
+            );
+        }
+    }
     Ok(out.into_bytes())
 }
 

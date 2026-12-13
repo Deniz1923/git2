@@ -742,9 +742,9 @@ Options:
 
 Only full object IDs are accepted (40 hex for SHA-1, 64 hex for SHA-256).
 
-## Delegated history commands (require installed `git`)
+## Native history & conflict commands (zero `git` dependency)
 
-These commands validate preconditions locally, import external changes, write `pending/delegated` with redacted command text, then delegate the conflict-prone work to installed `git` with strict argv, `-c protocol.ext.allow=never`, and non-interactive editors (`GIT_EDITOR=true`, `GIT_SEQUENCE_EDITOR=true`, `GIT_MERGE_AUTOEDIT=no`) unless an interactive rebase inherits them. The child runs in the caller's directory where relative operands matter (submodule, patch, and conflict-resolution commands); history commands take revisions and run at the repository root. A clean result captures an after-view and appends one undoable `git2:<kind> ...` operation. A conflict leaves the pending record active, prints the unmerged paths as raw bytes on standard error with next steps, and **exits 1**:
+`merge`, `rebase` (standard and interactive `-i`), `cherry-pick`, `revert`, `rerere`, and conflict-resolution `add`/`rm`/`commit` inside git2-owned operations execute natively in Rust with zero local `git` runtime dependency (`PATH=""` verified). They validate preconditions locally, import external changes, write `pending/delegated` with redacted command text, and run the native ORT merge engine (`merge_engine.rs`) and sequencer (`sequencer.rs`, `rebase.rs`) against standard Git state files (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `sequencer/`, `rebase-merge/`, `rr-cache/`). A clean result captures an after-view and appends one undoable `git2:<kind> ...` operation. A conflict leaves the pending record active, prints the unmerged paths as raw bytes on standard error with next steps, and **exits 1**:
 
 ```text
 <kind> <detail> stopped with conflicts in:
@@ -814,7 +814,52 @@ git2 revert --continue
 git2 revert --abort
 ```
 
-Reverts commits in the same delegated transaction. Conflicts offer `git2 add` / `git2 rm` followed by `--continue`, or `--abort`.
+Reverts commits natively in the same conflict-recoverable transaction. Conflicts offer `git2 add` / `git2 rm` followed by `--continue`, `--skip`, or `--abort`.
+
+### `git2 rerere`
+
+```text
+git2 rerere [clear | forget <pathspec>... | diff | remaining | status | gc]
+```
+
+Native Reuse Recorded Resolution operating on Git's standard `<common_dir>/rr-cache/` and `<git_dir>/MERGE_RR` with Git-compatible normalized SHA-1/SHA-256 conflict-ID hashing (`rerere.enabled`, `rerere.autoUpdate`, `gc.rerereResolved`, `gc.rerereUnresolved`). `.git/rr-cache/` is never deleted or rewound by `git2 undo` or `--abort`.
+
+## Beyond-Git stacked & history workflows (`absorb`, `restack`, `split`, `squash`)
+
+All four run natively offline (`PATH=""`), use standard Git objects/refs with zero custom ref namespaces, support `--dry-run` and `--json` (`schema_version: 1`), and record one atomic undoable operation (`git2 undo`).
+
+### `git2 absorb`
+
+```text
+git2 absorb [-b|--base <rev>] [-r|--and-rebase] [-a|--all] [-f|--force] [-n|--dry-run] [--max-stack <n>] [--json]
+```
+
+Routes staged (or `--all` tracked) hunks into the unique earlier unpushed commit in the mutable stack that owns those lines as `fixup!` commits, or folds them immediately with `--and-rebase`. Ambiguous hunks touching multiple stack commits are never guessed: they remain unabsorbed and are reported with competing commit OIDs. Refuses commits reachable from `refs/remotes/*` unless `--base` or `--force` is passed.
+
+### `git2 restack`
+
+```text
+git2 restack [--base <rev>] [-n|--dry-run] [--json] [<branch>...]
+git2 restack --continue | --abort
+```
+
+Discovers stacked local descendant branches whose parent branch was amended or rebased (using private `.git/git2/` oplog + standard Git reflog provenance, with zero custom ref namespaces) and replays them in topological order without duplicating parent commits. Refuses before mutation if any target branch is checked out in another linked worktree or the worktree is dirty.
+
+### `git2 split`
+
+```text
+git2 split [--target <rev>] [--first-message <msg>] [--second-message <msg>] [--update-refs] [-n|--dry-run] [--json] <path>...
+```
+
+Splits `HEAD` (or `--target <rev>`) into two sequential commits partitioned by `<path>...`, replaying descendants and updating stacked branches when `--update-refs` is set. Refuses dirty worktrees, merge commits, and degenerate 0%/100% splits before mutation.
+
+### `git2 squash`
+
+```text
+git2 squash [--into <rev>] [-m|--message <msg>] [--no-edit] [--update-refs] [-n|--dry-run] [--json] [<rev>...]
+```
+
+Folds `HEAD` into `HEAD~1`, folds a commit range (`<from>..<to>`) into one commit, or squashes currently staged index changes directly `--into <rev>`, replaying descendants and updating stacked refs atomically.
 
 ## Patch commands (`apply`, `format-patch`, `am`)
 

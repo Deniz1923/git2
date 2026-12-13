@@ -570,20 +570,11 @@ fn run_conflict_add(all: bool, paths: &[OsString]) -> anyhow::Result<()> {
         git2_core::pathspec::Pathspec::parse(recovery.workdir(), &cwd, paths)
             .context("could not validate paths")?;
     }
-    let mut args = vec![OsString::from("add")];
-    if all {
-        args.push(OsString::from("-A"));
-    }
-    if !paths.is_empty() {
-        args.push(OsString::from("--"));
-        args.extend(paths.iter().cloned());
-    }
-    let step = delegate::step_pending_with_hook(
+    let step = git2_core::sequencer::conflict_add_with_hook(
         &recovery,
         &cwd,
-        &args,
-        false,
-        false,
+        all,
+        paths,
         test_failpoint_hook(),
     )
     .context("could not stage conflict resolutions")?;
@@ -757,31 +748,19 @@ fn run_conflict_rm(
         RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
     delegate::ensure_conflict_rm_safe(&recovery, &cwd, paths, cached || dry_run)
         .context("could not remove conflicted paths safely")?;
-    let mut args = vec![OsString::from("rm")];
-    if recursive {
-        args.push(OsString::from("-r"));
-    }
-    if force {
-        args.push(OsString::from("-f"));
-    }
-    if cached {
-        args.push(OsString::from("--cached"));
-    }
-    if dry_run {
-        args.push(OsString::from("-n"));
-    }
-    if quiet {
-        args.push(OsString::from("-q"));
-    }
-    if ignore_unmatch {
-        args.push(OsString::from("--ignore-unmatch"));
-    }
-    if !paths.is_empty() {
-        args.push(OsString::from("--"));
-        args.extend(paths.iter().cloned());
-    }
-    delegate::step_pending_with_hook(&recovery, &cwd, &args, false, false, test_failpoint_hook())
-        .context("could not remove conflicted paths")?;
+    git2_core::sequencer::conflict_rm_with_hook(
+        &recovery,
+        &cwd,
+        recursive,
+        force,
+        cached,
+        dry_run,
+        quiet,
+        ignore_unmatch,
+        paths,
+        test_failpoint_hook(),
+    )
+    .context("could not remove conflicted paths")?;
     Ok(())
 }
 
@@ -1140,52 +1119,26 @@ fn run_conflict_commit(
     cleanup: Option<&str>,
     gpg_sign: Option<&Option<String>>,
     no_gpg_sign: bool,
-    flags: HookCliFlags,
+    _flags: HookCliFlags,
 ) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("could not determine current working directory")?;
     let recovery =
         RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
-    let mut args = vec![OsString::from("commit")];
-    for message in messages {
-        args.push(OsString::from("-m"));
-        args.push(OsString::from(message));
-    }
-    if let Some(file) = file {
-        args.push(OsString::from("-F"));
-        args.push(file.to_os_string());
-    }
-    if amend {
-        args.push(OsString::from("--amend"));
-    }
-    if no_edit {
-        args.push(OsString::from("--no-edit"));
-    }
-    if edit {
-        args.push(OsString::from("--edit"));
-    }
-    if let Some(cleanup) = cleanup {
-        args.push(OsString::from(format!("--cleanup={cleanup}")));
-    }
-    if no_gpg_sign {
-        args.push(OsString::from("--no-gpg-sign"));
-    } else if let Some(key) = gpg_sign {
-        match key {
-            Some(key) => args.push(OsString::from(format!("--gpg-sign={key}"))),
-            None => args.push(OsString::from("--gpg-sign")),
-        }
-    }
-    if flags.no_verify {
-        args.push(OsString::from("--no-verify"));
-    }
-    // Let Git open the editor when the caller did not supply a message, exactly as the native
-    // commit path would; otherwise keep the delegated environment non-interactive.
     let interactive = edit || (!no_edit && messages.is_empty() && file.is_none());
-    let step = delegate::step_pending_with_hook(
+    let resolved_cleanup = resolve_cleanup(cleanup, interactive)?;
+    let options = git2_core::sequencer::ConflictCommitOptions {
+        amend,
+        messages,
+        file,
+        edit,
+        no_edit,
+        cleanup: resolved_cleanup,
+        sign: commit_sign_request(gpg_sign, no_gpg_sign),
+    };
+    let step = git2_core::sequencer::conflict_commit_with_hook(
         &recovery,
         &cwd,
-        &args,
-        interactive,
-        false,
+        &options,
         test_failpoint_hook(),
     )
     .context("could not commit conflict resolutions")?;
@@ -2557,4 +2510,343 @@ fn run_reset_apply(
     commit: &str,
 ) -> git2_core::Result<ResetOutcome> {
     reset::apply(repository, mode, commit)
+}
+
+#[cfg(unix)]
+pub(crate) fn run_rerere(args: &crate::cli::RerereArgs) -> anyhow::Result<()> {
+    use crate::cli::RerereAction;
+    use git2_core::rerere;
+
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let repo = LocalRepository::discover_allowing_conflicts(".")
+        .context("could not open this supported Git repository")?;
+    match &args.action {
+        None => {
+            let outcome = rerere::run(&repo).context("could not run rerere")?;
+            for path in &outcome.recorded_preimages {
+                eprintln!(
+                    "Recorded preimage for '{}'",
+                    String::from_utf8_lossy(path.as_slice())
+                );
+            }
+            for path in &outcome.auto_resolved {
+                eprintln!(
+                    "Resolved '{}' using previous resolution.",
+                    String::from_utf8_lossy(path.as_slice())
+                );
+            }
+            for path in &outcome.recorded_postimages {
+                eprintln!(
+                    "Recorded resolution for '{}'.",
+                    String::from_utf8_lossy(path.as_slice())
+                );
+            }
+        }
+        Some(RerereAction::Clear) => {
+            rerere::clear(&repo).context("could not clear rerere state")?;
+        }
+        Some(RerereAction::Forget { paths }) => {
+            let forgotten = rerere::forget(&repo, &cwd, paths)
+                .context("could not forget rerere resolutions")?;
+            for path in &forgotten {
+                eprintln!(
+                    "Updated preimage for '{}'",
+                    String::from_utf8_lossy(path.as_slice())
+                );
+            }
+        }
+        Some(RerereAction::Diff) => {
+            let bytes = rerere::diff_resolutions(&repo).context("could not render rerere diff")?;
+            let mut out = std::io::stdout().lock();
+            out.write_all(&bytes)?;
+            out.flush()?;
+        }
+        Some(RerereAction::Remaining) => {
+            let paths =
+                rerere::remaining(&repo).context("could not inspect remaining rerere paths")?;
+            let mut out = std::io::stdout().lock();
+            for path in paths {
+                out.write_all(path.as_slice())?;
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
+        }
+        Some(RerereAction::Status) => {
+            let paths = rerere::status(&repo).context("could not inspect rerere status")?;
+            let mut out = std::io::stdout().lock();
+            for path in paths {
+                out.write_all(path.as_slice())?;
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
+        }
+        Some(RerereAction::Gc) => {
+            let outcome = rerere::gc(&repo).context("could not prune rr-cache")?;
+            println!(
+                "pruned {} expired rr-cache entries ({} kept)",
+                outcome.pruned_entries, outcome.kept_entries
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_absorb(args: &crate::cli::AbsorbArgs) -> anyhow::Result<()> {
+    use git2_core::absorb::{self, AbsorbOptions};
+
+    let repo =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let opts = AbsorbOptions {
+        base: args.base.clone(),
+        and_rebase: args.and_rebase,
+        all: args.all,
+        force_pushed: args.force,
+        dry_run: args.dry_run,
+        max_stack: args.max_stack,
+    };
+    let outcome = absorb::absorb_with_hook(&repo, &opts, test_failpoint_hook())
+        .context("could not absorb changes")?;
+    if args.json {
+        crate::json_out::print_json(&crate::json_out::absorb_json(&outcome, args.dry_run));
+        return Ok(());
+    }
+    if args.dry_run {
+        println!(
+            "dry-run: {} hunk(s) would be absorbed, {} skipped",
+            outcome.plan.assignments.len(),
+            outcome.plan.skipped.len()
+        );
+        for a in &outcome.plan.assignments {
+            println!(
+                "  {} {} -> {} {}",
+                String::from_utf8_lossy(a.path.as_slice()),
+                a.hunk_header,
+                &a.target_commit.to_hex()[..7],
+                a.target_subject
+            );
+        }
+    } else if outcome.created_commits.is_empty() {
+        println!(
+            "nothing to absorb ({} hunk(s) skipped)",
+            outcome.plan.skipped.len()
+        );
+    } else if let Some(head) = outcome.rewritten_head {
+        println!(
+            "absorbed {} hunk(s) and rebased onto {} as operation {}",
+            outcome.plan.assignments.len(),
+            &head.to_hex()[..7],
+            outcome
+                .operation_id
+                .map_or_else(|| "none".to_owned(), git2_core::recovery::ContentId::to_hex)
+        );
+    } else {
+        println!(
+            "created {} fixup! commit(s) for {} hunk(s) ({} skipped) as operation {}",
+            outcome.created_commits.len(),
+            outcome.plan.assignments.len(),
+            outcome.plan.skipped.len(),
+            outcome
+                .operation_id
+                .map_or_else(|| "none".to_owned(), git2_core::recovery::ContentId::to_hex)
+        );
+    }
+    for s in &outcome.plan.skipped {
+        eprintln!(
+            "skipped {} {}: {}",
+            String::from_utf8_lossy(s.path.as_slice()),
+            s.hunk_header,
+            s.reason
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_restack(args: &crate::cli::RestackArgs) -> anyhow::Result<()> {
+    use git2_core::history::HistoryStatus;
+    use git2_core::restack::{self, RestackOptions};
+
+    let outcome = if args.abort {
+        let recovery =
+            RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+        restack::abort_restack(&recovery).context("could not abort restack")?
+    } else if args.continue_op {
+        let recovery =
+            RecoveryRepository::open(".").context("repository is not adopted or is unsafe")?;
+        restack::continue_restack_with_hook(&recovery, test_failpoint_hook())
+            .context("could not continue restack")?
+    } else {
+        let repo = LocalRepository::discover(".")
+            .context("could not open this supported Git repository")?;
+        let opts = RestackOptions {
+            base: args.base.clone(),
+            branches: args.branches.clone(),
+            dry_run: args.dry_run,
+        };
+        restack::restack_with_hook(&repo, &opts, test_failpoint_hook())
+            .context("could not restack branches")?
+    };
+
+    if args.json {
+        crate::json_out::print_json(&crate::json_out::restack_json(&outcome, args.dry_run));
+        if outcome.status == HistoryStatus::Stopped {
+            return Err(crate::commands::CliHandledError {
+                code: crate::commands::EXIT_CONFLICT,
+                message: "restack stopped on conflicts".to_owned(),
+                already_printed: true,
+            }
+            .into());
+        }
+        return Ok(());
+    }
+
+    match outcome.status {
+        HistoryStatus::UpToDate if args.dry_run => {
+            println!(
+                "dry-run: {} branch(es) would be restacked",
+                outcome.plan.steps.len()
+            );
+            for step in &outcome.plan.steps {
+                println!(
+                    "  {} ({} commit(s)) -> {}",
+                    String::from_utf8_lossy(step.branch.as_slice()),
+                    step.commits_to_replay,
+                    &step.new_base.to_hex()[..7]
+                );
+            }
+        }
+        HistoryStatus::UpToDate => println!("all stacked branches are already up to date"),
+        HistoryStatus::Applied => {
+            println!(
+                "restacked {} branch(es) as operation {}",
+                outcome.updated_branches.len(),
+                outcome
+                    .operation_id
+                    .map_or_else(|| "none".to_owned(), git2_core::recovery::ContentId::to_hex)
+            );
+        }
+        HistoryStatus::Aborted => {
+            println!("restack aborted and restored pre-restack state");
+        }
+        HistoryStatus::Stopped => {
+            eprintln!(
+                "restack stopped on conflicts; resolve conflicts, stage with `git2 add`, and run `git2 restack --continue` or `git2 restack --abort`"
+            );
+            return Err(crate::commands::CliHandledError {
+                code: crate::commands::EXIT_CONFLICT,
+                message: "restack stopped on conflicts".to_owned(),
+                already_printed: true,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_split(args: &crate::cli::SplitArgs) -> anyhow::Result<()> {
+    use git2_core::split::{self, SplitOptions};
+
+    let cwd = std::env::current_dir().context("could not determine current working directory")?;
+    let repo =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let opts = SplitOptions {
+        target: args.target.clone(),
+        paths: args.paths.clone(),
+        first_message: args.first_message.clone(),
+        second_message: args.second_message.clone(),
+        update_refs: args.update_refs,
+        dry_run: args.dry_run,
+    };
+    let outcome = split::split_with_hook(&repo, &cwd, &opts, test_failpoint_hook())
+        .context("could not split commit")?;
+    if args.json {
+        crate::json_out::print_json(&crate::json_out::split_json(&outcome, args.dry_run));
+        return Ok(());
+    }
+    if args.dry_run {
+        println!(
+            "dry-run: split {} into {} path(s) + {} path(s) ({} descendant(s) to replay)",
+            &outcome.plan.target_oid.to_hex()[..7],
+            outcome.plan.first_paths.len(),
+            outcome.plan.second_paths.len(),
+            outcome.plan.descendants_to_replay
+        );
+    } else {
+        println!(
+            "split {} into {} and {} as operation {}",
+            &outcome.plan.target_oid.to_hex()[..7],
+            outcome
+                .first_oid
+                .map_or_else(|| "none".to_owned(), |o| o.to_hex()[..7].to_owned()),
+            outcome
+                .second_oid
+                .map_or_else(|| "none".to_owned(), |o| o.to_hex()[..7].to_owned()),
+            outcome
+                .operation_id
+                .map_or_else(|| "none".to_owned(), git2_core::recovery::ContentId::to_hex)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn run_squash(args: &crate::cli::SquashArgs) -> anyhow::Result<()> {
+    use git2_core::history::HistoryStatus;
+    use git2_core::squash::{self, SquashOptions};
+
+    let repo =
+        LocalRepository::discover(".").context("could not open this supported Git repository")?;
+    let opts = SquashOptions {
+        targets: args.targets.clone(),
+        into: args.into.clone(),
+        message: args.message.clone(),
+        no_edit: args.no_edit,
+        update_refs: args.update_refs,
+        dry_run: args.dry_run,
+    };
+    let outcome = squash::squash_with_hook(&repo, &opts, test_failpoint_hook())
+        .context("could not squash commits")?;
+    if args.json {
+        crate::json_out::print_json(&crate::json_out::squash_json(&outcome, args.dry_run));
+        if outcome.status == HistoryStatus::Stopped {
+            return Err(crate::commands::CliHandledError {
+                code: crate::commands::EXIT_CONFLICT,
+                message: "squash stopped on conflicts".to_owned(),
+                already_printed: true,
+            }
+            .into());
+        }
+        return Ok(());
+    }
+    if args.dry_run {
+        println!(
+            "dry-run: squash into {} ({} commit(s) folded, {} descendant(s) to replay)",
+            &outcome.plan.base_commit.to_hex()[..7],
+            outcome.plan.folded_commits.len(),
+            outcome.plan.descendants_to_replay
+        );
+    } else if outcome.status == HistoryStatus::Stopped {
+        eprintln!(
+            "squash stopped on conflicts; resolve conflicts and run `git2 rebase --continue` or `git2 rebase --abort`"
+        );
+        return Err(crate::commands::CliHandledError {
+            code: crate::commands::EXIT_CONFLICT,
+            message: "squash stopped on conflicts".to_owned(),
+            already_printed: true,
+        }
+        .into());
+    } else {
+        println!(
+            "squashed into {} as operation {}",
+            outcome
+                .new_commit
+                .map_or_else(|| "none".to_owned(), |o| o.to_hex()[..7].to_owned()),
+            outcome
+                .operation_id
+                .map_or_else(|| "none".to_owned(), git2_core::recovery::ContentId::to_hex)
+        );
+    }
+    Ok(())
 }

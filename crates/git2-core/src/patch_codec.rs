@@ -757,8 +757,8 @@ fn parse_binary_body(lines: &[&[u8]], idx: &mut usize) -> Result<PatchBody> {
                 return Err(Error::CorruptObject("binary patch overflow".to_owned()));
             }
         }
-        let mut decoded = Vec::new();
-        let mut z = ZlibDecoder::new(compressed.as_slice());
+        let mut decoded = Vec::with_capacity(expected_size.min(64 * 1024));
+        let mut z = ZlibDecoder::new(compressed.as_slice()).take(expected_size as u64 + 1);
         z.read_to_end(&mut decoded).map_err(|e| {
             Error::CorruptObject(format!("corrupt zlib stream in binary patch: {e}"))
         })?;
@@ -820,7 +820,7 @@ pub(crate) fn decode_git_base85_line(line: &[u8]) -> Result<Vec<u8>> {
         }
     };
     let rest = &line[1..];
-    if !rest.len().is_multiple_of(5) || rest.len() / 5 * 4 < raw_len {
+    if rest.len() != raw_len.div_ceil(4) * 5 {
         return Err(Error::CorruptObject(
             "truncated or misaligned base85 line".to_owned(),
         ));
@@ -861,7 +861,7 @@ pub(crate) fn apply_git_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
             "delta target exceeds maximum object size".to_owned(),
         ));
     }
-    let mut out = Vec::with_capacity(target_size);
+    let mut out = Vec::with_capacity(target_size.min(64 * 1024));
     while pos < delta.len() {
         let op = delta[pos];
         pos += 1;
@@ -889,12 +889,22 @@ pub(crate) fn apply_git_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>> {
             if cp_len == 0 {
                 cp_len = 0x10000;
             }
+            if out
+                .len()
+                .checked_add(cp_len)
+                .is_none_or(|n| n > target_size)
+            {
+                return Err(Error::CorruptObject("delta overflows target".to_owned()));
+            }
             let slice = base
                 .get(cp_off..cp_off.saturating_add(cp_len))
                 .ok_or_else(|| Error::CorruptObject("delta copy out of base bounds".to_owned()))?;
             out.extend_from_slice(slice);
         } else if op != 0 {
             let n = usize::from(op);
+            if out.len().checked_add(n).is_none_or(|len| len > target_size) {
+                return Err(Error::CorruptObject("delta overflows target".to_owned()));
+            }
             let slice = delta
                 .get(pos..pos.saturating_add(n))
                 .ok_or_else(|| Error::CorruptObject("truncated delta insert".to_owned()))?;
@@ -916,13 +926,21 @@ fn read_delta_size(buf: &[u8], mut pos: usize) -> Result<(usize, usize)> {
     let mut size = 0_usize;
     let mut shift = 0_u32;
     loop {
+        if shift >= usize::BITS {
+            return Err(Error::CorruptObject("delta varint overflow".to_owned()));
+        }
         let b = *buf
             .get(pos)
             .ok_or_else(|| Error::CorruptObject("truncated delta varint".to_owned()))?;
         pos += 1;
-        size |= usize::from(b & 0x7f)
+        let low = usize::from(b & 0x7f);
+        let shifted = low
             .checked_shl(shift)
             .ok_or_else(|| Error::CorruptObject("delta varint overflow".to_owned()))?;
+        if (shifted >> shift) != low {
+            return Err(Error::CorruptObject("delta varint overflow".to_owned()));
+        }
+        size |= shifted;
         if b & 0x80 == 0 {
             return Ok((size, pos));
         }
@@ -1826,7 +1844,7 @@ pub(crate) fn parse_mailinfo(
 }
 
 fn is_scissors_line(line: &[u8]) -> bool {
-    line.windows(4)
+    line.windows(2)
         .any(|w| w == b">8" || w == b"8<" || w == b"%<")
         && line.windows(4).any(|w| w == b"----")
 }
@@ -1899,9 +1917,8 @@ fn decode_rfc2047(raw: &[u8]) -> Vec<u8> {
         let enc = &after_cs[..q2];
         let body_start = &after_cs[q2 + 1..];
         let Some(end) = body_start.find("?=") else {
-            out.extend_from_slice(b"=?");
-            rest = after;
-            continue;
+            out.extend_from_slice(rest.as_bytes()[start..].as_ref());
+            return out;
         };
         let payload = &body_start[..end];
         if enc.eq_ignore_ascii_case("Q") {
@@ -1977,7 +1994,7 @@ pub(crate) fn format_rfc2822_date(ts: i64, offset_minutes: i16) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let local = ts + i64::from(offset_minutes) * 60;
+    let local = ts.saturating_add(i64::from(offset_minutes) * 60);
     let days = local.div_euclid(86_400);
     let rem = local.rem_euclid(86_400);
     let wday = usize::try_from(days.rem_euclid(7)).unwrap_or(0);
@@ -1985,7 +2002,7 @@ pub(crate) fn format_rfc2822_date(ts: i64, offset_minutes: i16) -> String {
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
 
-    let z = days + 719_468;
+    let z = days.saturating_add(719_468);
     let era = z.div_euclid(146_097);
     let doe = u64::try_from(z.rem_euclid(146_097)).unwrap_or(0);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -2043,14 +2060,21 @@ pub(crate) fn parse_rfc2822_date(raw: &[u8]) -> Option<(i64, i16)> {
         "dec" => 12,
         _ => return None,
     };
-    let year: i64 = parts[2].parse().ok()?;
+    let year = i64::from(parts[2].parse::<i32>().ok()?);
     let hms: Vec<&str> = parts[3].split(':').collect();
     if hms.len() < 2 {
         return None;
     }
     let hour: i64 = hms[0].parse().ok()?;
     let min: i64 = hms[1].parse().ok()?;
-    let sec: i64 = hms.get(2).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let sec: i64 = hms.get(2).copied().unwrap_or("0").parse().ok()?;
+    if !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
     let tz_str = parts.get(4).copied().unwrap_or("+0000");
     let tz_mins = parse_tz_offset(tz_str)?;
 
@@ -2074,10 +2098,12 @@ fn parse_tz_offset(tz: &str) -> Option<i16> {
     }
     let sign: i16 = if tz.starts_with('-') { -1 } else { 1 };
     let digits = tz.trim_start_matches(['+', '-']);
-    if digits.len() == 4 {
+    if digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()) {
         let hh: i16 = digits[..2].parse().ok()?;
         let mm: i16 = digits[2..].parse().ok()?;
-        return Some(sign * (hh * 60 + mm));
+        if hh <= 23 && mm <= 59 {
+            return Some(sign * (hh * 60 + mm));
+        }
     }
     None
 }

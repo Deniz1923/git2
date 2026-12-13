@@ -399,29 +399,27 @@ Eliminate the runtime dependency on an installed `git` executable for **every lo
 
 ### Milestone 32 — Native Local History, Merge Engine & `rerere`
 
-**Status: Future**
+**Status: Complete** (ADR [D053](decisions.md#d053--native-ort-mergerebasecherry-pickrevert-sequencer-git2-view0x06-conflict-views-and-native-rerere-amending-d021-m32), amending D021)
 
 - **Deliverables:**
-  - Native Rust three-way merge engine (ORT-style rename-aware tree merge, content merge with standard conflict markers, multi-stage index entries, and clean conflict-state tracking inside `.git/git2/`).
-  - Native `git2 merge`, `git2 cherry-pick`, `git2 revert`, and `git2 rebase` (including interactive `rebase -i` todo execution, `--onto`, `--update-refs`, `--continue`, `--abort`, `--skip`), amending ADR [D021](decisions.md#d021--delegate-multi-step-history-commands-over-pendingdelegated) while keeping `git2 recover` / `recover --rollback` and undo semantics intact.
-  - Full multi-stage index conflict support in recovery views and native `git2 rerere` (recording and reusing conflict resolutions cleanly across rebases and stacked workflows).
-  - Extend M22's TLA+ specifications and `cargo-fuzz` targets to cover the native merge/rebase conflict state machine and multi-stage index views.
+  - Native Rust ORT three-way merge engine (`merge_engine.rs` over `gix::Repository::with_object_memory()`: `merge`/`diff3`/`zdiff3`, rename/modify/delete/rename-rename, D/F disambiguation, binary/symlink/mode conflicts, recursive criss-cross virtual merge bases, SHA-1 & SHA-256). **Delivered.**
+  - Additive `git2-view\0\x06` multi-stage conflict views (`recovery/codec.rs`, `retention.rs`, `verify.rs`, `gc.rs`, `restore.rs`, `undo.rs`, `oplog.rs`) retaining stage 1/2/3 blobs, `MERGE_HEAD`/`CHERRY_PICK_HEAD`/`REVERT_HEAD` commits, and allowlisted conflict pseudo-files. **Delivered.**
+  - Native `git2 merge`, `git2 cherry-pick`, `git2 revert`, `git2 rebase` (standard & interactive `-i`, `--onto`, `--root`, `--autosquash`, `-x`/`--exec`, `--update-refs`, `--rebase-merges`, `--edit-todo`, `--continue`, `--skip`, `--abort`), and native conflict-resolution `git2 add`/`rm`/`commit` (`sequencer.rs`, `rebase.rs`) with zero local `git` subprocess calls. **Delivered.**
+  - Native `git2 rerere` (`rerere.rs` operating on standard `.git/rr-cache/` & `MERGE_RR` with Git-compatible SHA-1/SHA-256 conflict-ID hashing; `clear`, `forget`, `diff`, `remaining`, `status`, `gc`; never rewound by `undo`/`--abort`). **Delivered.**
+  - Formal spec `spec/tla/NativeMergeSequencer.tla` + `.cfg` wired in `scripts/verify-tla.sh`, plus `fuzz_view_v6_conflict` and `fuzz_rebase_todo_and_merge` fuzz targets (17 total codec targets). **Delivered.**
 - **Exit criteria:**
-  - Complete conflict, resolution, `rerere`, abort/rollback, interactive rebase, and crash-recovery matrices pass with `PATH=""` (100% zero-`git` local binary) and match `git fsck --full --strict` and differential Git outcomes.
+  - `merge_engine`, `history`, `history_cli`, `conflict_*`, `rebase_interactive_cli`, `rerere`, `rerere_cli`, `codec_fuzz_smoke`, and `release_readiness` pass with `PATH=""` (100% zero-`git` local binary) and `git fsck --full --strict`. **Met.**
 
 ### Milestone 33 — Beyond-Git Ergonomics: Stacked & History Workflows
 
-**Status: Future**
+**Status: Complete** (ADR [D054](decisions.md#d054--native-zero-custom-ref-absorb-restack-split-and-squash-workflows-over-the-m32-sequencer-m33))
 
 - **Commands:**
-  - `git2 absorb` (automatically match staged or unstaged hunks to the right earlier unpushed commit as fixups/rewrites, built directly on M32's native engine and undoable in one `git2 undo`)
-  - `git2 restack` (keep stacked descendant branches synchronized cleanly on top of M32's native rebase/`--update-refs` + `rerere` engine)
-  - `git2 split` & `git2 squash` (ergonomic single-command commit splitting and squashing without hand-editing `rebase -i` todo files)
-- **Deliverables:**
-  - 100% ordinary Git compatibility—all rewritten commits and updated branch refs are standard Git objects/refs with zero custom ref namespaces, and zero `git` subprocess dependency (`PATH=""` verified).
-  - Every command runs through verified recovery snapshots so multi-branch restacks or absorbs roll back atomically on conflict or via `git2 undo`.
+  - `git2 absorb` (`absorb.rs`: unique hunk routing to unpushed stack commits as `fixup!` commits or atomic `--and-rebase`, `--all`, `--base`, `--force`, `--dry-run`, `--json`; never guesses on ambiguous hunks or crosses pushed boundaries without opt-in). **Delivered.**
+  - `git2 restack` (`restack.rs`: replays stacked local descendant branches in topological order with immediate-parent tightening using private oplog + standard Git reflog provenance and zero custom ref namespaces; linked-worktree guard, `--continue`, `--abort`, `--dry-run`, `--json`). **Delivered.**
+  - `git2 split` & `git2 squash` (`split.rs`, `squash.rs`: single-command pathspec commit splitting and commit/range/`--into <rev>` squashing with `--update-refs`, `--dry-run`, `--json`, and degenerate/dirty refusals before mutation). **Delivered.**
 - **Exit criteria:**
-  - `absorb`, `restack`, `split`, and `squash` pass `PATH=""` execution, Git-interoperability checks (`git fsck --full --strict`), conflict rollback tests, and full one-step `git2 undo` / `redo` round trips.
+  - `beyond_git`, `beyond_git_cli`, and `release_readiness` pass `PATH=""` execution, `git push --mirror` privacy, `git fsck --full --strict`, conflict rollback/continue tests, and single-step `git2 undo`. **Met.**
 
 ---
 

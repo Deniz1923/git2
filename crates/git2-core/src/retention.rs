@@ -8,7 +8,7 @@ use crate::object::{
     GitOid, ObjectFormat, ObjectKind, RawObject, canonical_object_parts, hash_object_in,
 };
 use crate::recovery::{ContentId, RecoveryStore, RetainedObject, View};
-use crate::repository::{decode_index, validate_index};
+use crate::repository::decode_index;
 use crate::store::ObjectStore;
 use crate::{Error, Result};
 
@@ -17,7 +17,7 @@ const MAX_OBJECTS: usize = 1_000_000;
 const MAX_SYMBOLIC_HOPS: usize = 32;
 
 #[derive(Clone, Copy)]
-pub(crate) struct Root(GitOid, Option<ObjectKind>);
+pub(crate) struct Root(pub(crate) GitOid, pub(crate) Option<ObjectKind>);
 
 /// Retain canonical bytes for every object reachable from `roots`.
 ///
@@ -151,9 +151,26 @@ pub fn verify(store: &RecoveryStore, view: &View) -> Result<()> {
     let format = view.object_format;
     let index = view.index.map(|id| store.read_content(id)).transpose()?;
     let index = index.as_deref().map(decode_index).transpose()?;
-    let roots = roots(&view.head, &view.refs, index.as_ref(), format)?;
+    let mut root_list = roots_with(
+        &view.head,
+        &view.refs,
+        index.as_ref(),
+        format,
+        view.has_conflicts(),
+    )?;
+    for (path, content) in &view.conflict_pseudo {
+        if matches!(
+            path.as_slice(),
+            b"MERGE_HEAD" | b"CHERRY_PICK_HEAD" | b"REVERT_HEAD"
+        ) {
+            let raw = store.read_content_bounded(*content, crate::recovery::MAX_FIELD_BYTES)?;
+            for oid in parse_pseudo_head_oids(&raw, format) {
+                root_list.push(Root(oid, Some(ObjectKind::Commit)));
+            }
+        }
+    }
     let shallow: BTreeSet<GitOid> = view.shallow_oids.iter().copied().collect();
-    let retained = walk(format, roots, &shallow, |id, graph| {
+    let retained = walk(format, root_list, &shallow, |id, graph| {
         let position = view
             .retained_objects
             .binary_search_by_key(&id, |entry| entry.oid)
@@ -177,11 +194,35 @@ pub fn verify(store: &RecoveryStore, view: &View) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn parse_pseudo_head_oids(bytes: &[u8], format: ObjectFormat) -> Vec<GitOid> {
+    let mut oids = Vec::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(oid) = GitOid::from_hex_for(trimmed, format) {
+            oids.push(oid);
+        }
+    }
+    oids
+}
+
 pub(crate) fn roots(
     head: &[u8],
     refs: &[(BString, BString)],
     index: Option<&gix::index::State>,
     format: ObjectFormat,
+) -> Result<Vec<Root>> {
+    roots_with(head, refs, index, format, false)
+}
+
+pub(crate) fn roots_with(
+    head: &[u8],
+    refs: &[(BString, BString)],
+    index: Option<&gix::index::State>,
+    format: ObjectFormat,
+    allow_unmerged: bool,
 ) -> Result<Vec<Root>> {
     let mut roots = Graph::new(format, BTreeSet::new());
     let mut packed = BTreeMap::new();
@@ -242,7 +283,7 @@ pub(crate) fn roots(
         }
     }
     if let Some(index) = index {
-        index_roots(index, &mut roots, format)?;
+        index_roots(index, &mut roots, format, allow_unmerged)?;
     }
     Ok(roots
         .objects
@@ -251,8 +292,13 @@ pub(crate) fn roots(
         .collect())
 }
 
-fn index_roots(index: &gix::index::State, roots: &mut Graph, format: ObjectFormat) -> Result<()> {
-    validate_index(index)?;
+fn index_roots(
+    index: &gix::index::State,
+    roots: &mut Graph,
+    format: ObjectFormat,
+    allow_unmerged: bool,
+) -> Result<()> {
+    crate::repository::validate_index_with(index, allow_unmerged)?;
     if index.resolve_undo().is_some() {
         return Err(Error::UnsupportedRepository(
             "indexes with resolve-undo (REUC) records are not supported".to_owned(),

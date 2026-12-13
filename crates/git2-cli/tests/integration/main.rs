@@ -1,4 +1,6 @@
 #[cfg(unix)]
+mod beyond_git_cli;
+#[cfg(unix)]
 mod bisect_cli;
 #[cfg(unix)]
 mod branch_switch_tag_cli;
@@ -70,6 +72,8 @@ mod reftable_cli;
 mod reftable_review_cli;
 #[cfg(unix)]
 mod release_readiness;
+#[cfg(unix)]
+mod rerere_cli;
 #[cfg(all(unix, debug_assertions))]
 mod reset_undo_cli;
 #[cfg(all(unix, debug_assertions))]

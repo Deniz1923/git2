@@ -484,7 +484,11 @@ pub(crate) fn run_locked_with_hook(
     let plan_bytes = encode_plan(&plan.actions, repo.object_format())?;
     let plan_id = ContentId::for_bytes(&plan_bytes);
 
-    let live_view = repo.capture_and_persist_view_with_known(store, &known_cas)?;
+    let live_view = if before_view.has_conflicts() {
+        repo.capture_conflict_view_with_known(store, &known_cas)?
+    } else {
+        repo.capture_and_persist_view_with_known(store, &known_cas)?
+    };
     if live_view != plan.before_view {
         return Err(Error::UnsupportedRepository(format!(
             "stale mutation plan: expected live view {}, found {live_view}",
@@ -544,7 +548,11 @@ pub(crate) fn run_locked_with_hook(
     // A plan may affect files that are not explicit worktree actions (for example the file
     // whose bytes `add` stages), so re-capture the whole live view with the warm cache. This
     // also re-checks HEAD, refs, and index bytes one last time.
-    let rechecked = repo.capture_and_persist_view_with_known(store, &known_cas)?;
+    let rechecked = if before_view.has_conflicts() {
+        repo.capture_conflict_view_with_known(store, &known_cas)?
+    } else {
+        repo.capture_and_persist_view_with_known(store, &known_cas)?
+    };
     if rechecked != plan.before_view {
         let _ = pending_dir.remove_if_exists(ACTIVE_RECORD);
         let _ = pending_dir.remove_if_exists(PLAN_RECORD);
@@ -591,7 +599,12 @@ fn finalize_locked_transaction(
     crate::trace::tx_enter_finalizing(plan.actions.len());
     hook(Failpoint::BeforeFinalize)?;
 
-    let actual_after = repo.capture_and_persist_view_with_known(store, known_cas)?;
+    let target_has_conflicts = store.read_view(plan.target_view)?.has_conflicts();
+    let actual_after = if target_has_conflicts {
+        repo.capture_conflict_view_with_known(store, known_cas)?
+    } else {
+        repo.capture_and_persist_view_with_known(store, known_cas)?
+    };
     if actual_after != plan.target_view {
         return Err(Error::CorruptRecovery(format!(
             "post-mutation state hashes to view {actual_after}, expected {}",
@@ -731,7 +744,11 @@ pub fn recover_with_hook(
     pending_dir.write_pointer(ACTIVE_RECORD, &record.encode()?)?;
 
     let live_repo = LocalRepository::discover_allowing_in_progress(repo.workdir())?;
-    let actual_after = live_repo.capture_and_persist_view(store)?;
+    let actual_after = if store.read_view(record.target_view)?.has_conflicts() {
+        live_repo.capture_conflict_view(store)?
+    } else {
+        live_repo.capture_and_persist_view(store)?
+    };
     if actual_after != record.target_view {
         return Err(Error::CorruptRecovery(format!(
             "recovered state hashes to view {actual_after}, expected {}",
@@ -846,7 +863,11 @@ fn rollback_with(repo: &RecoveryRepository, preserve_untracked: bool) -> Result<
     }
 
     let live_repo = LocalRepository::discover_allowing_in_progress(repo.workdir())?;
-    let actual_before = live_repo.capture_and_persist_view(store)?;
+    let actual_before = if store.read_view(record.before_view)?.has_conflicts() {
+        live_repo.capture_conflict_view(store)?
+    } else {
+        live_repo.capture_and_persist_view(store)?
+    };
     if actual_before != record.before_view {
         return Err(Error::CorruptRecovery(format!(
             "rolled-back state hashes to view {actual_before}, expected {}",
@@ -1204,8 +1225,17 @@ pub(crate) fn validate_pseudo_file_path(path: &[u8]) -> Result<()> {
     }
     let allowed = match parts.as_slice() {
         [single] => {
-            (*single == b"MERGE_MSG" || *single == b"SQUASH_MSG" || *single == b"AUTO_MERGE")
-                || (single.starts_with(b"BISECT_") && *single != b"BISECT_HEAD")
+            matches!(
+                *single,
+                b"MERGE_HEAD"
+                    | b"MERGE_MSG"
+                    | b"MERGE_MODE"
+                    | b"SQUASH_MSG"
+                    | b"AUTO_MERGE"
+                    | b"CHERRY_PICK_HEAD"
+                    | b"REVERT_HEAD"
+                    | b"ORIG_HEAD"
+            ) || (single.starts_with(b"BISECT_") && *single != b"BISECT_HEAD")
         }
         [dir, ..] => *dir == b"rebase-apply" || *dir == b"rebase-merge" || *dir == b"sequencer",
         [] => false,

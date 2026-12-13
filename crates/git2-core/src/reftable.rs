@@ -24,6 +24,8 @@ const HEADER_V2: usize = 28;
 const FOOTER_V1: usize = 68;
 const FOOTER_V2: usize = 72;
 const DEFAULT_BLOCK_SIZE: usize = 4096;
+/// Maximum encodable 24-bit reftable block length.
+const MAX_BLOCK_LEN: usize = 0x00ff_ffff;
 /// Git prepares log blocks with a buffer like `2 * block_size`; log blocks are variable size
 /// and a single record larger than the buffer still gets its own block.
 const LOG_BLOCK_SIZE: usize = DEFAULT_BLOCK_SIZE * 2;
@@ -222,7 +224,7 @@ pub fn encode_table(table: &TableData) -> Result<Vec<u8>> {
     }
 
     for entry in &refs {
-        if entry.name.is_empty() || entry.name.contains(&0) {
+        if invalid_ref_name(&entry.name) {
             return Err(Error::UnsupportedRepository(
                 "invalid reftable reference name".to_owned(),
             ));
@@ -230,7 +232,7 @@ pub fn encode_table(table: &TableData) -> Result<Vec<u8>> {
         validate_ref_value(entry.value.as_ref(), table.format)?;
     }
     for log in &logs {
-        if log.refname.is_empty() || log.refname.contains(&0) {
+        if invalid_ref_name(&log.refname) {
             return Err(Error::UnsupportedRepository(
                 "invalid reftable reflog name".to_owned(),
             ));
@@ -782,7 +784,7 @@ fn validate_append_input(
         .collect();
     names.sort_unstable();
     for name in &names {
-        if name.is_empty() || name.contains(&0) {
+        if invalid_ref_name(name) {
             return Err(Error::UnsupportedRepository(
                 "invalid reftable reference name".to_owned(),
             ));
@@ -797,7 +799,7 @@ fn validate_append_input(
         validate_ref_value(update.value.as_ref(), format)?;
     }
     for log in logs {
-        if log.refname.is_empty() || log.refname.contains(&0) {
+        if invalid_ref_name(&log.refname) {
             return Err(Error::UnsupportedRepository(
                 "invalid reftable reflog name".to_owned(),
             ));
@@ -1517,6 +1519,8 @@ fn decode_log_section(
 ) -> Result<Vec<LogRecord>> {
     let mut logs = Vec::new();
     let mut position = start;
+    let mut last_key: Option<(BString, u64)> = None;
+    let mut total_inflated = 0_usize;
     while position < boundary {
         if position + header_off + 4 > bytes.len() {
             return Err(corrupt("reftable log block header is truncated".to_owned()));
@@ -1544,6 +1548,12 @@ fn decode_log_section(
             ));
         }
         let expected = block_len - (header_off + 4);
+        total_inflated = total_inflated
+            .checked_add(expected)
+            .filter(|&sum| sum <= MAX_TABLE_BYTES)
+            .ok_or_else(|| {
+                corrupt("reftable log section inflated size exceeds limit".to_owned())
+            })?;
         let input = &bytes[payload_start..boundary];
         let (inflated, consumed) = inflate(input, expected)?;
         let mut block = Vec::with_capacity(block_len);
@@ -1552,7 +1562,18 @@ fn decode_log_section(
         if block.len() != block_len {
             return Err(corrupt("reftable log block size mismatch".to_owned()));
         }
-        logs.extend(decode_log_block(&block, header_off, header)?);
+        for record in decode_log_block(&block, header_off, header)? {
+            let key = (record.refname.clone(), !record.update_index);
+            if let Some(previous) = &last_key
+                && key <= *previous
+            {
+                return Err(corrupt(
+                    "reftable log records are not strictly sorted".to_owned(),
+                ));
+            }
+            last_key = Some(key);
+            logs.push(record);
+        }
 
         let next = payload_start
             .checked_add(consumed)
@@ -1593,9 +1614,14 @@ fn decode_ref_block(block: &[u8], header_off: usize, header: &Header) -> Result<
     let mut position = header_off + 4;
     let mut last_key = Vec::new();
     let mut starts = HashSet::new();
+    let mut total_key_bytes = 0_usize;
     while position < restart_off {
         starts.insert(position);
         let (value_type, name) = decode_key(block, &mut position, restart_off, &mut last_key)?;
+        total_key_bytes = total_key_bytes
+            .checked_add(name.len())
+            .filter(|&n| n <= MAX_BLOCK_LEN)
+            .ok_or_else(|| corrupt("reftable ref block expanded keys exceed limit".to_owned()))?;
         let delta = get_varint(block, &mut position, restart_off)?;
         let update_index = header
             .min_update_index
@@ -1626,6 +1652,9 @@ fn decode_ref_block(block: &[u8], header_off: usize, header: &Header) -> Result<
                 if end > restart_off {
                     return Err(corrupt("reftable symref target is truncated".to_owned()));
                 }
+                if invalid_ref_name(&block[position..end]) {
+                    return Err(corrupt("invalid reftable symref target".to_owned()));
+                }
                 let target = BString::from(&block[position..end]);
                 position = end;
                 Some(RefValue::Symref(target))
@@ -1634,8 +1663,8 @@ fn decode_ref_block(block: &[u8], header_off: usize, header: &Header) -> Result<
                 return Err(corrupt(format!("unknown reftable ref value type {other}")));
             }
         };
-        if name.is_empty() {
-            return Err(corrupt("reftable ref name is empty".to_owned()));
+        if invalid_ref_name(&name) {
+            return Err(corrupt("invalid reftable reference name".to_owned()));
         }
         refs.push(RefEntry {
             name: BString::from(name),
@@ -1663,9 +1692,14 @@ fn decode_log_block(block: &[u8], header_off: usize, header: &Header) -> Result<
     let mut last_key = Vec::new();
     let mut starts = HashSet::new();
     let mut previous_key: Option<Vec<u8>> = None;
+    let mut total_key_bytes = 0_usize;
     while position < restart_off {
         starts.insert(position);
         let (value_type, key) = decode_key(block, &mut position, restart_off, &mut last_key)?;
+        total_key_bytes = total_key_bytes
+            .checked_add(key.len())
+            .filter(|&n| n <= MAX_BLOCK_LEN)
+            .ok_or_else(|| corrupt("reftable log block expanded keys exceed limit".to_owned()))?;
         if let Some(previous) = &previous_key
             && key.as_slice() <= previous.as_slice()
         {
@@ -1674,7 +1708,7 @@ fn decode_log_block(block: &[u8], header_off: usize, header: &Header) -> Result<
             ));
         }
         previous_key = Some(key.clone());
-        if key.len() <= 9 || key[key.len() - 9] != 0 {
+        if key.len() < 9 || key[key.len() - 9] != 0 || invalid_ref_name(&key[..key.len() - 9]) {
             return Err(corrupt("reftable log key is malformed".to_owned()));
         }
         let refname = BString::from(&key[..key.len() - 9]);
@@ -1877,21 +1911,45 @@ fn put_varint(out: &mut Vec<u8>, mut value: u64) {
 }
 
 fn inflate(input: &[u8], expected: usize) -> Result<(Vec<u8>, usize)> {
-    let mut output = vec![0_u8; expected];
+    let mut output = Vec::with_capacity(expected.min(64 * 1024));
     let mut decompress = Decompress::new(true);
-    let status = decompress
-        .decompress(input, &mut output, FlushDecompress::Finish)
-        .map_err(|error| corrupt(format!("reftable log zlib error: {error}")))?;
-    let produced = usize::try_from(decompress.total_out())
-        .map_err(|_| corrupt("reftable log output size overflow".to_owned()))?;
-    let consumed = usize::try_from(decompress.total_in())
-        .map_err(|_| corrupt("reftable log input size overflow".to_owned()))?;
-    if status != Status::StreamEnd || produced != expected {
-        return Err(corrupt(
-            "reftable log block inflated size does not match its header".to_owned(),
-        ));
+    let mut chunk = [0_u8; 16 * 1024];
+    loop {
+        let in_before = usize::try_from(decompress.total_in())
+            .map_err(|_| corrupt("reftable log input size overflow".to_owned()))?;
+        let out_before = decompress.total_out();
+        let remaining = expected
+            .checked_sub(output.len())
+            .ok_or_else(|| corrupt("reftable log block inflated past its header".to_owned()))?;
+        let dst_len = remaining.min(chunk.len());
+        let status = decompress
+            .decompress(
+                &input[in_before..],
+                &mut chunk[..dst_len],
+                FlushDecompress::None,
+            )
+            .map_err(|error| corrupt(format!("reftable log zlib error: {error}")))?;
+        let produced = usize::try_from(decompress.total_out() - out_before)
+            .map_err(|_| corrupt("reftable log output size overflow".to_owned()))?;
+        output.extend_from_slice(&chunk[..produced]);
+        if status == Status::StreamEnd {
+            let consumed = usize::try_from(decompress.total_in())
+                .map_err(|_| corrupt("reftable log input size overflow".to_owned()))?;
+            if output.len() != expected {
+                return Err(corrupt(
+                    "reftable log block inflated size does not match its header".to_owned(),
+                ));
+            }
+            return Ok((output, consumed));
+        }
+        let in_after = usize::try_from(decompress.total_in())
+            .map_err(|_| corrupt("reftable log input size overflow".to_owned()))?;
+        if produced == 0 && in_after == in_before {
+            return Err(corrupt(
+                "reftable log block inflated size does not match its header".to_owned(),
+            ));
+        }
     }
-    Ok((output, consumed))
 }
 
 fn encode_header(table: &TableData, format: ObjectFormat) -> Vec<u8> {
@@ -1924,7 +1982,7 @@ fn encode_ref_section(
         header.len(),
         Some(header),
         DEFAULT_BLOCK_SIZE,
-        false,
+        true,
     );
     for entry in refs {
         validate_ref_value(entry.value.as_ref(), table.format)?;
@@ -1973,7 +2031,7 @@ fn encode_ref_section(
             blocks.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
             out.extend_from_slice(&block);
             block_start = out.len();
-            writer = BlockWriter::new(BLOCK_REF, 0, None, DEFAULT_BLOCK_SIZE, false);
+            writer = BlockWriter::new(BLOCK_REF, 0, None, DEFAULT_BLOCK_SIZE, true);
             if !writer.add(entry.name.as_slice(), value_type, &value) {
                 return Err(Error::UnsupportedRepository(
                     "reftable ref record is too large for a block".to_owned(),
@@ -2076,11 +2134,15 @@ fn put_string(out: &mut Vec<u8>, value: &BString) {
     out.extend_from_slice(value.as_slice());
 }
 
+fn invalid_ref_name(name: &[u8]) -> bool {
+    name.is_empty() || name.contains(&0)
+}
+
 fn validate_ref_value(value: Option<&RefValue>, format: ObjectFormat) -> Result<()> {
     match value {
         None => Ok(()),
         Some(RefValue::Symref(target)) => {
-            if target.is_empty() || target.contains(&0) {
+            if invalid_ref_name(target) {
                 return Err(Error::UnsupportedRepository(
                     "invalid reftable symref target".to_owned(),
                 ));
@@ -2099,15 +2161,16 @@ fn validate_ref_value(value: Option<&RefValue>, format: ObjectFormat) -> Result<
 }
 
 fn encode_index_section(out: &mut Vec<u8>, mut records: Vec<BlockMeta>) -> Result<u64> {
+    let mut block_limit = DEFAULT_BLOCK_SIZE;
     loop {
         let level_start = u64::try_from(out.len()).unwrap_or(u64::MAX);
         let mut produced = Vec::new();
         let mut block_start = out.len();
-        let mut writer = BlockWriter::new(BLOCK_INDEX, 0, None, DEFAULT_BLOCK_SIZE, false);
-        for (key, offset) in records {
+        let mut writer = BlockWriter::new(BLOCK_INDEX, 0, None, block_limit, true);
+        for (key, offset) in &records {
             let mut value = Vec::new();
-            put_varint(&mut value, offset);
-            if !writer.add(&key, 0, &value) {
+            put_varint(&mut value, *offset);
+            if !writer.add(key, 0, &value) {
                 if writer.entries == 0 {
                     return Err(Error::UnsupportedRepository(
                         "reftable index record is too large for a block".to_owned(),
@@ -2117,8 +2180,8 @@ fn encode_index_section(out: &mut Vec<u8>, mut records: Vec<BlockMeta>) -> Resul
                 produced.push((last_key, u64::try_from(block_start).unwrap_or(u64::MAX)));
                 out.extend_from_slice(&block);
                 block_start = out.len();
-                writer = BlockWriter::new(BLOCK_INDEX, 0, None, DEFAULT_BLOCK_SIZE, false);
-                if !writer.add(&key, 0, &value) {
+                writer = BlockWriter::new(BLOCK_INDEX, 0, None, block_limit, true);
+                if !writer.add(key, 0, &value) {
                     return Err(Error::UnsupportedRepository(
                         "reftable index record is too large for a block".to_owned(),
                     ));
@@ -2132,6 +2195,17 @@ fn encode_index_section(out: &mut Vec<u8>, mut records: Vec<BlockMeta>) -> Resul
         }
         if produced.len() <= 1 {
             return Ok(level_start);
+        }
+        if produced.len() >= records.len() {
+            // Two large keys could not share `block_limit`; rewind this level and widen the block.
+            out.truncate(usize::try_from(level_start).unwrap_or(out.len()));
+            if block_limit >= MAX_BLOCK_LEN {
+                return Err(Error::UnsupportedRepository(
+                    "reftable index records exceed maximum block size".to_owned(),
+                ));
+            }
+            block_limit = block_limit.saturating_mul(2).min(MAX_BLOCK_LEN);
+            continue;
         }
         records = produced;
     }
@@ -2190,7 +2264,12 @@ impl BlockWriter {
         );
         record.extend_from_slice(suffix);
         record.extend_from_slice(value);
-        let needed = 2 + 3 * (self.restarts.len() + usize::from(is_restart)) + record.len();
+        let next_restarts = self.restarts.len() + usize::from(is_restart);
+        let needed = 2 + 3 * next_restarts + record.len();
+        let total = self.buffer.len().saturating_add(needed);
+        if total > MAX_BLOCK_LEN || next_restarts > usize::from(u16::MAX) {
+            return false;
+        }
         if needed > self.limit.saturating_sub(self.buffer.len())
             && !(self.allow_oversize_record && self.entries == 0)
         {
@@ -2339,5 +2418,34 @@ mod tests {
             );
             assert_eq!(position, bytes.len());
         }
+    }
+
+    #[test]
+    fn oversize_ref_and_multi_block_large_keys_round_trip() {
+        use super::{RefEntry, RefValue, TableData, decode_table, encode_table};
+        use crate::object::ObjectFormat;
+        use bstr::BString;
+
+        let table = TableData {
+            format: ObjectFormat::Sha1,
+            min_update_index: 1,
+            max_update_index: 2,
+            refs: vec![
+                RefEntry {
+                    name: BString::from(format!("refs/heads/{}", "a".repeat(2500))),
+                    value: Some(RefValue::Symref(BString::from("refs/heads/main"))),
+                    update_index: 1,
+                },
+                RefEntry {
+                    name: BString::from(format!("refs/heads/{}", "b".repeat(5000))),
+                    value: Some(RefValue::Symref(BString::from("refs/heads/main"))),
+                    update_index: 2,
+                },
+            ],
+            logs: Vec::new(),
+        };
+        let encoded = encode_table(&table).unwrap();
+        let decoded = decode_table(&encoded).unwrap();
+        assert_eq!(decoded, table);
     }
 }
